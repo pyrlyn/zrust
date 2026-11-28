@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 4
-readiness: 0%
+readiness: 90%
 agent: Claude Code / claude-fable-5-2
 ---
 
@@ -21,5 +21,7 @@ Check: `zig build test` passes locally and in both CI jobs, with the programs th
 3. `src/codegen/intrinsics.zig`: `catch_unwind`, as the function `__rust_try` rustc's LLVM backend makes for it, and as a plain call when panics abort.
 4. Tests: the programs that use `std` lose `-C panic=abort`. New programs: destructors run in order while a panic unwinds and the program exits with 101; `catch_unwind` and `resume_unwind`, also across a thread; a panic inside a destructor that runs because of a panic, and a panic that reaches an `extern "C"` function, abort. Each is checked against stock rustc by the runner.
 5. Docs: `README.md`, `plan/README.md`, `roadmap.md`.
+
+What the test programs needed on top of the plan: a constant that holds a piece of a `TypeId` (looking at what a panic carries), and the intrinsics `caller_location` (`panic_any`) and `arith_offset` (the error of `thread::spawn`). The runner keeps the standard error of a program that is expected to abort out of the test output.
 
 Out of scope: unwinding on targets that use funclets instead of landing pads (MSVC, wasm), which stay refused; function and argument attributes (`nounwind`, `uwtable`, `cold` on calls in cleanup blocks) and what the `-O` pipelines need from them; debug info; the rustc UI subset.
