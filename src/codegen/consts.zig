@@ -125,7 +125,7 @@ fn bytesOf(l: *const Lowering, memory: *const schema.Memory, from: usize, len: u
 }
 
 /// The integer in `size` initialised bytes, at most sixteen of them, as LLVM takes one: the low word first.
-fn integer(l: *const Lowering, memory: *const schema.Memory, from: usize, size: usize) [2]u64 {
+pub fn integer(l: *const Lowering, memory: *const schema.Memory, from: usize, size: usize) [2]u64 {
     var words = [2]u64{ 0, 0 };
     for (0..size) |at| {
         const byte: u64 = byteAt(memory, from + at).?;
