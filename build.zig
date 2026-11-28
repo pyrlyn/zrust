@@ -173,12 +173,16 @@ fn runPassPrograms(b: *std.Build) []const Program {
         std.process.fatal("cannot open {s}: {s}", .{ dir_path, @errorName(err) });
     };
     defer dir.close(io);
+    // The steps are made from what the directory holds and what the headers say, so a change to either has to make
+    // them anew: the configuration is cached otherwise, and a test would run as its header used to describe it.
+    b.dependOnDirectoryContents(b.path(dir_path));
 
     var programs: std.ArrayList(Program) = .empty;
     var entries = dir.iterate();
     while (entries.next(io) catch |err| std.process.fatal("cannot list {s}: {s}", .{ dir_path, @errorName(err) })) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".rs")) continue;
         const path = b.fmt("{s}/{s}", .{ dir_path, entry.name });
+        b.dependOnFileContents(b.path(path));
         const text = dir.readFileAlloc(io, entry.name, b.allocator, .limited(1024 * 1024)) catch |err| {
             std.process.fatal("cannot read {s}: {s}", .{ path, @errorName(err) });
         };
