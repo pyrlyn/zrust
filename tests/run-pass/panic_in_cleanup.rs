@@ -8,21 +8,24 @@
 use std::hint::black_box;
 use std::panic;
 
-struct Bomb;
+struct Bomb {
+    armed: bool,
+}
 
 impl Drop for Bomb {
     fn drop(&mut self) {
-        panic!("second");
+        if self.armed {
+            panic!("second");
+        }
     }
 }
 
 #[inline(never)]
 fn fail(really: bool) {
-    let _bomb = Bomb;
+    let _bomb = Bomb { armed: really };
     if really {
         panic!("first");
     }
-    std::mem::forget(_bomb);
 }
 
 fn main() {
