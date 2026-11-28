@@ -5,11 +5,11 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":5,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":6,"crate_name":"t","cgu_name":"t.0",
 ++
     \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little"},
 ++
-    \\"panic_strategy":"abort","opt_level":"none","overflow_checks":false,"default_visibility":"default","files":["t.rs"],
+    \\"panic_strategy":"abort","eh_personality":null,"opt_level":"none","overflow_checks":false,"default_visibility":"default","files":["t.rs"],
 ++
     \\"spans":[{"file":0,"start_line":1,"start_col":1,"end_line":1,"end_col":2}],
 ++
@@ -62,7 +62,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":5", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":6", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -81,6 +81,7 @@ test "a dangling id is an error with its path" {
         "functions[0].body.locals[0].ty: id 7 is out of range: `types` has 1 entries",
     );
     try expectRejected("\"kind\":{\"return\":{}}", "\"kind\":{\"goto\":{\"target\":1}}", "`blocks` has 1 entries");
+    try expectRejected("\"kind\":{\"return\":{}}", "\"kind\":{\"abort\":{\"panic\":4}}", "`symbols` has 1 entries");
     try expectRejected("\"entry\":null", "\"entry\":{\"name\":\"main\",\"main\":3,\"start\":0,\"sigpipe\":0}", "entry: id 3 is out of range");
     try expectRejected("\"entry\":null", "\"entry\":{\"name\":\"main\",\"main\":0,\"start\":3,\"sigpipe\":0}", "entry: id 3 is out of range");
     try expectRejected("\"c_int_width\":32", "\"c_int_width\":8", "a C `int` of 8 bits is not supported");
@@ -122,7 +123,7 @@ test "a call has an ABI unless LLVM defines it" {
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":5", "\"version\": 5", "the file is not canonical");
+    try expectRejected("\"version\":6", "\"version\": 6", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }

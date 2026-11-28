@@ -130,7 +130,12 @@ const Validator = struct {
                     return v.fail("a call has an `abi` exactly when it does not call an LLVM intrinsic", .{});
                 },
                 .assert => |assertion| try v.symbol(assertion.panic, .@"fn"),
+                .abort => |abort| try v.symbol(abort.panic, .@"fn"),
                 else => {},
+            },
+            schema.UnwindAction => switch (value.*) {
+                .terminate => |terminate| try v.symbol(terminate.panic, .@"fn"),
+                .@"continue", .@"unreachable", .cleanup => {},
             },
             else => {},
         }

@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 5;
+pub const version = 6;
 
 /// What an id points into. `blocks` and `locals` belong to the body the id appears in, the rest to the module.
 pub const Table = enum { files, spans, types, layouts, fn_abis, allocs, symbols, blocks, locals };
@@ -39,6 +39,7 @@ pub const Module = struct {
     cgu_name: []const u8,
     target: Target,
     panic_strategy: PanicStrategy,
+    eh_personality: ?[]const u8,
     opt_level: OptLevel,
     overflow_checks: bool,
     default_visibility: Visibility,
@@ -526,7 +527,7 @@ pub const TerminatorKind = union(enum) {
     goto: struct { target: BlockId },
     switch_int: struct { discr: Operand, branches: []const SwitchBranch, otherwise: BlockId },
     @"resume",
-    abort,
+    abort: struct { panic: SymbolId },
     @"return",
     @"unreachable",
     drop: struct { place: Place, glue: DropGlue, target: BlockId, unwind: UnwindAction },
@@ -568,7 +569,7 @@ pub const SwitchBranch = struct {
 pub const UnwindAction = union(enum) {
     @"continue",
     @"unreachable",
-    terminate,
+    terminate: struct { panic: SymbolId },
     cleanup: struct { target: BlockId },
 };
 

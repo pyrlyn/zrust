@@ -9,7 +9,8 @@ use std::hash::Hash;
 use rustc_abi::CanonAbi;
 use rustc_ast::expand::allocator::{AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name};
 use rustc_attr_ir::{LangItem, Linkage};
-use rustc_middle::mir::{AssertKind, BasicBlock, TerminatorKind};
+use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
+use rustc_middle::mir::{AssertKind, BasicBlock, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, TyCtxt, Unnormalized};
@@ -221,6 +222,14 @@ impl<'tcx> Encoder<'tcx> {
                 PanicStrategy::Abort => z::PanicStrategy::Abort,
                 PanicStrategy::ImmediateAbort => z::PanicStrategy::ImmediateAbort,
             },
+            // The targets that unwind through funclets have no landing pads, which is all the code generator builds.
+            eh_personality: (!wants_wasm_eh(&sess.target) && !wants_msvc_seh(&sess.target)).then(|| {
+                match tcx.lang_items().eh_personality() {
+                    Some(item) => tcx.symbol_name(ty::Instance::mono(tcx, item)).name.to_string(),
+                    // What rustc's own code generators name when no crate so far has the lang item.
+                    None => "rust_eh_personality".to_string(),
+                }
+            }),
             opt_level: match sess.opts.optimize {
                 OptLevel::No => z::OptLevel::None,
                 OptLevel::Less => z::OptLevel::Less,
@@ -991,16 +1000,23 @@ impl<'tcx> Encoder<'tcx> {
                 otherwise: targets.otherwise() as u32,
             },
             mir::TerminatorKind::Resume => z::TerminatorKind::Resume {},
-            mir::TerminatorKind::Abort => z::TerminatorKind::Abort {},
+            mir::TerminatorKind::Abort => {
+                let original = &cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator().kind;
+                let TerminatorKind::UnwindTerminate(reason) = original else {
+                    self.unsupported("an abort of `rustc_public` that is not one in rustc's MIR")
+                };
+                z::TerminatorKind::Abort { panic: self.terminate_function(*reason) }
+            }
             mir::TerminatorKind::Return => z::TerminatorKind::Return {},
             mir::TerminatorKind::Unreachable => z::TerminatorKind::Unreachable {},
             mir::TerminatorKind::Drop { place, target, unwind } => z::TerminatorKind::Drop {
                 place: self.place(place),
                 glue: self.drop_glue(cx, place),
                 target: *target as u32,
-                unwind: unwind_action(unwind),
+                unwind: self.unwind_action(cx, block, unwind),
             },
             mir::TerminatorKind::Call { func, args, destination, target, unwind } => {
+                let unwind = self.unwind_action(cx, block, unwind);
                 self.call(cx, terminator, func, args, destination, *target, unwind)
             }
             mir::TerminatorKind::Assert { cond, expected, msg, target, unwind } => z::TerminatorKind::Assert {
@@ -1010,7 +1026,7 @@ impl<'tcx> Encoder<'tcx> {
                 panic: self.panic_function(cx, block),
                 caller_location: self.caller_location(cx, terminator),
                 target: *target as u32,
-                unwind: unwind_action(unwind),
+                unwind: self.unwind_action(cx, block, unwind),
             },
             mir::TerminatorKind::InlineAsm { template, operands, options, line_spans, destination, unwind } => {
                 z::TerminatorKind::InlineAsm {
@@ -1026,7 +1042,7 @@ impl<'tcx> Encoder<'tcx> {
                     options: options.clone(),
                     line_spans: line_spans.clone(),
                     destination: destination.map(|block| block as u32),
-                    unwind: unwind_action(unwind),
+                    unwind: self.unwind_action(cx, block, unwind),
                 }
             }
         };
@@ -1055,7 +1071,7 @@ impl<'tcx> Encoder<'tcx> {
         args: &[mir::Operand],
         destination: &mir::Place,
         target: Option<usize>,
-        unwind: &mir::UnwindAction,
+        unwind: z::UnwindAction,
     ) -> z::TerminatorKind {
         let func_ty = self.expect(func.ty(cx.body.locals()));
         let func_kind = func_ty.kind();
@@ -1083,8 +1099,9 @@ impl<'tcx> Encoder<'tcx> {
                 InstanceKind::Virtual { idx } => z::Callee::Virtual { index: idx as u64 },
             },
         };
-        let caller_location = instance
-            .is_some_and(|instance| instance.requires_caller_location())
+        // The intrinsic gives back what a callee that asks where it is called from is passed.
+        let asked = matches!(&callee, z::Callee::Intrinsic { name, .. } if name == "caller_location");
+        let caller_location = (asked || instance.is_some_and(|instance| instance.requires_caller_location()))
             .then(|| self.caller_location(cx, terminator));
 
         // An LLVM intrinsic has no Rust ABI: rustc refuses to compute one, LLVM alone says how it is called.
@@ -1102,8 +1119,31 @@ impl<'tcx> Encoder<'tcx> {
             args: args.iter().map(|arg| self.operand(arg)).collect(),
             destination: self.place(destination),
             target: target.map(|block| block as u32),
-            unwind: unwind_action(unwind),
+            unwind,
         }
+    }
+
+    /// What a terminator does when its callee unwinds. `rustc_public` does not say why a callee must not, and rustc has
+    /// a panic function for each reason.
+    fn unwind_action(&mut self, cx: &BodyCx<'_, 'tcx>, block: usize, action: &mir::UnwindAction) -> z::UnwindAction {
+        match action {
+            mir::UnwindAction::Continue => z::UnwindAction::Continue {},
+            mir::UnwindAction::Unreachable => z::UnwindAction::Unreachable {},
+            mir::UnwindAction::Terminate => {
+                let original = cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator().unwind();
+                let Some(&rustc_middle::mir::UnwindAction::Terminate(reason)) = original else {
+                    self.unsupported("an unwind action of `rustc_public` that is not the one in rustc's MIR")
+                };
+                z::UnwindAction::Terminate { panic: self.terminate_function(reason) }
+            }
+            mir::UnwindAction::Cleanup(target) => z::UnwindAction::Cleanup { target: *target as u32 },
+        }
+    }
+
+    /// The function that ends the program where unwinding must not go on.
+    fn terminate_function(&mut self, reason: UnwindTerminateReason) -> z::SymbolId {
+        let tcx = self.tcx;
+        self.fn_symbol(stable(ty::Instance::mono(tcx, tcx.require_lang_item(reason.lang_item(), DUMMY_SP))))
     }
 
     /// The function a failed assertion calls. rustc picks it by the kind of the message, and `rustc_public` has no
@@ -1272,15 +1312,6 @@ fn visibility(visibility: mono::Visibility) -> z::Visibility {
         mono::Visibility::Default => z::Visibility::Default,
         mono::Visibility::Hidden => z::Visibility::Hidden,
         mono::Visibility::Protected => z::Visibility::Protected,
-    }
-}
-
-fn unwind_action(action: &mir::UnwindAction) -> z::UnwindAction {
-    match action {
-        mir::UnwindAction::Continue => z::UnwindAction::Continue {},
-        mir::UnwindAction::Unreachable => z::UnwindAction::Unreachable {},
-        mir::UnwindAction::Terminate => z::UnwindAction::Terminate {},
-        mir::UnwindAction::Cleanup(target) => z::UnwindAction::Cleanup { target: *target as u32 },
     }
 }
 

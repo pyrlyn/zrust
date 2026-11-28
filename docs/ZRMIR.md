@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 5**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 6**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -57,11 +57,12 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `5` for this document. |
+| `version` | u32 | Always `6` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
 | `panic_strategy` | `unwind \| abort \| immediate_abort` | |
+| `eh_personality` | string? | The symbol of the personality function: what a function with a landing pad names for the unwinder to ask what its pads do. `null` on a target that unwinds through funclets instead of landing pads (MSVC, wasm). It is the `eh_personality` lang item where a crate has one, and `rust_eh_personality` otherwise, as in rustc's own code generators. |
 | `opt_level` | `none \| less \| more \| aggressive \| size \| size_min` | `-Copt-level` 0, 1, 2, 3, `s`, `z`. |
 | `overflow_checks` | bool | Whether this compilation checks arithmetic for overflow (`-Coverflow-checks`, or what the profile implies). It decides the `overflow` and `overflow_neg` assertions of every body in the unit, whichever crate the body was written in (§7.6). |
 | `default_visibility` | `default \| hidden \| protected` | The visibility of the symbols a code generator defines on its own: the entry point and the allocator functions (§6). `-Zdefault-visibility`, or the target's default. |
@@ -421,8 +422,8 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | --- | --- | --- |
 | `goto` | `target`: BlockId | |
 | `switch_int` | `discr`: Operand, `branches`: [SwitchBranch], `otherwise`: BlockId | Go to the branch whose `value` equals `discr`, else to `otherwise`. |
-| `resume` | — | Continue unwinding. |
-| `abort` | — | Abort the process. |
+| `resume` | — | Continue unwinding: what the cleanup path the block is on was entered with goes on to the caller. |
+| `abort` | `panic`: SymbolId | Unwinding may not go on: call `panic`, which takes nothing and does not return. It is the lang item rustc has for the reason (`panic_cannot_unwind` at the edge of a function that cannot unwind, `panic_in_cleanup` in a destructor that runs because of a panic). |
 | `return` | — | Return local `0`. |
 | `unreachable` | — | Never executed. |
 | `drop` | `place`: Place, `glue`: DropGlue, `target`: BlockId, `unwind`: UnwindAction | Drop the value in `place`. |
@@ -432,7 +433,7 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 
 **SwitchBranch** — `value`: u128 (bits), `target`: BlockId.
 
-**UnwindAction** — what happens when the operation unwinds: `continue` (keep unwinding out of this function), `unreachable` (it cannot unwind), `terminate` (abort), `cleanup` with the payload `target`: BlockId (run that block).
+**UnwindAction** — what happens when the operation unwinds: `continue` (keep unwinding out of this function), `unreachable` (it cannot unwind), `terminate` with the payload `panic`: SymbolId (call that function, as the terminator `abort` does), `cleanup` with the payload `target`: BlockId (run that block, which ends in `resume` or `abort`, or never ends). The action is taken only when the ABI of the callee says that it can unwind (`can_unwind`, §4).
 
 **DropGlue**
 
@@ -458,7 +459,7 @@ The payload of `call`:
 | `callee` | Callee | What the shim resolved `func` to. |
 | `abi` | FnAbiId? | The ABI of this call; `null` exactly when `callee` is `llvm_intrinsic`. |
 | `rust_call` | bool | The last argument is a tuple whose fields are passed one by one. |
-| `caller_location` | CallerLocation? | Set when the callee takes a caller location (§4): what to pass as that hidden last argument. |
+| `caller_location` | CallerLocation? | Set when the callee takes a caller location (§4): what to pass as that hidden last argument. Also set for the intrinsic `caller_location`, which gives it back. |
 | `args` | [Operand] | |
 | `destination` | Place | Where the result goes. |
 | `target` | BlockId? | Where to continue; `null` when the call does not return. |
@@ -505,7 +506,7 @@ The first form reads every file and exits with `0` when all pass, printing one l
 1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
-   - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
+   - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, of an `abort` and of a `terminate` action, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
    - The `alloc` of a `vtable`, as an allocation or as the metadata of an `unsize` cast, is a `memory` entry.
    - A body has at least one block and more locals than arguments.
    - `bytes` is an even number of characters, each pair hex or `__`, and every relocation leaves room for a pointer.
@@ -530,7 +531,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 5 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
+The shim stops with an error, prefixed `zrust:`, for what version 6 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
 
 ## 10. Versioning and known gaps
 
@@ -543,13 +544,15 @@ Versions so far:
 - **3** (phase A5): what a trait object and a panic need. `unsize` says what the pointer gains (`UnsizeMetadata`); an `assert` names its panic function; the `virtual` drop glue has an ABI; a `FnAbi` says whether a call may unwind (`can_unwind`); the module says whether arithmetic is checked (`overflow_checks`).
 - **4** (phase A6): what a program that links `std` needs and no MIR describes. The entry names its own symbol and the `start` lang item (`name`, `start`), the target says how wide a C `int` is (`c_int_width`), the module lists the functions the allocator is called through (`allocator_shim`) and says how visible such symbols are (`default_visibility`).
 - **5** (phase A7): what the intrinsics without a body and thread-local statics need. An `intrinsic` callee says what it is instantiated with (`generic_args`), a layout says whether its type has values (`uninhabited`), the target says how a thread-local static is addressed (`tls_model`). A call of drop glue that does nothing is written as a `goto`.
+- **6** (phase A7): what unwinding needs and `rustc_public` drops. The module names the personality function (`eh_personality`); the terminator `abort` and the unwind action `terminate` name the panic function they call, which rustc picks by a reason only its own MIR carries. A call of the intrinsic `caller_location` carries the location.
 
-What version 5 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+What version 6 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
 - **Vtables** are plain `memory`: the first three entries are fixed (§5.3), but nothing marks an allocation as a vtable where it is read, so a code generator cannot tell LLVM what a load from one may give.
 - **Types** do not say how a struct is packed (`repr(packed)`), which the size of a value that ends with an unsized field depends on.
+- **Unwinding through funclets** (MSVC, wasm): `eh_personality` is `null` there, and nothing says which funclet a block belongs to.
 - **Debug info**: no variable names, source scopes or cleanup-block marks. A7.
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
 - **A `cast` pass mode** has no attributes: rustc can ask for a small integer passed this way to be extended, which no target ZRust is tested on does.

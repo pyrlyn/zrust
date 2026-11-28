@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -26,6 +26,7 @@ pub struct Module {
     pub cgu_name: String,
     pub target: Target,
     pub panic_strategy: PanicStrategy,
+    pub eh_personality: Option<String>,
     pub opt_level: OptLevel,
     pub overflow_checks: bool,
     pub default_visibility: Visibility,
@@ -732,7 +733,7 @@ pub enum TerminatorKind {
     Goto { target: BlockId },
     SwitchInt { discr: Operand, branches: Vec<SwitchBranch>, otherwise: BlockId },
     Resume {},
-    Abort {},
+    Abort { panic: SymbolId },
     Return {},
     Unreachable {},
     Drop { place: Place, glue: DropGlue, target: BlockId, unwind: UnwindAction },
@@ -777,7 +778,7 @@ pub struct SwitchBranch {
 pub enum UnwindAction {
     Continue {},
     Unreachable {},
-    Terminate {},
+    Terminate { panic: SymbolId },
     Cleanup { target: BlockId },
 }
 
