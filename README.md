@@ -29,7 +29,7 @@ zig-out/bin/zrust build tests/run-pass/exit42.rs -C panic=abort -C default-linke
 zig-out/bin/zrust build tests/run-pass/hello.rs && ./hello   # hello
 zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of every codegen unit, print the paths
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
-zig-out/bin/zrust-codegen --in <file.zrmir> --out <file> [--emit=obj|llvm-ir]   # compile one ZRMIR module
+zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
 zig build test                                          # everything below
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc

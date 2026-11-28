@@ -596,8 +596,10 @@ A call of drop glue that does nothing (`drop_in_place::<u8>(p)`) is no `call`: r
 
 ```
 zrust-codegen --check --in <file.zrmir>...
-zrust-codegen --in <file.zrmir> --out <file> [--emit=obj|llvm-ir]
+zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]
 ```
+
+Both forms take any number of modules and deal with them in parallel, a thread for each core; what they print is in the order the modules were given. The second form takes one `--out` file for each `--in` module, in the same order, and exits with `1` after `zrust-codegen: <path>: <message>` on stderr for each module it could not compile; the others are compiled all the same. If the code generator crashes, it names the module it was compiling before the stack trace, and no module of that run is to be trusted.
 
 The first form reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
@@ -645,7 +647,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 | `ZRUST_ZRMIR_ONLY` | Set and not empty: stop after the ZRMIR. |
 | `ZRUST_KEEP_ZRMIR` | Set and not empty: do not delete the files afterwards. |
 
-- **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
+- **A build.** The shim runs `zrust-codegen --in <units>.zrmir --out <units>.o` once, for all units of the crate, and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output, which names every unit it refused. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
 The shim stops with an error, prefixed `zrust:`, for what version 8 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
