@@ -275,9 +275,9 @@ fn addRunPassTests(b: *std.Build, step: *std.Build.Step, program: *const Program
     reference.addArg("-o");
     const reference_exe = reference.addOutputFileArg(stem);
     reference.expectExitCode(0);
-    // A panic of the reference reaches the program's own handler, and the handler of such a test aborts.
-    const reference_end: std.process.Child.Term = if (program.panics) .{ .signal = .ABRT } else .{ .exited = program.exit_code };
-    step.dependOn(addRun(b, b.fmt("run {s} (rustc)", .{program.name}), reference_exe, program, reference_end));
+    // A panic reaches the program's own handler, and the handler of such a test aborts.
+    const end: std.process.Child.Term = if (program.panics) .{ .signal = .ABRT } else .{ .exited = program.exit_code };
+    step.dependOn(addRun(b, b.fmt("run {s} (rustc)", .{program.name}), reference_exe, program, end));
 
     if (program.unsupported) {
         // The marker has to go when the program starts to compile: a test nobody runs proves nothing.
@@ -290,13 +290,6 @@ fn addRunPassTests(b: *std.Build, step: *std.Build.Step, program: *const Program
         return;
     }
 
-    // zrust does not call the panic functions yet: a failed assertion is a trap, and the signal a trap raises is the
-    // host's business.
-    const end: std.process.Child.Term = if (!program.panics) .{ .exited = program.exit_code } else switch (b.graph.host.result.cpu.arch) {
-        .aarch64 => .{ .signal = .TRAP },
-        .x86_64 => .{ .signal = .ILL },
-        else => |arch| std.process.fatal("{s}: no trap signal is known for {s}", .{ program.name, @tagName(arch) }),
-    };
     for ([_][]const []const u8{ &.{}, &.{"-O"} }) |variant| {
         const rustc_args = concat(b, program.rustc_flags, variant);
         const zrust = addZrustRustc(b, describe(b, "zrust", program.name, rustc_args), program.source, rustc_args);
