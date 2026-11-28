@@ -26,7 +26,7 @@ use rustc_session::config::{EntryFnType, OptLevel};
 use rustc_span::DUMMY_SP;
 use rustc_symbol_mangling::mangle_internal_symbol;
 use rustc_target::callconv::FnAbi;
-use rustc_target::spec::{Os, PanicStrategy, RelocModel, SymbolVisibility};
+use rustc_target::spec::{Os, PanicStrategy, RelocModel, SymbolVisibility, TlsModel};
 
 use crate::zrmir as z;
 
@@ -201,6 +201,13 @@ impl<'tcx> Encoder<'tcx> {
                     RelocModel::Ropi => z::RelocModel::Ropi,
                     RelocModel::Rwpi => z::RelocModel::Rwpi,
                     RelocModel::RopiRwpi => z::RelocModel::RopiRwpi,
+                },
+                tls_model: match sess.tls_model() {
+                    TlsModel::GeneralDynamic => z::TlsModel::GeneralDynamic,
+                    TlsModel::LocalDynamic => z::TlsModel::LocalDynamic,
+                    TlsModel::InitialExec => z::TlsModel::InitialExec,
+                    TlsModel::LocalExec => z::TlsModel::LocalExec,
+                    TlsModel::Emulated => z::TlsModel::Emulated,
                 },
                 pointer_width: sess.target.pointer_width.into(),
                 c_int_width: sess.target.c_int_width.into(),
@@ -486,9 +493,11 @@ impl<'tcx> Encoder<'tcx> {
                     .collect(),
             },
         };
+        // `rustc_public` leaves this out of the shape.
+        let uninhabited = internal(self.tcx, layout).is_uninhabited();
         self.layouts.insert(
             layout,
-            z::Layout { size: bytes(shape.size), align: shape.abi_align, repr, fields, variants },
+            z::Layout { size: bytes(shape.size), align: shape.abi_align, uninhabited, repr, fields, variants },
         )
     }
 
@@ -634,6 +643,21 @@ impl<'tcx> Encoder<'tcx> {
             }
         };
         z::Const { ty: self.ty(constant.ty()), value }
+    }
+
+    fn generic_arg(&mut self, arg: &pty::GenericArgKind) -> z::GenericArg {
+        match arg {
+            pty::GenericArgKind::Lifetime(_) => z::GenericArg::Lifetime {},
+            pty::GenericArgKind::Type(ty) => z::GenericArg::Type { ty: self.ty(*ty) },
+            pty::GenericArgKind::Const(constant) => {
+                let (ty, value) = match constant.kind() {
+                    pty::TyConstKind::Value(ty, allocation) => (*ty, z::ConstValue::Memory(self.memory(allocation))),
+                    pty::TyConstKind::ZSTValue(ty) => (*ty, z::ConstValue::ZeroSized {}),
+                    kind => self.unsupported(format!("constant `{kind:?}` reached code generation unevaluated")),
+                };
+                z::GenericArg::Const(z::Const { ty: self.ty(ty), value })
+            }
+        }
     }
 
     fn memory(&mut self, allocation: &pty::Allocation) -> z::Memory {
@@ -810,6 +834,11 @@ impl<'tcx> Encoder<'tcx> {
             },
             mir::Rvalue::ThreadLocalRef(item) => {
                 let def = self.expect(StaticDef::try_from(*item));
+                let def_id = internal(self.tcx, def.def_id());
+                // Such a target reaches another crate's thread-local through a function rustc makes for it.
+                if !def_id.is_local() && self.tcx.needs_thread_local_shim(def_id) {
+                    self.unsupported("a thread-local static of another crate on a target that cannot export one");
+                }
                 z::Rvalue::ThreadLocalRef { symbol: self.static_symbol(def) }
             }
             mir::Rvalue::Len(place) => z::Rvalue::Len(self.place(place)),
@@ -1033,6 +1062,14 @@ impl<'tcx> Encoder<'tcx> {
         let Some(sig) = func_kind.fn_sig() else { self.unsupported("a call through a value that is not a function") };
 
         let instance = func_kind.fn_def().map(|(def, generic_args)| self.expect(Instance::resolve(def, generic_args)));
+        // Drop glue that does nothing, called by name as `drop_in_place`: rustc does not make the function for such
+        // a call, so there is nothing to call.
+        if let Some(instance) = instance
+            && matches!(internal(self.tcx, instance).def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)))
+        {
+            let Some(target) = target else { self.unsupported("a call of drop glue that does not return") };
+            return z::TerminatorKind::Goto { target: target as u32 };
+        }
         let callee = match instance {
             None => z::Callee::Indirect {},
             Some(instance) => match instance.kind {
@@ -1040,6 +1077,7 @@ impl<'tcx> Encoder<'tcx> {
                 InstanceKind::LlvmIntrinsic => z::Callee::LlvmIntrinsic { name: self.llvm_intrinsic_name(instance) },
                 InstanceKind::Intrinsic => z::Callee::Intrinsic {
                     name: instance.intrinsic_name().expect("an intrinsic instance has an intrinsic name"),
+                    generic_args: instance.args().0.iter().map(|arg| self.generic_arg(arg)).collect(),
                     fallback: instance.has_body().then(|| self.fn_symbol(instance)),
                 },
                 InstanceKind::Virtual { idx } => z::Callee::Virtual { index: idx as u64 },

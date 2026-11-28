@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -50,6 +50,7 @@ pub struct Target {
     pub cpu: String,
     pub features: String,
     pub relocation_model: RelocModel,
+    pub tls_model: TlsModel,
     pub pointer_width: u32,
     pub c_int_width: u32,
     pub endian: Endian,
@@ -65,6 +66,16 @@ pub enum RelocModel {
     Ropi,
     Rwpi,
     RopiRwpi,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsModel {
+    GeneralDynamic,
+    LocalDynamic,
+    InitialExec,
+    LocalExec,
+    Emulated,
 }
 
 #[derive(Serialize)]
@@ -196,6 +207,7 @@ pub struct Field {
 pub struct Layout {
     pub size: u64,
     pub align: u64,
+    pub uninhabited: bool,
     pub repr: ValueRepr,
     pub fields: FieldsShape,
     pub variants: VariantsShape,
@@ -781,10 +793,18 @@ pub enum DropGlue {
 #[serde(rename_all = "snake_case")]
 pub enum Callee {
     Direct { symbol: SymbolId },
-    Intrinsic { name: String, fallback: Option<SymbolId> },
+    Intrinsic { name: String, generic_args: Vec<GenericArg>, fallback: Option<SymbolId> },
     LlvmIntrinsic { name: String },
     Virtual { index: u64 },
     Indirect {},
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericArg {
+    Lifetime {},
+    Type { ty: TypeId },
+    Const(Const),
 }
 
 #[derive(Serialize)]

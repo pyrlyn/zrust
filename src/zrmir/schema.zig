@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 4;
+pub const version = 5;
 
 /// What an id points into. `blocks` and `locals` belong to the body the id appears in, the rest to the module.
 pub const Table = enum { files, spans, types, layouts, fn_abis, allocs, symbols, blocks, locals };
@@ -62,12 +62,14 @@ pub const Target = struct {
     cpu: []const u8,
     features: []const u8,
     relocation_model: RelocModel,
+    tls_model: TlsModel,
     pointer_width: u32,
     c_int_width: u32,
     endian: Endian,
 };
 
 pub const RelocModel = enum { static, pic, pie, dynamic_no_pic, ropi, rwpi, ropi_rwpi };
+pub const TlsModel = enum { general_dynamic, local_dynamic, initial_exec, local_exec, emulated };
 pub const Endian = enum { little, big };
 pub const PanicStrategy = enum { unwind, abort, immediate_abort };
 pub const OptLevel = enum { none, less, more, aggressive, size, size_min };
@@ -134,6 +136,7 @@ pub const Field = struct {
 pub const Layout = struct {
     size: u64,
     @"align": u64,
+    uninhabited: bool,
     repr: ValueRepr,
     fields: FieldsShape,
     variants: VariantsShape,
@@ -577,10 +580,17 @@ pub const DropGlue = union(enum) {
 
 pub const Callee = union(enum) {
     direct: struct { symbol: SymbolId },
-    intrinsic: struct { name: []const u8, fallback: ?SymbolId },
+    intrinsic: struct { name: []const u8, generic_args: []const GenericArg, fallback: ?SymbolId },
     llvm_intrinsic: struct { name: []const u8 },
     virtual: struct { index: u64 },
     indirect,
+};
+
+/// What a generic item is instantiated with, one for each of its parameters in the order it declares them.
+pub const GenericArg = union(enum) {
+    lifetime,
+    type: struct { ty: TypeId },
+    @"const": Const,
 };
 
 pub const CallerLocation = union(enum) {

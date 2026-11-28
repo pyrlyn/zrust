@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 4**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 5**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -21,7 +21,7 @@ A file is self-contained: its tables are not shared with the other units of the 
 
 ### 1.1 Encoding
 
-Version 4 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
+Version 5 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
 
 A file is in **canonical form**:
 
@@ -57,7 +57,7 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `4` for this document. |
+| `version` | u32 | Always `5` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
@@ -89,6 +89,7 @@ The top-level object.
 | `cpu` | string | `-Ctarget-cpu`, or the target's default CPU. |
 | `features` | string | The target's own LLVM feature string, such as `+v7,+thumb2`; empty on most targets. `-Ctarget-feature` is not in it (§9). |
 | `relocation_model` | `static \| pic \| pie \| dynamic_no_pic \| ropi \| rwpi \| ropi_rwpi` | `-Crelocation-model`, or the target's default. |
+| `tls_model` | `general_dynamic \| local_dynamic \| initial_exec \| local_exec \| emulated` | How the address of a thread-local static is found: `-Ztls-model`, or the target's default. |
 | `pointer_width` | u32 | Bits: 16, 32 or 64. |
 | `c_int_width` | u32 | The bits of the C type `int`: 16, 32 or 64. |
 | `endian` | `little \| big` | |
@@ -144,6 +145,7 @@ rustc's layout of a type, taken as is. ZRust never computes a layout of its own,
 | --- | --- | --- |
 | `size` | u64 | |
 | `align` | u64 | The ABI alignment. |
+| `uninhabited` | bool | The type has no values, so code that would make one never runs. |
 | `repr` | ValueRepr | How a value travels as an SSA value. |
 | `fields` | FieldsShape | Where the fields are. |
 | `variants` | VariantsShape | How the variants of an enum are told apart. |
@@ -275,7 +277,7 @@ Every constant is evaluated: `42u32` is `{"memory":{"bytes":"2a000000","relocs":
 | `memory` | Allocation | Anonymous constant memory: a string literal, a promoted constant, the contents of a vtable. An allocation of zero bytes has no address of its own: rustc turns a pointer into it into the integer `align` plus the offset. |
 | `function` | `symbol`: SymbolId | The address of a function. |
 | `static` | `symbol`: SymbolId | The address of a static. |
-| `vtable` | `ty`: TypeId, `alloc`: AllocId | The vtable of the concrete type `ty` for some trait; `alloc` is a `memory` entry with its contents. |
+| `vtable` | `ty`: TypeId, `alloc`: AllocId | The vtable of the concrete type `ty` for some trait; `alloc` is a `memory` entry with its contents. Every vtable starts with three pointer-sized entries: the drop glue of the type (null when dropping it does nothing), its size and its alignment. |
 | `type_id` | `ty`: TypeId, `hash`: u128 | A piece of a `TypeId`. Nothing is addressed: the bytes at the relocation already hold that piece of `hash`, and the pointer is those bytes. |
 
 **Allocation** — `align`: u64, `mutable`: bool, `memory`: Memory.
@@ -387,7 +389,7 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | `ref` | `kind`: `shared \| fake \| mut`, `place`: Place | `&place`. |
 | `reborrow` | `ty`: TypeId, `mutable`: bool, `place`: Place | A reborrow of a user type that imitates the reborrowing of references; the result has type `ty`. |
 | `address_of` | `kind`: `const \| mut \| fake_for_ptr_metadata`, `place`: Place | `&raw const place`. |
-| `thread_local_ref` | `symbol`: SymbolId | The address of a thread-local static in the current thread. |
+| `thread_local_ref` | `symbol`: SymbolId | The address of a thread-local static in the current thread. This is the only way such a static is reached: no constant points at one. |
 | `len` | Place | The length of an array or slice. |
 | `cast` | `kind`: CastKind, `operand`: Operand, `ty`: TypeId | `operand as ty`. |
 | `binary_op` | `op`: BinOp, `left`: Operand, `right`: Operand | |
@@ -467,12 +469,22 @@ The payload of `call`:
 | Tag | Payload | Meaning |
 | --- | --- | --- |
 | `direct` | `symbol`: SymbolId | Call this function. |
-| `intrinsic` | `name`: string, `fallback`: SymbolId? | A compiler intrinsic. A code generator that does not implement it calls `fallback`; without one the intrinsic has to be implemented. |
+| `intrinsic` | `name`: string, `generic_args`: [GenericArg], `fallback`: SymbolId? | A compiler intrinsic. A code generator that does not implement it calls `fallback`; without one the intrinsic has to be implemented. `generic_args` is what the intrinsic is instantiated with: the operands alone do not say what `size_of_val::<T>` measures or which ordering an atomic access asks for. |
 | `llvm_intrinsic` | `name`: string | An LLVM intrinsic, declared in Rust as an `extern "llvm-intrinsic"` item: `name` is what LLVM calls it, `llvm.aarch64.neon.umaxp.v16i8`. It is no symbol and has no Rust ABI: the arguments and the result are passed as LLVM values, the way LLVM declares the intrinsic. |
 | `virtual` | `index`: u64 | A `dyn Trait` method: the function pointer is entry `index` of the receiver's vtable, counting pointer-sized entries from the start of the vtable. `abi` already takes the receiver as a thin data pointer. |
 | `indirect` | — | Call the function pointer in `func`. |
 
 Where there is one, `abi` equals the ABI of the callee's symbol except for a C-variadic call that passes more than the fixed arguments, where the extra arguments are classified for this call alone.
+
+A call of drop glue that does nothing (`drop_in_place::<u8>(p)`) is no `call`: rustc does not make that function for a call by name, so the shim writes the terminator as a `goto` to the call's target.
+
+**GenericArg** — what a generic item is instantiated with, one for each of its parameters in the order it declares them.
+
+| Tag | Payload | Meaning |
+| --- | --- | --- |
+| `lifetime` | — | A lifetime, which code generation knows nothing of. |
+| `type` | `ty`: TypeId | A type. |
+| `const` | Const | A constant, evaluated: a `bool`, an integer, or an enum such as the ordering of an atomic access, which is its discriminant. |
 
 **CallerLocation** — the `&'static core::panic::Location` a call or an assertion reports.
 
@@ -518,7 +530,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 4 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper. It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
+The shim stops with an error, prefixed `zrust:`, for what version 5 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
 
 ## 10. Versioning and known gaps
 
@@ -530,17 +542,19 @@ Versions so far:
 - **2** (phase A3): `target.features` and `target.relocation_model`, which LLVM's target machine needs; the callee `llvm_intrinsic`, with a call's `abi` becoming optional for it. Version 1 wrote such a call as a `direct` one, which made rustc compute an ABI it does not define.
 - **3** (phase A5): what a trait object and a panic need. `unsize` says what the pointer gains (`UnsizeMetadata`); an `assert` names its panic function; the `virtual` drop glue has an ABI; a `FnAbi` says whether a call may unwind (`can_unwind`); the module says whether arithmetic is checked (`overflow_checks`).
 - **4** (phase A6): what a program that links `std` needs and no MIR describes. The entry names its own symbol and the `start` lang item (`name`, `start`), the target says how wide a C `int` is (`c_int_width`), the module lists the functions the allocator is called through (`allocator_shim`) and says how visible such symbols are (`default_visibility`).
+- **5** (phase A7): what the intrinsics without a body and thread-local statics need. An `intrinsic` callee says what it is instantiated with (`generic_args`), a layout says whether its type has values (`uninhabited`), the target says how a thread-local static is addressed (`tls_model`). A call of drop glue that does nothing is written as a `goto`.
 
-What version 4 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+What version 5 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
-- **Vtables** are plain `memory`: nothing says which entry is the size, the alignment or a method, so a code generator cannot tell LLVM what a load from one may give.
+- **Vtables** are plain `memory`: the first three entries are fixed (§5.3), but nothing marks an allocation as a vtable where it is read, so a code generator cannot tell LLVM what a load from one may give.
+- **Types** do not say how a struct is packed (`repr(packed)`), which the size of a value that ends with an unsized field depends on.
 - **Debug info**: no variable names, source scopes or cleanup-block marks. A7.
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
 - **A `cast` pass mode** has no attributes: rustc can ask for a small integer passed this way to be extended, which no target ZRust is tested on does.
 - **Function attributes** (inlining hints, `cold`, `naked`, target features, link sections, instruction sets, frame pointers and unwind tables) and static attributes (link section, `used`) are missing.
-- **Layouts** have no "uninhabited" flag, so in an enum with several variants `zrust-codegen` cannot tell a variant that cannot exist from one that can.
+- **Layouts** say whether a type has values, not which variants of an enum with several of them do, so `zrust-codegen` cannot tell such a variant that cannot exist from one that can.
 - **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from.
 - **`global_asm!`** and **scalable vectors** are errors.
 - **Coverage instrumentation** is dropped.
