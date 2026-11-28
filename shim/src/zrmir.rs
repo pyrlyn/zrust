@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -28,6 +28,7 @@ pub struct Module {
     pub panic_strategy: PanicStrategy,
     pub opt_level: OptLevel,
     pub overflow_checks: bool,
+    pub default_visibility: Visibility,
     pub files: Vec<String>,
     pub spans: Vec<Span>,
     pub types: Vec<Type>,
@@ -38,6 +39,7 @@ pub struct Module {
     pub functions: Vec<Function>,
     pub statics: Vec<Static>,
     pub entry: Option<Entry>,
+    pub allocator_shim: Vec<AllocatorShim>,
 }
 
 #[derive(Serialize)]
@@ -49,6 +51,7 @@ pub struct Target {
     pub features: String,
     pub relocation_model: RelocModel,
     pub pointer_width: u32,
+    pub c_int_width: u32,
     pub endian: Endian,
 }
 
@@ -489,8 +492,33 @@ pub struct Static {
 
 #[derive(Serialize)]
 pub struct Entry {
+    pub name: String,
     pub main: SymbolId,
+    pub start: SymbolId,
     pub sigpipe: u8,
+}
+
+#[derive(Serialize)]
+pub struct AllocatorShim {
+    pub name: String,
+    pub forwards_to: Option<String>,
+    pub params: Vec<AllocatorParam>,
+    pub ret: AllocatorReturn,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocatorParam {
+    Usize,
+    Ptr,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocatorReturn {
+    Ptr,
+    Unit,
+    Never,
 }
 
 // Bodies

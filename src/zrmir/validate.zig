@@ -14,6 +14,10 @@ pub fn validate(arena: Allocator, module: *const schema.Module, diagnostic: *Dia
         16, 32, 64 => {},
         else => |width| return validator.fail("a pointer width of {d} bits is not supported", .{width}),
     }
+    switch (module.target.c_int_width) {
+        16, 32, 64 => {},
+        else => |width| return validator.fail("a C `int` of {d} bits is not supported", .{width}),
+    }
     try validator.walk(schema.Module, module);
 }
 
@@ -85,7 +89,10 @@ const Validator = struct {
             schema.Const => try v.constant(value),
             schema.Function => try v.symbol(value.symbol, .@"fn"),
             schema.Static => try v.symbol(value.symbol, .static),
-            schema.Entry => try v.symbol(value.main, .@"fn"),
+            schema.Entry => {
+                try v.symbol(value.main, .@"fn");
+                try v.symbol(value.start, .@"fn");
+            },
             schema.GlobalAlloc => switch (value.*) {
                 .function => |function| try v.symbol(function.symbol, .@"fn"),
                 .static => |static| try v.symbol(static.symbol, .static),

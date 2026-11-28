@@ -9,6 +9,7 @@ const schema = zrmir.schema;
 const abi = @import("abi.zig");
 const function = @import("function.zig");
 const globals = @import("globals.zig");
+const shims = @import("shims.zig");
 
 /// What every part of the lowering needs: the module being read and the one being built.
 pub const Lowering = struct {
@@ -118,6 +119,8 @@ pub fn lowerModule(
         const fn_abi = &source.fn_abis[symbol.kind.@"fn".abi.index()];
         try function.lower(&lowering, item, symbol.name, fn_abi, try lowering.functionOf(item.symbol));
     }
+    if (source.entry) |*item| try shims.entry(&lowering, item);
+    for (source.allocator_shim) |*item| try shims.allocator(&lowering, item);
     return module;
 }
 

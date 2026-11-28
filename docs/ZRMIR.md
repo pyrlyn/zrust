@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 3**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 4**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -21,7 +21,7 @@ A file is self-contained: its tables are not shared with the other units of the 
 
 ### 1.1 Encoding
 
-Version 3 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
+Version 4 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
 
 A file is in **canonical form**:
 
@@ -57,13 +57,14 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `3` for this document. |
+| `version` | u32 | Always `4` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
 | `panic_strategy` | `unwind \| abort \| immediate_abort` | |
 | `opt_level` | `none \| less \| more \| aggressive \| size \| size_min` | `-Copt-level` 0, 1, 2, 3, `s`, `z`. |
 | `overflow_checks` | bool | Whether this compilation checks arithmetic for overflow (`-Coverflow-checks`, or what the profile implies). It decides the `overflow` and `overflow_neg` assertions of every body in the unit, whichever crate the body was written in (§7.6). |
+| `default_visibility` | `default \| hidden \| protected` | The visibility of the symbols a code generator defines on its own: the entry point and the allocator functions (§6). `-Zdefault-visibility`, or the target's default. |
 | `files` | [string] | Source file names, for spans. |
 | `spans` | [Span] | |
 | `types` | [Type] | |
@@ -74,6 +75,7 @@ The top-level object.
 | `functions` | [Function] | The functions the unit defines. |
 | `statics` | [Static] | The statics the unit defines. |
 | `entry` | Entry? | Present in the one unit that has to define the program's entry point. |
+| `allocator_shim` | [AllocatorShim] | The functions the allocator is called through. Empty in every unit of the crate's own code: they are a module of their own (§9). |
 
 `functions` and `statics` are in rustc's deterministic item order. The other tables are in the order the encoder first met each entry.
 
@@ -88,6 +90,7 @@ The top-level object.
 | `features` | string | The target's own LLVM feature string, such as `+v7,+thumb2`; empty on most targets. `-Ctarget-feature` is not in it (§9). |
 | `relocation_model` | `static \| pic \| pie \| dynamic_no_pic \| ropi \| rwpi \| ropi_rwpi` | `-Crelocation-model`, or the target's default. |
 | `pointer_width` | u32 | Bits: 16, 32 or 64. |
+| `c_int_width` | u32 | The bits of the C type `int`: 16, 32 or 64. |
 | `endian` | `little \| big` | |
 
 **Span** — a range of source text, for diagnostics and, later, debug info.
@@ -300,7 +303,27 @@ Every constant is evaluated: `42u32` is `{"memory":{"bytes":"2a000000","relocs":
 
 **Static** — `symbol`: SymbolId (a `static` symbol), `linkage`: Linkage, `visibility`, `init`: Allocation. `init` is the evaluated initializer.
 
-**Entry** — `main`: SymbolId, `sigpipe`: u8. The unit has to define the C `main` of the program, which starts the Rust runtime with the Rust `main` function `main` and the `sigpipe` setting. The unit that holds a local `main` gets the entry; when `main` comes from another crate, the primary unit does.
+**Entry** — the function the system starts the program with, which no MIR describes. The unit that holds a local `main` gets the entry; when `main` comes from another crate, the primary unit does.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | The symbol to define: `main` on most targets. |
+| `main` | SymbolId | The Rust `main` function. |
+| `start` | SymbolId | The `start` lang item (`std::rt::lang_start`) for what `main` returns. |
+| `sigpipe` | u8 | What the runtime is told to do about `SIGPIPE`. |
+
+The function to define is `int name(int argc, char **argv)` in the C ABI, with external linkage and the module's `default_visibility`. It calls `start` with a pointer to `main`, `argc` sign-extended to `isize`, `argv` and `sigpipe`, and returns the `isize` it gets back, truncated to `int`. `int` has `target.c_int_width` bits.
+
+**AllocatorShim** — one function the allocator is called through: `alloc` calls `__rust_alloc`, and this function passes the call on to the allocator that is linked in.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | The symbol to define, mangled. |
+| `forwards_to` | string? | The symbol to call with the same arguments, mangled; it is defined elsewhere in the program and is declared `hidden`. `null`: the function does nothing and returns. `alloc` refers to such a symbol so that a program only links where a compiler made this module. |
+| `params` | [`usize \| ptr`] | The parameters: a pointer-sized integer or a pointer. |
+| `ret` | `ptr \| unit \| never` | A pointer; nothing; or nothing, from a function that does not return. |
+
+Every such function has the C calling convention, external linkage and the module's `default_visibility`.
 
 ## 7. Bodies
 
@@ -470,11 +493,11 @@ The first form reads every file and exits with `0` when all pass, printing one l
 1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
-   - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, direct drop glue, a `function` allocation and `entry.main`; `static` for a static and a `static` allocation.
+   - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
    - The `alloc` of a `vtable`, as an allocation or as the metadata of an `unsize` cast, is a `memory` entry.
    - A body has at least one block and more locals than arguments.
    - `bytes` is an even number of characters, each pair hex or `__`, and every relocation leaves room for a pointer.
-   - `pointer_width` is 16, 32 or 64.
+   - `pointer_width` is 16, 32 or 64, and so is `c_int_width`.
    - A layout's alignment is a power of two of at most 2^29 bytes. A layout with a `scalar` representation is as large as its scalar, and an integer scalar has 8, 16, 32, 64 or 128 bits.
    - A `memory` constant has as many bytes as the layout of its type, when the type has one.
    - A call has an `abi` exactly when its callee is not `llvm_intrinsic`, and the name of an LLVM intrinsic starts with `llvm.`.
@@ -484,7 +507,7 @@ The second form compiles one module: after the same three checks it lowers the m
 
 ## 9. Writing: the shim
 
-For every compilation the shim encodes every codegen unit and writes the files. What follows depends on the environment:
+For every compilation the shim encodes every codegen unit and writes the files. Where rustc says that this crate has to bring the functions the allocator is called through (a program, as a rule), one more module holds them: its `allocator_shim` is filled, its other tables are empty, and its name is the one rustc's own code generators give their allocator module. What follows depends on the environment:
 
 | Variable | Meaning |
 | --- | --- |
@@ -495,7 +518,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 3 cannot express: `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper. It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
+The shim stops with an error, prefixed `zrust:`, for what version 4 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper. It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
 
 ## 10. Versioning and known gaps
 
@@ -506,13 +529,13 @@ Versions so far:
 - **1** (phase A2): the first one.
 - **2** (phase A3): `target.features` and `target.relocation_model`, which LLVM's target machine needs; the callee `llvm_intrinsic`, with a call's `abi` becoming optional for it. Version 1 wrote such a call as a `direct` one, which made rustc compute an ABI it does not define.
 - **3** (phase A5): what a trait object and a panic need. `unsize` says what the pointer gains (`UnsizeMetadata`); an `assert` names its panic function; the `virtual` drop glue has an ABI; a `FnAbi` says whether a call may unwind (`can_unwind`); the module says whether arithmetic is checked (`overflow_checks`).
+- **4** (phase A6): what a program that links `std` needs and no MIR describes. The entry names its own symbol and the `start` lang item (`name`, `start`), the target says how wide a C `int` is (`c_int_width`), the module lists the functions the allocator is called through (`allocator_shim`) and says how visible such symbols are (`default_visibility`).
 
-What version 3 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+What version 4 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
 - **Vtables** are plain `memory`: nothing says which entry is the size, the alignment or a method, so a code generator cannot tell LLVM what a load from one may give.
-- **The entry point** does not name the `lang_start` function, and there is no allocator shim table. A6.
 - **Debug info**: no variable names, source scopes or cleanup-block marks. A7.
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
 - **A `cast` pass mode** has no attributes: rustc can ask for a small integer passed this way to be extended, which no target ZRust is tested on does.

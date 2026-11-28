@@ -21,6 +21,20 @@ pub fn declare(l: *const Lowering, name: []const u8, fn_abi: *const schema.FnAbi
     return value;
 }
 
+/// Calls a function the way its ABI says it is called. `args` are the values LLVM is passed.
+pub fn call(
+    l: *const Lowering,
+    fn_abi: *const schema.FnAbi,
+    callee: llvm.LLVMValueRef,
+    args: []const llvm.LLVMValueRef,
+) codegen.Error!llvm.LLVMValueRef {
+    // The C API takes a mutable pointer and changes nothing.
+    const result = llvm.LLVMBuildCall2(l.builder, try signature(l, fn_abi), callee, @constCast(args.ptr), @intCast(args.len), "");
+    llvm.LLVMSetInstructionCallConv(result, try convention(l, fn_abi));
+    attributes(l, fn_abi, .{ .call = result });
+    return result;
+}
+
 /// How a value travels between a caller and a callee, in LLVM's terms.
 pub const Passed = union(enum) {
     /// Not at all: the value has no size.
@@ -167,13 +181,13 @@ fn memoryAttributes(l: *const Lowering, on: Attributed, index: c_uint, kind: ?[]
     if (arg.mode.indirect.attrs.pointee_align) |alignment| attribute(on, index, enumAttribute(l, "align", alignment));
 }
 
-fn enumAttribute(l: *const Lowering, name: []const u8, value: u64) llvm.LLVMAttributeRef {
+pub fn enumAttribute(l: *const Lowering, name: []const u8, value: u64) llvm.LLVMAttributeRef {
     return llvm.LLVMCreateEnumAttribute(l.context, llvm.LLVMGetEnumAttributeKindForName(name.ptr, name.len), value);
 }
 
 fn attribute(on: Attributed, index: c_uint, value: llvm.LLVMAttributeRef) void {
     switch (on) {
         .function => |function| llvm.LLVMAddAttributeAtIndex(function, index, value),
-        .call => |call| llvm.LLVMAddCallSiteAttribute(call, index, value),
+        .call => |site| llvm.LLVMAddCallSiteAttribute(site, index, value),
     }
 }

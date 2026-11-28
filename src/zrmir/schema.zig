@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 3;
+pub const version = 4;
 
 /// What an id points into. `blocks` and `locals` belong to the body the id appears in, the rest to the module.
 pub const Table = enum { files, spans, types, layouts, fn_abis, allocs, symbols, blocks, locals };
@@ -41,6 +41,7 @@ pub const Module = struct {
     panic_strategy: PanicStrategy,
     opt_level: OptLevel,
     overflow_checks: bool,
+    default_visibility: Visibility,
     files: []const []const u8,
     spans: []const Span,
     types: []const Type,
@@ -51,6 +52,7 @@ pub const Module = struct {
     functions: []const Function,
     statics: []const Static,
     entry: ?Entry,
+    allocator_shim: []const AllocatorShim,
 };
 
 pub const Target = struct {
@@ -61,6 +63,7 @@ pub const Target = struct {
     features: []const u8,
     relocation_model: RelocModel,
     pointer_width: u32,
+    c_int_width: u32,
     endian: Endian,
 };
 
@@ -353,9 +356,21 @@ pub const Static = struct {
 };
 
 pub const Entry = struct {
+    name: []const u8,
     main: SymbolId,
+    start: SymbolId,
     sigpipe: u8,
 };
+
+pub const AllocatorShim = struct {
+    name: []const u8,
+    forwards_to: ?[]const u8,
+    params: []const AllocatorParam,
+    ret: AllocatorReturn,
+};
+
+pub const AllocatorParam = enum { usize, ptr };
+pub const AllocatorReturn = enum { ptr, unit, never };
 
 // Bodies
 
