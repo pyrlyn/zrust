@@ -10,7 +10,6 @@
 // expect-stdout: 200 9 2 -5
 // expect-stdout: Ok(2) Err(3) 3 true
 // expect-stdout: 30 20
-// rustc-flags: -C panic=abort
 
 // What the integers, the pointers, the slices and the atomics of the standard library ask the code generator for by
 // name: rustc has no body for these.

@@ -2,7 +2,6 @@
 // expect-stdout: zrust
 // expect-stdout: 2
 // expect-stdout: 5
-// rustc-flags: -C panic=abort
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};

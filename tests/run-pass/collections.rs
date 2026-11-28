@@ -3,7 +3,6 @@
 // expect-stdout: hello, world
 // expect-stdout: 3 words
 // expect-stdout: caught
-// rustc-flags: -C panic=abort
 
 use std::collections::BTreeMap;
 

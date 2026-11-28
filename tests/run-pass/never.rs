@@ -1,5 +1,4 @@
 // expect-stdout: 7
-// rustc-flags: -C panic=abort
 
 // An enum with a variant no value can be of: rustc lays out only the other one, and the code that names the variant
 // still has to be made.

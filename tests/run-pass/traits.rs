@@ -2,7 +2,6 @@
 // expect-stdout: cat says meow
 // expect-stdout: 2 legs total 8
 // expect-stdout: dropped rex
-// rustc-flags: -C panic=abort
 
 trait Animal {
     fn name(&self) -> &str;
