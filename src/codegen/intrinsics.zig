@@ -23,6 +23,7 @@ const Intrinsic = @FieldType(schema.Callee, "intrinsic");
 const Known = enum {
     abort_immediate,
     align_of_val,
+    arith_offset,
     assert_inhabited,
     atomic_and,
     atomic_cxchg,
@@ -44,6 +45,8 @@ const Known = enum {
     bitreverse,
     black_box,
     bswap,
+    caller_location,
+    catch_unwind,
     compare_bytes,
     copy,
     ctlz,
@@ -79,6 +82,41 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
             const operands = try site.operands(1);
             try f.write(destination, try f.read(&operands[0]));
             break :written null;
+        },
+        .arith_offset => moved: {
+            const operands = try site.operands(2);
+            const element = try f.sized(try site.typeArg(0), "a pointer moved by a count of values");
+            const from = try f.scalarOf(&operands[0], .pointer);
+            const count = try f.scalarOf(&operands[1], .int);
+            const kind = try site.returns(destination, .pointer);
+            // The pointer may leave its allocation and the count may be anything, so nothing is promised about either.
+            var bytes = llvm.LLVMBuildMul(b, count.value, llvm.LLVMConstInt(llvm.LLVMTypeOf(count.value), element.size, 0), "");
+            break :moved .{ .value = llvm.LLVMBuildGEP2(b, llvm.LLVMInt8TypeInContext(l.context), from.value, &bytes, 1, ""), .kind = kind };
+        },
+        .caller_location => located: {
+            _ = try site.operands(0);
+            const location = if (call.caller_location) |*location| location else {
+                return l.malformed("`caller_location` without the location to give", .{});
+            };
+            const kind = try site.returns(destination, .pointer);
+            break :located .{ .value = try f.locationOf(location), .kind = kind };
+        },
+        .catch_unwind => caught: {
+            const operands = try site.operands(3);
+            const try_fn = try f.scalarOf(&operands[0], .pointer);
+            const data = try f.scalarOf(&operands[1], .pointer);
+            const catch_fn = try f.scalarOf(&operands[2], .pointer);
+            const kind = try site.returns(destination, .bool);
+            if (l.source.panic_strategy != .unwind) {
+                // Nothing unwinds in such a program, so there is nothing to catch.
+                var tried = [_]llvm.LLVMValueRef{data.value};
+                _ = llvm.LLVMBuildCall2(b, tryFnType(l), try_fn.value, &tried, tried.len, "");
+                break :caught .{ .value = llvm.LLVMConstInt(llvm.LLVMInt1TypeInContext(l.context), 0, 0), .kind = kind };
+            }
+            const trying = try rustTry(l);
+            var args = [_]llvm.LLVMValueRef{ try_fn.value, data.value, catch_fn.value };
+            const thrown = llvm.LLVMBuildCall2(b, llvm.LLVMGlobalGetValueType(trying), trying, &args, args.len, "");
+            break :caught .{ .value = thrown, .kind = kind };
         },
         .assert_inhabited => checked: {
             _ = try site.operands(0);
@@ -360,6 +398,54 @@ const Site = struct {
         return site.f.l.malformed("`{s}` gives something that is not a `{s}`", .{ site.intrinsic.name, @tagName(primitive) });
     }
 };
+
+/// The type of what `catch_unwind` tries: a function of the data it is handed.
+fn tryFnType(l: *const Lowering) llvm.LLVMTypeRef {
+    var params = [_]llvm.LLVMTypeRef{llvm.LLVMPointerTypeInContext(l.context, 0)};
+    return llvm.LLVMFunctionType(llvm.LLVMVoidTypeInContext(l.context), &params, params.len, 0);
+}
+
+/// The function every `catch_unwind` of the module goes through, which says whether something was thrown. rustc
+/// gives the landing pad that catches a function of its own in the same way: a pad that takes everything is then
+/// in no function that has cleanup to do.
+fn rustTry(l: *const Lowering) codegen.Error!llvm.LLVMValueRef {
+    const name = "__rust_try";
+    if (llvm.LLVMGetNamedFunction(l.module, name)) |known| return known;
+
+    const b = l.builder;
+    const pointer = llvm.LLVMPointerTypeInContext(l.context, 0);
+    const bit = llvm.LLVMInt1TypeInContext(l.context);
+    var params = [_]llvm.LLVMTypeRef{ pointer, pointer, pointer };
+    const trying = llvm.LLVMAddFunction(l.module, name, llvm.LLVMFunctionType(bit, &params, params.len, 0));
+    llvm.LLVMSetLinkage(trying, llvm.LLVMInternalLinkage);
+    const try_fn = llvm.LLVMGetParam(trying, 0);
+    const data = llvm.LLVMGetParam(trying, 1);
+    const catch_fn = llvm.LLVMGetParam(trying, 2);
+
+    const current = llvm.LLVMGetInsertBlock(b);
+    defer llvm.LLVMPositionBuilderAtEnd(b, current);
+    const start = llvm.LLVMAppendBasicBlockInContext(l.context, trying, "start");
+    const returned = llvm.LLVMAppendBasicBlockInContext(l.context, trying, "returned");
+    const thrown = llvm.LLVMAppendBasicBlockInContext(l.context, trying, "thrown");
+
+    llvm.LLVMPositionBuilderAtEnd(b, start);
+    var tried = [_]llvm.LLVMValueRef{data};
+    _ = llvm.LLVMBuildInvoke2(b, tryFnType(l), try_fn, &tried, tried.len, returned, thrown, "");
+
+    llvm.LLVMPositionBuilderAtEnd(b, returned);
+    _ = llvm.LLVMBuildRet(b, llvm.LLVMConstInt(bit, 0, 0));
+
+    llvm.LLVMPositionBuilderAtEnd(b, thrown);
+    const caught = try l.landingPad(trying, 1);
+    // A null type is the clause that catches whatever is thrown.
+    llvm.LLVMAddClause(caught, llvm.LLVMConstNull(pointer));
+    var handed = [_]llvm.LLVMValueRef{ data, llvm.LLVMBuildExtractValue(b, caught, 0, "") };
+    var catch_params = [_]llvm.LLVMTypeRef{ pointer, pointer };
+    const catch_ty = llvm.LLVMFunctionType(llvm.LLVMVoidTypeInContext(l.context), &catch_params, catch_params.len, 0);
+    _ = llvm.LLVMBuildCall2(b, catch_ty, catch_fn, &handed, handed.len, "");
+    _ = llvm.LLVMBuildRet(b, llvm.LLVMConstInt(bit, 1, 0));
+    return trying;
+}
 
 /// Calls the C function that compares bytes, which the target's C library has or the program brings with it.
 fn memcmp(l: *const Lowering, left: llvm.LLVMValueRef, right: llvm.LLVMValueRef, count: llvm.LLVMValueRef) llvm.LLVMValueRef {
