@@ -506,7 +506,7 @@ What version 2 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs
 - **`FnAbi`** has no "can unwind" flag.
 - **A `cast` pass mode** has no attributes: rustc can ask for a small integer passed this way to be extended, which no target ZRust is tested on does.
 - **Function attributes** (inlining hints, `cold`, `naked`, target features, link sections, instruction sets, whether a function can unwind, frame pointers and unwind tables) and static attributes (link section, `used`) are missing.
-- **Layouts** have no "uninhabited" flag.
+- **Layouts** have no "uninhabited" flag, so in an enum with several variants `zrust-codegen` cannot tell a variant that cannot exist from one that can.
 - **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from.
 - **`global_asm!`** and **scalable vectors** are errors.
 - **Coverage instrumentation** is dropped.
