@@ -49,21 +49,39 @@ pub fn createMachine(
     ) orelse codegen.fail(diagnostic, arena, "LLVM cannot make a target machine for `{s}`", .{triple});
 }
 
-/// Registers the one LLVM backend the module needs. An architecture is listed here once its ABI lowering has been
-/// checked against rustc's; LLVM itself is built with many more.
+/// The architectures code is generated for. One is listed here once its ABI lowering has been checked against
+/// rustc's; LLVM itself is built with many more.
+pub const Arch = enum { aarch64, x86_64 };
+
+/// The architecture an LLVM target triple names, if it is one of ours.
+pub fn archOf(llvm_target: []const u8) ?Arch {
+    const name = archName(llvm_target);
+    if (std.mem.eql(u8, name, "aarch64") or std.mem.eql(u8, name, "arm64")) return .aarch64;
+    if (std.mem.eql(u8, name, "x86_64")) return .x86_64;
+    return null;
+}
+
+fn archName(llvm_target: []const u8) []const u8 {
+    return llvm_target[0 .. std.mem.findScalarPos(u8, llvm_target, 0, '-') orelse llvm_target.len];
+}
+
+/// Registers the one LLVM backend the module needs.
 fn initialize(arena: std.mem.Allocator, llvm_target: []const u8, diagnostic: *zrmir.Diagnostic) codegen.Error!void {
-    const arch = llvm_target[0 .. std.mem.findScalarPos(u8, llvm_target, 0, '-') orelse llvm_target.len];
-    if (std.mem.eql(u8, arch, "aarch64") or std.mem.eql(u8, arch, "arm64")) {
-        llvm.LLVMInitializeAArch64TargetInfo();
-        llvm.LLVMInitializeAArch64Target();
-        llvm.LLVMInitializeAArch64TargetMC();
-        llvm.LLVMInitializeAArch64AsmPrinter();
-    } else if (std.mem.eql(u8, arch, "x86_64")) {
-        llvm.LLVMInitializeX86TargetInfo();
-        llvm.LLVMInitializeX86Target();
-        llvm.LLVMInitializeX86TargetMC();
-        llvm.LLVMInitializeX86AsmPrinter();
-    } else {
-        return codegen.fail(diagnostic, arena, "the architecture `{s}` is not supported yet", .{arch});
+    const arch = archOf(llvm_target) orelse {
+        return codegen.fail(diagnostic, arena, "the architecture `{s}` is not supported yet", .{archName(llvm_target)});
+    };
+    switch (arch) {
+        .aarch64 => {
+            llvm.LLVMInitializeAArch64TargetInfo();
+            llvm.LLVMInitializeAArch64Target();
+            llvm.LLVMInitializeAArch64TargetMC();
+            llvm.LLVMInitializeAArch64AsmPrinter();
+        },
+        .x86_64 => {
+            llvm.LLVMInitializeX86TargetInfo();
+            llvm.LLVMInitializeX86Target();
+            llvm.LLVMInitializeX86TargetMC();
+            llvm.LLVMInitializeX86AsmPrinter();
+        },
     }
 }

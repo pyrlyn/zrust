@@ -7,9 +7,12 @@ use std::fmt::{Display, Write};
 use std::hash::Hash;
 
 use rustc_abi::CanonAbi;
-use rustc_ast::expand::allocator::{AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name};
-use rustc_attr_ir::{LangItem, Linkage};
+use rustc_ast::expand::allocator::{
+    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, SpecialAllocatorMethod, default_fn_name, global_fn_name,
+};
+use rustc_attr_ir::{InlineAttr, LangItem, Linkage, OptimizeAttr, find_attr};
 use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{AssertKind, BasicBlock, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
 use rustc_middle::ty::print::with_no_trimmed_paths;
@@ -25,9 +28,10 @@ use rustc_public::{CrateDef, CrateDefType};
 use rustc_public_bridge::IndexedVal;
 use rustc_session::config::{EntryFnType, OptLevel};
 use rustc_span::DUMMY_SP;
+use rustc_structures::CrateType;
 use rustc_symbol_mangling::mangle_internal_symbol;
-use rustc_target::callconv::FnAbi;
-use rustc_target::spec::{Os, PanicStrategy, RelocModel, SymbolVisibility, TlsModel};
+use rustc_target::callconv::{self, FnAbi};
+use rustc_target::spec::{FramePointer, Os, PanicStrategy, RelocModel, StackProbeType, SymbolVisibility, TlsModel};
 
 use crate::zrmir as z;
 
@@ -61,6 +65,12 @@ pub fn encode_allocator(tcx: TyCtxt<'_>, name: String, cpu: String, methods: &[A
                 AllocatorTy::Never => z::AllocatorReturn::Never,
                 AllocatorTy::Layout | AllocatorTy::Ptr | AllocatorTy::Usize => panic!("an allocator method returns an argument type"),
             },
+            special: method.special.map(|special| match special {
+                SpecialAllocatorMethod::Alloc => z::FnFlag::Allocator,
+                SpecialAllocatorMethod::Dealloc => z::FnFlag::Deallocator,
+                SpecialAllocatorMethod::Realloc => z::FnFlag::Reallocator,
+                SpecialAllocatorMethod::AllocZeroed => z::FnFlag::AllocatorZeroed,
+            }),
         })
         .collect();
     // The symbol code that allocates refers to, so that it only links where a compiler made this module.
@@ -69,6 +79,7 @@ pub fn encode_allocator(tcx: TyCtxt<'_>, name: String, cpu: String, methods: &[A
         forwards_to: None,
         params: Vec::new(),
         ret: z::AllocatorReturn::Unit,
+        special: None,
     });
     Encoder::new(tcx).finish(name, cpu, Vec::new(), Vec::new(), None, shims)
 }
@@ -142,6 +153,7 @@ struct Encoder<'tcx> {
     types: Table<Ty, z::Type>,
     layouts: Table<pabi::Layout, z::Layout>,
     fn_abis: Table<z::FnAbi, z::FnAbi>,
+    fn_attrs: Table<z::FnAttrs, z::FnAttrs>,
     instance_abis: HashMap<Instance, z::FnAbiId>,
     allocs: Table<AllocId, z::GlobalAlloc>,
     symbols: Table<SymbolKey, z::Symbol>,
@@ -156,6 +168,7 @@ impl<'tcx> Encoder<'tcx> {
             types: Table::new(),
             layouts: Table::new(),
             fn_abis: Table::new(),
+            fn_attrs: Table::new(),
             instance_abis: HashMap::new(),
             allocs: Table::new(),
             symbols: Table::new(),
@@ -216,6 +229,7 @@ impl<'tcx> Encoder<'tcx> {
                     Endian::Little => z::Endian::Little,
                     Endian::Big => z::Endian::Big,
                 },
+                is_like_darwin: sess.target.is_like_darwin,
             },
             panic_strategy: match sess.panic_strategy() {
                 PanicStrategy::Unwind => z::PanicStrategy::Unwind,
@@ -244,11 +258,42 @@ impl<'tcx> Encoder<'tcx> {
                 SymbolVisibility::Protected => z::Visibility::Protected,
                 SymbolVisibility::Interposable => z::Visibility::Default,
             },
+            unwind_tables: match (sess.must_emit_unwind_tables(), sess.opts.unstable_opts.use_sync_unwind) {
+                (false, _) => z::UnwindTables::None,
+                (true, Some(true)) => z::UnwindTables::Sync,
+                (true, _) => z::UnwindTables::Async,
+            },
+            frame_pointer: {
+                let mut wanted = sess.target.frame_pointer;
+                wanted.ratchet(sess.opts.cg.force_frame_pointers);
+                match wanted {
+                    FramePointer::MayOmit => z::FramePointer::MayOmit,
+                    FramePointer::NonLeaf => z::FramePointer::NonLeaf,
+                    FramePointer::Always => z::FramePointer::Always,
+                }
+            },
+            stack_probes: {
+                let symbol = || mangle_internal_symbol(tcx, "__rust_probestack");
+                match sess.target.stack_probes {
+                    StackProbeType::None => z::StackProbes::None {},
+                    StackProbeType::Inline => z::StackProbes::Inline {},
+                    StackProbeType::Call => z::StackProbes::Call { symbol: symbol() },
+                    StackProbeType::InlineOrCall { min_llvm_version_for_inline: (major, minor, patch) } => {
+                        let min_llvm_version = z::LlvmVersion { major, minor, patch };
+                        z::StackProbes::InlineOrCall { min_llvm_version, symbol: symbol() }
+                    }
+                }
+            },
+            no_redzone: sess.opts.cg.no_redzone.unwrap_or(sess.target.disable_redzone),
+            needs_plt: sess.needs_plt(),
+            all_executable: tcx.crate_types().iter().all(|kind| *kind == CrateType::Executable),
+            direct_access_external_data: sess.direct_access_external_data(),
             files: self.files.finish(),
             spans: self.spans.finish(),
             types: self.types.finish(),
             layouts: self.layouts.finish(),
             fn_abis: self.fn_abis.finish(),
+            fn_attrs: self.fn_attrs.finish(),
             allocs: self.allocs.finish(),
             symbols: self.symbols.finish(),
             functions,
@@ -280,10 +325,20 @@ impl<'tcx> Encoder<'tcx> {
 
     fn static_item(&mut self, def: StaticDef, data: &MonoItemData) -> z::Static {
         let init = self.expect(def.eval_initializer());
+        let attrs = self.tcx.codegen_fn_attrs(internal(self.tcx, def.def_id()));
         z::Static {
             symbol: self.static_symbol(def),
             linkage: linkage(data.linkage),
             visibility: visibility(data.visibility),
+            link_section: attrs.link_section.map(|name| name.to_string()),
+            // rustc never sets both.
+            used: if attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER) {
+                z::Used::Linker
+            } else if attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER) {
+                z::Used::Compiler
+            } else {
+                z::Used::None
+            },
             init: self.allocation(&init),
         }
     }
@@ -325,7 +380,51 @@ impl<'tcx> Encoder<'tcx> {
             return id;
         }
         let abi = self.instance_abi(instance);
-        self.symbols.insert(key, z::Symbol { name: instance.mangled_name(), kind: z::SymbolKind::Fn { abi } })
+        let attrs = self.fn_attrs(instance);
+        self.symbols.insert(key, z::Symbol { name: instance.mangled_name(), kind: z::SymbolKind::Fn { abi, attrs } })
+    }
+
+    /// What the attributes of an item say about the code of an instance of it.
+    fn fn_attrs(&mut self, instance: Instance) -> z::FnAttrsId {
+        let tcx = self.tcx;
+        let def = internal(tcx, instance).def;
+        let attrs = tcx.codegen_instance_attrs(def);
+        let flags = [
+            (CodegenFnAttrFlags::COLD, z::FnFlag::Cold),
+            (CodegenFnAttrFlags::FFI_PURE, z::FnFlag::FfiPure),
+            (CodegenFnAttrFlags::FFI_CONST, z::FnFlag::FfiConst),
+            (CodegenFnAttrFlags::ALLOCATOR, z::FnFlag::Allocator),
+            (CodegenFnAttrFlags::ALLOCATOR_ZEROED, z::FnFlag::AllocatorZeroed),
+            (CodegenFnAttrFlags::REALLOCATOR, z::FnFlag::Reallocator),
+            (CodegenFnAttrFlags::DEALLOCATOR, z::FnFlag::Deallocator),
+            (CodegenFnAttrFlags::NO_BUILTINS, z::FnFlag::NoBuiltins),
+        ];
+        let value = z::FnAttrs {
+            inline: match attrs.inline {
+                InlineAttr::None => z::InlineAttr::None,
+                InlineAttr::Hint => z::InlineAttr::Hint,
+                InlineAttr::Always => z::InlineAttr::Always,
+                InlineAttr::Force { .. } => z::InlineAttr::Force,
+                InlineAttr::Never => z::InlineAttr::Never,
+            },
+            requires_inline: def.requires_inline(tcx),
+            optimize: match attrs.optimize {
+                OptimizeAttr::Default => z::OptimizeAttr::Default,
+                OptimizeAttr::DoNotOptimize => z::OptimizeAttr::None,
+                OptimizeAttr::Size => z::OptimizeAttr::Size,
+                OptimizeAttr::Speed => z::OptimizeAttr::Speed,
+            },
+            flags: flags.into_iter().filter_map(|(flag, name)| attrs.flags.contains(flag).then_some(name)).collect(),
+            alloc_zeroed_variant: find_attr!(tcx, def.def_id(), RustcAllocatorZeroedVariant { name } => name)
+                .map(|name| mangle_internal_symbol(tcx, name.as_str())),
+            target_features: attrs.target_features.iter().map(|feature| feature.name.to_string()).collect(),
+            alignment: attrs.alignment.map(|align| align.bytes()),
+            link_section: attrs.link_section.map(|name| name.to_string()),
+        };
+        match self.fn_attrs.get(&value) {
+            Some(id) => id,
+            None => self.fn_attrs.insert(value.clone(), value),
+        }
     }
 
     fn static_symbol(&mut self, def: StaticDef) -> z::SymbolId {
@@ -558,15 +657,15 @@ impl<'tcx> Encoder<'tcx> {
 
     // rustc's own ABI and not the one of `rustc_public`, which does not say whether the callee can unwind.
     fn fn_abi(&mut self, abi: &FnAbi<'tcx, ty::Ty<'tcx>>) -> z::FnAbiId {
-        let can_unwind = abi.can_unwind;
-        let abi: pabi::FnAbi = stable(abi);
+        let original = abi;
+        let abi: pabi::FnAbi = stable(original);
         let value = z::FnAbi {
             conv: call_conv(abi.conv),
             c_variadic: abi.c_variadic,
             fixed_count: abi.fixed_count,
-            can_unwind,
-            args: abi.args.iter().map(|arg| self.arg_abi(arg)).collect(),
-            ret: self.arg_abi(&abi.ret),
+            can_unwind: original.can_unwind,
+            args: abi.args.iter().zip(&original.args).map(|(arg, rustc)| self.arg_abi(arg, &rustc.mode)).collect(),
+            ret: self.arg_abi(&abi.ret, &original.ret.mode),
         };
         match self.fn_abis.get(&value) {
             Some(id) => id,
@@ -574,7 +673,8 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
-    fn arg_abi(&mut self, arg: &pabi::ArgAbi) -> z::ArgAbi {
+    /// `original` is the mode as rustc holds it: `rustc_public` leaves out the attributes of a cast.
+    fn arg_abi(&mut self, arg: &pabi::ArgAbi, original: &callconv::PassMode) -> z::ArgAbi {
         let mode = match &arg.mode {
             pabi::PassMode::Ignore => z::PassMode::Ignore {},
             pabi::PassMode::Direct(attrs) => z::PassMode::Direct { attrs: arg_attrs(attrs) },
@@ -587,6 +687,10 @@ impl<'tcx> Encoder<'tcx> {
                     unit: reg(&cast.rest.unit),
                     total: bytes(cast.rest.total),
                     is_consecutive: cast.rest.is_consecutive,
+                },
+                attrs: match original {
+                    callconv::PassMode::Cast { cast, .. } => arg_attrs(&stable(&cast.attrs)),
+                    _ => self.unsupported("a pass mode of `rustc_public` that is not the one of rustc"),
                 },
             },
             pabi::PassMode::Indirect { attrs, address_space, mode } => z::PassMode::Indirect {
@@ -732,6 +836,7 @@ impl<'tcx> Encoder<'tcx> {
                 .iter()
                 .enumerate()
                 .map(|(index, block)| z::Block {
+                    cleanup: cx.original.basic_blocks[BasicBlock::from_usize(index)].is_cleanup,
                     statements: block.statements.iter().filter_map(|statement| self.statement(cx, statement)).collect(),
                     terminator: self.terminator(cx, index, &block.terminator),
                 })

@@ -6,13 +6,14 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub type FileId = u32;
 pub type SpanId = u32;
 pub type TypeId = u32;
 pub type LayoutId = u32;
 pub type FnAbiId = u32;
+pub type FnAttrsId = u32;
 pub type AllocId = u32;
 pub type SymbolId = u32;
 pub type BlockId = u32;
@@ -30,11 +31,19 @@ pub struct Module {
     pub opt_level: OptLevel,
     pub overflow_checks: bool,
     pub default_visibility: Visibility,
+    pub unwind_tables: UnwindTables,
+    pub frame_pointer: FramePointer,
+    pub stack_probes: StackProbes,
+    pub no_redzone: bool,
+    pub needs_plt: bool,
+    pub all_executable: bool,
+    pub direct_access_external_data: Option<bool>,
     pub files: Vec<String>,
     pub spans: Vec<Span>,
     pub types: Vec<Type>,
     pub layouts: Vec<Layout>,
     pub fn_abis: Vec<FnAbi>,
+    pub fn_attrs: Vec<FnAttrs>,
     pub allocs: Vec<GlobalAlloc>,
     pub symbols: Vec<Symbol>,
     pub functions: Vec<Function>,
@@ -55,6 +64,7 @@ pub struct Target {
     pub pointer_width: u32,
     pub c_int_width: u32,
     pub endian: Endian,
+    pub is_like_darwin: bool,
 }
 
 #[derive(Serialize)]
@@ -103,6 +113,38 @@ pub enum OptLevel {
     Aggressive,
     Size,
     SizeMin,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnwindTables {
+    None,
+    Sync,
+    Async,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FramePointer {
+    MayOmit,
+    NonLeaf,
+    Always,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackProbes {
+    None {},
+    Inline {},
+    Call { symbol: String },
+    InlineOrCall { min_llvm_version: LlvmVersion, symbol: String },
+}
+
+#[derive(Serialize)]
+pub struct LlvmVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
 }
 
 #[derive(Serialize)]
@@ -310,7 +352,7 @@ pub enum PassMode {
     Ignore {},
     Direct { attrs: ArgAttrs },
     Pair { a: ArgAttrs, b: ArgAttrs },
-    Cast { pad_i32_count: u8, prefix: Vec<Reg>, rest_offset: Option<u64>, rest: Uniform },
+    Cast { pad_i32_count: u8, prefix: Vec<Reg>, rest_offset: Option<u64>, rest: Uniform, attrs: ArgAttrs },
     Indirect { attrs: ArgAttrs, address_space: Option<u32>, mode: IndirectMode },
     IndirectUnsized { attrs: ArgAttrs, meta_attrs: ArgAttrs },
 }
@@ -450,6 +492,52 @@ pub enum ConstValue {
     Memory(Memory),
 }
 
+// Function attributes
+
+#[derive(Serialize, Clone, PartialEq, Eq, Hash)]
+pub struct FnAttrs {
+    pub inline: InlineAttr,
+    pub requires_inline: bool,
+    pub optimize: OptimizeAttr,
+    pub flags: Vec<FnFlag>,
+    pub alloc_zeroed_variant: Option<String>,
+    pub target_features: Vec<String>,
+    pub alignment: Option<u64>,
+    pub link_section: Option<String>,
+}
+
+#[derive(Serialize, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineAttr {
+    None,
+    Hint,
+    Always,
+    Force,
+    Never,
+}
+
+#[derive(Serialize, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizeAttr {
+    Default,
+    None,
+    Size,
+    Speed,
+}
+
+#[derive(Serialize, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FnFlag {
+    Cold,
+    FfiPure,
+    FfiConst,
+    Allocator,
+    AllocatorZeroed,
+    Reallocator,
+    Deallocator,
+    NoBuiltins,
+}
+
 // Items
 
 #[derive(Serialize)]
@@ -461,7 +549,7 @@ pub struct Symbol {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SymbolKind {
-    Fn { abi: FnAbiId },
+    Fn { abi: FnAbiId, attrs: FnAttrsId },
     Static { thread_local: bool },
 }
 
@@ -500,7 +588,17 @@ pub struct Static {
     pub symbol: SymbolId,
     pub linkage: Linkage,
     pub visibility: Visibility,
+    pub link_section: Option<String>,
+    pub used: Used,
     pub init: Allocation,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Used {
+    None,
+    Compiler,
+    Linker,
 }
 
 #[derive(Serialize)]
@@ -517,6 +615,7 @@ pub struct AllocatorShim {
     pub forwards_to: Option<String>,
     pub params: Vec<AllocatorParam>,
     pub ret: AllocatorReturn,
+    pub special: Option<FnFlag>,
 }
 
 #[derive(Serialize)]
@@ -552,6 +651,7 @@ pub struct Local {
 
 #[derive(Serialize)]
 pub struct Block {
+    pub cleanup: bool,
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
 }
