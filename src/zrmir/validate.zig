@@ -105,10 +105,24 @@ const Validator = struct {
                 },
                 .virtual, .indirect => {},
             },
+            schema.DropGlue => switch (value.*) {
+                .direct => |direct| try v.symbol(direct.symbol, .@"fn"),
+                .none, .virtual => {},
+            },
+            schema.UnsizeMetadata => switch (value.*) {
+                .vtable => |vtable| {
+                    try v.reference(.allocs, vtable.alloc.index());
+                    if (v.module.allocs[vtable.alloc.index()] != .memory) {
+                        return v.fail("the vtable's alloc {d} is not memory", .{vtable.alloc.index()});
+                    }
+                },
+                .length, .upcast => {},
+            },
             schema.TerminatorKind => switch (value.*) {
                 .call => |call| if ((call.callee == .llvm_intrinsic) != (call.abi == null)) {
                     return v.fail("a call has an `abi` exactly when it does not call an LLVM intrinsic", .{});
                 },
+                .assert => |assertion| try v.symbol(assertion.panic, .@"fn"),
                 else => {},
             },
             else => {},

@@ -34,6 +34,12 @@ pub fn scalar(l: *const Lowering, value: schema.Scalar, form: Form) codegen.Erro
 /// The scalar every comparison gives back.
 pub const boolean: schema.Scalar = .{ .primitive = .bool, .valid_range = null };
 
+/// An integer constant of any width from its bits; the ones the type has no room for are dropped.
+pub fn integer(ty: llvm.LLVMTypeRef, value: u128) llvm.LLVMValueRef {
+    const words = [2]u64{ @truncate(value), @truncate(value >> 64) };
+    return llvm.LLVMConstIntOfArbitraryPrecision(ty, words.len, &words);
+}
+
 /// How many bits a scalar takes where it is stored.
 pub fn bits(l: *const Lowering, value: schema.Scalar) u32 {
     return switch (value.primitive) {

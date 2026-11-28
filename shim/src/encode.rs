@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::hash::Hash;
 
-use rustc_attr_ir::Linkage;
+use rustc_attr_ir::{LangItem, Linkage};
+use rustc_middle::mir::{AssertKind, BasicBlock, TerminatorKind};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, TyCtxt};
@@ -20,6 +21,7 @@ use rustc_public::ty::{self as pty, RigidTy, Ty, TyKind};
 use rustc_public::{CrateDef, CrateDefType};
 use rustc_public_bridge::IndexedVal;
 use rustc_session::config::{EntryFnType, OptLevel};
+use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{PanicStrategy, RelocModel};
 
 use crate::zrmir as z;
@@ -77,6 +79,7 @@ pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String)
             OptLevel::Size => z::OptLevel::Size,
             OptLevel::SizeMin => z::OptLevel::SizeMin,
         },
+        overflow_checks: sess.overflow_checks(),
         files: encoder.files.finish(),
         spans: encoder.spans.finish(),
         types: encoder.types.finish(),
@@ -135,8 +138,10 @@ enum SymbolKey {
 }
 
 /// What encoding a body needs to know about the function around it.
-struct BodyCx<'a> {
+struct BodyCx<'a, 'tcx> {
     body: &'a mir::Body,
+    /// The same body as rustc holds it, block for block: `rustc_public` does not carry everything over.
+    original: &'tcx rustc_middle::mir::Body<'tcx>,
     track_caller: bool,
 }
 
@@ -182,7 +187,11 @@ impl<'tcx> Encoder<'tcx> {
         let Some(body) = instance.body() else {
             self.unsupported(format!("`{}` has no MIR body", instance.name()))
         };
-        let cx = BodyCx { body: &body, track_caller: instance.requires_caller_location() };
+        let original = self.tcx.instance_mir(internal(self.tcx, instance).def);
+        if original.basic_blocks.len() != body.blocks.len() {
+            self.unsupported(format!("`{}` has other blocks in `rustc_public` than in rustc", instance.name()))
+        }
+        let cx = BodyCx { body: &body, original, track_caller: instance.requires_caller_location() };
         z::Function {
             symbol: self.fn_symbol(instance),
             linkage: linkage(data.linkage),
@@ -432,17 +441,29 @@ impl<'tcx> Encoder<'tcx> {
         if let Some(id) = self.instance_abis.get(&instance) {
             return *id;
         }
-        let abi = self.expect(instance.fn_abi());
-        let id = self.fn_abi(&abi);
+        let id = self.abi_of_instance(internal(self.tcx, instance), ty::List::empty());
         self.instance_abis.insert(instance, id);
         id
     }
 
-    fn fn_abi(&mut self, abi: &pabi::FnAbi) -> z::FnAbiId {
+    /// The ABI of a call of `instance` that passes `extra` after the arguments its signature names.
+    fn abi_of_instance(&mut self, instance: ty::Instance<'tcx>, extra: &'tcx ty::List<ty::Ty<'tcx>>) -> z::FnAbiId {
+        let env = ty::TypingEnv::fully_monomorphized();
+        match self.tcx.fn_abi_of_instance(env.as_query_input((instance, extra))) {
+            Ok(abi) => self.fn_abi(abi),
+            Err(error) => self.unsupported(format!("cannot compute the ABI of `{instance}`: {error:?}")),
+        }
+    }
+
+    // rustc's own ABI and not the one of `rustc_public`, which does not say whether the callee can unwind.
+    fn fn_abi(&mut self, abi: &FnAbi<'tcx, ty::Ty<'tcx>>) -> z::FnAbiId {
+        let can_unwind = abi.can_unwind;
+        let abi: pabi::FnAbi = stable(abi);
         let value = z::FnAbi {
             conv: call_conv(abi.conv),
             c_variadic: abi.c_variadic,
             fixed_count: abi.fixed_count,
+            can_unwind,
             args: abi.args.iter().map(|arg| self.arg_abi(arg)).collect(),
             ret: self.arg_abi(&abi.ret),
         };
@@ -485,31 +506,32 @@ impl<'tcx> Encoder<'tcx> {
 
     /// The ABI of one call site. It differs from the callee's own ABI only for C-variadic calls, where the arguments
     /// past the fixed ones are classified per call.
-    fn call_abi(&mut self, cx: &BodyCx<'_>, instance: Option<Instance>, func_ty: Ty, sig: &pty::PolyFnSig, args: &[mir::Operand]) -> z::FnAbiId {
-        let fixed = sig.value.inputs().len();
-        if !sig.value.c_variadic || args.len() <= fixed {
-            return match instance {
-                Some(instance) => self.instance_abi(instance),
-                None => {
-                    let abi = self.expect(sig.clone().fn_ptr_abi());
-                    self.fn_abi(&abi)
-                }
-            };
-        }
-
-        // rustc_public cannot ask for an ABI with extra arguments, so this goes to the queries behind it.
+    fn call_abi(
+        &mut self,
+        cx: &BodyCx<'_, 'tcx>,
+        instance: Option<Instance>,
+        func_ty: Ty,
+        sig: &pty::PolyFnSig,
+        args: &[mir::Operand],
+    ) -> z::FnAbiId {
         let tcx = self.tcx;
-        let extra: Vec<_> =
-            args[fixed..].iter().map(|arg| internal(tcx, self.expect(arg.ty(cx.body.locals())))).collect();
-        let extra = tcx.mk_type_list(&extra);
-        let env = ty::TypingEnv::fully_monomorphized();
-        let abi = match instance {
-            Some(instance) => tcx.fn_abi_of_instance(env.as_query_input((internal(tcx, instance), extra))),
-            None => tcx.fn_abi_of_fn_ptr(env.as_query_input((internal(tcx, func_ty).fn_sig(tcx), extra))),
+        let fixed = sig.value.inputs().len();
+        let extra: Vec<_> = if sig.value.c_variadic && args.len() > fixed {
+            args[fixed..].iter().map(|arg| internal(tcx, self.expect(arg.ty(cx.body.locals())))).collect()
+        } else {
+            Vec::new()
         };
-        match abi {
-            Ok(abi) => self.fn_abi(&stable(abi)),
-            Err(error) => self.unsupported(format!("cannot compute the ABI of a variadic call: {error:?}")),
+        match instance {
+            Some(instance) if extra.is_empty() => self.instance_abi(instance),
+            Some(instance) => self.abi_of_instance(internal(tcx, instance), tcx.mk_type_list(&extra)),
+            None => {
+                let env = ty::TypingEnv::fully_monomorphized();
+                let sig = internal(tcx, func_ty).fn_sig(tcx);
+                match tcx.fn_abi_of_fn_ptr(env.as_query_input((sig, tcx.mk_type_list(&extra)))) {
+                    Ok(abi) => self.fn_abi(abi),
+                    Err(error) => self.unsupported(format!("cannot compute the ABI of a call through a pointer: {error:?}")),
+                }
+            }
         }
     }
 
@@ -582,7 +604,7 @@ impl<'tcx> Encoder<'tcx> {
 
     // Bodies
 
-    fn body(&mut self, cx: &BodyCx<'_>) -> z::Body {
+    fn body(&mut self, cx: &BodyCx<'_, 'tcx>) -> z::Body {
         let body = cx.body;
         z::Body {
             span: self.span(body.span),
@@ -592,15 +614,16 @@ impl<'tcx> Encoder<'tcx> {
             blocks: body
                 .blocks
                 .iter()
-                .map(|block| z::Block {
+                .enumerate()
+                .map(|(index, block)| z::Block {
                     statements: block.statements.iter().filter_map(|statement| self.statement(cx, statement)).collect(),
-                    terminator: self.terminator(cx, &block.terminator),
+                    terminator: self.terminator(cx, index, &block.terminator),
                 })
                 .collect(),
         }
     }
 
-    fn statement(&mut self, cx: &BodyCx<'_>, statement: &mir::Statement) -> Option<z::Statement> {
+    fn statement(&mut self, cx: &BodyCx<'_, 'tcx>, statement: &mir::Statement) -> Option<z::Statement> {
         let kind = match &statement.kind {
             mir::StatementKind::Assign(place, rvalue) => {
                 z::StatementKind::Assign { place: self.place(place), rvalue: self.rvalue(cx, rvalue) }
@@ -677,7 +700,7 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
-    fn rvalue(&mut self, cx: &BodyCx<'_>, rvalue: &mir::Rvalue) -> z::Rvalue {
+    fn rvalue(&mut self, cx: &BodyCx<'_, 'tcx>, rvalue: &mir::Rvalue) -> z::Rvalue {
         match rvalue {
             mir::Rvalue::Use(operand, _) => z::Rvalue::Use(self.operand(operand)),
             mir::Rvalue::Repeat(operand, count) => {
@@ -708,7 +731,7 @@ impl<'tcx> Encoder<'tcx> {
             }
             mir::Rvalue::Len(place) => z::Rvalue::Len(self.place(place)),
             mir::Rvalue::Cast(kind, operand, ty) => z::Rvalue::Cast {
-                kind: self.cast_kind(cx, *kind, operand),
+                kind: self.cast_kind(cx, *kind, operand, *ty),
                 operand: self.operand(operand),
                 ty: self.ty(*ty),
             },
@@ -750,7 +773,7 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
-    fn cast_kind(&mut self, cx: &BodyCx<'_>, kind: mir::CastKind, operand: &mir::Operand) -> z::CastKind {
+    fn cast_kind(&mut self, cx: &BodyCx<'_, 'tcx>, kind: mir::CastKind, operand: &mir::Operand, to: Ty) -> z::CastKind {
         use mir::PointerCoercion as Coercion;
         match kind {
             mir::CastKind::PointerExposeAddress => z::CastKind::PointerExposeAddress {},
@@ -774,7 +797,11 @@ impl<'tcx> Encoder<'tcx> {
             mir::CastKind::PointerCoercion(Coercion::UnsafeFnPointer) => z::CastKind::UnsafeFnPointer {},
             mir::CastKind::PointerCoercion(Coercion::MutToConstPointer) => z::CastKind::MutToConstPointer {},
             mir::CastKind::PointerCoercion(Coercion::ArrayToPointer) => z::CastKind::ArrayToPointer {},
-            mir::CastKind::PointerCoercion(Coercion::Unsize) => z::CastKind::Unsize {},
+            mir::CastKind::PointerCoercion(Coercion::Unsize) => {
+                let from = self.expect(operand.ty(cx.body.locals()));
+                let (from, to) = self.pointees(internal(self.tcx, from), internal(self.tcx, to));
+                z::CastKind::Unsize { metadata: self.unsize_metadata(from, to) }
+            }
             mir::CastKind::IntToInt => z::CastKind::IntToInt {},
             mir::CastKind::FloatToInt => z::CastKind::FloatToInt {},
             mir::CastKind::FloatToFloat => z::CastKind::FloatToFloat {},
@@ -787,7 +814,60 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
-    fn terminator(&mut self, cx: &BodyCx<'_>, terminator: &mir::Terminator) -> z::Terminator {
+    /// What an unsizing cast adds to the pointer, by the types the pointers point at before and after it. Which
+    /// vtable, and which of its slots, only rustc's own queries tell.
+    fn unsize_metadata(&mut self, from: ty::Ty<'tcx>, to: ty::Ty<'tcx>) -> z::UnsizeMetadata {
+        let tcx = self.tcx;
+        let (from, to) = tcx.struct_lockstep_tails_for_codegen(from, to, ty::TypingEnv::fully_monomorphized());
+        match (from.kind(), to.kind()) {
+            (ty::Array(_, len), ty::Slice(_)) => match len.try_to_target_usize(tcx) {
+                Some(count) => z::UnsizeMetadata::Length { count },
+                None => self.unsupported(format!("`{from}` is made a slice, and its length is not known")),
+            },
+            (ty::Dynamic(old, _), ty::Dynamic(new, _)) => {
+                let principal = new.principal_def_id();
+                // An object that only gives up marker traits keeps its vtable.
+                let same = principal.is_none() || principal == old.principal_def_id();
+                let slot = if same { None } else { tcx.supertrait_vtable_slot((from, to)) };
+                z::UnsizeMetadata::Upcast { slot: slot.map(|slot| slot as u64) }
+            }
+            (_, ty::Dynamic(data, _)) => {
+                let principal = data.principal().map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
+                let vtable = tcx.vtable_allocation((from, principal));
+                z::UnsizeMetadata::Vtable { alloc: self.global_alloc(stable(vtable)) }
+            }
+            _ => self.unsupported(format!("an unsizing cast from `{from}` to `{to}` is not supported yet")),
+        }
+    }
+
+    /// What the pointers of an unsizing cast point at. The pointer may be wrapped in structs, as in `NonNull<T>`:
+    /// then it is their one field that takes space, which may in turn be a pointer with a pattern on it.
+    fn pointees(&self, from: ty::Ty<'tcx>, to: ty::Ty<'tcx>) -> (ty::Ty<'tcx>, ty::Ty<'tcx>) {
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::fully_monomorphized();
+        match (from.kind(), to.kind()) {
+            (ty::Ref(_, from, _), ty::Ref(_, to, _) | ty::RawPtr(to, _)) | (ty::RawPtr(from, _), ty::RawPtr(to, _)) => {
+                (*from, *to)
+            }
+            (ty::Pat(from, _), ty::Pat(to, _)) => self.pointees(*from, *to),
+            (ty::Adt(old, old_args), ty::Adt(new, new_args)) if old == new && old.is_struct() => {
+                let mut fields = old.non_enum_variant().fields.iter().filter_map(|field| {
+                    let from = tcx.normalize_erasing_regions(env, field.ty(tcx, *old_args));
+                    let takes_space = !tcx.layout_of(env.as_query_input(from)).is_ok_and(|layout| layout.is_1zst());
+                    takes_space.then(|| (from, tcx.normalize_erasing_regions(env, field.ty(tcx, *new_args))))
+                });
+                match (fields.next(), fields.next()) {
+                    (Some((from, to)), None) => self.pointees(from, to),
+                    _ => self.unsupported(format!(
+                        "an unsizing cast of `{from}`, which is not a pointer in a wrapper, is not supported yet"
+                    )),
+                }
+            }
+            _ => self.unsupported(format!("an unsizing cast from `{from}` to `{to}` is not supported yet")),
+        }
+    }
+
+    fn terminator(&mut self, cx: &BodyCx<'_, 'tcx>, block: usize, terminator: &mir::Terminator) -> z::Terminator {
         let kind = match &terminator.kind {
             mir::TerminatorKind::Goto { target } => z::TerminatorKind::Goto { target: *target as u32 },
             mir::TerminatorKind::SwitchInt { discr, targets } => z::TerminatorKind::SwitchInt {
@@ -815,6 +895,7 @@ impl<'tcx> Encoder<'tcx> {
                 cond: self.operand(cond),
                 expected: *expected,
                 msg: self.assert_message(msg),
+                panic: self.panic_function(cx, block),
                 caller_location: self.caller_location(cx, terminator),
                 target: *target as u32,
                 unwind: unwind_action(unwind),
@@ -840,19 +921,23 @@ impl<'tcx> Encoder<'tcx> {
         z::Terminator { span: self.span(terminator.source_info.span), kind }
     }
 
-    fn drop_glue(&mut self, cx: &BodyCx<'_>, place: &mir::Place) -> z::DropGlue {
+    fn drop_glue(&mut self, cx: &BodyCx<'_, 'tcx>, place: &mir::Place) -> z::DropGlue {
         let ty = self.expect(place.ty(cx.body.locals()));
-        if matches!(ty.kind(), TyKind::RigidTy(RigidTy::Dynamic(..))) {
-            return z::DropGlue::Virtual {};
-        }
         let glue = Instance::resolve_drop_in_place(ty);
+        if matches!(ty.kind(), TyKind::RigidTy(RigidTy::Dynamic(..))) {
+            // Which glue runs is found in the vtable of the object. What is known here is how it is called: as the
+            // glue of the object type would be, through the first slot.
+            let glue = internal(self.tcx, glue);
+            let slot = ty::Instance { def: ty::InstanceKind::Virtual(glue.def_id(), 0), args: glue.args };
+            return z::DropGlue::Virtual { abi: self.abi_of_instance(slot, ty::List::empty()) };
+        }
         if glue.is_empty_shim() { z::DropGlue::None {} } else { z::DropGlue::Direct { symbol: self.fn_symbol(glue) } }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
-        cx: &BodyCx<'_>,
+        cx: &BodyCx<'_, 'tcx>,
         terminator: &mir::Terminator,
         func: &mir::Operand,
         args: &[mir::Operand],
@@ -900,6 +985,24 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
+    /// The function a failed assertion calls. rustc picks it by the kind of the message, and `rustc_public` has no
+    /// name for the choice.
+    fn panic_function(&mut self, cx: &BodyCx<'_, 'tcx>, block: usize) -> z::SymbolId {
+        let tcx = self.tcx;
+        let terminator = cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator();
+        let TerminatorKind::Assert { msg, .. } = &terminator.kind else {
+            self.unsupported("an assertion of `rustc_public` that is not one in rustc's MIR")
+        };
+        let item = match &**msg {
+            // The two kinds whose functions take what was checked, which is why `panic_function` leaves them out.
+            AssertKind::BoundsCheck { .. } => LangItem::PanicBoundsCheck,
+            AssertKind::MisalignedPointerDereference { .. } => LangItem::PanicMisalignedPointerDereference,
+            other => other.panic_function(),
+        };
+        let function = ty::Instance::mono(tcx, tcx.require_lang_item(item, terminator.source_info.span));
+        self.fn_symbol(stable(function))
+    }
+
     fn llvm_intrinsic_name(&mut self, instance: Instance) -> String {
         // rustc_public has no accessor for the link name; the stock backends read it from the same attribute.
         let def = internal(self.tcx, instance).def_id();
@@ -909,7 +1012,7 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
-    fn caller_location(&mut self, cx: &BodyCx<'_>, terminator: &mir::Terminator) -> z::CallerLocation {
+    fn caller_location(&mut self, cx: &BodyCx<'_, 'tcx>, terminator: &mir::Terminator) -> z::CallerLocation {
         // `Body::caller_location` needs the inherited location as a constant and does not say whether it used it,
         // so a marker constant stands in for "the location this function received".
         let marker = cx.track_caller.then(|| pty::MirConst::from_bool(true));

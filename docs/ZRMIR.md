@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 2**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 3**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -21,7 +21,7 @@ A file is self-contained: its tables are not shared with the other units of the 
 
 ### 1.1 Encoding
 
-Version 2 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
+Version 3 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
 
 A file is in **canonical form**:
 
@@ -57,12 +57,13 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `2` for this document. |
+| `version` | u32 | Always `3` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
 | `panic_strategy` | `unwind \| abort \| immediate_abort` | |
 | `opt_level` | `none \| less \| more \| aggressive \| size \| size_min` | `-Copt-level` 0, 1, 2, 3, `s`, `z`. |
+| `overflow_checks` | bool | Whether this compilation checks arithmetic for overflow (`-Coverflow-checks`, or what the profile implies). It decides the `overflow` and `overflow_neg` assertions of every body in the unit, whichever crate the body was written in (§7.6). |
 | `files` | [string] | Source file names, for spans. |
 | `spans` | [Span] | |
 | `types` | [Type] | |
@@ -201,6 +202,7 @@ rustc's `FnAbi`, taken as is: how each argument and the return value are passed.
 | `conv` | CallConv | |
 | `c_variadic` | bool | |
 | `fixed_count` | u32 | How many of `args` are not variadic. |
+| `can_unwind` | bool | Whether a call with this ABI may unwind. When it is `false` the `unwind` action of the call (§7.6) is never taken, whatever it says: under `-C panic=abort` that is every function with the Rust ABI. |
 | `args` | [ArgAbi] | |
 | `ret` | ArgAbi | |
 
@@ -372,7 +374,15 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | `aggregate` | `kind`: AggregateKind, `ty`: TypeId, `operands`: [Operand] | Build a value of type `ty` from its fields. |
 | `copy_for_deref` | Place | Like `use` of a copy. |
 
-**CastKind** — tags without payload: `pointer_expose_address`, `pointer_with_exposed_provenance`, `unsafe_fn_pointer`, `mut_to_const_pointer`, `array_to_pointer`, `unsize`, `int_to_int`, `float_to_int`, `float_to_float`, `int_to_float`, `ptr_to_ptr`, `fn_ptr_to_ptr`, `transmute`, `box_deref_transmute`, `subtype`. Tags with the payload `symbol`: SymbolId, the function whose address the cast produces: `reify_fn_pointer` (a function item becomes a function pointer) and `closure_fn_pointer` (a closure without captures does).
+**CastKind** — tags without payload: `pointer_expose_address`, `pointer_with_exposed_provenance`, `unsafe_fn_pointer`, `mut_to_const_pointer`, `array_to_pointer`, `int_to_int`, `float_to_int`, `float_to_float`, `int_to_float`, `ptr_to_ptr`, `fn_ptr_to_ptr`, `transmute`, `box_deref_transmute`, `subtype`. Tags with the payload `symbol`: SymbolId, the function whose address the cast produces: `reify_fn_pointer` (a function item becomes a function pointer) and `closure_fn_pointer` (a closure without captures does). `unsize` has the payload `metadata`: UnsizeMetadata.
+
+**UnsizeMetadata** — what an `unsize` cast adds to the pointer it is given. The pointer may be a reference, a raw pointer, or one of those inside structs whose other fields take no space (`NonNull<T>`, `Box<T>`); the shim has looked through them, and through a struct that ends with the unsized value.
+
+| Tag | Payload | Meaning |
+| --- | --- | --- |
+| `length` | `count`: u64 | An array becomes a slice: the new pointer carries the number of elements. |
+| `vtable` | `alloc`: AllocId | A value becomes a trait object: the new pointer carries the address of this `memory` allocation, the vtable of the value's type for the trait. |
+| `upcast` | `slot`: u64? | A trait object becomes one of a supertrait. With `null` the pointer keeps its vtable: the new trait's vtable is the beginning of the old one, or only marker traits were given up. Otherwise the new vtable pointer is read from entry `slot` of the old vtable, counting pointer-sized entries from its start. |
 
 **BinOp** — `add | add_unchecked | sub | sub_unchecked | mul | mul_unchecked | div | rem | bit_xor | bit_and | bit_or | shl | shl_unchecked | shr | shr_unchecked | eq | lt | le | ne | ge | gt | cmp | offset`. The `_unchecked` forms have undefined behaviour on overflow, the plain forms wrap; `cmp` gives a `core::cmp::Ordering`; `offset` is pointer arithmetic in units of the pointee.
 
@@ -392,7 +402,7 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | `unreachable` | — | Never executed. |
 | `drop` | `place`: Place, `glue`: DropGlue, `target`: BlockId, `unwind`: UnwindAction | Drop the value in `place`. |
 | `call` | see §7.7 | |
-| `assert` | `cond`: Operand, `expected`: bool, `msg`: AssertMessage, `caller_location`: CallerLocation, `target`: BlockId, `unwind`: UnwindAction | Go to `target` when `cond == expected`, panic with `msg` otherwise. |
+| `assert` | `cond`: Operand, `expected`: bool, `msg`: AssertMessage, `panic`: SymbolId, `caller_location`: CallerLocation, `target`: BlockId, `unwind`: UnwindAction | Go to `target` when `cond == expected`, panic with `msg` otherwise: call `panic`, which does not return. |
 | `inline_asm` | `template`: string, `operands`: [InlineAsmOperand], `options`: string, `line_spans`: string, `destination`: BlockId?, `unwind`: UnwindAction | See §10. |
 
 **SwitchBranch** — `value`: u128 (bits), `target`: BlockId.
@@ -404,10 +414,12 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | Tag | Payload | Meaning |
 | --- | --- | --- |
 | `none` | — | Dropping this type does nothing: go to `target`. |
-| `direct` | `symbol`: SymbolId | Call this `drop_in_place` instance with a pointer to the place. |
-| `virtual` | — | The place is a `dyn Trait`: call the drop function from its vtable. |
+| `direct` | `symbol`: SymbolId | Call this drop glue with a pointer to the place, a wide one when the place has no size of its own. |
+| `virtual` | `abi`: FnAbiId | The place is a `dyn Trait`: call the drop glue in entry `0` of its vtable with the data pointer alone, unless that entry is null, which it is for a type with nothing to drop. `abi` is how the glue is called. |
 
 **AssertMessage** — what failed: `bounds_check` (`len`, `index`), `overflow` (`op`: BinOp, `left`, `right`), `overflow_neg` (`operand`), `division_by_zero` (`operand`), `remainder_by_zero` (`operand`), `resumed_after_return`, `resumed_after_panic`, `resumed_after_drop` (each with `coroutine`: `coroutine | async | gen | async_gen`), `misaligned_pointer_dereference` (`required`, `found`), `null_pointer_dereference`, `null_reference_constructed`, `invalid_enum_construction` (`operand`). The named payload fields other than `op` and `coroutine` are Operands.
+
+The panic function of an assertion is the lang item rustc calls for its message. It takes the caller location last, and before it the `index` and the `len` of a `bounds_check`, the `required` and the `found` of a `misaligned_pointer_dereference`, or the `operand` of an `invalid_enum_construction`; for every other message the location is all it takes. An `overflow_neg` assertion, and an `overflow` one whose `op` is `add`, `sub`, `mul`, `shl` or `shr`, is not checked at all when the module's `overflow_checks` is `false`: control goes to `target`.
 
 **InlineAsmOperand** — `in_value`: Operand?, `out_place`: Place?, `raw`: string.
 
@@ -458,8 +470,8 @@ The first form reads every file and exits with `0` when all pass, printing one l
 1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
-   - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, a `function` allocation and `entry.main`; `static` for a static and a `static` allocation.
-   - The `alloc` of a `vtable` is a `memory` entry.
+   - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, direct drop glue, a `function` allocation and `entry.main`; `static` for a static and a `static` allocation.
+   - The `alloc` of a `vtable`, as an allocation or as the metadata of an `unsize` cast, is a `memory` entry.
    - A body has at least one block and more locals than arguments.
    - `bytes` is an even number of characters, each pair hex or `__`, and every relocation leaves room for a pointer.
    - `pointer_width` is 16, 32 or 64.
@@ -483,7 +495,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 2 cannot express: `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name. It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
+The shim stops with an error, prefixed `zrust:`, for what version 3 cannot express: `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper. It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
 
 ## 10. Versioning and known gaps
 
@@ -493,20 +505,19 @@ Versions so far:
 
 - **1** (phase A2): the first one.
 - **2** (phase A3): `target.features` and `target.relocation_model`, which LLVM's target machine needs; the callee `llvm_intrinsic`, with a call's `abi` becoming optional for it. Version 1 wrote such a call as a `direct` one, which made rustc compute an ABI it does not define.
+- **3** (phase A5): what a trait object and a panic need. `unsize` says what the pointer gains (`UnsizeMetadata`); an `assert` names its panic function; the `virtual` drop glue has an ABI; a `FnAbi` says whether a call may unwind (`can_unwind`); the module says whether arithmetic is checked (`overflow_checks`).
 
-What version 2 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+What version 3 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
-- **Unsizing casts** (`unsize`) do not say what metadata the wide pointer gets. For an array that becomes a slice `zrust-codegen` reads the length off the two types; a cast to a trait object needs its vtable named. A5.
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
-- **Assertions** do not name the panic functions to call; `zrust-codegen` ends the program with a trap instead. A5.
-- **Virtual drops** carry no ABI of the drop function. A5.
+- **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
+- **Vtables** are plain `memory`: nothing says which entry is the size, the alignment or a method, so a code generator cannot tell LLVM what a load from one may give.
 - **The entry point** does not name the `lang_start` function, and there is no allocator shim table. A6.
 - **Debug info**: no variable names, source scopes or cleanup-block marks. A7.
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
-- **`FnAbi`** has no "can unwind" flag.
 - **A `cast` pass mode** has no attributes: rustc can ask for a small integer passed this way to be extended, which no target ZRust is tested on does.
-- **Function attributes** (inlining hints, `cold`, `naked`, target features, link sections, instruction sets, whether a function can unwind, frame pointers and unwind tables) and static attributes (link section, `used`) are missing.
-- **Layouts** have no "uninhabited" flag.
+- **Function attributes** (inlining hints, `cold`, `naked`, target features, link sections, instruction sets, frame pointers and unwind tables) and static attributes (link section, `used`) are missing.
+- **Layouts** have no "uninhabited" flag, so in an enum with several variants `zrust-codegen` cannot tell a variant that cannot exist from one that can.
 - **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from.
 - **`global_asm!`** and **scalable vectors** are errors.
 - **Coverage instrumentation** is dropped.

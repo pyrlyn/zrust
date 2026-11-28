@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 2;
+pub const version = 3;
 
 /// What an id points into. `blocks` and `locals` belong to the body the id appears in, the rest to the module.
 pub const Table = enum { files, spans, types, layouts, fn_abis, allocs, symbols, blocks, locals };
@@ -40,6 +40,7 @@ pub const Module = struct {
     target: Target,
     panic_strategy: PanicStrategy,
     opt_level: OptLevel,
+    overflow_checks: bool,
     files: []const []const u8,
     spans: []const Span,
     types: []const Type,
@@ -189,6 +190,7 @@ pub const FnAbi = struct {
     conv: CallConv,
     c_variadic: bool,
     fixed_count: u32,
+    can_unwind: bool,
     args: []const ArgAbi,
     ret: ArgAbi,
 };
@@ -440,7 +442,7 @@ pub const CastKind = union(enum) {
     closure_fn_pointer: struct { symbol: SymbolId },
     mut_to_const_pointer,
     array_to_pointer,
-    unsize,
+    unsize: struct { metadata: UnsizeMetadata },
     int_to_int,
     float_to_int,
     float_to_float,
@@ -450,6 +452,13 @@ pub const CastKind = union(enum) {
     transmute,
     box_deref_transmute,
     subtype,
+};
+
+/// What an unsizing cast adds to the pointer it is given.
+pub const UnsizeMetadata = union(enum) {
+    length: struct { count: u64 },
+    vtable: struct { alloc: AllocId },
+    upcast: struct { slot: ?u64 },
 };
 
 pub const BinOp = enum {
@@ -518,6 +527,7 @@ pub const TerminatorKind = union(enum) {
         cond: Operand,
         expected: bool,
         msg: AssertMessage,
+        panic: SymbolId,
         caller_location: CallerLocation,
         target: BlockId,
         unwind: UnwindAction,
@@ -547,7 +557,7 @@ pub const UnwindAction = union(enum) {
 pub const DropGlue = union(enum) {
     none,
     direct: struct { symbol: SymbolId },
-    virtual,
+    virtual: struct { abi: FnAbiId },
 };
 
 pub const Callee = union(enum) {

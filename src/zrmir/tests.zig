@@ -5,11 +5,11 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":2,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":3,"crate_name":"t","cgu_name":"t.0",
 ++
     \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","pointer_width":64,"endian":"little"},
 ++
-    \\"panic_strategy":"abort","opt_level":"none","files":["t.rs"],
+    \\"panic_strategy":"abort","opt_level":"none","overflow_checks":false,"files":["t.rs"],
 ++
     \\"spans":[{"file":0,"start_line":1,"start_col":1,"end_line":1,"end_col":2}],
 ++
@@ -17,7 +17,7 @@ const minimal =
 ++
     \\"layouts":[{"size":0,"align":1,"repr":{"aggregate":{"sized":true}},"fields":{"arbitrary":{"offsets":[]}},"variants":{"single":{"index":0}}}],
 ++
-    \\"fn_abis":[{"conv":"rust","c_variadic":false,"fixed_count":0,"args":[],"ret":{"ty":0,"layout":0,"mode":{"ignore":{}}}}],
+    \\"fn_abis":[{"conv":"rust","c_variadic":false,"fixed_count":0,"can_unwind":false,"args":[],"ret":{"ty":0,"layout":0,"mode":{"ignore":{}}}}],
 ++
     \\"allocs":[{"memory":{"align":1,"mutable":false,"memory":{"bytes":"00__","relocs":[]}}}],
 ++
@@ -62,7 +62,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":2", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":3", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -118,7 +118,7 @@ test "a call has an ABI unless LLVM defines it" {
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":2", "\"version\": 2", "the file is not canonical");
+    try expectRejected("\"version\":3", "\"version\": 3", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }
