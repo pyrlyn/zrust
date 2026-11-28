@@ -1,5 +1,5 @@
 // expect-stdout: hello
-// unsupported: needs phase A6 (`std`)
+// rustc-flags: -C panic=abort
 
 fn main() {
     println!("hello");
