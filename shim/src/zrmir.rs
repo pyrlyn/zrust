@@ -6,10 +6,12 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 pub type FileId = u32;
 pub type SpanId = u32;
+pub type NamespaceId = u32;
+pub type SubprogramId = u32;
 pub type TypeId = u32;
 pub type LayoutId = u32;
 pub type FnAbiId = u32;
@@ -18,6 +20,7 @@ pub type AllocId = u32;
 pub type SymbolId = u32;
 pub type BlockId = u32;
 pub type LocalId = u32;
+pub type ScopeId = u32;
 
 #[derive(Serialize)]
 pub struct Module {
@@ -38,8 +41,11 @@ pub struct Module {
     pub needs_plt: bool,
     pub all_executable: bool,
     pub direct_access_external_data: Option<bool>,
-    pub files: Vec<String>,
+    pub debug: Option<Debug>,
+    pub files: Vec<File>,
     pub spans: Vec<Span>,
+    pub namespaces: Vec<Namespace>,
+    pub subprograms: Vec<Subprogram>,
     pub types: Vec<Type>,
     pub layouts: Vec<Layout>,
     pub fn_abis: Vec<FnAbi>,
@@ -148,12 +154,69 @@ pub struct LlvmVersion {
 }
 
 #[derive(Serialize)]
+pub struct Debug {
+    pub level: DebugLevel,
+    pub dwarf_version: u32,
+    pub producer: String,
+    pub unit_name: String,
+    pub directory: String,
+    pub split_inlining: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugLevel {
+    LineDirectivesOnly,
+    LineTablesOnly,
+    Limited,
+    Full,
+}
+
+#[derive(Serialize)]
+pub struct File {
+    pub name: String,
+    pub directory: String,
+    pub hash: Option<FileHash>,
+}
+
+#[derive(Serialize)]
+pub struct FileHash {
+    pub kind: HashKind,
+    pub value: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HashKind {
+    Md5,
+    Sha1,
+    Sha256,
+}
+
+#[derive(Serialize)]
 pub struct Span {
     pub file: FileId,
     pub start_line: u32,
     pub start_col: u32,
     pub end_line: u32,
     pub end_col: u32,
+}
+
+#[derive(Serialize)]
+pub struct Namespace {
+    pub name: String,
+    pub parent: Option<NamespaceId>,
+}
+
+#[derive(Serialize)]
+pub struct Subprogram {
+    pub name: String,
+    pub linkage_name: String,
+    pub namespace: NamespaceId,
+    pub span: SpanId,
+    pub local_to_unit: bool,
+    pub no_return: bool,
+    pub main: bool,
 }
 
 // Types
@@ -580,6 +643,7 @@ pub struct Function {
     pub linkage: Linkage,
     pub visibility: Visibility,
     pub track_caller: bool,
+    pub subprogram: Option<SubprogramId>,
     pub body: Body,
 }
 
@@ -641,7 +705,21 @@ pub struct Body {
     pub arg_count: u32,
     pub spread_arg: Option<LocalId>,
     pub locals: Vec<Local>,
+    pub scopes: Vec<Scope>,
     pub blocks: Vec<Block>,
+}
+
+#[derive(Serialize)]
+pub struct Scope {
+    pub span: SpanId,
+    pub parent: Option<ScopeId>,
+    pub inlined: Option<Inlined>,
+}
+
+#[derive(Serialize)]
+pub struct Inlined {
+    pub callee: SubprogramId,
+    pub call_site: SpanId,
 }
 
 #[derive(Serialize)]
@@ -659,6 +737,7 @@ pub struct Block {
 #[derive(Serialize)]
 pub struct Statement {
     pub span: SpanId,
+    pub scope: Option<ScopeId>,
     pub kind: StatementKind,
 }
 
@@ -824,6 +903,7 @@ pub enum AggregateKind {
 #[derive(Serialize)]
 pub struct Terminator {
     pub span: SpanId,
+    pub scope: Option<ScopeId>,
     pub kind: TerminatorKind,
 }
 
@@ -842,6 +922,7 @@ pub enum TerminatorKind {
         callee: Callee,
         abi: Option<FnAbiId>,
         rust_call: bool,
+        fn_span: SpanId,
         caller_location: Option<CallerLocation>,
         args: Vec<Operand>,
         destination: Place,

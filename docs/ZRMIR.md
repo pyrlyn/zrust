@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 7**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 8**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -21,7 +21,7 @@ A file is self-contained: its tables are not shared with the other units of the 
 
 ### 1.1 Encoding
 
-Version 7 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
+Version 8 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
 
 A file is in **canonical form**:
 
@@ -41,7 +41,7 @@ Canonical form makes a module a pure function of its content: decoding a file an
 | Tagged unions | An object with exactly one key, the tag, whose value is the payload: `{"return":{}}`, `{"copy":<Place>}`. A tag without data still has the payload `{}`. Written below as a table of tags. |
 | Optional values | `T?` is either a `T` or `null`. |
 | Lists | `[T]` is a JSON array. |
-| Ids | A `u32` index into a table, written as a plain number. `TypeId` indexes `types`, `LayoutId` `layouts`, `FnAbiId` `fn_abis`, `AllocId` `allocs`, `SymbolId` `symbols`, `SpanId` `spans`, `FileId` `files`. `BlockId` and `LocalId` index `blocks` and `locals` of the body they appear in. |
+| Ids | A `u32` index into a table, written as a plain number. `TypeId` indexes `types`, `LayoutId` `layouts`, `FnAbiId` `fn_abis`, `AllocId` `allocs`, `SymbolId` `symbols`, `SpanId` `spans`, `FileId` `files`, `NamespaceId` `namespaces`, `SubprogramId` `subprograms`. `BlockId`, `LocalId` and `ScopeId` index `blocks`, `locals` and `scopes` of the body they appear in. |
 | Sizes, offsets, alignments | Bytes. |
 | Wide integers | `u64` and `u128` values are JSON numbers with all their digits. A reader must not go through floating point. |
 | Bits | A value described as "bits" is the bit pattern of the value, zero-extended: the `i8` value `-128` is `128`. |
@@ -57,7 +57,7 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `7` for this document. |
+| `version` | u32 | Always `8` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
@@ -73,8 +73,11 @@ The top-level object.
 | `needs_plt` | bool | Calls of functions of other libraries go through the PLT; when `false` they are bound when the program is loaded. |
 | `all_executable` | bool | Every crate type of the compilation is an executable, so nothing the unit defines can be replaced by another definition when the program is loaded. |
 | `direct_access_external_data` | bool? | `-Zdirect-access-external-data`, or the target's default; `null` where neither says. |
-| `files` | [string] | Source file names, for spans. |
+| `debug` | Debug? | The debug info the compilation asks for (`-C debuginfo`); `null` without any. |
+| `files` | [File] | Source files, for spans. |
 | `spans` | [Span] | |
+| `namespaces` | [Namespace] | What the functions debug info describes are in. Empty without `debug`. |
+| `subprograms` | [Subprogram] | The functions debug info describes. Empty without `debug`. |
 | `types` | [Type] | |
 | `layouts` | [Layout] | |
 | `fn_abis` | [FnAbi] | |
@@ -115,13 +118,52 @@ The top-level object.
 
 **LlvmVersion** — `major`, `minor`, `patch`: u32.
 
-**Span** — a range of source text, for diagnostics and, later, debug info.
+**Debug** — the debug info a module is to have. It names what the compile unit says of itself; which metadata follows from the rest of the module is for the code generator to decide (§8).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `file` | FileId | |
-| `start_line`, `start_col` | u32 | 1-based line and column of the first character. |
-| `end_line`, `end_col` | u32 | 1-based line and column just past the last character. |
+| `level` | `line_directives_only \| line_tables_only \| limited \| full` | `-C debuginfo`. |
+| `dwarf_version` | u32 | 2 to 5: `-Z dwarf-version`, or the target's default. |
+| `producer` | string | What made the unit, in rustc's words: `clang LLVM (rustc version …)`. |
+| `unit_name` | string | The name of the compile unit: the path of the crate's root source file, then `@`, then the name of the codegen unit, as three steps of one path. No such file exists; the name keeps the units of a crate apart. |
+| `directory` | string | The directory the compiler ran in. |
+| `split_inlining` | bool | `-Z split-dwarf-inlining`. |
+
+Paths are the ones `--remap-path-prefix` leaves for debug info, here and in `File`.
+
+**File** — a source file, as debug info names it.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | The path of the file, without `directory` in front where the file is under it. A file that is not on disk has the name rustc shows for it, and the file of a span that is nowhere is `<unknown>`. |
+| `directory` | string | The directory the compiler ran in when the file is under it, empty otherwise. |
+| `hash` | FileHash? | The checksum of the source text; `null` where rustc has one that DWARF has no name for (BLAKE3), and for `<unknown>`. |
+
+**FileHash** — `kind`: `md5 | sha1 | sha256`, `value`: string. `value` is the checksum in lowercase hex digits: 32, 40 or 64 of them.
+
+**Span** — a range of source text, counted the way rustc's debug info counts.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `file` | FileId | The file the range starts in. |
+| `start_line`, `start_col` | u32 | The line of the first character, counted from 1, and its column: the bytes in front of it in the line, plus 1. |
+| `end_line`, `end_col` | u32 | The same for the position just past the last character. |
+
+A span that is nowhere in the source has `0` in all four and the file `<unknown>`, and a position rustc finds no line for has the line and the column `0`.
+
+**Namespace** — `name`: string, `parent`: NamespaceId?. One step of the path a function is found by: a crate, a module, a type, or a function something is written in. `parent` is `null` for a crate and a smaller id otherwise.
+
+**Subprogram** — a function as debug info describes it: one the unit defines (`Function.subprogram`, §6), or one whose code MIR inlining put into another function (`Inlined.callee`, §7.1).
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | The name in the source, with the generic arguments of the instance: `generic<core::option::Option<u8>>`. |
+| `linkage_name` | string | The mangled symbol. A code generator leaves it out where it is `name` itself (`#[no_mangle]`). |
+| `namespace` | NamespaceId | What the function is in: the type, for a method of an inherent impl of a struct, an enum or a union, and otherwise what the function is written in. |
+| `span` | SpanId | The definition without its body (rustc's `def_span`). It starts on the line the function is said to be at. |
+| `local_to_unit` | bool | No other crate reaches the function by its symbol: it is generic, or not exported. |
+| `no_return` | bool | The return type has no values. |
+| `main` | bool | The function the program starts in. |
 
 ## 3. Types and layouts
 
@@ -337,6 +379,7 @@ Every constant is evaluated: `42u32` is `{"memory":{"bytes":"2a000000","relocs":
 | `linkage` | Linkage | |
 | `visibility` | `default \| hidden \| protected` | |
 | `track_caller` | bool | The function receives its caller's location as a hidden last argument (`#[track_caller]`). |
+| `subprogram` | SubprogramId? | What debug info says of the function. Set exactly when the module has `debug`. |
 | `body` | Body | |
 
 **Linkage** — `external | available_externally | link_once_any | link_once_odr | weak_any | weak_odr | internal | external_weak`, with LLVM's meaning.
@@ -387,13 +430,20 @@ A body is rustc's optimized, monomorphic MIR: a control-flow graph of basic bloc
 | `arg_count` | u32 | |
 | `spread_arg` | LocalId? | The argument local, a tuple, that the caller passes field by field (`rust-call`). |
 | `locals` | [Local] | Local `0` is the return place, locals `1..=arg_count` are the arguments, the rest are variables and temporaries. |
+| `scopes` | [Scope] | rustc's source scopes: which part of the source the code of a statement belongs to. Scope `0` is the function itself. Empty without `debug`. |
 | `blocks` | [Block] | Block `0` is the entry. |
 
 **Local** — `ty`: TypeId. **Block** — `cleanup`: bool, `statements`: [Statement], `terminator`: Terminator. `cleanup` marks a block that only runs while the function is unwound.
 
+**Scope** — `span`: SpanId, `parent`: ScopeId?, `inlined`: Inlined?. `span` is the source the scope covers. `parent` is the scope it is in: `null` for scope `0` alone, and a smaller id otherwise. `inlined` is set on the outermost scope of a function that MIR inlining put into this body; the scopes inside it are those of that function.
+
+**Inlined** — `callee`: SubprogramId, `call_site`: SpanId. The function whose code the scope holds, and where the call stood that the code replaced: a place in the parent scope, written as the span of a statement is (§7.2).
+
 ### 7.2 Statements
 
-**Statement** — `span`: SpanId, `kind`: StatementKind.
+**Statement** — `span`: SpanId, `scope`: ScopeId?, `kind`: StatementKind.
+
+`span` is where the statement is written, as debug info says it: a span out of a macro expansion is replaced by the call of the macro, as far out as rustc collapses expansions for debug info (`#[collapse_debuginfo]`, `-Z collapse-macro-debuginfo`). `scope` is the scope of the body the statement is in, set exactly when the module has `debug`.
 
 | Tag | Payload | Meaning |
 | --- | --- | --- |
@@ -463,7 +513,7 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 
 ### 7.6 Terminators
 
-**Terminator** — `span`: SpanId, `kind`: TerminatorKind.
+**Terminator** — `span`: SpanId, `scope`: ScopeId?, `kind`: TerminatorKind. `span` and `scope` are those of a statement (§7.2).
 
 | Tag | Payload | Meaning |
 | --- | --- | --- |
@@ -506,6 +556,7 @@ The payload of `call`:
 | `callee` | Callee | What the shim resolved `func` to. |
 | `abi` | FnAbiId? | The ABI of this call; `null` exactly when `callee` is `llvm_intrinsic`. |
 | `rust_call` | bool | The last argument is a tuple whose fields are passed one by one. |
+| `fn_span` | SpanId | Where the callee and its arguments are written, without the receiver of a method call: `c(d)` of `a.b().c(d)`. This is where a debugger says the call itself is; the `span` of the terminator is the whole expression. |
 | `caller_location` | CallerLocation? | Set when the callee takes a caller location (§4): what to pass as that hidden last argument. Also set for the intrinsic `caller_location`, which gives it back. |
 | `args` | [Operand] | |
 | `destination` | Place | Where the result goes. |
@@ -561,6 +612,8 @@ The first form reads every file and exits with `0` when all pass, printing one l
    - A layout's alignment is a power of two of at most 2^29 bytes, and so is the `alignment` of a function. A layout with a `scalar` representation is as large as its scalar, and an integer scalar has 8, 16, 32, 64 or 128 bits.
    - A `memory` constant has as many bytes as the layout of its type, when the type has one.
    - A call has an `abi` exactly when its callee is not `llvm_intrinsic`, and the name of an LLVM intrinsic starts with `llvm.`.
+   - The checksum of a file has the length of its kind, in lowercase hex digits. The parent of a namespace has a smaller id. Scope `0` of a body has no parent and is not inlined, and every other scope has a parent with a smaller id.
+   - With `debug`: `dwarf_version` is 2 to 5, every function has a `subprogram`, every body has scopes, and every statement and terminator has a `scope`.
 3. **Canonical form.** The decoded module is encoded again and compared with the file byte for byte. This also rejects what a lenient JSON parser lets through, and it proves that the Rust and the Zig declarations of the format describe the same thing for every value that occurs in the file.
 
 The second form compiles one module: after the same three checks it lowers the module to LLVM IR, has LLVM verify the result, runs the pass pipeline of the module's `opt_level` and writes an object file, or the textual IR with `--emit=llvm-ir`. The target, the CPU, the features, the relocation model and the optimization level all come from the module; the command line names only files. A construct the code generator does not implement yet is an error that names the function, the block and the statement (`` `main`, bb0[3]: the rvalue `aggregate` is not supported yet ``) and no output is written; nothing is ever approximated.
@@ -575,6 +628,13 @@ What LLVM is told besides types is decided here from the facts in the module, th
 - A static with `used` is listed in `llvm.compiler.used` or `llvm.used`.
 - The module flags `PIC Level`, `PIE Level`, `RtLibUseGOT`, `uwtable` and `frame-pointer` say the same as the attributes for the code LLVM makes up itself.
 
+A module with `debug` gets the debug info LLVM writes DWARF line tables from, again as rustc's LLVM backend builds it:
+
+- A compile unit of the language `DW_LANG_Rust` with the producer, the name and the directory of `debug`, marked optimized when `opt_level` is not `none`. It asks for line tables alone at the level `line_tables_only` and for full debug info at `limited` and `full`; `line_directives_only` is refused, because LLVM's C API cannot ask for it. The module flags `Dwarf Version` and `Debug Info Version` go with it.
+- A subprogram for every function the module defines, and for every function inlined into one: its name, its linkage name where that differs, its namespaces, the file and the line its `span` starts at, and whether it is local to the unit and whether it returns. Every subprogram has the type of a function that takes and returns nothing.
+- A location on every instruction built for a statement or a terminator: the line and the column its `span` starts at, in the subprogram its `scope` belongs to. That is the function itself, or the function an `inlined` scope around it names, and then the location says where the call stood (`call_site`), through every level of inlining. The call instruction of a `call` is at its `fn_span`. A span in another file than its subprogram says which file; a span that is nowhere is line `0`.
+- No location on what belongs to no statement: the arguments and the stack memory a function takes on entry, the landing pad in front of a cleanup block, a block that cannot be reached. The pad that ends the program is at the `span` of the body, in scope `0`: one pad serves every call of the function that must not unwind.
+
 ## 9. Writing: the shim
 
 For every compilation the shim encodes every codegen unit and writes the files. Where rustc says that this crate has to bring the functions the allocator is called through (a program, as a rule), one more module holds them: its `allocator_shim` is filled, its other tables are empty, and its name is the one rustc's own code generators give their allocator module. What follows depends on the environment:
@@ -588,7 +648,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 7 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
+The shim stops with an error, prefixed `zrust:`, for what version 8 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
 
 ## 10. Versioning and known gaps
 
@@ -605,14 +665,16 @@ Versions so far:
 
 - **7** (phase A7): what LLVM is told besides types. A function symbol names what its item's attributes say (`fn_attrs`: inlining, `cold`, `optimize`, target features, alignment, link section, the allocator's functions), a static its link section and `used`, an allocator function its part (`special`), a `cast` pass mode its attributes, a block whether it is cleanup. The module says what the compilation asks of every function (`unwind_tables`, `frame_pointer`, `stack_probes`, `no_redzone`, `needs_plt`) and what decides whether a symbol is reached directly (`all_executable`, `direct_access_external_data`, `target.is_like_darwin`).
 
-What version 7 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **8** (phase A7): what line tables need. The module says which debug info is asked for (`debug`) and names the functions it describes (`subprograms`, `namespaces`); a file has a directory and a checksum; a body has rustc's source scopes, with what was inlined where, and every statement and terminator names its scope; a call says where the call itself is written (`fn_span`). Spans are the ones debug info uses: columns count bytes, a span out of a macro is the macro call, and a span that is nowhere is line `0`.
+
+What version 8 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
 - **Vtables** are plain `memory`: the first three entries are fixed (§5.3), but nothing marks an allocation as a vtable where it is read, so a code generator cannot tell LLVM what a load from one may give.
 - **Types** do not say how a struct is packed (`repr(packed)`), which the size of a value that ends with an unsized field depends on.
 - **Unwinding through funclets** (MSVC, wasm): `eh_personality` is `null` there, and nothing says which funclet a block belongs to.
-- **Debug info**: no variable names or source scopes. A7.
+- **Debug info** is what line tables need and nothing else: a local has no name and no place a debugger could find it by, a type no description (fields, variants, the methods and the generic parameters of a function), a static no entry at all. Nothing says which of several calls on one line an inlined copy came from. CodeView, split DWARF, embedded sources, profiling by debug info and compressed debug sections are errors. A7.
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
 - **Function attributes** that are not carried: `naked`, instruction sets, `#[sanitize]`, `#[patchable_function_entry]`, and what only the command line says of every function (sanitizers, profiling and coverage, which also turn stack probes off; branch protection; `-Ztune-cpu`; `-Zinline-llvm`; `-Zfunction-return`; `-Ctarget-feature`, which the shim refuses).
 - **Layouts** say whether a type has values, not which variants of an enum with several of them do, so `zrust-codegen` cannot tell such a variant that cannot exist from one that can.

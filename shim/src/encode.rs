@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::hash::Hash;
+use std::path::PathBuf;
 
 use rustc_abi::CanonAbi;
 use rustc_ast::expand::allocator::{
@@ -12,8 +13,9 @@ use rustc_ast::expand::allocator::{
 };
 use rustc_attr_ir::{InlineAttr, LangItem, Linkage, OptimizeAttr, find_attr};
 use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
+use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mir::{AssertKind, BasicBlock, TerminatorKind, UnwindTerminateReason};
+use rustc_middle::mir::{AssertKind, BasicBlock, SourceInfo, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, TyCtxt, Unnormalized};
@@ -26,12 +28,18 @@ use rustc_public::target::{Endian, MachineInfo, MachineSize};
 use rustc_public::ty::{self as pty, RigidTy, Ty, TyKind};
 use rustc_public::{CrateDef, CrateDefType};
 use rustc_public_bridge::IndexedVal;
-use rustc_session::config::{EntryFnType, OptLevel};
-use rustc_span::DUMMY_SP;
+use rustc_session::config::{DebugInfo, DebugInfoCompression, EntryFnType, OptLevel};
+use rustc_span::def_id::{DefId, LOCAL_CRATE};
+use rustc_span::{
+    BytePos, DUMMY_SP, FileName, Pos, RemapPathScopeComponents, SourceFile, SourceFileAndLine, SourceFileHashAlgorithm,
+    Span, StableSourceFileId, hygiene,
+};
 use rustc_structures::CrateType;
 use rustc_symbol_mangling::mangle_internal_symbol;
 use rustc_target::callconv::{self, FnAbi};
-use rustc_target::spec::{FramePointer, Os, PanicStrategy, RelocModel, StackProbeType, SymbolVisibility, TlsModel};
+use rustc_target::spec::{
+    DebuginfoKind, FramePointer, Os, PanicStrategy, RelocModel, StackProbeType, SymbolVisibility, TlsModel,
+};
 
 use crate::zrmir as z;
 
@@ -143,13 +151,18 @@ struct BodyCx<'a, 'tcx> {
     body: &'a mir::Body,
     /// The same body as rustc holds it, block for block: `rustc_public` does not carry everything over.
     original: &'tcx rustc_middle::mir::Body<'tcx>,
+    /// What the body is the code of, which is what the functions inlined into it are generic over.
+    instance: ty::Instance<'tcx>,
     track_caller: bool,
 }
 
 struct Encoder<'tcx> {
     tcx: TyCtxt<'tcx>,
-    files: Table<String, String>,
-    spans: Table<pty::Span, z::Span>,
+    /// By the file, and without one for the file of a place rustc has no source for.
+    files: Table<Option<StableSourceFileId>, z::File>,
+    spans: Table<Span, z::Span>,
+    namespaces: Table<DefId, z::Namespace>,
+    subprograms: Table<ty::Instance<'tcx>, z::Subprogram>,
     types: Table<Ty, z::Type>,
     layouts: Table<pabi::Layout, z::Layout>,
     fn_abis: Table<z::FnAbi, z::FnAbi>,
@@ -165,6 +178,8 @@ impl<'tcx> Encoder<'tcx> {
             tcx,
             files: Table::new(),
             spans: Table::new(),
+            namespaces: Table::new(),
+            subprograms: Table::new(),
             types: Table::new(),
             layouts: Table::new(),
             fn_abis: Table::new(),
@@ -199,7 +214,8 @@ impl<'tcx> Encoder<'tcx> {
         z::Module {
             magic: z::MAGIC,
             version: z::VERSION,
-            crate_name: tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string(),
+            crate_name: tcx.crate_name(LOCAL_CRATE).to_string(),
+            debug: self.debug(&cgu_name),
             cgu_name,
             target: z::Target {
                 triple: sess.opts.target_triple.tuple().to_string(),
@@ -290,6 +306,8 @@ impl<'tcx> Encoder<'tcx> {
             direct_access_external_data: sess.direct_access_external_data(),
             files: self.files.finish(),
             spans: self.spans.finish(),
+            namespaces: self.namespaces.finish(),
+            subprograms: self.subprograms.finish(),
             types: self.types.finish(),
             layouts: self.layouts.finish(),
             fn_abis: self.fn_abis.finish(),
@@ -310,15 +328,22 @@ impl<'tcx> Encoder<'tcx> {
             self.unsupported(format!("`{}` has no MIR body", instance.name()))
         };
         let original = self.tcx.instance_mir(internal(self.tcx, instance).def);
-        if original.basic_blocks.len() != body.blocks.len() {
+        // Block for block and statement for statement, because each is read from both.
+        let same = |(block, rustc): (&mir::BasicBlock, &rustc_middle::mir::BasicBlockData<'_>)| {
+            block.statements.len() == rustc.statements.len()
+        };
+        let blocks = original.basic_blocks.iter();
+        if blocks.len() != body.blocks.len() || !body.blocks.iter().zip(blocks).all(same) {
             self.unsupported(format!("`{}` has other blocks in `rustc_public` than in rustc", instance.name()))
         }
-        let cx = BodyCx { body: &body, original, track_caller: instance.requires_caller_location() };
+        let rustc = internal(self.tcx, instance);
+        let cx = BodyCx { body: &body, original, instance: rustc, track_caller: instance.requires_caller_location() };
         z::Function {
             symbol: self.fn_symbol(instance),
             linkage: linkage(data.linkage),
             visibility: visibility(data.visibility),
             track_caller: cx.track_caller,
+            subprogram: self.debug_info().then(|| self.subprogram(rustc)),
             body: self.body(&cx),
         }
     }
@@ -439,26 +464,193 @@ impl<'tcx> Encoder<'tcx> {
 
     // Spans
 
-    fn span(&mut self, span: pty::Span) -> z::SpanId {
+    fn span(&mut self, span: Span) -> z::SpanId {
         if let Some(id) = self.spans.get(&span) {
             return id;
         }
-        let name = span.get_filename();
-        let file = match self.files.get(&name) {
-            Some(id) => id,
-            None => self.files.insert(name.clone(), name),
+        let value = if span.is_dummy() {
+            let unknown = || z::File { name: "<unknown>".to_string(), directory: String::new(), hash: None };
+            let file = match self.files.get(&None) {
+                Some(id) => id,
+                None => self.files.insert(None, unknown()),
+            };
+            z::Span { file, start_line: 0, start_col: 0, end_line: 0, end_col: 0 }
+        } else {
+            let (file, start_line, start_col) = self.position(span.lo());
+            let (_, end_line, end_col) = self.position(span.hi());
+            z::Span { file, start_line, start_col, end_line, end_col }
         };
-        let lines = span.get_lines();
-        self.spans.insert(
-            span,
-            z::Span {
-                file,
-                start_line: lines.start_line as u32,
-                start_col: lines.start_col as u32,
-                end_line: lines.end_line as u32,
-                end_col: lines.end_col as u32,
-            },
-        )
+        self.spans.insert(span, value)
+    }
+
+    /// Where a position is, counted as rustc's debug info counts (`lookup_debug_loc`): lines from 1, columns in bytes
+    /// from 1, and zeros where the file has no such line.
+    fn position(&mut self, pos: BytePos) -> (z::FileId, u32, u32) {
+        match self.tcx.sess.source_map().lookup_line(pos) {
+            Ok(SourceFileAndLine { sf, line }) => {
+                let col = (sf.relative_position(pos) - sf.lines()[line]).to_u32() + 1;
+                (self.file(&sf), line as u32 + 1, col)
+            }
+            Err(sf) => (self.file(&sf), 0, 0),
+        }
+    }
+
+    /// A source file under the name rustc's debug info gives it (`file_metadata`).
+    fn file(&mut self, file: &SourceFile) -> z::FileId {
+        let key = Some(file.stable_id);
+        if let Some(id) = self.files.get(&key) {
+            return id;
+        }
+        let (directory, name) = match &file.name {
+            FileName::Real(name) => {
+                let (working_dir, path) = name.embeddable_name(RemapPathScopeComponents::DEBUGINFO);
+                let (directory, name) = match path.strip_prefix(working_dir) {
+                    Ok(relative) => (working_dir.to_string_lossy().into_owned(), relative),
+                    Err(_) => (String::new(), path),
+                };
+                (directory, name.to_string_lossy().into_owned())
+            }
+            other => (String::new(), other.display(RemapPathScopeComponents::DEBUGINFO).to_string()),
+        };
+        let kind = match file.src_hash.kind {
+            SourceFileHashAlgorithm::Md5 => Some(z::HashKind::Md5),
+            SourceFileHashAlgorithm::Sha1 => Some(z::HashKind::Sha1),
+            SourceFileHashAlgorithm::Sha256 => Some(z::HashKind::Sha256),
+            // Not a checksum DWARF has a name for.
+            SourceFileHashAlgorithm::Blake3 => None,
+        };
+        let hash = kind.map(|kind| z::FileHash { kind, value: hex(file.src_hash.hash_bytes()) });
+        self.files.insert(key, z::File { name, directory, hash })
+    }
+
+    // Debug info
+
+    fn debug_info(&self) -> bool {
+        self.tcx.sess.opts.debuginfo != DebugInfo::None
+    }
+
+    /// What the module tells a debugger about itself (rustc's `build_compile_unit_di_node`).
+    fn debug(&self, unit: &str) -> Option<z::Debug> {
+        let tcx = self.tcx;
+        let sess = tcx.sess;
+        let level = match sess.opts.debuginfo {
+            DebugInfo::None => return None,
+            DebugInfo::LineDirectivesOnly => z::DebugLevel::LineDirectivesOnly,
+            DebugInfo::LineTablesOnly => z::DebugLevel::LineTablesOnly,
+            DebugInfo::Limited => z::DebugLevel::Limited,
+            DebugInfo::Full => z::DebugLevel::Full,
+        };
+        if sess.target.debuginfo_kind == DebuginfoKind::Pdb {
+            self.unsupported("debug info for a target that takes it as CodeView is not supported yet")
+        }
+        let (split, kind) = (sess.split_debuginfo(), sess.opts.unstable_opts.split_dwarf_kind);
+        let outputs = tcx.output_filenames(());
+        if sess.target_can_use_split_dwarf() && outputs.split_dwarf_path(split, kind, unit).is_some() {
+            self.unsupported("split DWARF is not supported yet")
+        }
+        let options = &sess.opts.unstable_opts;
+        let compressed = options.debuginfo_compression != DebugInfoCompression::None;
+        if options.embed_source || options.debuginfo_for_profiling || compressed {
+            let flags = "`-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`";
+            self.unsupported(format!("{flags} are not supported yet"))
+        }
+        let remapped = RemapPathScopeComponents::DEBUGINFO;
+        // Not a file that exists: the name of the crate's source with the unit's after it, which keeps the units of
+        // one crate apart for the linkers and debuggers that go by the name.
+        let mut name = match sess.local_crate_source_file() {
+            Some(source) => source.path(remapped).to_path_buf(),
+            None => PathBuf::from(tcx.crate_name(LOCAL_CRATE).as_str()),
+        };
+        name.push("@");
+        name.push(unit);
+        Some(z::Debug {
+            level,
+            dwarf_version: sess.dwarf_version(),
+            producer: format!("clang LLVM (rustc version {})", sess.cfg_version),
+            unit_name: name.to_string_lossy().into_owned(),
+            directory: sess.source_map().working_dir().path(remapped).to_string_lossy().into_owned(),
+            split_inlining: sess.opts.unstable_opts.split_dwarf_inlining,
+        })
+    }
+
+    /// One step of the path an item is found by, which is what a debugger groups functions under.
+    fn namespace(&mut self, def_id: DefId) -> z::NamespaceId {
+        if let Some(id) = self.namespaces.get(&def_id) {
+            return id;
+        }
+        let parent = self.tcx.def_key(def_id).parent.map(|index| self.namespace(DefId { krate: def_id.krate, index }));
+        let mut name = String::new();
+        type_names::push_item_name(self.tcx, def_id, false, &mut name);
+        self.namespaces.insert(def_id, z::Namespace { name, parent })
+    }
+
+    /// What a debugger is told about a function, whether its code is here as a function or inlined into one
+    /// (rustc's `dbg_scope_fn`).
+    fn subprogram(&mut self, instance: ty::Instance<'tcx>) -> z::SubprogramId {
+        if let Some(id) = self.subprograms.get(&instance) {
+            return id;
+        }
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::fully_monomorphized();
+        let def_id = instance.def_id();
+        let mut name = String::new();
+        type_names::push_item_name(tcx, def_id, false, &mut name);
+        let args = instance.args.truncate_to(tcx, tcx.generics_of(tcx.typeck_root_def_id(def_id)));
+        type_names::push_generic_args(tcx, tcx.normalize_erasing_regions(env, Unnormalized::new_wip(args)), &mut name);
+        // A method of a type is under the type, anything else under what it is written in.
+        let of_type = tcx.inherent_impl_of_assoc(def_id).and_then(|imp| {
+            match tcx.instantiate_and_normalize_erasing_regions(instance.args, env, tcx.type_of(imp)).kind() {
+                ty::Adt(adt, ..) if !adt.is_box() => Some(adt.did()),
+                _ => None,
+            }
+        });
+        let written_in = tcx.def_key(def_id).parent.map(|index| DefId { krate: def_id.krate, index });
+        let Some(scope) = of_type.or(written_in) else {
+            self.unsupported(format!("debug info for `{instance}`, which is written in nothing"))
+        };
+        let abi = match tcx.fn_abi_of_instance(env.as_query_input((instance, ty::List::empty()))) {
+            Ok(abi) => abi,
+            Err(error) => self.unsupported(format!("cannot compute the ABI of `{instance}`: {error:?}")),
+        };
+        let value = z::Subprogram {
+            name,
+            linkage_name: tcx.symbol_name(instance).name.to_string(),
+            namespace: self.namespace(scope),
+            span: self.span(tcx.def_span(def_id)),
+            local_to_unit: !tcx.is_reachable_non_generic(def_id),
+            no_return: abi.ret.layout.is_uninhabited(),
+            main: tcx.entry_fn(()).is_some_and(|(main, _)| main == def_id),
+        };
+        self.subprograms.insert(instance, value)
+    }
+
+    /// The scopes of a body: rustc's, which say where the code of a statement was written and what it was inlined
+    /// from. Only debug info needs them.
+    fn scopes(&mut self, cx: &BodyCx<'_, 'tcx>) -> Vec<z::Scope> {
+        if !self.debug_info() {
+            return Vec::new();
+        }
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::fully_monomorphized();
+        cx.original
+            .source_scopes
+            .iter()
+            .map(|scope| z::Scope {
+                span: self.span(scope.span),
+                parent: scope.parent_scope.map(|parent| parent.as_u32()),
+                inlined: scope.inlined.map(|(callee, call_site)| {
+                    // The MIR names the callee as generic as the function it was inlined into.
+                    let callee = ty::EarlyBinder::bind(tcx, callee);
+                    let callee = cx.instance.instantiate_mir_and_normalize_erasing_regions(tcx, env, callee);
+                    z::Inlined { callee: self.subprogram(callee), call_site: self.span(written(cx, call_site)) }
+                }),
+            })
+            .collect()
+    }
+
+    /// Where a statement or a terminator was written, and the scope it is in when debug info asks.
+    fn source_info(&mut self, cx: &BodyCx<'_, 'tcx>, info: SourceInfo) -> (z::SpanId, Option<z::ScopeId>) {
+        (self.span(written(cx, info.span)), self.debug_info().then(|| info.scope.as_u32()))
     }
 
     // Types and layouts
@@ -827,24 +1019,36 @@ impl<'tcx> Encoder<'tcx> {
     fn body(&mut self, cx: &BodyCx<'_, 'tcx>) -> z::Body {
         let body = cx.body;
         z::Body {
-            span: self.span(body.span),
+            span: self.span(cx.original.span),
             arg_count: body.arg_locals().len() as u32,
             spread_arg: body.spread_arg().map(|local| local as u32),
             locals: body.locals().iter().map(|local| z::Local { ty: self.ty(local.ty) }).collect(),
+            scopes: self.scopes(cx),
             blocks: body
                 .blocks
                 .iter()
+                .zip(cx.original.basic_blocks.iter())
                 .enumerate()
-                .map(|(index, block)| z::Block {
-                    cleanup: cx.original.basic_blocks[BasicBlock::from_usize(index)].is_cleanup,
-                    statements: block.statements.iter().filter_map(|statement| self.statement(cx, statement)).collect(),
+                .map(|(index, (block, rustc))| z::Block {
+                    cleanup: rustc.is_cleanup,
+                    statements: block
+                        .statements
+                        .iter()
+                        .zip(&rustc.statements)
+                        .filter_map(|(statement, rustc)| self.statement(cx, statement, rustc.source_info))
+                        .collect(),
                     terminator: self.terminator(cx, index, &block.terminator),
                 })
                 .collect(),
         }
     }
 
-    fn statement(&mut self, cx: &BodyCx<'_, 'tcx>, statement: &mir::Statement) -> Option<z::Statement> {
+    fn statement(
+        &mut self,
+        cx: &BodyCx<'_, 'tcx>,
+        statement: &mir::Statement,
+        info: SourceInfo,
+    ) -> Option<z::Statement> {
         let kind = match &statement.kind {
             mir::StatementKind::Assign(place, rvalue) => {
                 z::StatementKind::Assign { place: self.place(place), rvalue: self.rvalue(cx, rvalue) }
@@ -873,7 +1077,8 @@ impl<'tcx> Encoder<'tcx> {
             | mir::StatementKind::ConstEvalCounter
             | mir::StatementKind::Nop => return None,
         };
-        Some(z::Statement { span: self.span(statement.source_info.span), kind })
+        let (span, scope) = self.source_info(cx, info);
+        Some(z::Statement { span, scope, kind })
     }
 
     fn place(&mut self, place: &mir::Place) -> z::Place {
@@ -1122,7 +1327,12 @@ impl<'tcx> Encoder<'tcx> {
             },
             mir::TerminatorKind::Call { func, args, destination, target, unwind } => {
                 let unwind = self.unwind_action(cx, block, unwind);
-                self.call(cx, terminator, func, args, destination, *target, unwind)
+                let original = &cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator().kind;
+                let TerminatorKind::Call { fn_span, .. } = original else {
+                    self.unsupported("a call of `rustc_public` that is not one in rustc's MIR")
+                };
+                let fn_span = self.span(written(cx, *fn_span));
+                self.call(cx, terminator, func, args, destination, *target, unwind, fn_span)
             }
             mir::TerminatorKind::Assert { cond, expected, msg, target, unwind } => z::TerminatorKind::Assert {
                 cond: self.operand(cond),
@@ -1151,7 +1361,9 @@ impl<'tcx> Encoder<'tcx> {
                 }
             }
         };
-        z::Terminator { span: self.span(terminator.source_info.span), kind }
+        let info = cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator().source_info;
+        let (span, scope) = self.source_info(cx, info);
+        z::Terminator { span, scope, kind }
     }
 
     fn drop_glue(&mut self, cx: &BodyCx<'_, 'tcx>, place: &mir::Place) -> z::DropGlue {
@@ -1177,6 +1389,7 @@ impl<'tcx> Encoder<'tcx> {
         destination: &mir::Place,
         target: Option<usize>,
         unwind: z::UnwindAction,
+        fn_span: z::SpanId,
     ) -> z::TerminatorKind {
         let func_ty = self.expect(func.ty(cx.body.locals()));
         let func_kind = func_ty.kind();
@@ -1220,6 +1433,7 @@ impl<'tcx> Encoder<'tcx> {
             callee,
             abi,
             rust_call: matches!(sig.value.abi, pty::Abi::RustCall),
+            fn_span,
             caller_location,
             args: args.iter().map(|arg| self.operand(arg)).collect(),
             destination: self.place(destination),
@@ -1316,6 +1530,19 @@ impl<'tcx> Encoder<'tcx> {
             }
         }
     }
+}
+
+/// Where the code at `span` was written: for the code of a macro, where the macro was used. This is the place rustc's
+/// debug info gives for it.
+fn written(cx: &BodyCx<'_, '_>, span: Span) -> Span {
+    hygiene::walk_chain_collapsed(span, cx.original.span)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").unwrap();
+        hex
+    })
 }
 
 fn bytes(size: MachineSize) -> u64 {

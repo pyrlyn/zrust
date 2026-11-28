@@ -18,6 +18,10 @@ pub fn validate(arena: Allocator, module: *const schema.Module, diagnostic: *Dia
         16, 32, 64 => {},
         else => |width| return validator.fail("a C `int` of {d} bits is not supported", .{width}),
     }
+    if (module.debug) |debug| switch (debug.dwarf_version) {
+        2...5 => {},
+        else => |dwarf| return validator.fail("DWARF version {d} is not supported", .{dwarf}),
+    };
     try validator.walk(schema.Module, module);
 }
 
@@ -25,7 +29,7 @@ const Validator = struct {
     arena: Allocator,
     module: *const schema.Module,
     diagnostic: *Diagnostic,
-    /// The body block and local ids are resolved against.
+    /// The body block, local and scope ids are resolved against.
     body: ?*const schema.Body = null,
     path: [max_depth]Segment = undefined,
     depth: usize = 0,
@@ -75,7 +79,29 @@ const Validator = struct {
                 const outer = v.body;
                 v.body = value;
                 defer v.body = outer;
-                return v.walkParts(T, value);
+                try v.walkParts(T, value);
+                return v.scopes(value);
+            },
+            schema.File => if (value.hash) |hash| {
+                const digits: usize = switch (hash.kind) {
+                    .md5 => 32,
+                    .sha1 => 40,
+                    .sha256 => 64,
+                };
+                if (hash.value.len != digits) {
+                    return v.fail("a `{s}` checksum of {d} characters", .{ @tagName(hash.kind), hash.value.len });
+                }
+                for (hash.value) |char| switch (char) {
+                    '0'...'9', 'a'...'f' => {},
+                    else => return v.fail("the checksum `{s}` is not written in hex", .{hash.value}),
+                };
+            },
+            // A namespace comes after the one it is in, which is what lets a reader make them in one pass and what
+            // keeps the chain from one to its root finite.
+            schema.Namespace => if (value.parent) |parent| {
+                if (parent.index() >= v.path[v.depth - 1].index) {
+                    return v.fail("the parent {d} does not come before the namespace", .{parent.index()});
+                }
             },
             schema.Memory => try v.memory(value),
             schema.Layout => try v.layout(value),
@@ -92,7 +118,12 @@ const Validator = struct {
                     return v.fail("a function aligned to {d} bytes, which is not a power of two up to {d}", .{ alignment, max_align });
                 }
             },
-            schema.Function => try v.symbol(value.symbol, .@"fn"),
+            schema.Function => {
+                try v.symbol(value.symbol, .@"fn");
+                if (v.module.debug != null and value.subprogram == null) {
+                    return v.fail("a module with debug info has a function without a subprogram", .{});
+                }
+            },
             schema.Static => try v.symbol(value.symbol, .static),
             schema.Entry => {
                 try v.symbol(value.main, .@"fn");
@@ -187,11 +218,35 @@ const Validator = struct {
             .fn_attrs => v.module.fn_attrs.len,
             .allocs => v.module.allocs.len,
             .symbols => v.module.symbols.len,
+            .namespaces => v.module.namespaces.len,
+            .subprograms => v.module.subprograms.len,
             .blocks => (v.body orelse return v.fail("a block id outside of a body", .{})).blocks.len,
             .locals => (v.body orelse return v.fail("a local id outside of a body", .{})).locals.len,
+            .scopes => (v.body orelse return v.fail("a scope id outside of a body", .{})).scopes.len,
         };
         if (index >= len) {
             return v.fail("id {d} is out of range: `{s}` has {d} entries", .{ index, @tagName(table), len });
+        }
+    }
+
+    /// What debug info is built from without looking: a tree of scopes that starts at the function itself, and a
+    /// scope for everything that becomes code.
+    fn scopes(v: *Validator, body: *const schema.Body) Diagnostic.Error!void {
+        for (body.scopes, 0..) |scope, index| {
+            const parent = scope.parent orelse {
+                if (index != 0) return v.fail("scope {d} has no parent and is not the first", .{index});
+                if (scope.inlined != null) return v.fail("the scope of the function itself is inlined", .{});
+                continue;
+            };
+            if (parent.index() >= index) return v.fail("scope {d} does not come after its parent {d}", .{ index, parent.index() });
+        }
+        if (v.module.debug == null) return;
+        if (body.scopes.len == 0) return v.fail("a module with debug info has a body without scopes", .{});
+        for (body.blocks, 0..) |block, index| {
+            for (block.statements) |statement| {
+                if (statement.scope == null) return v.fail("a statement of block {d} has no scope", .{index});
+            }
+            if (block.terminator.scope == null) return v.fail("the terminator of block {d} has no scope", .{index});
         }
     }
 
