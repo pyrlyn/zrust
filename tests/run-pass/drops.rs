@@ -25,7 +25,7 @@ pub extern "C" fn rust_eh_personality() {}
 
 // Values with destructors: when they run, in which order, and when they do not.
 
-use core::mem::{self, ManuallyDrop};
+use core::mem::ManuallyDrop;
 use core::ptr;
 
 // What the destructors have run so far, one decimal digit each.
@@ -255,7 +255,8 @@ pub extern "C" fn main(one: i32, _arguments: *const *const u8) -> i32 {
         return 20;
     }
 
-    mem::forget(Noisy(6));
+    // Values whose destructors are held back: nothing is dropped where these go out of use.
+    let _unused = ManuallyDrop::new(Noisy(6));
     let mut kept = ManuallyDrop::new([Noisy(one), Noisy(2)]);
     if taken() != 0 {
         return 21;
