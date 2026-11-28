@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -27,6 +27,7 @@ pub struct Module {
     pub target: Target,
     pub panic_strategy: PanicStrategy,
     pub opt_level: OptLevel,
+    pub overflow_checks: bool,
     pub files: Vec<String>,
     pub spans: Vec<Span>,
     pub types: Vec<Type>,
@@ -275,6 +276,7 @@ pub struct FnAbi {
     pub conv: CallConv,
     pub c_variadic: bool,
     pub fixed_count: u32,
+    pub can_unwind: bool,
     pub args: Vec<ArgAbi>,
     pub ret: ArgAbi,
 }
@@ -610,7 +612,7 @@ pub enum CastKind {
     ClosureFnPointer { symbol: SymbolId },
     MutToConstPointer {},
     ArrayToPointer {},
-    Unsize {},
+    Unsize { metadata: UnsizeMetadata },
     IntToInt {},
     FloatToInt {},
     FloatToFloat {},
@@ -620,6 +622,14 @@ pub enum CastKind {
     Transmute {},
     BoxDerefTransmute {},
     Subtype {},
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsizeMetadata {
+    Length { count: u64 },
+    Vtable { alloc: AllocId },
+    Upcast { slot: Option<u64> },
 }
 
 #[derive(Serialize)]
@@ -701,6 +711,7 @@ pub enum TerminatorKind {
         cond: Operand,
         expected: bool,
         msg: AssertMessage,
+        panic: SymbolId,
         caller_location: CallerLocation,
         target: BlockId,
         unwind: UnwindAction,
@@ -735,7 +746,7 @@ pub enum UnwindAction {
 pub enum DropGlue {
     None {},
     Direct { symbol: SymbolId },
-    Virtual {},
+    Virtual { abi: FnAbiId },
 }
 
 #[derive(Serialize)]

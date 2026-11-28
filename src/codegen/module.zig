@@ -42,12 +42,16 @@ pub const Lowering = struct {
 
     /// The LLVM function of a symbol, declared on first use: a module calls more functions than it defines.
     pub fn functionOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVMValueRef {
+        return abi.declare(l, l.source.symbols[id.index()].name, try l.abiOf(id));
+    }
+
+    /// How the function of a symbol is called.
+    pub fn abiOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!*const schema.FnAbi {
         const symbol = &l.source.symbols[id.index()];
-        const fn_abi = switch (symbol.kind) {
+        return switch (symbol.kind) {
             .@"fn" => |kind| &l.source.fn_abis[kind.abi.index()],
-            .static => return l.malformed("the static `{s}` is used as a function", .{symbol.name}),
+            .static => l.malformed("the static `{s}` is used as a function", .{symbol.name}),
         };
-        return abi.declare(l, symbol.name, fn_abi);
     }
 
     /// Calls an LLVM intrinsic. `overloads` are the types that pick one of its versions, in the order LLVM documents
