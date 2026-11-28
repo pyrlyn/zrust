@@ -46,7 +46,9 @@ enum Signed {
     Above = 300,
 }
 
+// Without a `repr` the discriminant is an `isize`, which is too narrow for `Large` on a 32-bit target.
 #[derive(Clone, Copy)]
+#[repr(u64)]
 enum Wide {
     Small = 1,
     Large = 0x1_0000_0000,
