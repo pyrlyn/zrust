@@ -390,6 +390,11 @@ pub fn ofModule(l: *const Lowering) void {
         .non_leaf => moduleFlag(l, .max, "frame-pointer", 1),
         .always => moduleFlag(l, .max, "frame-pointer", 2),
     }
+    if (l.source.debug) |*debug| {
+        moduleFlag(l, .max, "Dwarf Version", debug.dwarf_version);
+        // Without the version of the metadata LLVM takes the debug info for one it no longer reads, and drops it.
+        moduleFlag(l, .warning, "Debug Info Version", llvm.LLVMDebugMetadataVersion());
+    }
 }
 
 /// Written as the metadata a module flag is: the C API's own call for it has neither `min` nor `max`.

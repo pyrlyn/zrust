@@ -12,6 +12,7 @@ const schema = @import("../zrmir/schema.zig");
 const abi = @import("abi.zig");
 const attributes = @import("attributes.zig");
 const consts = @import("consts.zig");
+const debuginfo = @import("debuginfo.zig");
 const enums = @import("enums.zig");
 const globals = @import("globals.zig");
 const intrinsics = @import("intrinsics.zig");
@@ -31,6 +32,10 @@ pub fn lower(
     if (llvm.LLVMCountBasicBlocks(value) != 0) return l.malformed("the function `{s}` is defined twice", .{name});
 
     var function: Function = .{ .l = l, .body = &item.body, .fn_abi = fn_abi, .value = value, .track_caller = item.track_caller };
+    // The validator has checked that a function of a module with debug info has a subprogram.
+    if (l.debug) |unit| function.debug = try .init(l, unit, value, item.subprogram.?, &item.body);
+    // The builder is the module's: what it builds next is in another function.
+    defer llvm.LLVMSetCurrentDebugLocation2(l.builder, null);
     function.lowerBody() catch |err| {
         // A refusal is only useful with its place: the same construct may be fine a block earlier.
         if (err == error.CodegenFailed) {
@@ -198,6 +203,8 @@ pub const Function = struct {
     caller_location: ?llvm.LLVMValueRef = null,
     /// The statement being lowered, as rustc counts them: the terminator comes after the last statement.
     at: ?struct { block: usize, statement: usize } = null,
+    /// Where the code is in the source, in a module with debug info.
+    debug: ?debuginfo.Body = null,
 
     fn lowerBody(f: *Function) codegen.Error!void {
         const l = f.l;
@@ -274,16 +281,28 @@ pub const Function = struct {
             // A block no jump leads to cannot run, whatever it holds: it is the path of a callee that unwinds where
             // no callee can, or the side of a check rustc has decided the other way.
             if (!is_live) {
+                // Nor is it the code of the line the block before it ended on.
+                llvm.LLVMSetCurrentDebugLocation2(l.builder, null);
                 _ = llvm.LLVMBuildUnreachable(l.builder);
                 continue;
             }
             for (block.statements, 0..) |*statement, statement_index| {
                 f.at = .{ .block = index, .statement = statement_index };
+                f.locate(statement.span, statement.scope);
                 try f.lowerStatement(statement);
             }
             f.at = .{ .block = index, .statement = block.statements.len };
+            f.locate(block.terminator.span, block.terminator.scope);
             try f.lowerTerminator(&block.terminator);
         }
+    }
+
+    /// Says where in the source the code built from here on comes from. The arguments and the stack memory of a
+    /// function are taken before the first call of this, and come from no line.
+    fn locate(f: *Function, span: schema.SpanId, scope: ?schema.ScopeId) void {
+        const debug = f.debug orelse return;
+        // The validator has checked that a statement or a terminator has a scope where the module has debug info.
+        llvm.LLVMSetCurrentDebugLocation2(f.l.builder, debug.location(f.l, span, scope.?));
     }
 
     /// The blocks a run of the function can get to, by the jumps that are built for it. The path a terminator names
@@ -425,9 +444,14 @@ pub const Function = struct {
     fn alloca(f: *Function, ty: llvm.LLVMTypeRef, alignment: u64) Address {
         const l = f.l;
         const current = llvm.LLVMGetInsertBlock(l.builder);
+        const located = llvm.LLVMGetCurrentDebugLocation2(l.builder);
         if (f.entry_end) |end| llvm.LLVMPositionBuilderBefore(l.builder, end);
-        // Everything else is built at the end of a block, so that is where the builder goes back to.
-        defer if (f.entry_end != null) llvm.LLVMPositionBuilderAtEnd(l.builder, current);
+        // Everything else is built at the end of a block, so that is where the builder goes back to. A builder set
+        // in front of an instruction also takes the place in the source from it, and the entry block has none.
+        defer if (f.entry_end != null) {
+            llvm.LLVMPositionBuilderAtEnd(l.builder, current);
+            llvm.LLVMSetCurrentDebugLocation2(l.builder, located);
+        };
 
         const pointer = llvm.LLVMBuildAlloca(l.builder, ty, "");
         // The validator has bounded the alignment.
@@ -998,6 +1022,10 @@ pub const Function = struct {
         const slot = f.caughtSlot();
         const current = llvm.LLVMGetInsertBlock(l.builder);
         defer llvm.LLVMPositionBuilderAtEnd(l.builder, current);
+        // The pad is no code of the call it stands behind, and of no other line either.
+        const located = llvm.LLVMGetCurrentDebugLocation2(l.builder);
+        defer llvm.LLVMSetCurrentDebugLocation2(l.builder, located);
+        llvm.LLVMSetCurrentDebugLocation2(l.builder, null);
         const pad = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "cleanup");
         llvm.LLVMPositionBuilderAtEnd(l.builder, pad);
         const caught = try l.landingPad(f.value, 0);
@@ -1021,11 +1049,17 @@ pub const Function = struct {
 
         const current = llvm.LLVMGetInsertBlock(l.builder);
         defer llvm.LLVMPositionBuilderAtEnd(l.builder, current);
+        const located = llvm.LLVMGetCurrentDebugLocation2(l.builder);
+        defer llvm.LLVMSetCurrentDebugLocation2(l.builder, located);
+        llvm.LLVMSetCurrentDebugLocation2(l.builder, null);
         const pad = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "terminate");
         llvm.LLVMPositionBuilderAtEnd(l.builder, pad);
         const caught = try l.landingPad(f.value, 1);
         // A filter that lets nothing through, so that the pad is entered whatever is thrown.
         llvm.LLVMAddClause(caught, llvm.LLVMConstArray2(llvm.LLVMPointerTypeInContext(l.context, 0), null, 0));
+        // One pad serves every call of the function that must not unwind, so the panic is the function's as a
+        // whole. It needs a place: LLVM takes no call of a function it could inline without one.
+        if (f.debug) |debug| llvm.LLVMSetCurrentDebugLocation2(l.builder, debug.outermost(l, f.body.span));
         const ending = try f.callWithScalars(try l.abiOf(panic), try l.functionOf(panic), &.{}, .@"unreachable");
         // The pad is a part of unwinding whichever block the call it stands behind is in.
         attributes.set(l, .{ .call = ending }, attributes.function_index, "cold");
@@ -1181,6 +1215,9 @@ pub const Function = struct {
             try args.append(l.arena, try f.locationOf(location));
         }
 
+        // The call is on the line that names the callee, which need not be the line a chain of method calls begins
+        // on. What was built for the arguments is the work of the expression as a whole.
+        f.locate(call.fn_span, f.body.blocks[f.at.?.block].terminator.scope);
         const result = try f.callOrInvoke(fn_abi, callee, args.items, call.unwind);
 
         const target = call.target orelse {

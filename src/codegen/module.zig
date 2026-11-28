@@ -8,6 +8,7 @@ const zrmir = @import("../zrmir.zig");
 const schema = zrmir.schema;
 const abi = @import("abi.zig");
 const attributes = @import("attributes.zig");
+const debuginfo = @import("debuginfo.zig");
 const function = @import("function.zig");
 const globals = @import("globals.zig");
 const shims = @import("shims.zig");
@@ -22,6 +23,8 @@ pub const Lowering = struct {
     diagnostic: *zrmir.Diagnostic,
     /// By allocation: the global of memory without a name, once something has pointed at it.
     allocs: []llvm.LLVMValueRef,
+    /// The debug info, in a module that has it.
+    debug: ?*debuginfo.Unit = null,
 
     /// Refuses what the code generator cannot compile yet. That is the only alternative to compiling it correctly:
     /// nothing is skipped or approximated.
@@ -126,7 +129,7 @@ pub fn lowerModule(
     defer llvm.LLVMDisposeBuilder(builder);
     const allocs = try arena.alloc(llvm.LLVMValueRef, source.allocs.len);
     @memset(allocs, null);
-    const lowering: Lowering = .{
+    var lowering: Lowering = .{
         .arena = arena,
         .source = source,
         .context = context,
@@ -135,6 +138,12 @@ pub fn lowerModule(
         .diagnostic = diagnostic,
         .allocs = allocs,
     };
+    var debug: debuginfo.Unit = undefined;
+    if (source.debug) |*described| {
+        debug = try .init(&lowering, described);
+        lowering.debug = &debug;
+    }
+    defer if (lowering.debug) |unit| unit.deinit();
 
     // Declared before anything mentions them, so that a call or a pointer finds its target with the linkage of the
     // definition whichever of the two comes first in the module.

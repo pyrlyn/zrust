@@ -426,6 +426,10 @@ fn rustTry(l: *const Lowering) codegen.Error!llvm.LLVMValueRef {
 
     const current = llvm.LLVMGetInsertBlock(b);
     defer llvm.LLVMPositionBuilderAtEnd(b, current);
+    // The function is nowhere in the source, whichever line needed it first.
+    const located = llvm.LLVMGetCurrentDebugLocation2(b);
+    defer llvm.LLVMSetCurrentDebugLocation2(b, located);
+    llvm.LLVMSetCurrentDebugLocation2(b, null);
     const start = llvm.LLVMAppendBasicBlockInContext(l.context, trying, "start");
     const returned = llvm.LLVMAppendBasicBlockInContext(l.context, trying, "returned");
     const thrown = llvm.LLVMAppendBasicBlockInContext(l.context, trying, "thrown");
