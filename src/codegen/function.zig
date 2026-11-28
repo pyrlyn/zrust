@@ -139,8 +139,21 @@ const Function = struct {
     fn lowerBody(f: *Function) codegen.Error!void {
         const l = f.l;
         const body = f.body;
-        if (body.spread_arg != null) return l.unsupported("a function that takes its arguments as one tuple", .{});
-        if (f.fn_abi.args.len != body.arg_count + @intFromBool(f.track_caller)) {
+        const args = body.locals[1..][0..body.arg_count];
+        // A `rust-call` function names its last argument as one tuple, and its callers pass the fields of that.
+        const taken_apart: []const schema.TypeId = if (body.spread_arg) |last| fields: {
+            if (args.len == 0 or last.index() != args.len) {
+                return l.malformed("the argument a caller passes field by field is not the last one", .{});
+            }
+            const ty = l.typeOf(args[args.len - 1].ty);
+            break :fields switch (ty.kind) {
+                .tuple => |tuple| tuple.fields,
+                else => return l.malformed("`{s}` is passed field by field and is not a tuple", .{ty.name}),
+            };
+        } else &.{};
+        // The arguments that are passed as the body names them.
+        const whole = args.len - @intFromBool(body.spread_arg != null);
+        if (f.fn_abi.args.len != whole + taken_apart.len + @intFromBool(f.track_caller)) {
             return l.unsupported("a function whose ABI has arguments the body does not name", .{});
         }
 
@@ -164,12 +177,19 @@ const Function = struct {
             },
             else => try f.local(body.locals[0].ty),
         };
-        const args = body.locals[1..][0..body.arg_count];
-        for (f.fn_abi.args[0..args.len], args, slots[1..][0..args.len]) |*arg, declared, *slot| {
+        for (f.fn_abi.args[0..whole], args[0..whole], slots[1..][0..whole]) |*arg, declared, *slot| {
             slot.* = try f.argument(arg, declared.ty, &param);
         }
+        if (body.spread_arg != null) {
+            const tuple = try f.local(args[whole].ty);
+            for (f.fn_abi.args[whole..][0..taken_apart.len], taken_apart, 0..) |*arg, field, index| {
+                const passed = try f.argument(arg, field, &param);
+                try f.write(try f.fieldOf(tuple, @intCast(index), field), try f.readPlace(passed));
+            }
+            slots[1 + whole] = tuple;
+        }
         if (f.track_caller) {
-            try f.passedAsPointer(&f.fn_abi.args[args.len]);
+            try f.passedAsPointer(&f.fn_abi.args[whole + taken_apart.len]);
             f.caller_location = f.takeParam(&param);
         }
         for (body.locals[1 + args.len ..], slots[1 + args.len ..]) |declared, *slot| slot.* = try f.local(declared.ty);
@@ -582,6 +602,19 @@ const Function = struct {
                     else => return l.malformed("a pointer that is neither a scalar nor a pair of them", .{}),
                 }
             },
+            // A closure is laid out as a struct of what it captures, and its type does not list that.
+            .closure => {
+                const captures = switch (into.layout.fields) {
+                    .arbitrary => |fields| fields.offsets.len,
+                    else => return l.malformed("the closure `{s}` is not laid out as a struct", .{ty.name}),
+                };
+                if (operands.len != captures) return l.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                for (operands, 0..) |*operand, index| {
+                    const captured = try f.typed(operand);
+                    const field = captured.ty orelse return l.malformed("a closure captures the answer to a runtime check", .{});
+                    try f.write(try f.fieldOf(into, @intCast(index), field), captured.read);
+                }
+            },
             else => |other| return l.unsupported("a value built as `{s}`", .{@tagName(other)}),
         }
     }
@@ -623,8 +656,9 @@ const Function = struct {
             else => null,
         };
         switch (cast.kind) {
-            // The operand is the function item itself, a value without a size: the pointer comes from its symbol.
-            .reify_fn_pointer => |reified| {
+            // The operand is the function item itself, or a closure that captures nothing: a value without a size.
+            // The pointer comes from the symbol rustc has named for it.
+            inline .reify_fn_pointer, .closure_fn_pointer => |reified| {
                 const kind = scalar orelse return l.malformed("a function pointer that is not a scalar", .{});
                 return f.write(into, .{ .scalar = try f.asPointer(try l.functionOf(reified.symbol), kind) });
             },
@@ -879,16 +913,7 @@ const Function = struct {
             .cast, .indirect => return l.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return l.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
-        _ = try f.buildCall(fn_abi, callee, args);
-    }
-
-    fn buildCall(f: *Function, fn_abi: *const schema.FnAbi, callee: llvm.LLVMValueRef, args: []const llvm.LLVMValueRef) codegen.Error!llvm.LLVMValueRef {
-        const l = f.l;
-        // The C API takes a mutable pointer and changes nothing.
-        const result = llvm.LLVMBuildCall2(l.builder, try abi.signature(l, fn_abi), callee, @constCast(args.ptr), @intCast(args.len), "");
-        llvm.LLVMSetInstructionCallConv(result, try abi.convention(l, fn_abi));
-        abi.attributes(l, fn_abi, .{ .call = result });
-        return result;
+        _ = try abi.call(l, fn_abi, callee, args);
     }
 
     fn lowerReturn(f: *Function) codegen.Error!void {
@@ -919,13 +944,24 @@ const Function = struct {
 
     fn lowerCall(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const l = f.l;
-        if (call.rust_call) return l.unsupported("a call that passes a tuple as separate arguments", .{});
+        switch (call.callee) {
+            .intrinsic => |intrinsic| if (intrinsic.fallback == null) return f.lowerIntrinsic(call, intrinsic.name),
+            else => {},
+        }
         // An LLVM intrinsic is the only callee without an ABI, as the validator has checked.
         const fn_abi = &l.source.fn_abis[(call.abi orelse return l.unsupported("a call of an LLVM intrinsic", .{})).index()];
         try f.unwinds(fn_abi, call.unwind);
+
+        // What the call passes, one entry per argument of the ABI. A `rust-call` call names the arguments of the
+        // callee as one tuple, the last operand, and passes its fields.
+        var passing: std.ArrayList(Passing) = .empty;
+        if (call.rust_call and call.args.len == 0) return l.malformed("a `rust-call` call without the tuple of its arguments", .{});
+        const whole = call.args[0 .. call.args.len - @intFromBool(call.rust_call)];
+        for (whole) |*operand| try passing.append(l.arena, .{ .value = try f.read(operand), .given_up = operand.* == .move });
+        if (call.rust_call) try f.spread(&passing, &call.args[whole.len]);
         // A callee that asks where it is called from is passed that after its own arguments.
-        if (fn_abi.args.len != call.args.len + @intFromBool(call.caller_location != null)) {
-            return l.malformed("a call passes {d} arguments to an ABI of {d}", .{ call.args.len, fn_abi.args.len });
+        if (fn_abi.args.len != passing.items.len + @intFromBool(call.caller_location != null)) {
+            return l.malformed("a call passes {d} arguments to an ABI of {d}", .{ passing.items.len, fn_abi.args.len });
         }
 
         const destination = try f.placeOf(&call.destination);
@@ -953,14 +989,13 @@ const Function = struct {
         const callee = switch (call.callee) {
             .direct => |direct| try l.functionOf(direct.symbol),
             .indirect => (try f.scalarOf(&call.func, .pointer)).value,
-            // The body rustc has for an intrinsic a backend may leave alone does what the intrinsic does.
-            .intrinsic => |intrinsic| try l.functionOf(intrinsic.fallback orelse {
-                return l.unsupported("the intrinsic `{s}`", .{intrinsic.name});
-            }),
+            // The body rustc has for an intrinsic a backend may leave alone does what the intrinsic does. One
+            // without a body has been taken care of above.
+            .intrinsic => |intrinsic| try l.functionOf(intrinsic.fallback.?),
             .llvm_intrinsic => |intrinsic| return l.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
             .virtual => |virtual| method: {
-                if (call.args.len == 0) return l.malformed("a call through a vtable without a receiver", .{});
-                const receiver = switch (try f.read(&call.args[0])) {
+                if (passing.items.len == 0) return l.malformed("a call through a vtable without a receiver", .{});
+                const receiver = switch (passing.items[0].value) {
                     .memory => |receiver| receiver,
                     else => return l.malformed("a call through a vtable with a receiver that is no wide pointer", .{}),
                 };
@@ -977,13 +1012,13 @@ const Function = struct {
                 break :method try f.vtableEntry(vtable, virtual.index);
             },
         };
-        for (fn_abi.args[passed..call.args.len], call.args[passed..]) |*arg, *operand| try f.passArgument(&args, arg, operand);
+        for (fn_abi.args[passed..passing.items.len], passing.items[passed..]) |*arg, value| try f.passArgument(&args, arg, value);
         if (call.caller_location) |*location| {
-            try f.passedAsPointer(&fn_abi.args[call.args.len]);
+            try f.passedAsPointer(&fn_abi.args[passing.items.len]);
             try args.append(l.arena, try f.locationOf(location));
         }
 
-        const result = try f.buildCall(fn_abi, callee, args.items);
+        const result = try abi.call(l, fn_abi, callee, args.items);
 
         const target = call.target orelse {
             _ = llvm.LLVMBuildUnreachable(l.builder);
@@ -1006,38 +1041,86 @@ const Function = struct {
         _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
     }
 
+    /// One value a call passes.
+    const Passing = struct {
+        value: Read,
+        /// Whether the caller is done with the value, which is what a moved operand says.
+        given_up: bool,
+    };
+
+    /// Appends the fields of the tuple a `rust-call` call ends with: its callee takes them as arguments of their own.
+    fn spread(f: *Function, passing: *std.ArrayList(Passing), operand: *const schema.Operand) codegen.Error!void {
+        const l = f.l;
+        const tuple = try f.typed(operand);
+        const id = tuple.ty orelse return l.malformed("a `rust-call` call ends with the answer to a runtime check", .{});
+        const fields = switch (l.typeOf(id).kind) {
+            .tuple => |declared| declared.fields,
+            else => return l.malformed("a `rust-call` call ends with `{s}`, which is not a tuple", .{l.typeOf(id).name}),
+        };
+        const whole: ?Place = switch (tuple.read) {
+            .nothing => null,
+            .memory => |in| in,
+            // The fields are found by their offsets, which a value in a register does not have.
+            .scalar => in_memory: {
+                const slot = try f.local(id);
+                try f.write(slot, tuple.read);
+                break :in_memory slot;
+            },
+        };
+        for (fields, 0..) |field, index| {
+            const value: Read = if (whole) |place| try f.readPlace(try f.fieldOf(place, @intCast(index), field)) else .nothing;
+            // A field is a part of a value, and what becomes of the rest is not known here.
+            try passing.append(l.arena, .{ .value = value, .given_up = false });
+        }
+    }
+
+    /// A call of an intrinsic rustc has no body for: what it does is for the code generator to know.
+    fn lowerIntrinsic(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        const l = f.l;
+        if (std.mem.eql(u8, name, "black_box")) {
+            // The value is all a caller may rely on. Hiding where it came from, which is what the name asks an
+            // optimizer for, is a hint this code generator does not take.
+            if (call.args.len != 1) return l.malformed("`black_box` is passed {d} values", .{call.args.len});
+            const target = call.target orelse return l.malformed("`black_box` does not return", .{});
+            try f.write(try f.placeOf(&call.destination), try f.read(&call.args[0]));
+            _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
+            return;
+        }
+        return l.unsupported("the intrinsic `{s}`", .{name});
+    }
+
     /// Appends what a call passes for one argument, in the form its pass mode asks for.
     fn passArgument(
         f: *Function,
         args: *std.ArrayList(llvm.LLVMValueRef),
         arg: *const schema.ArgAbi,
-        operand: *const schema.Operand,
+        passing: Passing,
     ) codegen.Error!void {
         const l = f.l;
         const layout = l.layoutOf(arg.layout);
         switch (try abi.classify(l, arg)) {
             .ignore => {},
             .direct => |kind| {
-                const passed = try f.scalarOf(operand, null);
+                const passed = try f.scalarIn(passing.value, null);
                 if (!std.meta.eql(passed.kind.primitive, kind.primitive)) {
                     return l.malformed("a call passes a value of another kind than its ABI names", .{});
                 }
                 try args.append(l.arena, passed.value);
             },
             .pair => |pair| {
-                const place = try f.inMemory(try f.read(operand), arg, layout.@"align");
+                const place = try f.inMemory(passing.value, arg, layout.@"align");
                 const a, const b = try f.loadPair(place.address, pair);
                 try args.append(l.arena, a.value);
                 try args.append(l.arena, b.value);
             },
-            .cast => |cast| try args.append(l.arena, f.toCast(try f.inMemory(try f.read(operand), arg, layout.@"align"), cast)),
+            .cast => |cast| try args.append(l.arena, f.toCast(try f.inMemory(passing.value, arg, layout.@"align"), cast)),
             .indirect => |indirect| {
                 const required = @max(indirect.alignment, layout.@"align");
-                const value = try f.read(operand);
+                const value = passing.value;
                 // The callee may change the memory it is given. A moved value is given up, so its own memory will
                 // do; a copied one or a constant has to stay as it is, and gets a copy made for the call.
-                const given_up = operand.* == .move and value == .memory and value.memory.address.alignment >= required;
-                const place = if (given_up)
+                const own = passing.given_up and value == .memory and value.memory.address.alignment >= required;
+                const place = if (own)
                     try f.inMemory(value, arg, required)
                 else
                     try f.copied(value, arg, required);
