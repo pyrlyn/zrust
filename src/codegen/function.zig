@@ -679,7 +679,8 @@ pub const Function = struct {
                 return f.write(into, .{ .scalar = try f.asPointer(try l.functionOf(reified.symbol), kind) });
             },
             .unsize => |unsize| return f.lowerUnsize(into, operand, unsize.metadata),
-            .transmute => return f.lowerTransmute(into, operand),
+            // What a `Box` holds is the pointer it is read as: the same bytes.
+            .transmute, .box_deref_transmute => return f.lowerTransmute(into, operand),
             // A pointer that changes only its Rust type stays the same value, a wide one too; one that gives up what
             // it carries keeps its address.
             .ptr_to_ptr, .mut_to_const_pointer => if (operand == .memory) {
