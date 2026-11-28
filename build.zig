@@ -7,7 +7,13 @@ const llvm_major = "22";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // Optimized unless asked otherwise: a debug build of the code generator takes several times longer over a crate,
+    // most of it decoding ZRMIR. The safety checks stay on, so a fault in the lowering is a panic that names its line.
+    const optimize = b.option(
+        std.builtin.Optimize,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: safe)",
+    ) orelse .safe;
     const llvm_config = b.option(
         []const u8,
         "llvm-config",

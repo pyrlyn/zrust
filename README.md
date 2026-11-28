@@ -19,7 +19,7 @@ mise install    # Zig 0.17.1 and LLVM 22 (mise.toml)
 zig build       # rustup installs the pinned nightly (rust-toolchain.toml) on first use
 ```
 
-This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen` and `zig-out/lib/libzrust_shim.{dylib,so}`. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools and versions are listed in [`toolchain.md`](toolchain.md).
+This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen` and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools and versions are listed in [`toolchain.md`](toolchain.md).
 
 ## Usage
 
