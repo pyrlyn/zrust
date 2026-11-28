@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 4
-readiness: 10%
+readiness: 90%
 agent: Claude Code / claude-fable-5-2
 ---
 
@@ -38,7 +38,8 @@ Check: `zig build test --summary all` passes with a new program of `tests/run-pa
    - module: `debug` (level, DWARF version, producer, the unit's name and directory), absent without debug info;
    - `files`: a name, a directory and a checksum instead of a name;
    - spans: columns counted as rustc's debug info counts them, line `0` for a span that is nowhere;
-   - a table `subprograms`, named by a function and by a scope that was inlined;
+   - the tables `subprograms` and `namespaces`, named by a function and by a scope that was inlined;
+   - a call: where the call itself is written (`fn_span`), which is where rustc's backend places the instruction;
    - bodies: `scopes` (parent, span, what was inlined and where), and the scope of every statement and terminator;
      the span of a statement is the one debug info uses (`walk_chain_collapsed`).
 2. Code generator, `src/codegen/debuginfo.zig` (new): the compile unit, files, namespaces and subprograms through
@@ -54,6 +55,6 @@ Check: `zig build test --summary all` passes with a new program of `tests/run-pa
 
 - Variables, types, lexical blocks, template parameters, methods as members of their types, vtables and statics:
   what `limited` and `full` add to line tables. They build as `line-tables-only` does, with a full compile unit.
-- Split DWARF (`.dwo`), CodeView and PDB, `-Z embed-source`, `-Z debug-info-for-profiling`, the
+- Split DWARF (`.dwo`), CodeView and PDB, `-Z embed-source`, `-Z debuginfo-for-profiling`, the
   `.debug_gdb_scripts` section, compressed debug sections.
 - The rustc UI subset: the next part of A7.
