@@ -5,13 +5,13 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":7,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":8,"crate_name":"t","cgu_name":"t.0",
 ++
     \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little","is_like_darwin":true},
 ++
-    \\"panic_strategy":"abort","eh_personality":null,"opt_level":"none","overflow_checks":false,"default_visibility":"default","unwind_tables":"async","frame_pointer":"non_leaf","stack_probes":{"inline":{}},"no_redzone":false,"needs_plt":true,"all_executable":true,"direct_access_external_data":null,"files":["t.rs"],
+    \\"panic_strategy":"abort","eh_personality":null,"opt_level":"none","overflow_checks":false,"default_visibility":"default","unwind_tables":"async","frame_pointer":"non_leaf","stack_probes":{"inline":{}},"no_redzone":false,"needs_plt":true,"all_executable":true,"direct_access_external_data":null,"debug":null,"files":[{"name":"t.rs","directory":"","hash":null}],
 ++
-    \\"spans":[{"file":0,"start_line":1,"start_col":1,"end_line":1,"end_col":2}],
+    \\"spans":[{"file":0,"start_line":1,"start_col":1,"end_line":1,"end_col":2}],"namespaces":[],"subprograms":[],
 ++
     \\"types":[{"name":"()","layout":0,"kind":{"tuple":{"fields":[]}}}],
 ++
@@ -25,11 +25,11 @@ const minimal =
 ++
     \\"symbols":[{"name":"f","kind":{"fn":{"abi":0,"attrs":0}}}],
 ++
-    \\"functions":[{"symbol":0,"linkage":"external","visibility":"default","track_caller":false,
+    \\"functions":[{"symbol":0,"linkage":"external","visibility":"default","track_caller":false,"subprogram":null,
 ++
-    \\"body":{"span":0,"arg_count":0,"spread_arg":null,"locals":[{"ty":0}],
+    \\"body":{"span":0,"arg_count":0,"spread_arg":null,"locals":[{"ty":0}],"scopes":[],
 ++
-    \\"blocks":[{"cleanup":false,"statements":[],"terminator":{"span":0,"kind":{"return":{}}}}]}}],
+    \\"blocks":[{"cleanup":false,"statements":[],"terminator":{"span":0,"scope":null,"kind":{"return":{}}}}]}}],
 ++
     \\"statics":[],"entry":null,"allocator_shim":[]}
 ;
@@ -64,7 +64,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":7", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":8", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -101,8 +101,32 @@ test "layouts and constants are checked" {
     try expectRejected("\"alignment\":null", "\"alignment\":12", "a function aligned to 12 bytes");
     try expectRejected(
         "\"statements\":[]",
-        "\"statements\":[{\"span\":0,\"kind\":{\"assume\":{\"constant\":{\"ty\":0,\"value\":{\"memory\":{\"bytes\":\"00\",\"relocs\":[]}}}}}}]",
+        "\"statements\":[{\"span\":0,\"scope\":null,\"kind\":{\"assume\":{\"constant\":{\"ty\":0,\"value\":{\"memory\":{\"bytes\":\"00\",\"relocs\":[]}}}}}}]",
         "a constant of 1 bytes for a type of 0 bytes",
+    );
+}
+
+fn debugOf(comptime dwarf_version: []const u8) []const u8 {
+    return "\"debug\":{\"level\":\"full\",\"dwarf_version\":" ++ dwarf_version ++
+        ",\"producer\":\"p\",\"unit_name\":\"u\",\"directory\":\"d\",\"split_inlining\":false}";
+}
+
+test "debug info is checked" {
+    const unnamed = "functions[0]: a module with debug info has a function without a subprogram";
+    try expectRejected("\"debug\":null", debugOf("4"), unnamed);
+    try expectRejected("\"debug\":null", debugOf("6"), "DWARF version 6 is not supported");
+    try expectRejected("\"subprogram\":null", "\"subprogram\":0", "id 0 is out of range: `subprograms` has 0 entries");
+    try expectRejected("\"hash\":null", "\"hash\":{\"kind\":\"md5\",\"value\":\"00\"}", "files[0]: a `md5` checksum of 2 characters");
+    try expectRejected(
+        "\"namespaces\":[]",
+        "\"namespaces\":[{\"name\":\"a\",\"parent\":null},{\"name\":\"b\",\"parent\":1}]",
+        "namespaces[1]: the parent 1 does not come before the namespace",
+    );
+    try expectRejected("\"scope\":null", "\"scope\":0", "id 0 is out of range: `scopes` has 0 entries");
+    try expectRejected(
+        "\"scopes\":[]",
+        "\"scopes\":[{\"span\":0,\"parent\":null,\"inlined\":null},{\"span\":0,\"parent\":1,\"inlined\":null}]",
+        "scope 1 does not come after its parent 1",
     );
 }
 
@@ -110,7 +134,7 @@ fn expectCallRejected(comptime callee: []const u8, comptime abi: []const u8, mes
     try expectRejected(
         "\"kind\":{\"return\":{}}",
         "\"kind\":{\"call\":{\"func\":{\"constant\":{\"ty\":0,\"value\":{\"zero_sized\":{}}}},\"callee\":" ++ callee ++
-            ",\"abi\":" ++ abi ++ ",\"rust_call\":false,\"caller_location\":null,\"args\":[]," ++
+            ",\"abi\":" ++ abi ++ ",\"rust_call\":false,\"fn_span\":0,\"caller_location\":null,\"args\":[]," ++
             "\"destination\":{\"local\":0,\"projection\":[]},\"target\":null,\"unwind\":{\"unreachable\":{}}}}",
         message,
     );
@@ -127,7 +151,7 @@ test "a call has an ABI unless LLVM defines it" {
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":7", "\"version\": 7", "the file is not canonical");
+    try expectRejected("\"version\":8", "\"version\": 8", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }

@@ -4,10 +4,24 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 7;
+pub const version = 8;
 
-/// What an id points into. `blocks` and `locals` belong to the body the id appears in, the rest to the module.
-pub const Table = enum { files, spans, types, layouts, fn_abis, fn_attrs, allocs, symbols, blocks, locals };
+/// What an id points into. `blocks`, `locals` and `scopes` belong to the body the id appears in, the rest to the module.
+pub const Table = enum {
+    files,
+    spans,
+    namespaces,
+    subprograms,
+    types,
+    layouts,
+    fn_abis,
+    fn_attrs,
+    allocs,
+    symbols,
+    blocks,
+    locals,
+    scopes,
+};
 
 /// An index into `table`. A distinct type per table lets the validator find every reference by its type alone.
 pub fn Id(comptime table: Table) type {
@@ -24,6 +38,8 @@ pub fn Id(comptime table: Table) type {
 
 pub const FileId = Id(.files);
 pub const SpanId = Id(.spans);
+pub const NamespaceId = Id(.namespaces);
+pub const SubprogramId = Id(.subprograms);
 pub const TypeId = Id(.types);
 pub const LayoutId = Id(.layouts);
 pub const FnAbiId = Id(.fn_abis);
@@ -32,6 +48,7 @@ pub const AllocId = Id(.allocs);
 pub const SymbolId = Id(.symbols);
 pub const BlockId = Id(.blocks);
 pub const LocalId = Id(.locals);
+pub const ScopeId = Id(.scopes);
 
 pub const Module = struct {
     magic: []const u8,
@@ -51,8 +68,11 @@ pub const Module = struct {
     needs_plt: bool,
     all_executable: bool,
     direct_access_external_data: ?bool,
-    files: []const []const u8,
+    debug: ?Debug,
+    files: []const File,
     spans: []const Span,
+    namespaces: []const Namespace,
+    subprograms: []const Subprogram,
     types: []const Type,
     layouts: []const Layout,
     fn_abis: []const FnAbi,
@@ -100,12 +120,51 @@ pub const LlvmVersion = struct {
     patch: u32,
 };
 
+pub const Debug = struct {
+    level: DebugLevel,
+    dwarf_version: u32,
+    producer: []const u8,
+    unit_name: []const u8,
+    directory: []const u8,
+    split_inlining: bool,
+};
+
+pub const DebugLevel = enum { line_directives_only, line_tables_only, limited, full };
+
+pub const File = struct {
+    name: []const u8,
+    directory: []const u8,
+    hash: ?FileHash,
+};
+
+pub const FileHash = struct {
+    kind: HashKind,
+    value: []const u8,
+};
+
+pub const HashKind = enum { md5, sha1, sha256 };
+
 pub const Span = struct {
     file: FileId,
     start_line: u32,
     start_col: u32,
     end_line: u32,
     end_col: u32,
+};
+
+pub const Namespace = struct {
+    name: []const u8,
+    parent: ?NamespaceId,
+};
+
+pub const Subprogram = struct {
+    name: []const u8,
+    linkage_name: []const u8,
+    namespace: NamespaceId,
+    span: SpanId,
+    local_to_unit: bool,
+    no_return: bool,
+    main: bool,
 };
 
 // Types
@@ -401,6 +460,7 @@ pub const Function = struct {
     linkage: Linkage,
     visibility: Visibility,
     track_caller: bool,
+    subprogram: ?SubprogramId,
     body: Body,
 };
 
@@ -440,7 +500,19 @@ pub const Body = struct {
     arg_count: u32,
     spread_arg: ?LocalId,
     locals: []const Local,
+    scopes: []const Scope,
     blocks: []const Block,
+};
+
+pub const Scope = struct {
+    span: SpanId,
+    parent: ?ScopeId,
+    inlined: ?Inlined,
+};
+
+pub const Inlined = struct {
+    callee: SubprogramId,
+    call_site: SpanId,
 };
 
 pub const Local = struct {
@@ -455,6 +527,7 @@ pub const Block = struct {
 
 pub const Statement = struct {
     span: SpanId,
+    scope: ?ScopeId,
     kind: StatementKind,
 };
 
@@ -578,6 +651,7 @@ pub const AggregateKind = union(enum) {
 
 pub const Terminator = struct {
     span: SpanId,
+    scope: ?ScopeId,
     kind: TerminatorKind,
 };
 
@@ -594,6 +668,7 @@ pub const TerminatorKind = union(enum) {
         callee: Callee,
         abi: ?FnAbiId,
         rust_call: bool,
+        fn_span: SpanId,
         caller_location: ?CallerLocation,
         args: []const Operand,
         destination: Place,
