@@ -215,7 +215,7 @@ const Function = struct {
             var next: std.ArrayList(schema.BlockId) = .empty;
             switch (blocks[index].terminator.kind) {
                 .goto => |goto| try next.append(l.arena, goto.target),
-                .switch_int => |*switch_int| if (decided(switch_int)) |only| {
+                .switch_int => |*switch_int| if (decided(l, &blocks[index])) |only| {
                     try next.append(l.arena, only);
                 } else {
                     for (switch_int.branches) |branch| try next.append(l.arena, branch.target);
@@ -729,7 +729,7 @@ const Function = struct {
         switch (terminator.kind) {
             .goto => |goto| _ = llvm.LLVMBuildBr(l.builder, f.blocks[goto.target.index()]),
             .switch_int => |*switch_int| {
-                if (decided(switch_int)) |only| {
+                if (decided(l, &f.body.blocks[f.at.?.block])) |only| {
                     _ = llvm.LLVMBuildBr(l.builder, f.blocks[only.index()]);
                     return;
                 }
@@ -1427,14 +1427,56 @@ const Function = struct {
     }
 };
 
-/// Where a switch goes when what it switches on is known now: the answer to a runtime check, which rustc has given.
-fn decided(switch_int: *const @FieldType(schema.TerminatorKind, "switch_int")) ?schema.BlockId {
+/// Where the switch a block ends with goes when what it switches on is known now, and null when it is not or the
+/// block ends otherwise.
+///
+/// This has to find exactly what rustc finds (`try_const_mono_switchint`): rustc leaves out the functions that only
+/// the other sides of such a switch call, so a block this took for one that can run would call what nobody defines.
+fn decided(l: *const Lowering, block: *const schema.Block) ?schema.BlockId {
+    const switch_int = switch (block.terminator.kind) {
+        .switch_int => |*switch_int| switch_int,
+        else => return null,
+    };
     const value: u128 = switch (switch_int.discr) {
+        // The answer to a runtime check, which rustc has given.
         .runtime_checks => |checks| @intFromBool(checks.value),
-        .copy, .move, .constant => return null,
+        .constant => |*constant| bitsOf(l, constant) orelse return null,
+        // A constant condition reaches the switch through a local: `_1 = const _; switchInt(move _1)`.
+        .copy, .move => |discr| assigned: {
+            var index = block.statements.len;
+            const last = while (index > 0) {
+                index -= 1;
+                switch (block.statements[index].kind) {
+                    .storage_live, .storage_dead => {},
+                    .assign => |*assign| break assign,
+                    else => return null,
+                }
+            } else return null;
+            if (discr.projection.len != 0 or last.place.projection.len != 0 or last.place.local != discr.local) return null;
+            break :assigned switch (last.rvalue) {
+                .use => |operand| switch (operand) {
+                    .constant => |*constant| bitsOf(l, constant) orelse return null,
+                    else => return null,
+                },
+                else => return null,
+            };
+        },
     };
     for (switch_int.branches) |branch| if (branch.value == value) return branch.target;
     return switch_int.otherwise;
+}
+
+/// The bits of a constant that is an integer written out in full, and null for any other.
+fn bitsOf(l: *const Lowering, constant: *const schema.Const) ?u128 {
+    const memory = switch (constant.value) {
+        .memory => |*memory| memory,
+        .zero_sized => return null,
+    };
+    const size = memory.bytes.len / 2;
+    if (memory.relocs.len != 0 or size == 0 or size > @sizeOf(u128)) return null;
+    if (std.mem.find(u8, memory.bytes, "__") != null) return null;
+    const low, const high = consts.integer(l, memory, 0, size);
+    return @as(u128, high) << 64 | low;
 }
 
 /// The element of an array at an index known now.
