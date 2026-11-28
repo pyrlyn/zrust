@@ -11,6 +11,7 @@ const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
 const abi = @import("abi.zig");
 const consts = @import("consts.zig");
+const enums = @import("enums.zig");
 const globals = @import("globals.zig");
 const Lowering = @import("module.zig").Lowering;
 const rvalue = @import("rvalue.zig");
@@ -71,6 +72,9 @@ const Place = struct {
     /// What the wide pointer the place was reached through carries besides the address: the length of a slice or of
     /// a `str`, or of the one an unsized struct ends with. Null for a type with a size, which needs nothing more.
     extra: ?Value = null,
+    /// The variant an enum is seen as, which is what its fields are the fields of. Null for a value that is not seen
+    /// as a variant: the fields of a struct, a tuple or a union need none.
+    variant: ?u32 = null,
 };
 
 /// What reading a place or an operand gives.
@@ -285,7 +289,7 @@ const Function = struct {
                 const alignment: c_uint = @intCast(element.@"align");
                 _ = llvm.LLVMBuildMemCpy(l.builder, dst.value, alignment, src.value, alignment, size);
             },
-            else => |*other| return l.unsupported("the statement `{s}`", .{@tagName(other.*)}),
+            .set_discriminant => |*set| try f.setDiscriminant(try f.variantOf(try f.placeOf(&set.place), set.variant)),
         }
     }
 
@@ -305,6 +309,7 @@ const Function = struct {
                     const target = try f.sized(try f.pointeeOf(pointer.ty), "a pointer offset between values");
                     break :moved try rvalue.offset(l, try f.scalarIn(pointer.read, .pointer), try f.scalarOf(&op.right, .int), target.size);
                 },
+                .cmp => try rvalue.cmp(l, try f.scalarOf(&op.left, .int), try f.scalarOf(&op.right, .int), try f.scalarAt(into, "an ordering")),
                 else => operated: {
                     const left = try f.read(&op.left);
                     // Wide pointers, which compare part by part.
@@ -326,9 +331,93 @@ const Function = struct {
                 else => try rvalue.unary(l, op.op, try f.scalarOf(&op.operand, null)),
             },
             .cast => |*cast| return f.lowerCast(into, cast),
+            .discriminant => |*source| try f.discriminantOf(try f.placeOf(source), try f.scalarAt(into, "a discriminant")),
             else => |*other| return l.unsupported("the rvalue `{s}`", .{@tagName(other.*)}),
         };
         try f.write(into, .{ .scalar = value });
+    }
+
+    /// The scalar a place holds, for a result that can only be one.
+    fn scalarAt(f: *Function, into: Place, comptime what: []const u8) codegen.Error!schema.Scalar {
+        return switch (into.layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => f.l.malformed(what ++ " is assigned to a place that holds no scalar", .{}),
+        };
+    }
+
+    /// The discriminant of the enum in a place.
+    fn discriminantOf(f: *Function, of: Place, to: schema.Scalar) codegen.Error!Value {
+        const l = f.l;
+        const ty = l.typeOf(of.ty);
+        switch (of.layout.variants) {
+            // Only one variant can exist, so nothing is stored to tell it by.
+            .single => |single| {
+                const discr: u128 = switch (ty.kind) {
+                    .adt => |adt| if (single.index < adt.variants.len) adt.variants[single.index].discr else {
+                        return l.malformed("`{s}` has no variant {d}", .{ ty.name, single.index });
+                    },
+                    // rustc defines the discriminant of a type that is no enum as the index of its only variant.
+                    else => single.index,
+                };
+                if (to.primitive != .int) return l.malformed("a discriminant that is not an integer", .{});
+                return .{ .value = types.integer(try types.scalar(l, to, .immediate), discr), .kind = to };
+            },
+            .multiple => |multiple| {
+                const tag = try f.loadScalar(try f.tagOf(of, multiple.tag_field, multiple.tag), multiple.tag);
+                return enums.discriminant(l, multiple.tag_encoding, tag, to);
+            },
+            .empty => return l.unsupported("the discriminant of `{s}`, a type without values", .{ty.name}),
+        }
+    }
+
+    /// Makes the enum in a place the variant the place is seen as. The fields of the variant are written apart
+    /// from this.
+    fn setDiscriminant(f: *Function, place: Place) codegen.Error!void {
+        const l = f.l;
+        const ty = l.typeOf(place.ty);
+        // `variantOf` has checked both.
+        const variant = place.variant.?;
+        const discr = ty.kind.adt.variants[variant].discr;
+        switch (place.layout.variants) {
+            .single => |single| if (single.index != variant) {
+                return l.unsupported("variant {d} of `{s}`, which cannot exist", .{ variant, ty.name });
+            },
+            .multiple => |multiple| {
+                const tag = try enums.tag(l, multiple.tag_encoding, multiple.tag, variant, discr) orelse return;
+                try f.storeScalar(tag, try f.tagOf(place, multiple.tag_field, multiple.tag), multiple.tag);
+            },
+            .empty => return l.unsupported("a value of `{s}`, a type without values", .{ty.name}),
+        }
+    }
+
+    /// Where an enum with several variants keeps its tag.
+    fn tagOf(f: *Function, place: Place, field: u32, tag: schema.Scalar) codegen.Error!Address {
+        const l = f.l;
+        const offset = switch (place.layout.fields) {
+            .arbitrary => |fields| if (field < fields.offsets.len) fields.offsets[field] else {
+                return l.malformed("an enum whose tag is field {d} of {d}", .{ field, fields.offsets.len });
+            },
+            else => return l.malformed("an enum whose tag is not one of its fields", .{}),
+        };
+        if (offset > place.layout.size or place.layout.size - offset < types.bits(l, tag) / 8) {
+            return l.malformed("a tag that does not fit into its enum", .{});
+        }
+        return place.address.offset(l, offset);
+    }
+
+    /// An enum seen as one of its variants: the same bytes, with the fields of that variant.
+    fn variantOf(f: *Function, place: Place, variant: u32) codegen.Error!Place {
+        const l = f.l;
+        const ty = l.typeOf(place.ty);
+        const count = switch (ty.kind) {
+            .adt => |adt| if (adt.kind == .@"enum") adt.variants.len else 0,
+            // The state of a coroutine is laid out in variants too.
+            else => return l.unsupported("a variant of `{s}`", .{ty.name}),
+        };
+        if (variant >= count) return l.malformed("`{s}` has no variant {d}", .{ ty.name, variant });
+        var seen = place;
+        seen.variant = variant;
+        return seen;
     }
 
     /// Assigns a pointer or a reference to a place: its address, and with it what a wide pointer carries.
@@ -398,18 +487,22 @@ const Function = struct {
                     .adt => |declared| declared,
                     else => return l.malformed("`{s}` is built as a struct", .{ty.name}),
                 };
-                if (declared.kind == .@"enum") return l.unsupported("a value of the enum `{s}`", .{ty.name});
-                if (adt.variant != 0 or declared.variants.len != 1) return l.malformed("`{s}` has no variant {d}", .{ ty.name, adt.variant });
-                const fields = declared.variants[0].fields;
+                if (adt.variant >= declared.variants.len) return l.malformed("`{s}` has no variant {d}", .{ ty.name, adt.variant });
+                const fields = declared.variants[adt.variant].fields;
+                const is_enum = declared.kind == .@"enum";
+                const target = if (is_enum) try f.variantOf(into, adt.variant) else into;
                 if (adt.active_field) |active| {
                     // A union is built from the one field that is written.
                     if (operands.len != 1 or active >= fields.len) return l.malformed("`{s}` is built from a field it does not have", .{ty.name});
-                    return f.write(try f.fieldOf(into, active, fields[active].ty), try f.read(&operands[0]));
+                    return f.write(try f.fieldOf(target, active, fields[active].ty), try f.read(&operands[0]));
                 }
                 if (operands.len != fields.len) return l.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
                 for (operands, fields, 0..) |*operand, field, index| {
-                    try f.write(try f.fieldOf(into, @intCast(index), field.ty), try f.read(operand));
+                    try f.write(try f.fieldOf(target, @intCast(index), field.ty), try f.read(operand));
                 }
+                // After the fields, as rustc does it: in a niche the tag is the field of another variant, and where
+                // the two share bytes the tag has to be what stays.
+                if (is_enum) try f.setDiscriminant(target);
             },
             // A pointer put together from its address and what it carries.
             .raw_ptr => {
@@ -552,8 +645,7 @@ const Function = struct {
                 const branches = switch_int.branches;
                 const built = llvm.LLVMBuildSwitch(l.builder, discr.value, f.blocks[switch_int.otherwise.index()], @intCast(branches.len));
                 for (branches) |branch| {
-                    const words = [2]u64{ @truncate(branch.value), @truncate(branch.value >> 64) };
-                    llvm.LLVMAddCase(built, llvm.LLVMConstIntOfArbitraryPrecision(ty, words.len, &words), f.blocks[branch.target.index()]);
+                    llvm.LLVMAddCase(built, types.integer(ty, branch.value), f.blocks[branch.target.index()]);
                 }
             },
             .@"return" => try f.lowerReturn(),
@@ -876,6 +968,7 @@ const Function = struct {
         for (place.projection) |*element| current = switch (element.*) {
             .deref => try f.pointeeAt(current),
             .field => |field| try f.fieldOf(current, field.index, field.ty),
+            .downcast => |downcast| try f.variantOf(current, downcast.variant),
             .index => |index| at: {
                 const array = try f.arrayOf(current);
                 const position = try f.scalarIn(try f.readPlace(f.slots[index.local.index()]), .int);
@@ -959,21 +1052,11 @@ const Function = struct {
         }
     }
 
-    /// The field of a struct, a tuple or a union.
+    /// The field of a struct, a tuple or a union, or of the variant an enum is seen as.
     fn fieldOf(f: *Function, parent: Place, index: u32, ty: schema.TypeId) codegen.Error!Place {
         const l = f.l;
         const layout = try f.laidOut(ty, "a field");
-        if (parent.layout.variants != .single) return l.unsupported("a field of a value that is not a struct, a tuple or a union", .{});
-        const offset = switch (parent.layout.fields) {
-            .arbitrary => |fields| if (index < fields.offsets.len) fields.offsets[index] else {
-                return l.malformed("field {d} of a value with {d} fields", .{ index, fields.offsets.len });
-            },
-            // Every field of a union starts where the union does.
-            .@"union" => |fields| if (index < fields.count) 0 else {
-                return l.malformed("field {d} of a union with {d} fields", .{ index, fields.count });
-            },
-            else => |other| return l.unsupported("a field of a value laid out as `{s}`", .{@tagName(other)}),
-        };
+        const offset = try f.fieldOffset(parent, index);
         if (unsized(layout)) {
             // Only the last field of a struct may have no size, and what a pointer to the struct carries is about
             // that field.
@@ -984,6 +1067,39 @@ const Function = struct {
             return l.malformed("a field that does not fit into its value", .{});
         }
         return .{ .address = parent.address.offset(l, offset), .ty = ty, .layout = layout };
+    }
+
+    /// Where a field starts in its value.
+    fn fieldOffset(f: *Function, parent: Place, index: u32) codegen.Error!u64 {
+        const l = f.l;
+        const name = l.typeOf(parent.ty).name;
+        const offsets = switch (parent.layout.variants) {
+            .single => |single| {
+                // rustc lays out only the variant that can exist.
+                if (parent.variant) |variant| if (variant != single.index) {
+                    return l.unsupported("a field of variant {d} of `{s}`, which cannot exist", .{ variant, name });
+                };
+                switch (parent.layout.fields) {
+                    .arbitrary => |fields| return if (index < fields.offsets.len) fields.offsets[index] else {
+                        return l.malformed("field {d} of a value with {d} fields", .{ index, fields.offsets.len });
+                    },
+                    // Every field of a union starts where the union does.
+                    .@"union" => |fields| return if (index < fields.count) 0 else {
+                        return l.malformed("field {d} of a union with {d} fields", .{ index, fields.count });
+                    },
+                    else => |other| return l.unsupported("a field of a value laid out as `{s}`", .{@tagName(other)}),
+                }
+            },
+            .multiple => |multiple| by_variant: {
+                // The layout's own fields are only the tag.
+                const variant = parent.variant orelse return l.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                if (variant >= multiple.variants.len) return l.malformed("`{s}` has no layout for variant {d}", .{ name, variant });
+                break :by_variant multiple.variants[variant].offsets;
+            },
+            .empty => return l.unsupported("a field of `{s}`, a type without values", .{name}),
+        };
+        if (index >= offsets.len) return l.malformed("field {d} of a variant with {d} fields", .{ index, offsets.len });
+        return offsets[index];
     }
 
     fn arrayOf(f: *Function, place: Place) codegen.Error!Array {

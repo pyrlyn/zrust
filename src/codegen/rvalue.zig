@@ -39,9 +39,9 @@ pub fn binary(l: *const Lowering, op: schema.BinOp, left: Value, right: Value) c
                     llvm.LLVMBuildLShr(b, left.value, amount, ""),
             });
         },
-        .cmp => return l.unsupported("the operator `cmp`", .{}),
-        // It needs what the operands do not say, the size of what the pointer points at: see `offset`.
-        .offset => unreachable,
+        // They need what the operands do not say: the size of what the pointer points at, and the kind of the
+        // result. See `offset` and `cmp`.
+        .offset, .cmp => unreachable,
         else => {},
     }
     if (!same) return l.malformed("the operator `{s}` on two values of different kinds", .{@tagName(op)});
@@ -112,6 +112,19 @@ pub fn offset(l: *const Lowering, pointer: Value, count: Value, size: u64) codeg
     if (count.kind.primitive != .int) return l.malformed("an offset by something that is not an integer", .{});
     var indices = [_]llvm.LLVMValueRef{count.value};
     return result(pointer, llvm.LLVMBuildInBoundsGEP2(l.builder, types.bytes(l, size), pointer.value, &indices, indices.len, ""));
+}
+
+/// The three-way comparison. Its result is a `core::cmp::Ordering`, which rustc stores as -1, 0 or 1: the values
+/// LLVM's intrinsics give.
+pub fn cmp(l: *const Lowering, left: Value, right: Value, to: schema.Scalar) codegen.Error!Value {
+    const int = try integer(l, .cmp, left);
+    if (!std.meta.eql(left.kind.primitive, right.kind.primitive)) {
+        return l.malformed("the operator `cmp` on two values of different kinds", .{});
+    }
+    if (to.primitive != .int) return l.malformed("the operator `cmp` gives something that is not an integer", .{});
+    const overloads = [_]llvm.LLVMTypeRef{ try types.scalar(l, to, .immediate), llvm.LLVMTypeOf(left.value) };
+    const name = if (int.signed) "llvm.scmp" else "llvm.ucmp";
+    return .{ .value = l.callIntrinsic(name, &overloads, &.{ left.value, right.value }), .kind = to };
 }
 
 pub const Checked = struct {
@@ -255,7 +268,8 @@ fn integer(l: *const Lowering, op: schema.BinOp, value: Value) codegen.Error!@Fi
     };
 }
 
-fn resize(l: *const Lowering, value: llvm.LLVMValueRef, from_bits: u32, to_bits: u32, signed: bool) llvm.LLVMValueRef {
+/// An integer made wider or narrower.
+pub fn resize(l: *const Lowering, value: llvm.LLVMValueRef, from_bits: u32, to_bits: u32, signed: bool) llvm.LLVMValueRef {
     const ty = llvm.LLVMIntTypeInContext(l.context, to_bits);
     if (from_bits > to_bits) return llvm.LLVMBuildTrunc(l.builder, value, ty, "");
     if (from_bits == to_bits) return value;
