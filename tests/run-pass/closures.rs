@@ -3,7 +3,6 @@
 // expect-stdout: 30
 // expect-stdout: 6
 // rustc-flags: -C panic=abort
-// unsupported: needs phase A7 (a field of a variant that cannot exist)
 
 fn apply(f: impl Fn(i32) -> i32, value: i32) -> i32 {
     f(value)

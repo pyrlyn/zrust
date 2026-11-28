@@ -109,6 +109,17 @@ const Array = struct {
     }
 };
 
+/// Whether the place is seen as a variant no value of its enum is of. rustc lays out only the variants that can exist,
+/// and when at most one can, the layout is that of the one and has no room for another.
+fn absent(place: Place) bool {
+    const variant = place.variant orelse return false;
+    return switch (place.layout.variants) {
+        .single => |single| single.index != variant,
+        .multiple => false,
+        .empty => true,
+    };
+}
+
 /// Whether values of the layout have a size only a pointer to them knows.
 pub fn unsized(layout: *const schema.Layout) bool {
     return switch (layout.repr) {
@@ -464,15 +475,18 @@ pub const Function = struct {
         // `variantOf` has checked both.
         const variant = place.variant.?;
         const discr = ty.kind.adt.variants[variant].discr;
+        // No value is of such a variant, so the program is wrong to get here. rustc has it stop.
+        if (absent(place)) {
+            _ = l.callIntrinsic("llvm.trap", &.{}, &.{});
+            return;
+        }
         switch (place.layout.variants) {
-            .single => |single| if (single.index != variant) {
-                return l.unsupported("variant {d} of `{s}`, which cannot exist", .{ variant, ty.name });
-            },
+            // The only variant there is has nothing to tell it from.
+            .single, .empty => {},
             .multiple => |multiple| {
                 const tag = try enums.tag(l, multiple.tag_encoding, multiple.tag, variant, discr) orelse return;
                 try f.storeScalar(tag, try f.tagOf(place, multiple.tag_field, multiple.tag), multiple.tag);
             },
-            .empty => return l.unsupported("a value of `{s}`, a type without values", .{ty.name}),
         }
     }
 
@@ -1382,12 +1396,15 @@ pub const Function = struct {
     fn fieldOffset(f: *Function, parent: Place, index: u32) codegen.Error!u64 {
         const l = f.l;
         const name = l.typeOf(parent.ty).name;
+        if (absent(parent)) {
+            // `variantOf` has checked that the type has the variant. Its fields hold nothing, and rustc puts them
+            // all where the value starts.
+            const count = l.typeOf(parent.ty).kind.adt.variants[parent.variant.?].fields.len;
+            if (index >= count) return l.malformed("field {d} of a variant with {d} fields", .{ index, count });
+            return 0;
+        }
         const offsets = switch (parent.layout.variants) {
-            .single => |single| {
-                // rustc lays out only the variant that can exist.
-                if (parent.variant) |variant| if (variant != single.index) {
-                    return l.unsupported("a field of variant {d} of `{s}`, which cannot exist", .{ variant, name });
-                };
+            .single => {
                 switch (parent.layout.fields) {
                     .arbitrary => |fields| return if (index < fields.offsets.len) fields.offsets[index] else {
                         return l.malformed("field {d} of a value with {d} fields", .{ index, fields.offsets.len });
