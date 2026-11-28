@@ -3,7 +3,6 @@
 // expect-stdout: 2
 // expect-stdout: 5
 // rustc-flags: -C panic=abort
-// unsupported: needs phase A7 (thread-local statics)
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -417,6 +417,7 @@ pub const Function = struct {
             },
             .cast => |*cast| return f.lowerCast(into, cast),
             .discriminant => |*source| try f.discriminantOf(try f.placeOf(source), try f.scalarAt(into, "a discriminant")),
+            .thread_local_ref => |ref| try f.asPointer(try globals.threadLocal(l, ref.symbol), try f.scalarAt(into, "the address of a static")),
             else => |*other| return l.unsupported("the rvalue `{s}`", .{@tagName(other.*)}),
         };
         try f.write(into, .{ .scalar = value });
