@@ -13,6 +13,7 @@ const abi = @import("abi.zig");
 const consts = @import("consts.zig");
 const enums = @import("enums.zig");
 const globals = @import("globals.zig");
+const intrinsics = @import("intrinsics.zig");
 const Lowering = @import("module.zig").Lowering;
 const rvalue = @import("rvalue.zig");
 const types = @import("types.zig");
@@ -43,7 +44,7 @@ pub fn lower(
 
 /// A pointer and what it is known to be aligned to. A part of a packed value is aligned to less than its type asks,
 /// so the alignment travels with the pointer and every load, store and copy states it.
-const Address = struct {
+pub const Address = struct {
     pointer: llvm.LLVMValueRef,
     alignment: u64,
 
@@ -65,7 +66,7 @@ fn lowestBit(distance: u64) u64 {
 }
 
 /// Where a value lives: a local, a part of one, or what a pointer points at.
-const Place = struct {
+pub const Place = struct {
     address: Address,
     ty: schema.TypeId,
     layout: *const schema.Layout,
@@ -78,7 +79,7 @@ const Place = struct {
 };
 
 /// What reading a place or an operand gives.
-const Read = union(enum) {
+pub const Read = union(enum) {
     /// The type has no size: there is nothing to read or to write.
     nothing,
     scalar: Value,
@@ -109,14 +110,14 @@ const Array = struct {
 };
 
 /// Whether values of the layout have a size only a pointer to them knows.
-fn unsized(layout: *const schema.Layout) bool {
+pub fn unsized(layout: *const schema.Layout) bool {
     return switch (layout.repr) {
         .aggregate => |aggregate| !aggregate.sized,
         else => false,
     };
 }
 
-const Function = struct {
+pub const Function = struct {
     l: *const Lowering,
     body: *const schema.Body,
     fn_abi: *const schema.FnAbi,
@@ -328,13 +329,13 @@ const Function = struct {
     }
 
     /// The layout of a type whose values have a size of their own, which is every type a value is read or written as.
-    fn sized(f: *Function, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
+    pub fn sized(f: *Function, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
         const layout = try f.laidOut(id, what);
         if (unsized(layout)) return f.l.unsupported(what ++ " of the unsized type `{s}`", .{f.l.typeOf(id).name});
         return layout;
     }
 
-    fn laidOut(f: *Function, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
+    pub fn laidOut(f: *Function, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
         const l = f.l;
         const ty = l.typeOf(id);
         return l.layoutOf(ty.layout orelse return l.unsupported(what ++ " of `{s}`, a type without a layout", .{ty.name}));
@@ -722,15 +723,23 @@ const Function = struct {
         try f.storePair(into.address, pair, try f.asPointer(address.value, pair.a), .{ .value = extra, .kind = pair.b });
     }
 
-    /// What a vtable holds in one of its entries, each as large as a pointer. All this reads are pointers: the drop
-    /// glue, the methods and the vtables of supertraits.
+    /// The pointer a vtable holds in one of its entries: the drop glue, a method or the vtable of a supertrait.
     fn vtableEntry(f: *Function, vtable: Value, index: u64) codegen.Error!llvm.LLVMValueRef {
+        return f.vtableSlot(vtable, index, llvm.LLVMPointerTypeInContext(f.l.context, 0));
+    }
+
+    /// The number a vtable holds in one of its entries: the size or the alignment of the type behind it.
+    pub fn vtableWord(f: *Function, vtable: Value, index: u64) codegen.Error!llvm.LLVMValueRef {
+        return f.vtableSlot(vtable, index, types.pointerSized(f.l));
+    }
+
+    /// What a vtable holds in one of its entries, each as large as a pointer.
+    fn vtableSlot(f: *Function, vtable: Value, index: u64, ty: llvm.LLVMTypeRef) codegen.Error!llvm.LLVMValueRef {
         const l = f.l;
         if (vtable.kind.primitive != .pointer) return l.malformed("a vtable that is not a pointer", .{});
-        const pointer = llvm.LLVMPointerTypeInContext(l.context, 0);
-        const first: Address = .{ .pointer = vtable.value, .alignment = types.abiAlignment(l, pointer) };
+        const first: Address = .{ .pointer = vtable.value, .alignment = types.abiAlignment(l, ty) };
         const entry = first.offset(l, index * (l.source.target.pointer_width / 8));
-        const loaded = llvm.LLVMBuildLoad2(l.builder, pointer, entry.pointer, "");
+        const loaded = llvm.LLVMBuildLoad2(l.builder, ty, entry.pointer, "");
         llvm.LLVMSetAlignment(loaded, @intCast(entry.alignment));
         return loaded;
     }
@@ -945,7 +954,8 @@ const Function = struct {
     fn lowerCall(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const l = f.l;
         switch (call.callee) {
-            .intrinsic => |intrinsic| if (intrinsic.fallback == null) return f.lowerIntrinsic(call, intrinsic.name),
+            // rustc has no body for it: what it does is for the code generator to know.
+            .intrinsic => |*intrinsic| if (intrinsic.fallback == null) return intrinsics.lower(f, call, intrinsic),
             else => {},
         }
         // An LLVM intrinsic is the only callee without an ABI, as the validator has checked.
@@ -1072,21 +1082,6 @@ const Function = struct {
             // A field is a part of a value, and what becomes of the rest is not known here.
             try passing.append(l.arena, .{ .value = value, .given_up = false });
         }
-    }
-
-    /// A call of an intrinsic rustc has no body for: what it does is for the code generator to know.
-    fn lowerIntrinsic(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
-        const l = f.l;
-        if (std.mem.eql(u8, name, "black_box")) {
-            // The value is all a caller may rely on. Hiding where it came from, which is what the name asks an
-            // optimizer for, is a hint this code generator does not take.
-            if (call.args.len != 1) return l.malformed("`black_box` is passed {d} values", .{call.args.len});
-            const target = call.target orelse return l.malformed("`black_box` does not return", .{});
-            try f.write(try f.placeOf(&call.destination), try f.read(&call.args[0]));
-            _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
-            return;
-        }
-        return l.unsupported("the intrinsic `{s}`", .{name});
     }
 
     /// Appends what a call passes for one argument, in the form its pass mode asks for.
@@ -1220,12 +1215,12 @@ const Function = struct {
         }
     }
 
-    fn read(f: *Function, operand: *const schema.Operand) codegen.Error!Read {
+    pub fn read(f: *Function, operand: *const schema.Operand) codegen.Error!Read {
         return (try f.typed(operand)).read;
     }
 
     /// The value of an operand that has to be a scalar, of one kind if `kind` names it.
-    fn scalarOf(f: *Function, operand: *const schema.Operand, kind: ?std.meta.Tag(schema.Primitive)) codegen.Error!Value {
+    pub fn scalarOf(f: *Function, operand: *const schema.Operand, kind: ?std.meta.Tag(schema.Primitive)) codegen.Error!Value {
         return f.scalarIn(try f.read(operand), kind);
     }
 
@@ -1271,7 +1266,7 @@ const Function = struct {
         }
     }
 
-    fn placeOf(f: *Function, place: *const schema.Place) codegen.Error!Place {
+    pub fn placeOf(f: *Function, place: *const schema.Place) codegen.Error!Place {
         const l = f.l;
         var current = f.slots[place.local.index()];
         for (place.projection) |*element| current = switch (element.*) {
@@ -1448,7 +1443,7 @@ const Function = struct {
         };
     }
 
-    fn write(f: *Function, into: Place, value: Read) codegen.Error!void {
+    pub fn write(f: *Function, into: Place, value: Read) codegen.Error!void {
         const l = f.l;
         if (unsized(into.layout)) return l.unsupported("a value of the unsized type `{s}`", .{l.typeOf(into.ty).name});
         switch (value) {
@@ -1500,11 +1495,11 @@ const Function = struct {
         llvm.LLVMSetAlignment(stored, @intCast(into.alignment));
     }
 
-    fn loadPair(f: *Function, from: Address, pair: abi.Passed.Pair) codegen.Error![2]Value {
+    pub fn loadPair(f: *Function, from: Address, pair: abi.Passed.Pair) codegen.Error![2]Value {
         return .{ try f.loadScalar(from, pair.a), try f.loadScalar(from.offset(f.l, pair.b_offset), pair.b) };
     }
 
-    fn storePair(f: *Function, into: Address, pair: abi.Passed.Pair, a: Value, b: Value) codegen.Error!void {
+    pub fn storePair(f: *Function, into: Address, pair: abi.Passed.Pair, a: Value, b: Value) codegen.Error!void {
         try f.storeScalar(a, into, pair.a);
         try f.storeScalar(b, into.offset(f.l, pair.b_offset), pair.b);
     }
@@ -1550,7 +1545,7 @@ fn decided(l: *const Lowering, block: *const schema.Block) ?schema.BlockId {
 }
 
 /// The bits of a constant that is an integer written out in full, and null for any other.
-fn bitsOf(l: *const Lowering, constant: *const schema.Const) ?u128 {
+pub fn bitsOf(l: *const Lowering, constant: *const schema.Const) ?u128 {
     const memory = switch (constant.value) {
         .memory => |*memory| memory,
         .zero_sized => return null,

@@ -1,5 +1,5 @@
 // expect-exit: 0
-// rustc-flags: -C panic=abort -C default-linker-libraries -C overflow-checks=on -C debug-assertions=off
+// rustc-flags: -C panic=abort -C default-linker-libraries -C overflow-checks=on
 
 #![no_std]
 #![no_main]
@@ -9,8 +9,7 @@
 // A panic ends the process, so each one happens in a child process of its own. The handler compares what it is
 // given with what the code said to expect just before it panicked, and the exit code of the child is the verdict.
 //
-// Debug assertions are off because `core::fmt` checks its own preconditions with them on, through an intrinsic
-// (`ctpop`) zrust does not have yet. The overflow checks the cases below need are asked for by name.
+// The overflow checks the cases below need are asked for by name, so that the `-O` build has them too.
 
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
