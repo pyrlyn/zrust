@@ -5,9 +5,9 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":4,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":5,"crate_name":"t","cgu_name":"t.0",
 ++
-    \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","pointer_width":64,"c_int_width":32,"endian":"little"},
+    \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little"},
 ++
     \\"panic_strategy":"abort","opt_level":"none","overflow_checks":false,"default_visibility":"default","files":["t.rs"],
 ++
@@ -15,7 +15,7 @@ const minimal =
 ++
     \\"types":[{"name":"()","layout":0,"kind":{"tuple":{"fields":[]}}}],
 ++
-    \\"layouts":[{"size":0,"align":1,"repr":{"aggregate":{"sized":true}},"fields":{"arbitrary":{"offsets":[]}},"variants":{"single":{"index":0}}}],
+    \\"layouts":[{"size":0,"align":1,"uninhabited":false,"repr":{"aggregate":{"sized":true}},"fields":{"arbitrary":{"offsets":[]}},"variants":{"single":{"index":0}}}],
 ++
     \\"fn_abis":[{"conv":"rust","c_variadic":false,"fixed_count":0,"can_unwind":false,"args":[],"ret":{"ty":0,"layout":0,"mode":{"ignore":{}}}}],
 ++
@@ -62,7 +62,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":4", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":5", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -93,7 +93,7 @@ test "memory is checked" {
 }
 
 test "layouts and constants are checked" {
-    try expectRejected("\"align\":1,\"repr\"", "\"align\":3,\"repr\"", "an alignment of 3 bytes is not a power of two");
+    try expectRejected("\"align\":1,\"uninhabited\"", "\"align\":3,\"uninhabited\"", "an alignment of 3 bytes is not a power of two");
     try expectRejected(
         "\"statements\":[]",
         "\"statements\":[{\"span\":0,\"kind\":{\"assume\":{\"constant\":{\"ty\":0,\"value\":{\"memory\":{\"bytes\":\"00\",\"relocs\":[]}}}}}}]",
@@ -117,10 +117,12 @@ test "a call has an ABI unless LLVM defines it" {
     try expectCallRejected("{\"indirect\":{}}", "null", message);
     try expectCallRejected("{\"llvm_intrinsic\":{\"name\":\"trap\"}}", "null", "`trap` is not the name of an LLVM intrinsic");
     try expectCallRejected("{\"direct\":{\"symbol\":4}}", "0", "id 4 is out of range");
+    const of_type = "{\"intrinsic\":{\"name\":\"size_of_val\",\"generic_args\":[{\"lifetime\":{}},{\"type\":{\"ty\":4}}],\"fallback\":null}}";
+    try expectCallRejected(of_type, "0", "id 4 is out of range");
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":4", "\"version\": 4", "the file is not canonical");
+    try expectRejected("\"version\":5", "\"version\": 5", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }

@@ -5,7 +5,6 @@
 // expect-stdout: 16 3 1
 // expect-stdout: a 97
 // rustc-flags: -C panic=abort
-// unsupported: needs phase A7 (the intrinsic `cttz`)
 
 #[inline(never)]
 fn opaque<T>(value: T) -> T {

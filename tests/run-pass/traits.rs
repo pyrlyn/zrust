@@ -1,9 +1,8 @@
-// expect-stdout: woof
-// expect-stdout: meow
+// expect-stdout: rex says woof
+// expect-stdout: cat says meow
 // expect-stdout: 2 legs total 8
 // expect-stdout: dropped rex
 // rustc-flags: -C panic=abort
-// unsupported: needs phase A7 (the cast `box_deref_transmute`, the intrinsic `ptr_offset_from_unsigned`)
 
 trait Animal {
     fn name(&self) -> &str;
@@ -50,7 +49,7 @@ fn total_legs<T: Animal + ?Sized>(animals: &[Box<T>]) -> u32 {
 fn main() {
     let animals: Vec<Box<dyn Animal>> = vec![Box::new(Dog { name: String::from("rex") }), Box::new(Cat)];
     for animal in &animals {
-        println!("{}", animal.speak());
+        println!("{} says {}", animal.name(), animal.speak());
     }
     println!("{} legs total {}", animals.len(), total_legs(&animals));
 }

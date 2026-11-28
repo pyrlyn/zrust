@@ -23,6 +23,7 @@ pub fn declare(l: *const Lowering, item: *const schema.Static) codegen.Error!voi
     llvm.LLVMSetAlignment(value, @intCast(item.init.@"align"));
     // A static that is written, through `static mut` or through a cell, must not land in read-only memory.
     llvm.LLVMSetGlobalConstant(value, @intFromBool(!item.init.mutable));
+    try perThread(l, value, item.symbol);
 }
 
 pub fn initialize(l: *const Lowering, item: *const schema.Static) codegen.Error!void {
@@ -35,15 +36,37 @@ pub fn staticOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVM
     if (llvm.LLVMGetNamedGlobal(l.module, name)) |known| return known;
     // All that is known of a static defined elsewhere is its address, so nothing is promised about what is there:
     // no size and no alignment.
-    return llvm.LLVMAddGlobal(l.module, types.bytes(l, 0), name);
+    const value = llvm.LLVMAddGlobal(l.module, types.bytes(l, 0), name);
+    try perThread(l, value, id);
+    return value;
+}
+
+/// The address of a thread-local static in the thread that asks. It is asked for where it is used: no constant is
+/// the address in every thread.
+pub fn threadLocal(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVMValueRef {
+    const symbol = &l.source.symbols[id.index()];
+    const global = try staticOf(l, id);
+    if (!symbol.kind.static.thread_local) return l.malformed("the static `{s}` is not thread-local", .{symbol.name});
+    return l.callIntrinsic("llvm.threadlocal.address", &.{llvm.LLVMTypeOf(global)}, &.{global});
+}
+
+/// Gives every thread its own copy of a global whose static is thread-local.
+fn perThread(l: *const Lowering, value: llvm.LLVMValueRef, id: schema.SymbolId) codegen.Error!void {
+    // `nameOf` has checked that the symbol is a static.
+    if (!l.source.symbols[id.index()].kind.static.thread_local) return;
+    llvm.LLVMSetThreadLocalMode(value, switch (l.source.target.tls_model) {
+        .general_dynamic => llvm.LLVMGeneralDynamicTLSModel,
+        .local_dynamic => llvm.LLVMLocalDynamicTLSModel,
+        .initial_exec => llvm.LLVMInitialExecTLSModel,
+        .local_exec => llvm.LLVMLocalExecTLSModel,
+        // An option of the target machine that LLVM's C API does not have.
+        .emulated => return l.unsupported("emulated thread-local storage", .{}),
+    });
 }
 
 fn nameOf(l: *const Lowering, id: schema.SymbolId) codegen.Error![:0]const u8 {
     const symbol = &l.source.symbols[id.index()];
-    switch (symbol.kind) {
-        .static => |static| if (static.thread_local) return l.unsupported("the thread-local static `{s}`", .{symbol.name}),
-        .@"fn" => return l.malformed("the function `{s}` is used as a static", .{symbol.name}),
-    }
+    if (symbol.kind != .static) return l.malformed("the function `{s}` is used as a static", .{symbol.name});
     return l.arena.dupeSentinel(u8, symbol.name, 0);
 }
 
@@ -61,7 +84,13 @@ pub fn address(l: *const Lowering, id: schema.AllocId, offset: u64) codegen.Erro
             break :base try anonymous(l, id, allocation);
         },
         .function => |function| try l.functionOf(function.symbol),
-        .static => |static| try staticOf(l, static.symbol),
+        .static => |static| known: {
+            const symbol = &l.source.symbols[static.symbol.index()];
+            if (symbol.kind == .static and symbol.kind.static.thread_local) {
+                return l.malformed("a constant points at the thread-local static `{s}`", .{symbol.name});
+            }
+            break :known try staticOf(l, static.symbol);
+        },
         // The memory an unsizing cast points a new trait object at, so that both get the one global.
         .vtable => |vtable| return address(l, vtable.alloc, offset),
         .type_id => return l.unsupported("a constant that holds a `TypeId`", .{}),
