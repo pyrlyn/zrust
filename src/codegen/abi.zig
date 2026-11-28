@@ -22,14 +22,26 @@ pub fn declare(l: *const Lowering, name: []const u8, fn_abi: *const schema.FnAbi
 }
 
 /// Calls a function the way its ABI says it is called. `args` are the values LLVM is passed.
+/// Where a call that may unwind goes on: the block it returns to, and the landing pad it unwinds into.
+pub const Unwinding = struct {
+    returned: llvm.LLVMBasicBlockRef,
+    pad: llvm.LLVMBasicBlockRef,
+};
+
 pub fn call(
     l: *const Lowering,
     fn_abi: *const schema.FnAbi,
     callee: llvm.LLVMValueRef,
     args: []const llvm.LLVMValueRef,
+    unwinding: ?Unwinding,
 ) codegen.Error!llvm.LLVMValueRef {
+    const ty = try signature(l, fn_abi);
     // The C API takes a mutable pointer and changes nothing.
-    const result = llvm.LLVMBuildCall2(l.builder, try signature(l, fn_abi), callee, @constCast(args.ptr), @intCast(args.len), "");
+    const passed: [*c]llvm.LLVMValueRef = @constCast(args.ptr);
+    const result = if (unwinding) |to|
+        llvm.LLVMBuildInvoke2(l.builder, ty, callee, passed, @intCast(args.len), to.returned, to.pad, "")
+    else
+        llvm.LLVMBuildCall2(l.builder, ty, callee, passed, @intCast(args.len), "");
     llvm.LLVMSetInstructionCallConv(result, try convention(l, fn_abi));
     attributes(l, fn_abi, .{ .call = result });
     return result;

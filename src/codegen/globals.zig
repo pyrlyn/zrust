@@ -93,7 +93,8 @@ pub fn address(l: *const Lowering, id: schema.AllocId, offset: u64) codegen.Erro
         },
         // The memory an unsizing cast points a new trait object at, so that both get the one global.
         .vtable => |vtable| return address(l, vtable.alloc, offset),
-        .type_id => return l.unsupported("a constant that holds a `TypeId`", .{}),
+        // Nothing is addressed: the offset is a piece of the hash of the type, and the pointer is that number.
+        .type_id => return llvm.LLVMConstIntToPtr(llvm.LLVMConstInt(word, offset, 0), llvm.LLVMPointerTypeInContext(l.context, 0)),
     };
     if (offset == 0) return base;
     var index = llvm.LLVMConstInt(word, offset, 0);

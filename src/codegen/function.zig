@@ -128,6 +128,50 @@ pub fn unsized(layout: *const schema.Layout) bool {
     };
 }
 
+/// What a terminator does when its callee unwinds, for a callee of this ABI. One that cannot unwind never takes the
+/// path the MIR has for that: rustc decides by the ABI in the same way.
+fn unwindOf(fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) schema.UnwindAction {
+    return if (fn_abi.can_unwind) unwind else .@"unreachable";
+}
+
+/// Appends the cleanup block a callee of this ABI unwinds into, if it has one.
+fn unwindsInto(
+    l: *const Lowering,
+    next: *std.ArrayList(schema.BlockId),
+    fn_abi: *const schema.FnAbi,
+    unwind: schema.UnwindAction,
+) codegen.Error!void {
+    switch (unwindOf(fn_abi, unwind)) {
+        .cleanup => |cleanup| try next.append(l.arena, cleanup.target),
+        .@"continue", .@"unreachable", .terminate => {},
+    }
+}
+
+/// The ABI a call is made through. Null for the two callees that are no functions to call: an intrinsic rustc has no
+/// body for, which is lowered where it stands, and an LLVM intrinsic.
+fn calledThrough(l: *const Lowering, call: *const @FieldType(schema.TerminatorKind, "call")) ?*const schema.FnAbi {
+    switch (call.callee) {
+        .intrinsic => |intrinsic| if (intrinsic.fallback == null) return null,
+        else => {},
+    }
+    return &l.source.fn_abis[(call.abi orelse return null).index()];
+}
+
+/// Whether an assertion is checked at all. The ones on arithmetic are in the MIR of a function whoever compiles it,
+/// and it is the crate being compiled that says whether arithmetic is checked: rustc leaves them out here in the same
+/// way.
+fn checked(l: *const Lowering, assert: *const @FieldType(schema.TerminatorKind, "assert")) bool {
+    const optional = switch (assert.msg) {
+        .overflow_neg => true,
+        .overflow => |overflow| switch (overflow.op) {
+            .add, .sub, .mul, .shl, .shr => true,
+            else => false,
+        },
+        else => false,
+    };
+    return !optional or l.source.overflow_checks;
+}
+
 pub const Function = struct {
     l: *const Lowering,
     body: *const schema.Body,
@@ -139,6 +183,12 @@ pub const Function = struct {
     slots: []const Place = &.{},
     /// By MIR block.
     blocks: []const llvm.LLVMBasicBlockRef = &.{},
+    /// By MIR block: the landing pad in front of it, once a callee unwinds into the block.
+    cleanup_pads: []?llvm.LLVMBasicBlockRef = &.{},
+    /// The landing pads that end the program, each with the panic function it calls.
+    terminate_pads: std.ArrayList(TerminatePad) = .empty,
+    /// Where a landing pad leaves what it caught, for the `resume` that passes it on.
+    caught: ?Address = null,
     /// The jump that ends the entry block, once it is there.
     entry_end: ?llvm.LLVMValueRef = null,
     /// Whether every caller passes where it calls from, after the arguments the body names.
@@ -212,13 +262,16 @@ pub const Function = struct {
             block.* = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, try l.arena.printSentinel("bb{d}", .{index}, 0));
         }
         f.blocks = blocks;
+        const cleanup_pads = try l.arena.alloc(?llvm.LLVMBasicBlockRef, body.blocks.len);
+        @memset(cleanup_pads, null);
+        f.cleanup_pads = cleanup_pads;
         f.entry_end = llvm.LLVMBuildBr(l.builder, blocks[0]);
 
         const live = try f.reachable();
         for (body.blocks, blocks, live, 0..) |*block, llvm_block, is_live, index| {
             llvm.LLVMPositionBuilderAtEnd(l.builder, llvm_block);
             // A block no jump leads to cannot run, whatever it holds: it is the path of a callee that unwinds where
-            // the callee cannot, or the side of a check rustc has decided the other way.
+            // no callee can, or the side of a check rustc has decided the other way.
             if (!is_live) {
                 _ = llvm.LLVMBuildUnreachable(l.builder);
                 continue;
@@ -233,7 +286,7 @@ pub const Function = struct {
     }
 
     /// The blocks a run of the function can get to, by the jumps that are built for it. The path a terminator names
-    /// for a callee that unwinds is not one of them: such a call is refused unless the callee cannot unwind.
+    /// for a callee that unwinds is one of them only when the callee can.
     fn reachable(f: *Function) codegen.Error![]const bool {
         const l = f.l;
         const blocks = f.body.blocks;
@@ -253,9 +306,23 @@ pub const Function = struct {
                     for (switch_int.branches) |branch| try next.append(l.arena, branch.target);
                     try next.append(l.arena, switch_int.otherwise);
                 },
-                .drop => |drop| try next.append(l.arena, drop.target),
-                .call => |call| if (call.target) |target| try next.append(l.arena, target),
-                .assert => |assert| try next.append(l.arena, assert.target),
+                .drop => |*drop| {
+                    try next.append(l.arena, drop.target);
+                    const glue: ?*const schema.FnAbi = switch (drop.glue) {
+                        .none => null,
+                        .direct => |direct| try l.abiOf(direct.symbol),
+                        .virtual => |virtual| &l.source.fn_abis[virtual.abi.index()],
+                    };
+                    if (glue) |fn_abi| try unwindsInto(l, &next, fn_abi, drop.unwind);
+                },
+                .call => |*call| {
+                    if (call.target) |target| try next.append(l.arena, target);
+                    if (calledThrough(l, call)) |fn_abi| try unwindsInto(l, &next, fn_abi, call.unwind);
+                },
+                .assert => |*assert| {
+                    try next.append(l.arena, assert.target);
+                    if (checked(l, assert)) try unwindsInto(l, &next, try l.abiOf(assert.panic), assert.unwind);
+                },
                 .inline_asm => |inline_asm| if (inline_asm.destination) |target| try next.append(l.arena, target),
                 .@"resume", .abort, .@"return", .@"unreachable" => {},
             }
@@ -809,7 +876,18 @@ pub const Function = struct {
             .assert => |*assert| try f.lowerAssert(assert),
             .drop => |*drop| try f.lowerDrop(drop),
             .call => |*call| try f.lowerCall(call),
-            else => |*other| return l.unsupported("the terminator `{s}`", .{@tagName(other.*)}),
+            // What the landing pad in front of this path caught goes on to the caller.
+            .@"resume" => {
+                const slot = f.caughtSlot();
+                const caught = llvm.LLVMBuildLoad2(l.builder, l.caughtType(), slot.pointer, "");
+                llvm.LLVMSetAlignment(caught, @intCast(slot.alignment));
+                _ = llvm.LLVMBuildResume(l.builder, caught);
+            },
+            .abort => |abort| {
+                try f.callWithScalars(try l.abiOf(abort.panic), try l.functionOf(abort.panic), &.{}, .@"unreachable");
+                _ = llvm.LLVMBuildUnreachable(l.builder);
+            },
+            .inline_asm => return l.unsupported("the terminator `inline_asm`", .{}),
         }
     }
 
@@ -817,17 +895,7 @@ pub const Function = struct {
     fn lowerAssert(f: *Function, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
         const l = f.l;
         const target = f.blocks[assert.target.index()];
-        // These are in the MIR of a function whoever compiles it, and it is the crate being compiled that says
-        // whether arithmetic is checked: rustc leaves them out here in the same way.
-        const optional = switch (assert.msg) {
-            .overflow_neg => true,
-            .overflow => |overflow| switch (overflow.op) {
-                .add, .sub, .mul, .shl, .shr => true,
-                else => false,
-            },
-            else => false,
-        };
-        if (optional and !l.source.overflow_checks) {
+        if (!checked(l, assert)) {
             _ = llvm.LLVMBuildBr(l.builder, target);
             return;
         }
@@ -856,9 +924,7 @@ pub const Function = struct {
         }
         try args.append(l.arena, try f.locationOf(&assert.caller_location));
 
-        const fn_abi = try l.abiOf(assert.panic);
-        try f.unwinds(fn_abi, assert.unwind);
-        try f.callWithScalars(fn_abi, try l.functionOf(assert.panic), args.items);
+        try f.callWithScalars(try l.abiOf(assert.panic), try l.functionOf(assert.panic), args.items, assert.unwind);
         _ = llvm.LLVMBuildUnreachable(l.builder);
     }
 
@@ -870,11 +936,10 @@ pub const Function = struct {
             .none => {},
             .direct => |direct| {
                 const place = try f.placeOf(&drop.place);
-                const fn_abi = try l.abiOf(direct.symbol);
-                try f.unwinds(fn_abi, drop.unwind);
                 // The glue takes a pointer to the value, a wide one where the type has no size of its own.
                 const pointer = [_]llvm.LLVMValueRef{ place.address.pointer, if (place.extra) |extra| extra.value else null };
-                try f.callWithScalars(fn_abi, try l.functionOf(direct.symbol), pointer[0 .. 1 + @intFromBool(place.extra != null)]);
+                const passed = pointer[0 .. 1 + @intFromBool(place.extra != null)];
+                try f.callWithScalars(try l.abiOf(direct.symbol), try l.functionOf(direct.symbol), passed, drop.unwind);
             },
             // Which type is behind a trait object is known when the program runs, and its vtable starts with the
             // glue of that type.
@@ -882,33 +947,96 @@ pub const Function = struct {
                 const place = try f.placeOf(&drop.place);
                 const vtable = place.extra orelse return l.malformed("a value is dropped through a vtable its pointer does not carry", .{});
                 const fn_abi = &l.source.fn_abis[virtual.abi.index()];
-                try f.unwinds(fn_abi, drop.unwind);
                 const glue = try f.vtableEntry(vtable, 0);
                 // A type with nothing to drop has no glue, and its vtable a null pointer for it.
                 const dropping = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "drop");
                 _ = llvm.LLVMBuildCondBr(l.builder, llvm.LLVMBuildIsNull(l.builder, glue, ""), target, dropping);
                 llvm.LLVMPositionBuilderAtEnd(l.builder, dropping);
-                try f.callWithScalars(fn_abi, glue, &.{place.address.pointer});
+                try f.callWithScalars(fn_abi, glue, &.{place.address.pointer}, drop.unwind);
             },
         }
         _ = llvm.LLVMBuildBr(l.builder, target);
     }
 
-    /// Refuses a call whose callee may unwind into a path the MIR has for that, which is not built. A callee that
-    /// cannot unwind never takes the path, whatever the MIR says: rustc decides by the ABI in the same way.
-    fn unwinds(f: *Function, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) codegen.Error!void {
-        if (!fn_abi.can_unwind) return;
-        switch (unwind) {
+    /// Calls a function, as an `invoke` when something is to be done if it unwinds, and leaves the builder where the
+    /// call returns to.
+    fn callOrInvoke(
+        f: *Function,
+        fn_abi: *const schema.FnAbi,
+        callee: llvm.LLVMValueRef,
+        args: []const llvm.LLVMValueRef,
+        unwind: schema.UnwindAction,
+    ) codegen.Error!llvm.LLVMValueRef {
+        const l = f.l;
+        const pad = switch (unwindOf(fn_abi, unwind)) {
             // Nothing is done when the callee unwinds, so a plain call is the whole of it.
-            .@"continue", .@"unreachable" => {},
-            .terminate => return f.l.unsupported("a call that must not unwind, of a function that can", .{}),
-            .cleanup => return f.l.unsupported("a call with a cleanup block", .{}),
-        }
+            .@"continue", .@"unreachable" => return abi.call(l, fn_abi, callee, args, null),
+            .cleanup => |cleanup| try f.cleanupPad(cleanup.target),
+            .terminate => |terminate| try f.terminatePad(terminate.panic),
+        };
+        const returned = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "");
+        const result = try abi.call(l, fn_abi, callee, args, .{ .returned = returned, .pad = pad });
+        llvm.LLVMPositionBuilderAtEnd(l.builder, returned);
+        return result;
+    }
+
+    /// The landing pad in front of a cleanup block: what a callee throws lands there, is kept for the `resume` at the
+    /// end of the path, and the block runs.
+    fn cleanupPad(f: *Function, target: schema.BlockId) codegen.Error!llvm.LLVMBasicBlockRef {
+        const l = f.l;
+        const known = &f.cleanup_pads[target.index()];
+        if (known.*) |pad| return pad;
+
+        const slot = f.caughtSlot();
+        const current = llvm.LLVMGetInsertBlock(l.builder);
+        defer llvm.LLVMPositionBuilderAtEnd(l.builder, current);
+        const pad = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "cleanup");
+        llvm.LLVMPositionBuilderAtEnd(l.builder, pad);
+        const caught = try l.landingPad(f.value, 0);
+        llvm.LLVMSetCleanup(caught, 1);
+        llvm.LLVMSetAlignment(llvm.LLVMBuildStore(l.builder, caught, slot.pointer), @intCast(slot.alignment));
+        _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
+        known.* = pad;
+        return pad;
+    }
+
+    const TerminatePad = struct {
+        panic: schema.SymbolId,
+        block: llvm.LLVMBasicBlockRef,
+    };
+
+    /// The landing pad of a callee that must not unwind: whatever it throws, the program ends in the panic function
+    /// rustc has for that.
+    fn terminatePad(f: *Function, panic: schema.SymbolId) codegen.Error!llvm.LLVMBasicBlockRef {
+        const l = f.l;
+        for (f.terminate_pads.items) |known| if (known.panic == panic) return known.block;
+
+        const current = llvm.LLVMGetInsertBlock(l.builder);
+        defer llvm.LLVMPositionBuilderAtEnd(l.builder, current);
+        const pad = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "terminate");
+        llvm.LLVMPositionBuilderAtEnd(l.builder, pad);
+        const caught = try l.landingPad(f.value, 1);
+        // A filter that lets nothing through, so that the pad is entered whatever is thrown.
+        llvm.LLVMAddClause(caught, llvm.LLVMConstArray2(llvm.LLVMPointerTypeInContext(l.context, 0), null, 0));
+        try f.callWithScalars(try l.abiOf(panic), try l.functionOf(panic), &.{}, .@"unreachable");
+        _ = llvm.LLVMBuildUnreachable(l.builder);
+        try f.terminate_pads.append(l.arena, .{ .panic = panic, .block = pad });
+        return pad;
+    }
+
+    /// The memory the landing pads of the function leave what they caught in.
+    fn caughtSlot(f: *Function) Address {
+        if (f.caught) |slot| return slot;
+        const l = f.l;
+        const ty = l.caughtType();
+        const slot = f.alloca(ty, llvm.LLVMABIAlignmentOfType(llvm.LLVMGetModuleDataLayout(l.module), ty));
+        f.caught = slot;
+        return slot;
     }
 
     /// The location a call passes to a callee that asks where it is called from: where the call is written, or what
     /// the caller of this function passed, when this function asks too.
-    fn locationOf(f: *Function, location: *const schema.CallerLocation) codegen.Error!llvm.LLVMValueRef {
+    pub fn locationOf(f: *Function, location: *const schema.CallerLocation) codegen.Error!llvm.LLVMValueRef {
         switch (location.*) {
             .inherited => return f.caller_location orelse {
                 return f.l.malformed("a call passes on a caller's location the function is not given", .{});
@@ -927,6 +1055,7 @@ pub const Function = struct {
         fn_abi: *const schema.FnAbi,
         callee: llvm.LLVMValueRef,
         args: []const llvm.LLVMValueRef,
+        unwind: schema.UnwindAction,
     ) codegen.Error!void {
         const l = f.l;
         if (try abi.classify(l, &fn_abi.ret) != .ignore) return l.malformed("a function the compiler calls returns a value", .{});
@@ -938,7 +1067,7 @@ pub const Function = struct {
             .cast, .indirect => return l.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return l.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
-        _ = try abi.call(l, fn_abi, callee, args);
+        _ = try f.callOrInvoke(fn_abi, callee, args, unwind);
     }
 
     fn lowerReturn(f: *Function) codegen.Error!void {
@@ -969,14 +1098,12 @@ pub const Function = struct {
 
     fn lowerCall(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const l = f.l;
-        switch (call.callee) {
+        const fn_abi = calledThrough(l, call) orelse switch (call.callee) {
             // rustc has no body for it: what it does is for the code generator to know.
-            .intrinsic => |*intrinsic| if (intrinsic.fallback == null) return intrinsics.lower(f, call, intrinsic),
-            else => {},
-        }
-        // An LLVM intrinsic is the only callee without an ABI, as the validator has checked.
-        const fn_abi = &l.source.fn_abis[(call.abi orelse return l.unsupported("a call of an LLVM intrinsic", .{})).index()];
-        try f.unwinds(fn_abi, call.unwind);
+            .intrinsic => |*intrinsic| return intrinsics.lower(f, call, intrinsic),
+            // The only other callee without an ABI, as the validator has checked.
+            else => return l.unsupported("a call of an LLVM intrinsic", .{}),
+        };
 
         // What the call passes, one entry per argument of the ABI. A `rust-call` call names the arguments of the
         // callee as one tuple, the last operand, and passes its fields.
@@ -1044,7 +1171,7 @@ pub const Function = struct {
             try args.append(l.arena, try f.locationOf(location));
         }
 
-        const result = try abi.call(l, fn_abi, callee, args.items);
+        const result = try f.callOrInvoke(fn_abi, callee, args.items, call.unwind);
 
         const target = call.target orelse {
             _ = llvm.LLVMBuildUnreachable(l.builder);

@@ -311,6 +311,8 @@ fn addRun(
     run.addFileArg(exe);
     run.expectStdOutEqual(program.stdout);
     run.addCheck(.{ .expect_term = end });
+    // The runtime says on the standard error why it aborts a program, which would show up as noise in the test output.
+    if (program.panics) _ = run.captureStdErr(.{});
     return &run.step;
 }
 

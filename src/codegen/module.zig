@@ -55,6 +55,29 @@ pub const Lowering = struct {
         };
     }
 
+    /// The function that tells the unwinder what the landing pads of a function do with what is thrown through it.
+    pub fn personality(l: *const Lowering) codegen.Error!llvm.LLVMValueRef {
+        const name = l.source.eh_personality orelse return l.unsupported("unwinding on a target without landing pads", .{});
+        const name_z = try l.arena.dupeSentinel(u8, name, 0);
+        if (llvm.LLVMGetNamedFunction(l.module, name_z)) |declared| return declared;
+        // Nothing here calls it, so how it is called does not matter: rustc declares it like this where it has no
+        // more to go by.
+        const ty = llvm.LLVMFunctionType(llvm.LLVMInt32TypeInContext(l.context), null, 0, 1);
+        return llvm.LLVMAddFunction(l.module, name_z, ty);
+    }
+
+    /// What a landing pad gives: the exception, and a number that says which of the pad's clauses took it.
+    pub fn caughtType(l: *const Lowering) llvm.LLVMTypeRef {
+        var fields = [_]llvm.LLVMTypeRef{ llvm.LLVMPointerTypeInContext(l.context, 0), llvm.LLVMInt32TypeInContext(l.context) };
+        return llvm.LLVMStructTypeInContext(l.context, &fields, fields.len, 0);
+    }
+
+    /// Starts a landing pad of `clauses` clauses in the block being built, a block of `catching` with nothing in it yet.
+    pub fn landingPad(l: *const Lowering, catching: llvm.LLVMValueRef, clauses: c_uint) codegen.Error!llvm.LLVMValueRef {
+        llvm.LLVMSetPersonalityFn(catching, try l.personality());
+        return llvm.LLVMBuildLandingPad(l.builder, l.caughtType(), null, clauses, "");
+    }
+
     /// Calls an LLVM intrinsic. `overloads` are the types that pick one of its versions, in the order LLVM documents
     /// for the intrinsic; the name is without them.
     pub fn callIntrinsic(

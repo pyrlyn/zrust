@@ -3,7 +3,6 @@
 // expect-stdout: none
 // expect-stdout: some 7
 // expect-stdout: less
-// rustc-flags: -C panic=abort
 
 use std::cmp::Ordering;
 

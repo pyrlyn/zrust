@@ -2,7 +2,6 @@
 // expect-stdout: 3
 // expect-stdout: 30
 // expect-stdout: 6
-// rustc-flags: -C panic=abort
 
 fn apply(f: impl Fn(i32) -> i32, value: i32) -> i32 {
     f(value)

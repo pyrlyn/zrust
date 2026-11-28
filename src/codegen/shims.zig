@@ -45,7 +45,7 @@ pub fn entry(l: *const Lowering, item: *const schema.Entry) codegen.Error!void {
         llvm.LLVMGetParam(value, 1),
         llvm.LLVMConstInt(try types.scalar(l, kinds[3], .immediate), item.sigpipe, 0),
     };
-    const code = try abi.call(l, start, try l.functionOf(item.start), &args);
+    const code = try abi.call(l, start, try l.functionOf(item.start), &args, null);
     _ = llvm.LLVMBuildRet(b, llvm.LLVMBuildIntCast2(b, code, int, 1, ""));
 }
 
