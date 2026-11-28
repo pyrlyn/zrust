@@ -28,7 +28,7 @@ pub fn lower(
 ) codegen.Error!void {
     if (llvm.LLVMCountBasicBlocks(value) != 0) return l.malformed("the function `{s}` is defined twice", .{name});
 
-    var function: Function = .{ .l = l, .body = &item.body, .fn_abi = fn_abi, .value = value };
+    var function: Function = .{ .l = l, .body = &item.body, .fn_abi = fn_abi, .value = value, .track_caller = item.track_caller };
     function.lowerBody() catch |err| {
         // A refusal is only useful with its place: the same construct may be fine a block earlier.
         if (err == error.CodegenFailed) {
@@ -129,8 +129,10 @@ const Function = struct {
     blocks: []const llvm.LLVMBasicBlockRef = &.{},
     /// The jump that ends the entry block, once it is there.
     entry_end: ?llvm.LLVMValueRef = null,
-    /// Where every failed assertion of the function ends; made when the first one needs it.
-    trap: ?llvm.LLVMBasicBlockRef = null,
+    /// Whether every caller passes where it calls from, after the arguments the body names.
+    track_caller: bool,
+    /// What the caller passed for that, in a function that asks for it.
+    caller_location: ?llvm.LLVMValueRef = null,
     /// The statement being lowered, as rustc counts them: the terminator comes after the last statement.
     at: ?struct { block: usize, statement: usize } = null,
 
@@ -138,7 +140,7 @@ const Function = struct {
         const l = f.l;
         const body = f.body;
         if (body.spread_arg != null) return l.unsupported("a function that takes its arguments as one tuple", .{});
-        if (body.arg_count != f.fn_abi.args.len) {
+        if (f.fn_abi.args.len != body.arg_count + @intFromBool(f.track_caller)) {
             return l.unsupported("a function whose ABI has arguments the body does not name", .{});
         }
 
@@ -163,8 +165,12 @@ const Function = struct {
             else => try f.local(body.locals[0].ty),
         };
         const args = body.locals[1..][0..body.arg_count];
-        for (f.fn_abi.args, args, slots[1..][0..args.len]) |*arg, declared, *slot| {
+        for (f.fn_abi.args[0..args.len], args, slots[1..][0..args.len]) |*arg, declared, *slot| {
             slot.* = try f.argument(arg, declared.ty, &param);
+        }
+        if (f.track_caller) {
+            try f.passedAsPointer(&f.fn_abi.args[args.len]);
+            f.caller_location = f.takeParam(&param);
         }
         for (body.locals[1 + args.len ..], slots[1 + args.len ..]) |declared, *slot| slot.* = try f.local(declared.ty);
         f.slots = slots;
@@ -176,8 +182,15 @@ const Function = struct {
         f.blocks = blocks;
         f.entry_end = llvm.LLVMBuildBr(l.builder, blocks[0]);
 
-        for (body.blocks, blocks, 0..) |*block, llvm_block, index| {
+        const live = try f.reachable();
+        for (body.blocks, blocks, live, 0..) |*block, llvm_block, is_live, index| {
             llvm.LLVMPositionBuilderAtEnd(l.builder, llvm_block);
+            // A block no jump leads to cannot run, whatever it holds: it is the path of a callee that unwinds where
+            // the callee cannot, or the side of a check rustc has decided the other way.
+            if (!is_live) {
+                _ = llvm.LLVMBuildUnreachable(l.builder);
+                continue;
+            }
             for (block.statements, 0..) |*statement, statement_index| {
                 f.at = .{ .block = index, .statement = statement_index };
                 try f.lowerStatement(statement);
@@ -185,6 +198,57 @@ const Function = struct {
             f.at = .{ .block = index, .statement = block.statements.len };
             try f.lowerTerminator(&block.terminator);
         }
+    }
+
+    /// The blocks a run of the function can get to, by the jumps that are built for it. The path a terminator names
+    /// for a callee that unwinds is not one of them: such a call is refused unless the callee cannot unwind.
+    fn reachable(f: *Function) codegen.Error![]const bool {
+        const l = f.l;
+        const blocks = f.body.blocks;
+        const live = try l.arena.alloc(bool, blocks.len);
+        @memset(live, false);
+        var pending: std.ArrayList(usize) = .empty;
+        // The validator has checked that a body has a block.
+        live[0] = true;
+        try pending.append(l.arena, 0);
+        while (pending.pop()) |index| {
+            var next: std.ArrayList(schema.BlockId) = .empty;
+            switch (blocks[index].terminator.kind) {
+                .goto => |goto| try next.append(l.arena, goto.target),
+                .switch_int => |*switch_int| if (decided(switch_int)) |only| {
+                    try next.append(l.arena, only);
+                } else {
+                    for (switch_int.branches) |branch| try next.append(l.arena, branch.target);
+                    try next.append(l.arena, switch_int.otherwise);
+                },
+                .drop => |drop| try next.append(l.arena, drop.target),
+                .call => |call| if (call.target) |target| try next.append(l.arena, target),
+                .assert => |assert| try next.append(l.arena, assert.target),
+                .inline_asm => |inline_asm| if (inline_asm.destination) |target| try next.append(l.arena, target),
+                .@"resume", .abort, .@"return", .@"unreachable" => {},
+            }
+            for (next.items) |target| {
+                if (live[target.index()]) continue;
+                live[target.index()] = true;
+                try pending.append(l.arena, target.index());
+            }
+        }
+        return live;
+    }
+
+    /// Checks that a caller's location is passed the one way it is taken and given here: as a pointer.
+    fn passedAsPointer(f: *Function, arg: *const schema.ArgAbi) codegen.Error!void {
+        switch (try abi.classify(f.l, arg)) {
+            .direct => |kind| if (kind.primitive == .pointer) return,
+            else => {},
+        }
+        return f.l.malformed("the location of a caller is not passed as a pointer", .{});
+    }
+
+    /// Checks that the receiver of a method called through a vtable is passed as its address alone.
+    fn passedAsThinPointer(f: *Function, arg: *const schema.ArgAbi, data: Value) codegen.Error!void {
+        if (data.kind.primitive != .pointer) return f.l.malformed("a receiver whose address is not a pointer", .{});
+        return f.passedAsPointer(arg);
     }
 
     /// The memory of a local the function owns.
@@ -553,7 +617,7 @@ const Function = struct {
 
     fn lowerCast(f: *Function, into: Place, cast: *const @FieldType(schema.Rvalue, "cast")) codegen.Error!void {
         const l = f.l;
-        const operand = try f.typed(&cast.operand);
+        const operand = try f.read(&cast.operand);
         const scalar: ?schema.Scalar = switch (into.layout.repr) {
             .scalar => |repr| repr.scalar,
             else => null,
@@ -564,12 +628,12 @@ const Function = struct {
                 const kind = scalar orelse return l.malformed("a function pointer that is not a scalar", .{});
                 return f.write(into, .{ .scalar = try f.asPointer(try l.functionOf(reified.symbol), kind) });
             },
-            .unsize => return f.lowerUnsize(into, operand, cast.ty),
-            .transmute => return f.lowerTransmute(into, operand.read),
+            .unsize => |unsize| return f.lowerUnsize(into, operand, unsize.metadata),
+            .transmute => return f.lowerTransmute(into, operand),
             // A pointer that changes only its Rust type stays the same value, a wide one too; one that gives up what
             // it carries keeps its address.
-            .ptr_to_ptr, .mut_to_const_pointer => if (operand.read == .memory) {
-                const from = operand.read.memory;
+            .ptr_to_ptr, .mut_to_const_pointer => if (operand == .memory) {
+                const from = operand.memory;
                 const pair = switch (from.layout.repr) {
                     .scalar_pair => |pair| pair,
                     else => return l.malformed("a pointer cast of a value that is no pointer", .{}),
@@ -578,34 +642,63 @@ const Function = struct {
                     return f.write(into, .{ .scalar = try rvalue.cast(l, cast.kind, try f.loadScalar(from.address, pair.a), thin) });
                 }
                 if (into.layout.repr != .scalar_pair) return l.malformed("a pointer cast to a value that is no pointer", .{});
-                return f.write(into, operand.read);
+                return f.write(into, operand);
             },
             else => {},
         }
         const to = scalar orelse {
             return l.unsupported("the cast `{s}` to `{s}`, which is not a scalar", .{ @tagName(cast.kind), l.typeOf(cast.ty).name });
         };
-        try f.write(into, .{ .scalar = try rvalue.cast(l, cast.kind, try f.scalarIn(operand.read, null), to) });
+        try f.write(into, .{ .scalar = try rvalue.cast(l, cast.kind, try f.scalarIn(operand, null), to) });
     }
 
-    /// Makes a wide pointer of a thin one: the length an array has in its type becomes a part of the pointer.
-    fn lowerUnsize(f: *Function, into: Place, operand: Typed, to: schema.TypeId) codegen.Error!void {
+    /// Makes a wide pointer of a pointer: what rustc has found the new one to carry becomes a part of it.
+    fn lowerUnsize(f: *Function, into: Place, operand: Read, metadata: schema.UnsizeMetadata) codegen.Error!void {
         const l = f.l;
-        const target = l.typeOf(f.tailOf(try f.pointeeOf(to)));
-        if (target.kind != .slice) return l.unsupported("an unsizing cast to a pointer to `{s}`", .{target.name});
-        const source = l.typeOf(f.tailOf(try f.pointeeOf(operand.ty)));
-        const len = switch (source.kind) {
-            .array => |array| array.len,
-            else => return l.malformed("an unsizing cast of `{s}` to a slice", .{source.name}),
-        };
         const pair = switch (into.layout.repr) {
             .scalar_pair => |pair| pair,
-            else => return l.malformed("a pointer to a slice that is not a pair of scalars", .{}),
+            // A struct that holds the pointer among fields of its own, which would have to be copied around it.
+            else => return l.unsupported("an unsizing cast to `{s}`, which is not a pair of scalars", .{l.typeOf(into.ty).name}),
         };
-        if (pair.b.primitive != .int) return l.malformed("a slice whose length is not an integer", .{});
-        const pointer = try f.scalarIn(operand.read, .pointer);
-        const count: Value = .{ .value = llvm.LLVMConstInt(try types.scalar(l, pair.b, .immediate), len, 0), .kind = pair.b };
-        try f.storePair(into.address, pair, try f.asPointer(pointer.value, pair.a), count);
+        const address: Value, const carried: ?Value = switch (operand) {
+            .scalar => |thin| .{ thin, null },
+            .memory => |wide| switch (wide.layout.repr) {
+                .scalar_pair => |from| both: {
+                    const a, const b = try f.loadPair(wide.address, from);
+                    break :both .{ a, b };
+                },
+                else => return l.unsupported("an unsizing cast of a value that is not a pair of scalars", .{}),
+            },
+            .nothing => return l.malformed("an unsizing cast of a value without a size", .{}),
+        };
+        if (address.kind.primitive != .pointer) return l.malformed("an unsizing cast of a value that is no pointer", .{});
+        if ((carried != null) != (metadata == .upcast)) {
+            return l.malformed("an unsizing cast to `{s}` of a pointer that carries what it should not", .{@tagName(metadata)});
+        }
+
+        const expected: std.meta.Tag(schema.Primitive) = if (metadata == .length) .int else .pointer;
+        if (pair.b.primitive != expected) return l.malformed("a wide pointer that carries a `{s}` for its `{s}`", .{ @tagName(pair.b.primitive), @tagName(metadata) });
+        const extra: llvm.LLVMValueRef = switch (metadata) {
+            .length => |length| llvm.LLVMConstInt(try types.scalar(l, pair.b, .immediate), length.count, 0),
+            .vtable => |vtable| try globals.address(l, vtable.alloc, 0),
+            // A vtable starts as the vtable of the first supertrait does, and so on up, so those need no other; for
+            // any other supertrait it keeps a pointer to a vtable of that one in an entry of its own.
+            .upcast => |upcast| if (upcast.slot) |slot| try f.vtableEntry(carried.?, slot) else carried.?.value,
+        };
+        try f.storePair(into.address, pair, try f.asPointer(address.value, pair.a), .{ .value = extra, .kind = pair.b });
+    }
+
+    /// What a vtable holds in one of its entries, each as large as a pointer. All this reads are pointers: the drop
+    /// glue, the methods and the vtables of supertraits.
+    fn vtableEntry(f: *Function, vtable: Value, index: u64) codegen.Error!llvm.LLVMValueRef {
+        const l = f.l;
+        if (vtable.kind.primitive != .pointer) return l.malformed("a vtable that is not a pointer", .{});
+        const pointer = llvm.LLVMPointerTypeInContext(l.context, 0);
+        const first: Address = .{ .pointer = vtable.value, .alignment = types.abiAlignment(l, pointer) };
+        const entry = first.offset(l, index * (l.source.target.pointer_width / 8));
+        const loaded = llvm.LLVMBuildLoad2(l.builder, pointer, entry.pointer, "");
+        llvm.LLVMSetAlignment(loaded, @intCast(entry.alignment));
+        return loaded;
     }
 
     /// Assigns the bytes of a value as a value of another type of the same size.
@@ -636,6 +729,10 @@ const Function = struct {
         switch (terminator.kind) {
             .goto => |goto| _ = llvm.LLVMBuildBr(l.builder, f.blocks[goto.target.index()]),
             .switch_int => |*switch_int| {
+                if (decided(switch_int)) |only| {
+                    _ = llvm.LLVMBuildBr(l.builder, f.blocks[only.index()]);
+                    return;
+                }
                 const discr = try f.scalarOf(&switch_int.discr, null);
                 switch (discr.kind.primitive) {
                     .bool, .int => {},
@@ -650,21 +747,148 @@ const Function = struct {
             },
             .@"return" => try f.lowerReturn(),
             .@"unreachable" => _ = llvm.LLVMBuildUnreachable(l.builder),
-            .assert => |*assert| {
-                // A failed assertion is a panic. Until the panic functions can be called it is a trap, which ends the
-                // program as a panic does when panics abort; where they unwind, that would be another program.
-                if (l.source.panic_strategy == .unwind) return l.unsupported("an assertion in a crate whose panics unwind", .{});
-                const cond = try f.scalarOf(&assert.cond, .bool);
-                const target = f.blocks[assert.target.index()];
-                const trap = try f.trapBlock();
-                _ = if (assert.expected)
-                    llvm.LLVMBuildCondBr(l.builder, cond.value, target, trap)
-                else
-                    llvm.LLVMBuildCondBr(l.builder, cond.value, trap, target);
-            },
+            .assert => |*assert| try f.lowerAssert(assert),
+            .drop => |*drop| try f.lowerDrop(drop),
             .call => |*call| try f.lowerCall(call),
             else => |*other| return l.unsupported("the terminator `{s}`", .{@tagName(other.*)}),
         }
+    }
+
+    /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
+    fn lowerAssert(f: *Function, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
+        const l = f.l;
+        const target = f.blocks[assert.target.index()];
+        // These are in the MIR of a function whoever compiles it, and it is the crate being compiled that says
+        // whether arithmetic is checked: rustc leaves them out here in the same way.
+        const optional = switch (assert.msg) {
+            .overflow_neg => true,
+            .overflow => |overflow| switch (overflow.op) {
+                .add, .sub, .mul, .shl, .shr => true,
+                else => false,
+            },
+            else => false,
+        };
+        if (optional and !l.source.overflow_checks) {
+            _ = llvm.LLVMBuildBr(l.builder, target);
+            return;
+        }
+
+        const cond = try f.scalarOf(&assert.cond, .bool);
+        const failed = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "panic");
+        _ = if (assert.expected)
+            llvm.LLVMBuildCondBr(l.builder, cond.value, target, failed)
+        else
+            llvm.LLVMBuildCondBr(l.builder, cond.value, failed, target);
+
+        llvm.LLVMPositionBuilderAtEnd(l.builder, failed);
+        // What the message is about comes first, for the few panic functions that print it.
+        var args: std.ArrayList(llvm.LLVMValueRef) = .empty;
+        switch (assert.msg) {
+            .bounds_check => |*check| {
+                try args.append(l.arena, (try f.scalarOf(&check.index, .int)).value);
+                try args.append(l.arena, (try f.scalarOf(&check.len, .int)).value);
+            },
+            .misaligned_pointer_dereference => |*misaligned| {
+                try args.append(l.arena, (try f.scalarOf(&misaligned.required, .int)).value);
+                try args.append(l.arena, (try f.scalarOf(&misaligned.found, .int)).value);
+            },
+            .invalid_enum_construction => |*invalid| try args.append(l.arena, (try f.scalarOf(&invalid.operand, .int)).value),
+            else => {},
+        }
+        try args.append(l.arena, try f.locationOf(&assert.caller_location));
+
+        const fn_abi = try l.abiOf(assert.panic);
+        try f.unwinds(fn_abi, assert.unwind);
+        try f.callWithScalars(fn_abi, try l.functionOf(assert.panic), args.items);
+        _ = llvm.LLVMBuildUnreachable(l.builder);
+    }
+
+    /// Runs the drop glue of the value in a place, if its type has any.
+    fn lowerDrop(f: *Function, drop: *const @FieldType(schema.TerminatorKind, "drop")) codegen.Error!void {
+        const l = f.l;
+        const target = f.blocks[drop.target.index()];
+        switch (drop.glue) {
+            .none => {},
+            .direct => |direct| {
+                const place = try f.placeOf(&drop.place);
+                const fn_abi = try l.abiOf(direct.symbol);
+                try f.unwinds(fn_abi, drop.unwind);
+                // The glue takes a pointer to the value, a wide one where the type has no size of its own.
+                const pointer = [_]llvm.LLVMValueRef{ place.address.pointer, if (place.extra) |extra| extra.value else null };
+                try f.callWithScalars(fn_abi, try l.functionOf(direct.symbol), pointer[0 .. 1 + @intFromBool(place.extra != null)]);
+            },
+            // Which type is behind a trait object is known when the program runs, and its vtable starts with the
+            // glue of that type.
+            .virtual => |virtual| {
+                const place = try f.placeOf(&drop.place);
+                const vtable = place.extra orelse return l.malformed("a value is dropped through a vtable its pointer does not carry", .{});
+                const fn_abi = &l.source.fn_abis[virtual.abi.index()];
+                try f.unwinds(fn_abi, drop.unwind);
+                const glue = try f.vtableEntry(vtable, 0);
+                // A type with nothing to drop has no glue, and its vtable a null pointer for it.
+                const dropping = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "drop");
+                _ = llvm.LLVMBuildCondBr(l.builder, llvm.LLVMBuildIsNull(l.builder, glue, ""), target, dropping);
+                llvm.LLVMPositionBuilderAtEnd(l.builder, dropping);
+                try f.callWithScalars(fn_abi, glue, &.{place.address.pointer});
+            },
+        }
+        _ = llvm.LLVMBuildBr(l.builder, target);
+    }
+
+    /// Refuses a call whose callee may unwind into a path the MIR has for that, which is not built. A callee that
+    /// cannot unwind never takes the path, whatever the MIR says: rustc decides by the ABI in the same way.
+    fn unwinds(f: *Function, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) codegen.Error!void {
+        if (!fn_abi.can_unwind) return;
+        switch (unwind) {
+            // Nothing is done when the callee unwinds, so a plain call is the whole of it.
+            .@"continue", .@"unreachable" => {},
+            .terminate => return f.l.unsupported("a call that must not unwind, of a function that can", .{}),
+            .cleanup => return f.l.unsupported("a call with a cleanup block", .{}),
+        }
+    }
+
+    /// The location a call passes to a callee that asks where it is called from: where the call is written, or what
+    /// the caller of this function passed, when this function asks too.
+    fn locationOf(f: *Function, location: *const schema.CallerLocation) codegen.Error!llvm.LLVMValueRef {
+        switch (location.*) {
+            .inherited => return f.caller_location orelse {
+                return f.l.malformed("a call passes on a caller's location the function is not given", .{});
+            },
+            .@"const" => |constant| {
+                const operand: schema.Operand = .{ .constant = constant };
+                return (try f.scalarOf(&operand, .pointer)).value;
+            },
+        }
+    }
+
+    /// Calls a function the compiler calls on its own: a panic function or drop glue, which take scalars and return
+    /// nothing. `args` are the values LLVM is passed, one for a scalar and two for a pair of them.
+    fn callWithScalars(
+        f: *Function,
+        fn_abi: *const schema.FnAbi,
+        callee: llvm.LLVMValueRef,
+        args: []const llvm.LLVMValueRef,
+    ) codegen.Error!void {
+        const l = f.l;
+        if (try abi.classify(l, &fn_abi.ret) != .ignore) return l.malformed("a function the compiler calls returns a value", .{});
+        var count: usize = 0;
+        for (fn_abi.args) |*arg| count += switch (try abi.classify(l, arg)) {
+            .ignore => 0,
+            .direct => 1,
+            .pair => 2,
+            .cast, .indirect => return l.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
+        };
+        if (count != args.len) return l.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
+        _ = try f.buildCall(fn_abi, callee, args);
+    }
+
+    fn buildCall(f: *Function, fn_abi: *const schema.FnAbi, callee: llvm.LLVMValueRef, args: []const llvm.LLVMValueRef) codegen.Error!llvm.LLVMValueRef {
+        const l = f.l;
+        // The C API takes a mutable pointer and changes nothing.
+        const result = llvm.LLVMBuildCall2(l.builder, try abi.signature(l, fn_abi), callee, @constCast(args.ptr), @intCast(args.len), "");
+        llvm.LLVMSetInstructionCallConv(result, try abi.convention(l, fn_abi));
+        abi.attributes(l, fn_abi, .{ .call = result });
+        return result;
     }
 
     fn lowerReturn(f: *Function) codegen.Error!void {
@@ -696,27 +920,11 @@ const Function = struct {
     fn lowerCall(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const l = f.l;
         if (call.rust_call) return l.unsupported("a call that passes a tuple as separate arguments", .{});
-        if (call.caller_location != null) return l.unsupported("a call that passes the location of its caller", .{});
-        switch (call.unwind) {
-            // Nothing is done when the callee unwinds, so a plain call is the whole of it.
-            .@"continue", .@"unreachable" => {},
-            // Where panics abort nothing unwinds, and there is nothing to terminate.
-            .terminate => if (l.source.panic_strategy == .unwind) {
-                return l.unsupported("a call that must not unwind in a crate whose panics unwind", .{});
-            },
-            .cleanup => return l.unsupported("a call with a cleanup block", .{}),
-        }
-
-        const callee = switch (call.callee) {
-            .direct => |direct| try l.functionOf(direct.symbol),
-            .indirect => (try f.scalarOf(&call.func, .pointer)).value,
-            .intrinsic => |intrinsic| return l.unsupported("the intrinsic `{s}`", .{intrinsic.name}),
-            .llvm_intrinsic => |intrinsic| return l.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
-            .virtual => return l.unsupported("a call through a vtable", .{}),
-        };
-        // The validator has checked that only a call of an LLVM intrinsic has no ABI.
-        const fn_abi = &l.source.fn_abis[call.abi.?.index()];
-        if (fn_abi.args.len != call.args.len) {
+        // An LLVM intrinsic is the only callee without an ABI, as the validator has checked.
+        const fn_abi = &l.source.fn_abis[(call.abi orelse return l.unsupported("a call of an LLVM intrinsic", .{})).index()];
+        try f.unwinds(fn_abi, call.unwind);
+        // A callee that asks where it is called from is passed that after its own arguments.
+        if (fn_abi.args.len != call.args.len + @intFromBool(call.caller_location != null)) {
             return l.malformed("a call passes {d} arguments to an ABI of {d}", .{ call.args.len, fn_abi.args.len });
         }
 
@@ -739,11 +947,43 @@ const Function = struct {
             try args.append(l.arena, memory.pointer);
             result_memory = memory;
         }
-        for (fn_abi.args, call.args) |*arg, *operand| try f.passArgument(&args, arg, operand);
 
-        const result = llvm.LLVMBuildCall2(l.builder, try abi.signature(l, fn_abi), callee, args.items.ptr, @intCast(args.items.len), "");
-        llvm.LLVMSetInstructionCallConv(result, try abi.convention(l, fn_abi));
-        abi.attributes(l, fn_abi, .{ .call = result });
+        // How many of the arguments the callee itself has taken care of.
+        var passed: usize = 0;
+        const callee = switch (call.callee) {
+            .direct => |direct| try l.functionOf(direct.symbol),
+            .indirect => (try f.scalarOf(&call.func, .pointer)).value,
+            // The body rustc has for an intrinsic a backend may leave alone does what the intrinsic does.
+            .intrinsic => |intrinsic| try l.functionOf(intrinsic.fallback orelse {
+                return l.unsupported("the intrinsic `{s}`", .{intrinsic.name});
+            }),
+            .llvm_intrinsic => |intrinsic| return l.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
+            .virtual => |virtual| method: {
+                if (call.args.len == 0) return l.malformed("a call through a vtable without a receiver", .{});
+                const receiver = switch (try f.read(&call.args[0])) {
+                    .memory => |receiver| receiver,
+                    else => return l.malformed("a call through a vtable with a receiver that is no wide pointer", .{}),
+                };
+                const pair = switch (receiver.layout.repr) {
+                    .scalar_pair => |pair| pair,
+                    // A trait object passed by value.
+                    else => return l.unsupported("a call through a vtable with a receiver that is not a pointer", .{}),
+                };
+                const data, const vtable = try f.loadPair(receiver.address, pair);
+                // The method takes the address alone: which type is behind it is settled by the vtable it came from.
+                try f.passedAsThinPointer(&fn_abi.args[0], data);
+                try args.append(l.arena, data.value);
+                passed = 1;
+                break :method try f.vtableEntry(vtable, virtual.index);
+            },
+        };
+        for (fn_abi.args[passed..call.args.len], call.args[passed..]) |*arg, *operand| try f.passArgument(&args, arg, operand);
+        if (call.caller_location) |*location| {
+            try f.passedAsPointer(&fn_abi.args[call.args.len]);
+            try args.append(l.arena, try f.locationOf(location));
+        }
+
+        const result = try f.buildCall(fn_abi, callee, args.items);
 
         const target = call.target orelse {
             _ = llvm.LLVMBuildUnreachable(l.builder);
@@ -849,20 +1089,6 @@ const Function = struct {
         const stored = llvm.LLVMBuildStore(l.builder, value, scratch.pointer);
         llvm.LLVMSetAlignment(stored, @intCast(scratch.alignment));
         f.copyBytes(into.address, scratch, @min(into.layout.size, types.allocSize(l, cast)));
-    }
-
-    fn trapBlock(f: *Function) codegen.Error!llvm.LLVMBasicBlockRef {
-        if (f.trap) |trap| return trap;
-        const l = f.l;
-        const current = llvm.LLVMGetInsertBlock(l.builder);
-        defer llvm.LLVMPositionBuilderAtEnd(l.builder, current);
-
-        const trap = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "trap");
-        llvm.LLVMPositionBuilderAtEnd(l.builder, trap);
-        _ = l.callIntrinsic("llvm.trap", &.{}, &.{});
-        _ = llvm.LLVMBuildUnreachable(l.builder);
-        f.trap = trap;
-        return trap;
     }
 
     /// An operand read, with the type it has.
@@ -1036,17 +1262,17 @@ const Function = struct {
                     else => return l.malformed("a dereference of a value that is no pointer", .{}),
                 };
                 if (!unsized(layout)) return l.malformed("a wide pointer to `{s}`, which has a size", .{name});
-                // What the pointer carries is a length only for these; for a `dyn Trait` it is a vtable, which also
-                // knows the alignment the layout cannot.
-                switch (l.typeOf(f.tailOf(target)).kind) {
-                    .slice, .str => {},
+                // What the pointer carries: a length, or the vtable of the type behind a trait object.
+                const expected: std.meta.Tag(schema.Primitive) = switch (l.typeOf(f.tailOf(target)).kind) {
+                    .slice, .str => .int,
+                    .dynamic => .pointer,
                     else => return l.unsupported("a place of the type `{s}`", .{name}),
+                };
+                const address, const carried = try f.loadPair(wide.address, pair);
+                if (address.kind.primitive != .pointer or carried.kind.primitive != expected) {
+                    return l.malformed("a pointer to `{s}` that does not carry what the type asks for", .{name});
                 }
-                const address, const len = try f.loadPair(wide.address, pair);
-                if (address.kind.primitive != .pointer or len.kind.primitive != .int) {
-                    return l.malformed("a pointer to `{s}` that is not an address and a length", .{name});
-                }
-                return .{ .address = .{ .pointer = address.value, .alignment = layout.@"align" }, .ty = target, .layout = layout, .extra = len };
+                return .{ .address = .{ .pointer = address.value, .alignment = layout.@"align" }, .ty = target, .layout = layout, .extra = carried };
             },
             .nothing => return l.malformed("a dereference of a value without a size", .{}),
         }
@@ -1061,6 +1287,10 @@ const Function = struct {
             // Only the last field of a struct may have no size, and what a pointer to the struct carries is about
             // that field.
             const extra = parent.extra orelse return l.malformed("an unsized field of a value that has a size", .{});
+            // Where a trait object starts after other fields depends on its alignment, which only its vtable knows.
+            if (offset != 0 and l.typeOf(f.tailOf(ty)).kind == .dynamic) {
+                return l.unsupported("a field of the type `{s}` that other fields come before", .{l.typeOf(ty).name});
+            }
             return .{ .address = parent.address.offset(l, offset), .ty = ty, .layout = layout, .extra = extra };
         }
         if (offset > parent.layout.size or parent.layout.size - offset < layout.size) {
@@ -1196,6 +1426,16 @@ const Function = struct {
         try f.storeScalar(b, into.offset(f.l, pair.b_offset), pair.b);
     }
 };
+
+/// Where a switch goes when what it switches on is known now: the answer to a runtime check, which rustc has given.
+fn decided(switch_int: *const @FieldType(schema.TerminatorKind, "switch_int")) ?schema.BlockId {
+    const value: u128 = switch (switch_int.discr) {
+        .runtime_checks => |checks| @intFromBool(checks.value),
+        .copy, .move, .constant => return null,
+    };
+    for (switch_int.branches) |branch| if (branch.value == value) return branch.target;
+    return switch_int.otherwise;
+}
 
 /// The element of an array at an index known now.
 fn nth(l: *const Lowering, place: Place, array: Array, index: u64) Place {

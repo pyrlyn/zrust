@@ -62,7 +62,8 @@ pub fn address(l: *const Lowering, id: schema.AllocId, offset: u64) codegen.Erro
         },
         .function => |function| try l.functionOf(function.symbol),
         .static => |static| try staticOf(l, static.symbol),
-        .vtable => return l.unsupported("a pointer to a vtable", .{}),
+        // The memory an unsizing cast points a new trait object at, so that both get the one global.
+        .vtable => |vtable| return address(l, vtable.alloc, offset),
         .type_id => return l.unsupported("a constant that holds a `TypeId`", .{}),
     };
     if (offset == 0) return base;
