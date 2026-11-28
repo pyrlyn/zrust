@@ -7,6 +7,7 @@ const llvm = @import("llvm_c");
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
 const abi = @import("abi.zig");
+const attributes = @import("attributes.zig");
 const module = @import("module.zig");
 const types = @import("types.zig");
 
@@ -26,6 +27,7 @@ pub fn entry(l: *const Lowering, item: *const schema.Entry) codegen.Error!void {
     var params = [_]llvm.LLVMTypeRef{ int, llvm.LLVMPointerTypeInContext(l.context, 0) };
     const value = llvm.LLVMAddFunction(l.module, name, llvm.LLVMFunctionType(int, &params, params.len, 0));
     define(l, value);
+    try attributes.ofEntry(l, value);
     llvm.LLVMPositionBuilderAtEnd(b, llvm.LLVMAppendBasicBlockInContext(l.context, value, "top"));
 
     // `start` takes the Rust `main`, the arguments of the process as the runtime keeps them, and what to do about
@@ -75,6 +77,18 @@ pub fn allocator(l: *const Lowering, item: *const schema.AllocatorShim) codegen.
     if (llvm.LLVMGetNamedFunction(l.module, name) != null) return l.malformed("the allocator function `{s}` is there twice", .{item.name});
     const value = llvm.LLVMAddFunction(l.module, name, ty);
     define(l, value);
+    // What an item of the source with nothing written on it would have, and the part the function plays for the
+    // allocator, which LLVM is to know of the function it is reached through too.
+    try attributes.ofItem(l, value, &.{
+        .@"inline" = .none,
+        .requires_inline = false,
+        .optimize = .default,
+        .flags = if (item.special) |*special| special[0..1] else &.{},
+        .alloc_zeroed_variant = null,
+        .target_features = &.{},
+        .alignment = null,
+        .link_section = null,
+    });
     if (item.ret == .never) neverReturns(l, value);
     llvm.LLVMPositionBuilderAtEnd(b, llvm.LLVMAppendBasicBlockInContext(l.context, value, "entry"));
 
@@ -108,6 +122,5 @@ fn define(l: *const Lowering, value: llvm.LLVMValueRef) void {
 }
 
 fn neverReturns(l: *const Lowering, value: llvm.LLVMValueRef) void {
-    // LLVM's index for the function itself, which its C header spells as -1.
-    llvm.LLVMAddAttributeAtIndex(value, std.math.maxInt(c_uint), abi.enumAttribute(l, "noreturn", 0));
+    attributes.set(l, .{ .function = value }, attributes.function_index, "noreturn");
 }

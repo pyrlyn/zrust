@@ -5,11 +5,11 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":6,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":7,"crate_name":"t","cgu_name":"t.0",
 ++
-    \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little"},
+    \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little","is_like_darwin":true},
 ++
-    \\"panic_strategy":"abort","eh_personality":null,"opt_level":"none","overflow_checks":false,"default_visibility":"default","files":["t.rs"],
+    \\"panic_strategy":"abort","eh_personality":null,"opt_level":"none","overflow_checks":false,"default_visibility":"default","unwind_tables":"async","frame_pointer":"non_leaf","stack_probes":{"inline":{}},"no_redzone":false,"needs_plt":true,"all_executable":true,"direct_access_external_data":null,"files":["t.rs"],
 ++
     \\"spans":[{"file":0,"start_line":1,"start_col":1,"end_line":1,"end_col":2}],
 ++
@@ -19,15 +19,17 @@ const minimal =
 ++
     \\"fn_abis":[{"conv":"rust","c_variadic":false,"fixed_count":0,"can_unwind":false,"args":[],"ret":{"ty":0,"layout":0,"mode":{"ignore":{}}}}],
 ++
+    \\"fn_attrs":[{"inline":"none","requires_inline":false,"optimize":"default","flags":[],"alloc_zeroed_variant":null,"target_features":[],"alignment":null,"link_section":null}],
+++
     \\"allocs":[{"memory":{"align":1,"mutable":false,"memory":{"bytes":"00__","relocs":[]}}}],
 ++
-    \\"symbols":[{"name":"f","kind":{"fn":{"abi":0}}}],
+    \\"symbols":[{"name":"f","kind":{"fn":{"abi":0,"attrs":0}}}],
 ++
     \\"functions":[{"symbol":0,"linkage":"external","visibility":"default","track_caller":false,
 ++
     \\"body":{"span":0,"arg_count":0,"spread_arg":null,"locals":[{"ty":0}],
 ++
-    \\"blocks":[{"statements":[],"terminator":{"span":0,"kind":{"return":{}}}}]}}],
+    \\"blocks":[{"cleanup":false,"statements":[],"terminator":{"span":0,"kind":{"return":{}}}}]}}],
 ++
     \\"statics":[],"entry":null,"allocator_shim":[]}
 ;
@@ -62,7 +64,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":6", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":7", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -82,6 +84,7 @@ test "a dangling id is an error with its path" {
     );
     try expectRejected("\"kind\":{\"return\":{}}", "\"kind\":{\"goto\":{\"target\":1}}", "`blocks` has 1 entries");
     try expectRejected("\"kind\":{\"return\":{}}", "\"kind\":{\"abort\":{\"panic\":4}}", "`symbols` has 1 entries");
+    try expectRejected("\"abi\":0,\"attrs\":0", "\"abi\":0,\"attrs\":2", "`fn_attrs` has 1 entries");
     try expectRejected("\"entry\":null", "\"entry\":{\"name\":\"main\",\"main\":3,\"start\":0,\"sigpipe\":0}", "entry: id 3 is out of range");
     try expectRejected("\"entry\":null", "\"entry\":{\"name\":\"main\",\"main\":0,\"start\":3,\"sigpipe\":0}", "entry: id 3 is out of range");
     try expectRejected("\"c_int_width\":32", "\"c_int_width\":8", "a C `int` of 8 bits is not supported");
@@ -95,6 +98,7 @@ test "memory is checked" {
 
 test "layouts and constants are checked" {
     try expectRejected("\"align\":1,\"uninhabited\"", "\"align\":3,\"uninhabited\"", "an alignment of 3 bytes is not a power of two");
+    try expectRejected("\"alignment\":null", "\"alignment\":12", "a function aligned to 12 bytes");
     try expectRejected(
         "\"statements\":[]",
         "\"statements\":[{\"span\":0,\"kind\":{\"assume\":{\"constant\":{\"ty\":0,\"value\":{\"memory\":{\"bytes\":\"00\",\"relocs\":[]}}}}}}]",
@@ -123,7 +127,7 @@ test "a call has an ABI unless LLVM defines it" {
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":6", "\"version\": 6", "the file is not canonical");
+    try expectRejected("\"version\":7", "\"version\": 7", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }

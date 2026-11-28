@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 6**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 7**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -21,7 +21,7 @@ A file is self-contained: its tables are not shared with the other units of the 
 
 ### 1.1 Encoding
 
-Version 5 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
+Version 7 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
 
 A file is in **canonical form**:
 
@@ -57,7 +57,7 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `6` for this document. |
+| `version` | u32 | Always `7` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
@@ -66,11 +66,19 @@ The top-level object.
 | `opt_level` | `none \| less \| more \| aggressive \| size \| size_min` | `-Copt-level` 0, 1, 2, 3, `s`, `z`. |
 | `overflow_checks` | bool | Whether this compilation checks arithmetic for overflow (`-Coverflow-checks`, or what the profile implies). It decides the `overflow` and `overflow_neg` assertions of every body in the unit, whichever crate the body was written in (§7.6). |
 | `default_visibility` | `default \| hidden \| protected` | The visibility of the symbols a code generator defines on its own: the entry point and the allocator functions (§6). `-Zdefault-visibility`, or the target's default. |
+| `unwind_tables` | `none \| sync \| async` | Whether functions get unwind tables, and of which kind: none where the target and the command line need none, `sync` under `-Zuse-sync-unwind`, `async` otherwise. |
+| `frame_pointer` | `may_omit \| non_leaf \| always` | Which functions keep a frame pointer: the target's default, raised by `-Cforce-frame-pointers`. |
+| `stack_probes` | StackProbes | How a function that needs a large stack frame makes sure the guard page is hit: the target's choice. |
+| `no_redzone` | bool | Functions must not use the red zone: `-Cno-redzone`, or the target's default. |
+| `needs_plt` | bool | Calls of functions of other libraries go through the PLT; when `false` they are bound when the program is loaded. |
+| `all_executable` | bool | Every crate type of the compilation is an executable, so nothing the unit defines can be replaced by another definition when the program is loaded. |
+| `direct_access_external_data` | bool? | `-Zdirect-access-external-data`, or the target's default; `null` where neither says. |
 | `files` | [string] | Source file names, for spans. |
 | `spans` | [Span] | |
 | `types` | [Type] | |
 | `layouts` | [Layout] | |
 | `fn_abis` | [FnAbi] | |
+| `fn_attrs` | [FnAttrs] | What the source says of functions besides how they are called (§6). |
 | `allocs` | [GlobalAlloc] | Everything a pointer in constant memory can point at. |
 | `symbols` | [Symbol] | Every function and static the unit defines or refers to. |
 | `functions` | [Function] | The functions the unit defines. |
@@ -94,6 +102,18 @@ The top-level object.
 | `pointer_width` | u32 | Bits: 16, 32 or 64. |
 | `c_int_width` | u32 | The bits of the C type `int`: 16, 32 or 64. |
 | `endian` | `little \| big` | |
+| `is_like_darwin` | bool | The target is one of Apple's, whose linker decides by itself which symbols are reached directly. |
+
+**StackProbes**
+
+| Tag | Payload | Meaning |
+| --- | --- | --- |
+| `none` | — | No probes. |
+| `inline` | — | The code generator writes the probes into the function. |
+| `call` | `symbol`: string | The function calls `symbol`, mangled, which probes. |
+| `inline_or_call` | `min_llvm_version`: LlvmVersion, `symbol`: string | `inline` with an LLVM of at least that version, `call` with an older one. |
+
+**LlvmVersion** — `major`, `minor`, `patch`: u32.
 
 **Span** — a range of source text, for diagnostics and, later, debug info.
 
@@ -228,7 +248,7 @@ rustc's `FnAbi`, taken as is: how each argument and the return value are passed.
 | `ignore` | — | Not passed at all. |
 | `direct` | `attrs`: ArgAttrs | Passed as one value. |
 | `pair` | `a`: ArgAttrs, `b`: ArgAttrs | A `scalar_pair` passed as two values. |
-| `cast` | `pad_i32_count`: u8, `prefix`: [Reg], `rest_offset`: u64?, `rest`: Uniform | Passed as other types: `pad_i32_count` padding `i32`s, then each of `prefix`, then `rest` starting at `rest_offset` (right after the prefix when `null`). |
+| `cast` | `pad_i32_count`: u8, `prefix`: [Reg], `rest_offset`: u64?, `rest`: Uniform, `attrs`: ArgAttrs | Passed as other types: `pad_i32_count` padding `i32`s, then each of `prefix`, then `rest` starting at `rest_offset` (right after the prefix when `null`). `attrs` are those of the value as it is passed. |
 | `indirect` | `attrs`: ArgAttrs, `address_space`: u32?, `mode`: `pointer \| on_stack \| amdgpu_kernel_arg` | Passed as a pointer to the value; `on_stack` is LLVM's `byval`. |
 | `indirect_unsized` | `attrs`: ArgAttrs, `meta_attrs`: ArgAttrs | An unsized value passed as a pointer and its metadata. |
 
@@ -242,6 +262,8 @@ rustc's `FnAbi`, taken as is: how each argument and the return value are passed.
 | `pointee_align` | u64? | For a pointer: the alignment of what it points at. |
 
 **ArgFlag** — `captures_none | captures_address | captures_read_only | no_alias | non_null | read_only | in_reg | no_undef | writable | no_free`.
+
+`ArgAttrs` are rustc's facts about a value. Which LLVM attributes follow from them, and at which optimization level, is decided by `zrust-codegen` (§8).
 
 **Reg** — `kind`: `integer | float | vector`, `size`: u64. **Uniform** — `unit`: Reg, `total`: u64, `is_consecutive`: bool: as many `unit`s as cover `total` bytes.
 
@@ -289,8 +311,23 @@ Every constant is evaluated: `42u32` is `{"memory":{"bytes":"2a000000","relocs":
 
 | Tag | Payload |
 | --- | --- |
-| `fn` | `abi`: FnAbiId |
+| `fn` | `abi`: FnAbiId, `attrs`: FnAttrsId |
 | `static` | `thread_local`: bool |
+
+**FnAttrs** — what the attributes of an item say about the code of a function, for a function the unit defines and for one it only calls alike. One entry may be shared by many symbols.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `inline` | `none \| hint \| always \| force \| never` | `#[inline]`, `#[inline(always)]`, `#[rustc_force_inline]`, `#[inline(never)]`; `none` without any. |
+| `requires_inline` | bool | rustc treats the instance as `#[inline]` whatever is written on it: a closure, a shim, a constructor. |
+| `optimize` | `default \| none \| size \| speed` | `#[optimize(...)]`; `default` leaves it to the module's `opt_level`. |
+| `flags` | [FnFlag] | In the order of the list below. |
+| `alloc_zeroed_variant` | string? | For an allocating function: the mangled symbol of the function that does the same and zeroes the memory. |
+| `target_features` | [string] | The target features the function turns on for itself (`#[target_feature]`), under rustc's names, with the features each one implies. |
+| `alignment` | u64? | The alignment of the function's code in bytes (`#[rustc_align]`, `-Zmin-function-alignment`). |
+| `link_section` | string? | `#[link_section]`. |
+
+**FnFlag** — `cold | ffi_pure | ffi_const | allocator | allocator_zeroed | reallocator | deallocator | no_builtins`: `#[cold]`; `#[ffi_pure]` and `#[ffi_const]`; the part a function plays for the global allocator (`__rust_alloc`, `__rust_alloc_zeroed`, `__rust_realloc`, `__rust_dealloc`); `#![no_builtins]`.
 
 **Function** — a function the unit defines.
 
@@ -304,7 +341,16 @@ Every constant is evaluated: `42u32` is `{"memory":{"bytes":"2a000000","relocs":
 
 **Linkage** — `external | available_externally | link_once_any | link_once_odr | weak_any | weak_odr | internal | external_weak`, with LLVM's meaning.
 
-**Static** — `symbol`: SymbolId (a `static` symbol), `linkage`: Linkage, `visibility`, `init`: Allocation. `init` is the evaluated initializer.
+**Static** — a static the unit defines.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `symbol` | SymbolId | A `static` symbol. |
+| `linkage` | Linkage | |
+| `visibility` | `default \| hidden \| protected` | |
+| `link_section` | string? | `#[link_section]`. |
+| `used` | `none \| compiler \| linker` | `#[used]`: the static stays in the object file although nothing refers to it (`compiler`), and in the linked artifact too (`linker`). |
+| `init` | Allocation | The evaluated initializer. |
 
 **Entry** — the function the system starts the program with, which no MIR describes. The unit that holds a local `main` gets the entry; when `main` comes from another crate, the primary unit does.
 
@@ -325,6 +371,7 @@ The function to define is `int name(int argc, char **argv)` in the C ABI, with e
 | `forwards_to` | string? | The symbol to call with the same arguments, mangled; it is defined elsewhere in the program and is declared `hidden`. `null`: the function does nothing and returns. `alloc` refers to such a symbol so that a program only links where a compiler made this module. |
 | `params` | [`usize \| ptr`] | The parameters: a pointer-sized integer or a pointer. |
 | `ret` | `ptr \| unit \| never` | A pointer; nothing; or nothing, from a function that does not return. |
+| `special` | FnFlag? | The part the function plays for the allocator: `allocator`, `allocator_zeroed`, `reallocator` or `deallocator`. `null` for the others. |
 
 Every such function has the C calling convention, external linkage and the module's `default_visibility`.
 
@@ -342,7 +389,7 @@ A body is rustc's optimized, monomorphic MIR: a control-flow graph of basic bloc
 | `locals` | [Local] | Local `0` is the return place, locals `1..=arg_count` are the arguments, the rest are variables and temporaries. |
 | `blocks` | [Block] | Block `0` is the entry. |
 
-**Local** — `ty`: TypeId. **Block** — `statements`: [Statement], `terminator`: Terminator.
+**Local** — `ty`: TypeId. **Block** — `cleanup`: bool, `statements`: [Statement], `terminator`: Terminator. `cleanup` marks a block that only runs while the function is unwound.
 
 ### 7.2 Statements
 
@@ -511,12 +558,22 @@ The first form reads every file and exits with `0` when all pass, printing one l
    - A body has at least one block and more locals than arguments.
    - `bytes` is an even number of characters, each pair hex or `__`, and every relocation leaves room for a pointer.
    - `pointer_width` is 16, 32 or 64, and so is `c_int_width`.
-   - A layout's alignment is a power of two of at most 2^29 bytes. A layout with a `scalar` representation is as large as its scalar, and an integer scalar has 8, 16, 32, 64 or 128 bits.
+   - A layout's alignment is a power of two of at most 2^29 bytes, and so is the `alignment` of a function. A layout with a `scalar` representation is as large as its scalar, and an integer scalar has 8, 16, 32, 64 or 128 bits.
    - A `memory` constant has as many bytes as the layout of its type, when the type has one.
    - A call has an `abi` exactly when its callee is not `llvm_intrinsic`, and the name of an LLVM intrinsic starts with `llvm.`.
 3. **Canonical form.** The decoded module is encoded again and compared with the file byte for byte. This also rejects what a lenient JSON parser lets through, and it proves that the Rust and the Zig declarations of the format describe the same thing for every value that occurs in the file.
 
 The second form compiles one module: after the same three checks it lowers the module to LLVM IR, has LLVM verify the result, runs the pass pipeline of the module's `opt_level` and writes an object file, or the textual IR with `--emit=llvm-ir`. The target, the CPU, the features, the relocation model and the optimization level all come from the module; the command line names only files. A construct the code generator does not implement yet is an error that names the function, the block and the statement (`` `main`, bb0[3]: the rvalue `aggregate` is not supported yet ``) and no output is written; nothing is ever approximated.
+
+What LLVM is told besides types is decided here from the facts in the module, the way rustc's own LLVM backend decides it, so that both compile a function under the same assumptions:
+
+- Every function is `unnamed_addr` and has `"target-cpu"`, and `uwtable`, `"frame-pointer"`, `"probe-stack"`, `noredzone` and `nonlazybind` as the module says. Its `FnAttrs` add `inlinehint`, `alwaysinline` or `noinline`; `cold`; `optsize`, `minsize` or `optnone`; `memory(read)` or `memory(none)`; the allocator attributes (`allockind`, `allocsize`, `allocalign`, `allocptr`, `"alloc-family"`); `"target-features"`, each feature under LLVM's name for it (`sse4.2` is `+sse4.2,+crc32`); the alignment and the section.
+- `noreturn` follows from a result type without values and `nounwind` from `can_unwind`, on a function and on every call of it.
+- Of `ArgAttrs`, the extension, `inreg` and `align` are always written, and so are `sret` and `byval`. What only licenses optimizations (`noalias`, `noundef`, `nonnull`, `readonly`, `writable`, `nofree`, `dereferenceable`, `captures`, and on a function `range` from the valid range of an integer, `dead_on_unwind` and `dead_on_return`) is written when `opt_level` is not `none`. An LLVM before 23 reads `dereferenceable` as a promise that the memory is not freed either, so with one it is only written for a pointer with `no_free`.
+- A call in a `cleanup` block is `cold`.
+- A symbol is `dso_local` where rustc would make it so, which `all_executable`, `direct_access_external_data`, `target.relocation_model` and `target.is_like_darwin` decide together with its linkage and visibility.
+- A static with `used` is listed in `llvm.compiler.used` or `llvm.used`.
+- The module flags `PIC Level`, `PIE Level`, `RtLibUseGOT`, `uwtable` and `frame-pointer` say the same as the attributes for the code LLVM makes up itself.
 
 ## 9. Writing: the shim
 
@@ -531,7 +588,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <unit>.zrmir --out <unit>.o` for one unit after another and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 6 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
+The shim stops with an error, prefixed `zrust:`, for what version 7 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions.
 
 ## 10. Versioning and known gaps
 
@@ -546,17 +603,18 @@ Versions so far:
 - **5** (phase A7): what the intrinsics without a body and thread-local statics need. An `intrinsic` callee says what it is instantiated with (`generic_args`), a layout says whether its type has values (`uninhabited`), the target says how a thread-local static is addressed (`tls_model`). A call of drop glue that does nothing is written as a `goto`.
 - **6** (phase A7): what unwinding needs and `rustc_public` drops. The module names the personality function (`eh_personality`); the terminator `abort` and the unwind action `terminate` name the panic function they call, which rustc picks by a reason only its own MIR carries. A call of the intrinsic `caller_location` carries the location.
 
-What version 6 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **7** (phase A7): what LLVM is told besides types. A function symbol names what its item's attributes say (`fn_attrs`: inlining, `cold`, `optimize`, target features, alignment, link section, the allocator's functions), a static its link section and `used`, an allocator function its part (`special`), a `cast` pass mode its attributes, a block whether it is cleanup. The module says what the compilation asks of every function (`unwind_tables`, `frame_pointer`, `stack_probes`, `no_redzone`, `needs_plt`) and what decides whether a symbol is reached directly (`all_executable`, `direct_access_external_data`, `target.is_like_darwin`).
+
+What version 7 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
 - **Vtables** are plain `memory`: the first three entries are fixed (§5.3), but nothing marks an allocation as a vtable where it is read, so a code generator cannot tell LLVM what a load from one may give.
 - **Types** do not say how a struct is packed (`repr(packed)`), which the size of a value that ends with an unsized field depends on.
 - **Unwinding through funclets** (MSVC, wasm): `eh_personality` is `null` there, and nothing says which funclet a block belongs to.
-- **Debug info**: no variable names, source scopes or cleanup-block marks. A7.
+- **Debug info**: no variable names or source scopes. A7.
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
-- **A `cast` pass mode** has no attributes: rustc can ask for a small integer passed this way to be extended, which no target ZRust is tested on does.
-- **Function attributes** (inlining hints, `cold`, `naked`, target features, link sections, instruction sets, frame pointers and unwind tables) and static attributes (link section, `used`) are missing.
+- **Function attributes** that are not carried: `naked`, instruction sets, `#[sanitize]`, `#[patchable_function_entry]`, and what only the command line says of every function (sanitizers, profiling and coverage, which also turn stack probes off; branch protection; `-Ztune-cpu`; `-Zinline-llvm`; `-Zfunction-return`; `-Ctarget-feature`, which the shim refuses).
 - **Layouts** say whether a type has values, not which variants of an enum with several of them do, so `zrust-codegen` cannot tell such a variant that cannot exist from one that can.
 - **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from.
 - **`global_asm!`** and **scalable vectors** are errors.

@@ -7,6 +7,7 @@ const codegen = @import("../codegen.zig");
 const zrmir = @import("../zrmir.zig");
 const schema = zrmir.schema;
 const abi = @import("abi.zig");
+const attributes = @import("attributes.zig");
 const function = @import("function.zig");
 const globals = @import("globals.zig");
 const shims = @import("shims.zig");
@@ -43,7 +44,11 @@ pub const Lowering = struct {
 
     /// The LLVM function of a symbol, declared on first use: a module calls more functions than it defines.
     pub fn functionOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVMValueRef {
-        return abi.declare(l, l.source.symbols[id.index()].name, try l.abiOf(id));
+        const symbol = &l.source.symbols[id.index()];
+        return switch (symbol.kind) {
+            .@"fn" => |kind| abi.declare(l, symbol.name, &l.source.fn_abis[kind.abi.index()], &l.source.fn_attrs[kind.attrs.index()]),
+            .static => l.malformed("the static `{s}` is used as a function", .{symbol.name}),
+        };
     }
 
     /// How the function of a symbol is called.
@@ -133,8 +138,23 @@ pub fn lowerModule(
 
     // Declared before anything mentions them, so that a call or a pointer finds its target with the linkage of the
     // definition whichever of the two comes first in the module.
-    for (source.statics) |*item| try globals.declare(&lowering, item);
-    for (source.functions) |*item| define(try lowering.functionOf(item.symbol), item.linkage, item.visibility);
+    var kept: std.ArrayList(llvm.LLVMValueRef) = .empty;
+    var kept_by_linker: std.ArrayList(llvm.LLVMValueRef) = .empty;
+    for (source.statics) |*item| {
+        const value = try globals.declare(&lowering, item);
+        switch (item.used) {
+            .none => {},
+            .compiler => try kept.append(arena, value),
+            .linker => try kept_by_linker.append(arena, value),
+        }
+    }
+    for (source.functions) |*item| {
+        const value = try lowering.functionOf(item.symbol);
+        define(value, item.linkage, item.visibility);
+        // `functionOf` has checked that the symbol is a function.
+        const attrs = &source.fn_attrs[source.symbols[item.symbol.index()].kind.@"fn".attrs.index()];
+        try attributes.ofDefinition(&lowering, value, attrs.link_section);
+    }
     for (source.statics) |*item| try globals.initialize(&lowering, item);
     for (source.functions) |*item| {
         const symbol = &source.symbols[item.symbol.index()];
@@ -144,6 +164,9 @@ pub fn lowerModule(
     }
     if (source.entry) |*item| try shims.entry(&lowering, item);
     for (source.allocator_shim) |*item| try shims.allocator(&lowering, item);
+    attributes.keep(&lowering, "llvm.compiler.used", kept.items);
+    attributes.keep(&lowering, "llvm.used", kept_by_linker.items);
+    attributes.ofModule(&lowering);
     return module;
 }
 

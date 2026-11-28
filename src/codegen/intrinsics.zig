@@ -8,6 +8,7 @@ const llvm = @import("llvm_c");
 
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
+const attributes = @import("attributes.zig");
 const function = @import("function.zig");
 const Lowering = @import("module.zig").Lowering;
 const rvalue = @import("rvalue.zig");
@@ -418,6 +419,7 @@ fn rustTry(l: *const Lowering) codegen.Error!llvm.LLVMValueRef {
     var params = [_]llvm.LLVMTypeRef{ pointer, pointer, pointer };
     const trying = llvm.LLVMAddFunction(l.module, name, llvm.LLVMFunctionType(bit, &params, params.len, 0));
     llvm.LLVMSetLinkage(trying, llvm.LLVMInternalLinkage);
+    attributes.ofGenerated(l, trying);
     const try_fn = llvm.LLVMGetParam(trying, 0);
     const data = llvm.LLVMGetParam(trying, 1);
     const catch_fn = llvm.LLVMGetParam(trying, 2);

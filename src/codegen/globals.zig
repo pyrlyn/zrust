@@ -5,6 +5,7 @@ const llvm = @import("llvm_c");
 
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
+const attributes = @import("attributes.zig");
 const consts = @import("consts.zig");
 const module = @import("module.zig");
 const types = @import("types.zig");
@@ -13,7 +14,7 @@ const Lowering = module.Lowering;
 
 /// Makes the global of a static the unit defines, without its contents: those may point at any other static, this
 /// one included.
-pub fn declare(l: *const Lowering, item: *const schema.Static) codegen.Error!void {
+pub fn declare(l: *const Lowering, item: *const schema.Static) codegen.Error!llvm.LLVMValueRef {
     const name = try nameOf(l, item.symbol);
     if (llvm.LLVMGetNamedGlobal(l.module, name) != null) return l.malformed("the static `{s}` is defined twice", .{name});
 
@@ -24,6 +25,8 @@ pub fn declare(l: *const Lowering, item: *const schema.Static) codegen.Error!voi
     // A static that is written, through `static mut` or through a cell, must not land in read-only memory.
     llvm.LLVMSetGlobalConstant(value, @intFromBool(!item.init.mutable));
     try perThread(l, value, item.symbol);
+    try attributes.ofDefinition(l, value, item.link_section);
+    return value;
 }
 
 pub fn initialize(l: *const Lowering, item: *const schema.Static) codegen.Error!void {
@@ -38,6 +41,7 @@ pub fn staticOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVM
     // no size and no alignment.
     const value = llvm.LLVMAddGlobal(l.module, types.bytes(l, 0), name);
     try perThread(l, value, id);
+    attributes.assumeLocal(l, value, .declaration);
     return value;
 }
 

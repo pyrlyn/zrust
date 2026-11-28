@@ -7,17 +7,27 @@ const llvm = @import("llvm_c");
 
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
+const attributes = @import("attributes.zig");
 const Lowering = @import("module.zig").Lowering;
 const types = @import("types.zig");
 
-/// The LLVM function of this name, added to the module without a body if it is not there yet.
-pub fn declare(l: *const Lowering, name: []const u8, fn_abi: *const schema.FnAbi) codegen.Error!llvm.LLVMValueRef {
+/// The LLVM function of this name, added to the module without a body if it is not there yet. `fn_attrs` is what the
+/// source says of the function besides how it is called.
+pub fn declare(
+    l: *const Lowering,
+    name: []const u8,
+    fn_abi: *const schema.FnAbi,
+    fn_attrs: *const schema.FnAttrs,
+) codegen.Error!llvm.LLVMValueRef {
     const name_z = try l.arena.dupeSentinel(u8, name, 0);
     if (llvm.LLVMGetNamedFunction(l.module, name_z)) |declared| return declared;
 
     const value = llvm.LLVMAddFunction(l.module, name_z, try signature(l, fn_abi));
     llvm.LLVMSetFunctionCallConv(value, try convention(l, fn_abi));
-    attributes(l, fn_abi, .{ .function = value });
+    attributes.ofDeclaration(l, value);
+    passing(l, fn_abi, .{ .function = value });
+    try attributes.ofItem(l, value, fn_attrs);
+    attributes.assumeLocal(l, value, .declaration);
     return value;
 }
 
@@ -43,7 +53,7 @@ pub fn call(
     else
         llvm.LLVMBuildCall2(l.builder, ty, callee, passed, @intCast(args.len), "");
     llvm.LLVMSetInstructionCallConv(result, try convention(l, fn_abi));
-    attributes(l, fn_abi, .{ .call = result });
+    passing(l, fn_abi, .{ .call = result });
     return result;
 }
 
@@ -91,7 +101,7 @@ pub fn classify(l: *const Lowering, arg: *const schema.ArgAbi) codegen.Error!Pas
 
 /// The type of a function with this ABI, which is also the type a call through a pointer names.
 ///
-/// The parameters come in the order `attributes` and both ends of a call count them in: the pointer to the memory
+/// The parameters come in the order `passing` and both ends of a call count them in: the pointer to the memory
 /// of a result returned indirectly, then one or two per argument that is passed at all.
 pub fn signature(l: *const Lowering, fn_abi: *const schema.FnAbi) codegen.Error!llvm.LLVMTypeRef {
     if (fn_abi.c_variadic) return l.unsupported("a C-variadic function", .{});
@@ -133,25 +143,37 @@ pub fn convention(l: *const Lowering, fn_abi: *const schema.FnAbi) codegen.Error
     };
 }
 
-/// A function and a call of it have to agree on how values are passed, and a call through a pointer has only
-/// itself to say so: the attributes go on both.
-pub const Attributed = union(enum) {
-    function: llvm.LLVMValueRef,
-    call: llvm.LLVMValueRef,
-};
+/// What LLVM is told about how values travel, on a function or on a call of it, for a signature `signature` has
+/// accepted. rustc has decided all of it; this follows its LLVM backend in what is said where. What changes how a
+/// value is passed is always said, and what only licenses optimizations is said when the compilation optimizes.
+pub fn passing(l: *const Lowering, fn_abi: *const schema.FnAbi, on: attributes.Attributed) void {
+    if (l.layoutOf(fn_abi.ret.layout).uninhabited) attributes.set(l, on, attributes.function_index, "noreturn");
+    if (!fn_abi.can_unwind) attributes.set(l, on, attributes.function_index, "nounwind");
 
-/// Only the attributes that change how a value is passed. Those that merely license optimizations (`noundef`,
-/// `nonnull`, `noalias`, …) wait until there is something to optimize. For a signature `signature` has accepted.
-pub fn attributes(l: *const Lowering, fn_abi: *const schema.FnAbi, on: Attributed) void {
+    // What a function says of the values it is given, which a call of it does not repeat.
+    const declared = on == .function and l.source.opt_level != .none;
     // LLVM counts parameters from one here; zero is the return value.
     var param: c_uint = 0;
     switch (fn_abi.ret.mode) {
-        .direct => |*direct| argAttributes(l, on, llvm.LLVMAttributeReturnIndex, &direct.attrs),
+        .direct => |*direct| {
+            argAttributes(l, on, llvm.LLVMAttributeReturnIndex, &direct.attrs);
+            if (declared) switch (l.layoutOf(fn_abi.ret.layout).repr) {
+                .scalar => |repr| range(l, on, llvm.LLVMAttributeReturnIndex, repr.scalar),
+                else => {},
+            };
+        },
         .indirect => |*indirect| {
             param += 1;
             argAttributes(l, on, param, &indirect.attrs);
-            memoryAttributes(l, on, param, "sret", &fn_abi.ret);
+            attributes.add(on, param, sizeAttribute(l, "sret", &fn_abi.ret));
+            if (declared) {
+                // The memory of the result is the callee's to write whenever it likes, and nobody reads it if the
+                // callee unwinds.
+                attributes.set(l, on, param, "writable");
+                attributes.set(l, on, param, "dead_on_unwind");
+            }
         },
+        .cast => |*cast| argAttributes(l, on, llvm.LLVMAttributeReturnIndex, &cast.attrs),
         else => {},
     }
     for (fn_abi.args) |*arg| switch (arg.mode) {
@@ -159,47 +181,124 @@ pub fn attributes(l: *const Lowering, fn_abi: *const schema.FnAbi, on: Attribute
         .direct => |*direct| {
             param += 1;
             argAttributes(l, on, param, &direct.attrs);
+            if (declared) switch (l.layoutOf(arg.layout).repr) {
+                .scalar => |repr| range(l, on, param, repr.scalar),
+                else => {},
+            };
         },
         .pair => |*pair| {
             argAttributes(l, on, param + 1, &pair.a);
             argAttributes(l, on, param + 2, &pair.b);
+            if (declared) switch (l.layoutOf(arg.layout).repr) {
+                .scalar_pair => |both| {
+                    range(l, on, param + 1, both.a);
+                    range(l, on, param + 2, sliceLength(l, arg, both.b));
+                },
+                else => {},
+            };
             param += 2;
         },
-        .cast => param += 1,
+        // `signature` refuses the padding that would come before it.
+        .cast => |*cast| {
+            param += 1;
+            argAttributes(l, on, param, &cast.attrs);
+        },
         .indirect => |*indirect| {
             param += 1;
             argAttributes(l, on, param, &indirect.attrs);
-            memoryAttributes(l, on, param, if (indirect.mode == .on_stack) "byval" else null, arg);
+            switch (indirect.mode) {
+                .on_stack => attributes.add(on, param, sizeAttribute(l, "byval", arg)),
+                // The caller has given the memory away: what is in it once the callee returns is nobody's.
+                .pointer => if (declared) attributes.set(l, on, param, "dead_on_return"),
+                .amdgpu_kernel_arg => {},
+            }
         },
     };
 }
 
-fn argAttributes(l: *const Lowering, on: Attributed, index: c_uint, attrs: *const schema.ArgAttrs) void {
+fn argAttributes(l: *const Lowering, on: attributes.Attributed, index: c_uint, attrs: *const schema.ArgAttrs) void {
+    if (has(attrs, .in_reg)) attributes.set(l, on, index, "inreg");
+    if (attrs.pointee_align) |alignment| attributes.add(on, index, attributes.enumAttribute(l, "align", alignment));
     switch (attrs.ext) {
         .none => {},
-        .zext => attribute(on, index, enumAttribute(l, "zeroext", 0)),
-        .sext => attribute(on, index, enumAttribute(l, "signext", 0)),
+        .zext => attributes.set(l, on, index, "zeroext"),
+        .sext => attributes.set(l, on, index, "signext"),
     }
-    if (std.mem.findScalarPos(schema.ArgFlag, attrs.flags, 0, .in_reg) != null) attribute(on, index, enumAttribute(l, "inreg", 0));
+    if (l.source.opt_level == .none) return;
+
+    var non_null = has(attrs, .non_null);
+    // For LLVM before 23, memory that may be read through a pointer is also memory nobody frees meanwhile, which is
+    // more than rustc promises of a pointer it does not say that of.
+    if (attrs.pointee_size != 0 and (attributes.llvmVersion().major >= 23 or has(attrs, .no_free))) {
+        const name = if (non_null) "dereferenceable" else "dereferenceable_or_null";
+        attributes.add(on, index, attributes.enumAttribute(l, name, attrs.pointee_size));
+        // Said by `dereferenceable` already.
+        non_null = false;
+    }
+    if (has(attrs, .no_alias)) attributes.set(l, on, index, "noalias");
+    if (non_null) attributes.set(l, on, index, "nonnull");
+    if (has(attrs, .read_only)) attributes.set(l, on, index, "readonly");
+    if (has(attrs, .no_undef)) attributes.set(l, on, index, "noundef");
+    if (has(attrs, .writable)) attributes.set(l, on, index, "writable");
+    if (has(attrs, .no_free)) attributes.set(l, on, index, "nofree");
+    const captured: ?u64 = if (has(attrs, .captures_none))
+        attributes.captures_none
+    else if (has(attrs, .captures_address))
+        attributes.captures_address
+    else if (has(attrs, .captures_read_only))
+        attributes.captures_read_only
+    else
+        null;
+    if (captured) |what| attributes.add(on, index, attributes.enumAttribute(l, "captures", what));
 }
 
-/// What a pointer to the memory of a value says about that memory. `sret` and `byval` name the value's size, which
-/// decides where LLVM puts it; for `byval` the alignment decides it too.
-fn memoryAttributes(l: *const Lowering, on: Attributed, index: c_uint, kind: ?[]const u8, arg: *const schema.ArgAbi) void {
-    if (kind) |name| {
-        const id = llvm.LLVMGetEnumAttributeKindForName(name.ptr, name.len);
-        attribute(on, index, llvm.LLVMCreateTypeAttribute(l.context, id, types.bytes(l, l.layoutOf(arg.layout).size)));
-    }
-    if (arg.mode.indirect.attrs.pointee_align) |alignment| attribute(on, index, enumAttribute(l, "align", alignment));
+fn has(attrs: *const schema.ArgAttrs, flag: schema.ArgFlag) bool {
+    return std.mem.findScalarPos(schema.ArgFlag, attrs.flags, 0, flag) != null;
 }
 
-pub fn enumAttribute(l: *const Lowering, name: []const u8, value: u64) llvm.LLVMAttributeRef {
-    return llvm.LLVMCreateEnumAttribute(l.context, llvm.LLVMGetEnumAttributeKindForName(name.ptr, name.len), value);
+/// `sret` and `byval` name the size of the value behind the pointer, which decides where LLVM puts it.
+fn sizeAttribute(l: *const Lowering, name: []const u8, arg: *const schema.ArgAbi) llvm.LLVMAttributeRef {
+    const kind = llvm.LLVMGetEnumAttributeKindForName(name.ptr, name.len);
+    return llvm.LLVMCreateTypeAttribute(l.context, kind, types.bytes(l, l.layoutOf(arg.layout).size));
 }
 
-fn attribute(on: Attributed, index: c_uint, value: llvm.LLVMAttributeRef) void {
-    switch (on) {
-        .function => |function| llvm.LLVMAddAttributeAtIndex(function, index, value),
-        .call => |site| llvm.LLVMAddCallSiteAttribute(site, index, value),
-    }
+/// Tells LLVM which values an integer takes, where rustc knows that it does not take them all.
+fn range(l: *const Lowering, on: attributes.Attributed, index: c_uint, scalar: schema.Scalar) void {
+    const bits = switch (scalar.primitive) {
+        .int => |int| int.bits,
+        // A `bool` is one bit for LLVM, which leaves no value to rule out; the rest are not integers.
+        .bool, .float, .pointer => return,
+    };
+    const valid = scalar.valid_range orelse return;
+    const mask: u128 = if (bits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(bits)) - 1;
+    // LLVM writes a range as its first value and the one after its last, and cannot write the range of every value
+    // that way.
+    const after = (valid.end +% 1) & mask;
+    if (valid.start == after) return;
+    const lower = [_]u64{ @truncate(valid.start), @truncate(valid.start >> 64) };
+    const upper = [_]u64{ @truncate(after), @truncate(after >> 64) };
+    const kind = llvm.LLVMGetEnumAttributeKindForName("range", "range".len);
+    attributes.add(on, index, llvm.LLVMCreateConstantRangeAttribute(l.context, kind, bits, &lower, &upper));
+}
+
+/// The scalar the length of a slice is passed as, with what its layout does not say: no slice is larger than half the
+/// address space, which bounds how many elements of a size it has.
+fn sliceLength(l: *const Lowering, arg: *const schema.ArgAbi, length: schema.Scalar) schema.Scalar {
+    const int = switch (length.primitive) {
+        .int => |int| int,
+        else => return length,
+    };
+    if (int.signed) return length;
+    const pointee = switch (l.typeOf(arg.ty).kind) {
+        .ref => |ref| ref.pointee,
+        else => return length,
+    };
+    const elem = switch (l.typeOf(pointee).kind) {
+        .slice => |slice| slice.elem,
+        else => return length,
+    };
+    const size = l.layoutOf(l.typeOf(elem).layout orelse return length).size;
+    if (size == 0) return length;
+    const signed_max = (@as(u128, 1) << @intCast(int.bits - 1)) - 1;
+    return .{ .primitive = length.primitive, .valid_range = .{ .start = 0, .end = signed_max / size } };
 }

@@ -87,6 +87,11 @@ const Validator = struct {
                 .bool, .float, .pointer => {},
             },
             schema.Const => try v.constant(value),
+            schema.FnAttrs => if (value.alignment) |alignment| {
+                if (!std.math.isPowerOfTwo(alignment) or alignment > max_align) {
+                    return v.fail("a function aligned to {d} bytes, which is not a power of two up to {d}", .{ alignment, max_align });
+                }
+            },
             schema.Function => try v.symbol(value.symbol, .@"fn"),
             schema.Static => try v.symbol(value.symbol, .static),
             schema.Entry => {
@@ -179,6 +184,7 @@ const Validator = struct {
             .types => v.module.types.len,
             .layouts => v.module.layouts.len,
             .fn_abis => v.module.fn_abis.len,
+            .fn_attrs => v.module.fn_attrs.len,
             .allocs => v.module.allocs.len,
             .symbols => v.module.symbols.len,
             .blocks => (v.body orelse return v.fail("a block id outside of a body", .{})).blocks.len,

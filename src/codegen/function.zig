@@ -10,6 +10,7 @@ const llvm = @import("llvm_c");
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
 const abi = @import("abi.zig");
+const attributes = @import("attributes.zig");
 const consts = @import("consts.zig");
 const enums = @import("enums.zig");
 const globals = @import("globals.zig");
@@ -884,7 +885,7 @@ pub const Function = struct {
                 _ = llvm.LLVMBuildResume(l.builder, caught);
             },
             .abort => |abort| {
-                try f.callWithScalars(try l.abiOf(abort.panic), try l.functionOf(abort.panic), &.{}, .@"unreachable");
+                _ = try f.callWithScalars(try l.abiOf(abort.panic), try l.functionOf(abort.panic), &.{}, .@"unreachable");
                 _ = llvm.LLVMBuildUnreachable(l.builder);
             },
             .inline_asm => return l.unsupported("the terminator `inline_asm`", .{}),
@@ -924,7 +925,7 @@ pub const Function = struct {
         }
         try args.append(l.arena, try f.locationOf(&assert.caller_location));
 
-        try f.callWithScalars(try l.abiOf(assert.panic), try l.functionOf(assert.panic), args.items, assert.unwind);
+        _ = try f.callWithScalars(try l.abiOf(assert.panic), try l.functionOf(assert.panic), args.items, assert.unwind);
         _ = llvm.LLVMBuildUnreachable(l.builder);
     }
 
@@ -939,7 +940,7 @@ pub const Function = struct {
                 // The glue takes a pointer to the value, a wide one where the type has no size of its own.
                 const pointer = [_]llvm.LLVMValueRef{ place.address.pointer, if (place.extra) |extra| extra.value else null };
                 const passed = pointer[0 .. 1 + @intFromBool(place.extra != null)];
-                try f.callWithScalars(try l.abiOf(direct.symbol), try l.functionOf(direct.symbol), passed, drop.unwind);
+                _ = try f.callWithScalars(try l.abiOf(direct.symbol), try l.functionOf(direct.symbol), passed, drop.unwind);
             },
             // Which type is behind a trait object is known when the program runs, and its vtable starts with the
             // glue of that type.
@@ -952,7 +953,7 @@ pub const Function = struct {
                 const dropping = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "drop");
                 _ = llvm.LLVMBuildCondBr(l.builder, llvm.LLVMBuildIsNull(l.builder, glue, ""), target, dropping);
                 llvm.LLVMPositionBuilderAtEnd(l.builder, dropping);
-                try f.callWithScalars(fn_abi, glue, &.{place.address.pointer}, drop.unwind);
+                _ = try f.callWithScalars(fn_abi, glue, &.{place.address.pointer}, drop.unwind);
             },
         }
         _ = llvm.LLVMBuildBr(l.builder, target);
@@ -970,14 +971,21 @@ pub const Function = struct {
         const l = f.l;
         const pad = switch (unwindOf(fn_abi, unwind)) {
             // Nothing is done when the callee unwinds, so a plain call is the whole of it.
-            .@"continue", .@"unreachable" => return abi.call(l, fn_abi, callee, args, null),
+            .@"continue", .@"unreachable" => return f.rarely(try abi.call(l, fn_abi, callee, args, null)),
             .cleanup => |cleanup| try f.cleanupPad(cleanup.target),
             .terminate => |terminate| try f.terminatePad(terminate.panic),
         };
         const returned = llvm.LLVMAppendBasicBlockInContext(l.context, f.value, "");
         const result = try abi.call(l, fn_abi, callee, args, .{ .returned = returned, .pad = pad });
         llvm.LLVMPositionBuilderAtEnd(l.builder, returned);
-        return result;
+        return f.rarely(result);
+    }
+
+    /// Marks a call made while cleaning up as one that is rarely made: cleanup only runs once something is thrown.
+    fn rarely(f: *Function, site: llvm.LLVMValueRef) llvm.LLVMValueRef {
+        const at = f.at orelse return site;
+        if (f.body.blocks[at.block].cleanup) attributes.set(f.l, .{ .call = site }, attributes.function_index, "cold");
+        return site;
     }
 
     /// The landing pad in front of a cleanup block: what a callee throws lands there, is kept for the `resume` at the
@@ -1018,7 +1026,9 @@ pub const Function = struct {
         const caught = try l.landingPad(f.value, 1);
         // A filter that lets nothing through, so that the pad is entered whatever is thrown.
         llvm.LLVMAddClause(caught, llvm.LLVMConstArray2(llvm.LLVMPointerTypeInContext(l.context, 0), null, 0));
-        try f.callWithScalars(try l.abiOf(panic), try l.functionOf(panic), &.{}, .@"unreachable");
+        const ending = try f.callWithScalars(try l.abiOf(panic), try l.functionOf(panic), &.{}, .@"unreachable");
+        // The pad is a part of unwinding whichever block the call it stands behind is in.
+        attributes.set(l, .{ .call = ending }, attributes.function_index, "cold");
         _ = llvm.LLVMBuildUnreachable(l.builder);
         try f.terminate_pads.append(l.arena, .{ .panic = panic, .block = pad });
         return pad;
@@ -1056,7 +1066,7 @@ pub const Function = struct {
         callee: llvm.LLVMValueRef,
         args: []const llvm.LLVMValueRef,
         unwind: schema.UnwindAction,
-    ) codegen.Error!void {
+    ) codegen.Error!llvm.LLVMValueRef {
         const l = f.l;
         if (try abi.classify(l, &fn_abi.ret) != .ignore) return l.malformed("a function the compiler calls returns a value", .{});
         var count: usize = 0;
@@ -1067,7 +1077,7 @@ pub const Function = struct {
             .cast, .indirect => return l.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return l.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
-        _ = try f.callOrInvoke(fn_abi, callee, args, unwind);
+        return f.callOrInvoke(fn_abi, callee, args, unwind);
     }
 
     fn lowerReturn(f: *Function) codegen.Error!void {

@@ -4,10 +4,10 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 6;
+pub const version = 7;
 
 /// What an id points into. `blocks` and `locals` belong to the body the id appears in, the rest to the module.
-pub const Table = enum { files, spans, types, layouts, fn_abis, allocs, symbols, blocks, locals };
+pub const Table = enum { files, spans, types, layouts, fn_abis, fn_attrs, allocs, symbols, blocks, locals };
 
 /// An index into `table`. A distinct type per table lets the validator find every reference by its type alone.
 pub fn Id(comptime table: Table) type {
@@ -27,6 +27,7 @@ pub const SpanId = Id(.spans);
 pub const TypeId = Id(.types);
 pub const LayoutId = Id(.layouts);
 pub const FnAbiId = Id(.fn_abis);
+pub const FnAttrsId = Id(.fn_attrs);
 pub const AllocId = Id(.allocs);
 pub const SymbolId = Id(.symbols);
 pub const BlockId = Id(.blocks);
@@ -43,11 +44,19 @@ pub const Module = struct {
     opt_level: OptLevel,
     overflow_checks: bool,
     default_visibility: Visibility,
+    unwind_tables: UnwindTables,
+    frame_pointer: FramePointer,
+    stack_probes: StackProbes,
+    no_redzone: bool,
+    needs_plt: bool,
+    all_executable: bool,
+    direct_access_external_data: ?bool,
     files: []const []const u8,
     spans: []const Span,
     types: []const Type,
     layouts: []const Layout,
     fn_abis: []const FnAbi,
+    fn_attrs: []const FnAttrs,
     allocs: []const GlobalAlloc,
     symbols: []const Symbol,
     functions: []const Function,
@@ -67,6 +76,7 @@ pub const Target = struct {
     pointer_width: u32,
     c_int_width: u32,
     endian: Endian,
+    is_like_darwin: bool,
 };
 
 pub const RelocModel = enum { static, pic, pie, dynamic_no_pic, ropi, rwpi, ropi_rwpi };
@@ -74,6 +84,21 @@ pub const TlsModel = enum { general_dynamic, local_dynamic, initial_exec, local_
 pub const Endian = enum { little, big };
 pub const PanicStrategy = enum { unwind, abort, immediate_abort };
 pub const OptLevel = enum { none, less, more, aggressive, size, size_min };
+pub const UnwindTables = enum { none, sync, async };
+pub const FramePointer = enum { may_omit, non_leaf, always };
+
+pub const StackProbes = union(enum) {
+    none,
+    @"inline",
+    call: struct { symbol: []const u8 },
+    inline_or_call: struct { min_llvm_version: LlvmVersion, symbol: []const u8 },
+};
+
+pub const LlvmVersion = struct {
+    major: u32,
+    minor: u32,
+    patch: u32,
+};
 
 pub const Span = struct {
     file: FileId,
@@ -212,7 +237,7 @@ pub const PassMode = union(enum) {
     ignore,
     direct: struct { attrs: ArgAttrs },
     pair: struct { a: ArgAttrs, b: ArgAttrs },
-    cast: struct { pad_i32_count: u8, prefix: []const Reg, rest_offset: ?u64, rest: Uniform },
+    cast: struct { pad_i32_count: u8, prefix: []const Reg, rest_offset: ?u64, rest: Uniform, attrs: ArgAttrs },
     indirect: struct { attrs: ArgAttrs, address_space: ?u32, mode: IndirectMode },
     indirect_unsized: struct { attrs: ArgAttrs, meta_attrs: ArgAttrs },
 };
@@ -319,6 +344,33 @@ pub const ConstValue = union(enum) {
     memory: Memory,
 };
 
+// Function attributes
+
+pub const FnAttrs = struct {
+    @"inline": InlineAttr,
+    requires_inline: bool,
+    optimize: OptimizeAttr,
+    flags: []const FnFlag,
+    alloc_zeroed_variant: ?[]const u8,
+    target_features: []const []const u8,
+    alignment: ?u64,
+    link_section: ?[]const u8,
+};
+
+pub const InlineAttr = enum { none, hint, always, force, never };
+pub const OptimizeAttr = enum { default, none, size, speed };
+
+pub const FnFlag = enum {
+    cold,
+    ffi_pure,
+    ffi_const,
+    allocator,
+    allocator_zeroed,
+    reallocator,
+    deallocator,
+    no_builtins,
+};
+
 // Items
 
 pub const Symbol = struct {
@@ -327,7 +379,7 @@ pub const Symbol = struct {
 };
 
 pub const SymbolKind = union(enum) {
-    @"fn": struct { abi: FnAbiId },
+    @"fn": struct { abi: FnAbiId, attrs: FnAttrsId },
     static: struct { thread_local: bool },
 };
 
@@ -356,8 +408,12 @@ pub const Static = struct {
     symbol: SymbolId,
     linkage: Linkage,
     visibility: Visibility,
+    link_section: ?[]const u8,
+    used: Used,
     init: Allocation,
 };
+
+pub const Used = enum { none, compiler, linker };
 
 pub const Entry = struct {
     name: []const u8,
@@ -371,6 +427,7 @@ pub const AllocatorShim = struct {
     forwards_to: ?[]const u8,
     params: []const AllocatorParam,
     ret: AllocatorReturn,
+    special: ?FnFlag,
 };
 
 pub const AllocatorParam = enum { usize, ptr };
@@ -391,6 +448,7 @@ pub const Local = struct {
 };
 
 pub const Block = struct {
+    cleanup: bool,
     statements: []const Statement,
     terminator: Terminator,
 };
