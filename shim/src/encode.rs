@@ -6,11 +6,13 @@ use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::hash::Hash;
 
+use rustc_abi::CanonAbi;
+use rustc_ast::expand::allocator::{AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name};
 use rustc_attr_ir::{LangItem, Linkage};
 use rustc_middle::mir::{AssertKind, BasicBlock, TerminatorKind};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
 use rustc_middle::ty::print::with_no_trimmed_paths;
-use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::ty::{self, TyCtxt, Unnormalized};
 use rustc_public::abi as pabi;
 use rustc_public::mir::alloc::{AllocId, GlobalAlloc};
 use rustc_public::mir::mono::{Instance, InstanceKind, MonoItem, StaticDef};
@@ -21,8 +23,10 @@ use rustc_public::ty::{self as pty, RigidTy, Ty, TyKind};
 use rustc_public::{CrateDef, CrateDefType};
 use rustc_public_bridge::IndexedVal;
 use rustc_session::config::{EntryFnType, OptLevel};
+use rustc_span::DUMMY_SP;
+use rustc_symbol_mangling::mangle_internal_symbol;
 use rustc_target::callconv::FnAbi;
-use rustc_target::spec::{PanicStrategy, RelocModel};
+use rustc_target::spec::{Os, PanicStrategy, RelocModel, SymbolVisibility};
 
 use crate::zrmir as z;
 
@@ -38,58 +42,43 @@ pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String)
         }
     }
     let entry = encoder.entry(cgu);
+    encoder.finish(cgu.name().to_string(), cpu, functions, statics, entry, Vec::new())
+}
 
-    let sess = tcx.sess;
-    z::Module {
-        magic: z::MAGIC,
-        version: z::VERSION,
-        crate_name: tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string(),
-        cgu_name: cgu.name().to_string(),
-        target: z::Target {
-            triple: sess.opts.target_triple.tuple().to_string(),
-            llvm_target: rustc_codegen_ssa::back::versioned_llvm_target(sess).to_string(),
-            data_layout: sess.target.data_layout.to_string(),
-            cpu,
-            features: sess.target.features.to_string(),
-            relocation_model: match sess.relocation_model() {
-                RelocModel::Static => z::RelocModel::Static,
-                RelocModel::Pic => z::RelocModel::Pic,
-                RelocModel::Pie => z::RelocModel::Pie,
-                RelocModel::DynamicNoPic => z::RelocModel::DynamicNoPic,
-                RelocModel::Ropi => z::RelocModel::Ropi,
-                RelocModel::Rwpi => z::RelocModel::Rwpi,
-                RelocModel::RopiRwpi => z::RelocModel::RopiRwpi,
+/// The module of the functions the allocator is called through, which rustc asks a code generator to make up when
+/// the program is the one to bring them: `methods` is rustc's list of what the module has to route where.
+pub fn encode_allocator(tcx: TyCtxt<'_>, name: String, cpu: String, methods: &[AllocatorMethod]) -> z::Module {
+    let mut shims: Vec<_> = methods
+        .iter()
+        .map(|method| z::AllocatorShim {
+            name: mangle_internal_symbol(tcx, &global_fn_name(method.name)),
+            forwards_to: Some(mangle_internal_symbol(tcx, &default_fn_name(method.name))),
+            params: method.inputs.iter().flat_map(|input| allocator_params(input.ty)).collect(),
+            ret: match method.output {
+                AllocatorTy::ResultPtr => z::AllocatorReturn::Ptr,
+                AllocatorTy::Unit => z::AllocatorReturn::Unit,
+                AllocatorTy::Never => z::AllocatorReturn::Never,
+                AllocatorTy::Layout | AllocatorTy::Ptr | AllocatorTy::Usize => panic!("an allocator method returns an argument type"),
             },
-            pointer_width: sess.target.pointer_width.into(),
-            endian: match MachineInfo::target_endianness() {
-                Endian::Little => z::Endian::Little,
-                Endian::Big => z::Endian::Big,
-            },
-        },
-        panic_strategy: match sess.panic_strategy() {
-            PanicStrategy::Unwind => z::PanicStrategy::Unwind,
-            PanicStrategy::Abort => z::PanicStrategy::Abort,
-            PanicStrategy::ImmediateAbort => z::PanicStrategy::ImmediateAbort,
-        },
-        opt_level: match sess.opts.optimize {
-            OptLevel::No => z::OptLevel::None,
-            OptLevel::Less => z::OptLevel::Less,
-            OptLevel::More => z::OptLevel::More,
-            OptLevel::Aggressive => z::OptLevel::Aggressive,
-            OptLevel::Size => z::OptLevel::Size,
-            OptLevel::SizeMin => z::OptLevel::SizeMin,
-        },
-        overflow_checks: sess.overflow_checks(),
-        files: encoder.files.finish(),
-        spans: encoder.spans.finish(),
-        types: encoder.types.finish(),
-        layouts: encoder.layouts.finish(),
-        fn_abis: encoder.fn_abis.finish(),
-        allocs: encoder.allocs.finish(),
-        symbols: encoder.symbols.finish(),
-        functions,
-        statics,
-        entry,
+        })
+        .collect();
+    // The symbol code that allocates refers to, so that it only links where a compiler made this module.
+    shims.push(z::AllocatorShim {
+        name: mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE),
+        forwards_to: None,
+        params: Vec::new(),
+        ret: z::AllocatorReturn::Unit,
+    });
+    Encoder::new(tcx).finish(name, cpu, Vec::new(), Vec::new(), None, shims)
+}
+
+fn allocator_params(ty: AllocatorTy) -> Vec<z::AllocatorParam> {
+    match ty {
+        // A layout travels as its size and its alignment.
+        AllocatorTy::Layout => vec![z::AllocatorParam::Usize, z::AllocatorParam::Usize],
+        AllocatorTy::Ptr => vec![z::AllocatorParam::Ptr],
+        AllocatorTy::Usize => vec![z::AllocatorParam::Usize],
+        AllocatorTy::Never | AllocatorTy::ResultPtr | AllocatorTy::Unit => panic!("an allocator method takes a return type"),
     }
 }
 
@@ -181,6 +170,78 @@ impl<'tcx> Encoder<'tcx> {
         result.unwrap_or_else(|error| self.unsupported(error))
     }
 
+    /// The module of everything encoded so far.
+    fn finish(
+        self,
+        cgu_name: String,
+        cpu: String,
+        functions: Vec<z::Function>,
+        statics: Vec<z::Static>,
+        entry: Option<z::Entry>,
+        allocator_shim: Vec<z::AllocatorShim>,
+    ) -> z::Module {
+        let tcx = self.tcx;
+        let sess = tcx.sess;
+        z::Module {
+            magic: z::MAGIC,
+            version: z::VERSION,
+            crate_name: tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string(),
+            cgu_name,
+            target: z::Target {
+                triple: sess.opts.target_triple.tuple().to_string(),
+                llvm_target: rustc_codegen_ssa::back::versioned_llvm_target(sess).to_string(),
+                data_layout: sess.target.data_layout.to_string(),
+                cpu,
+                features: sess.target.features.to_string(),
+                relocation_model: match sess.relocation_model() {
+                    RelocModel::Static => z::RelocModel::Static,
+                    RelocModel::Pic => z::RelocModel::Pic,
+                    RelocModel::Pie => z::RelocModel::Pie,
+                    RelocModel::DynamicNoPic => z::RelocModel::DynamicNoPic,
+                    RelocModel::Ropi => z::RelocModel::Ropi,
+                    RelocModel::Rwpi => z::RelocModel::Rwpi,
+                    RelocModel::RopiRwpi => z::RelocModel::RopiRwpi,
+                },
+                pointer_width: sess.target.pointer_width.into(),
+                c_int_width: sess.target.c_int_width.into(),
+                endian: match MachineInfo::target_endianness() {
+                    Endian::Little => z::Endian::Little,
+                    Endian::Big => z::Endian::Big,
+                },
+            },
+            panic_strategy: match sess.panic_strategy() {
+                PanicStrategy::Unwind => z::PanicStrategy::Unwind,
+                PanicStrategy::Abort => z::PanicStrategy::Abort,
+                PanicStrategy::ImmediateAbort => z::PanicStrategy::ImmediateAbort,
+            },
+            opt_level: match sess.opts.optimize {
+                OptLevel::No => z::OptLevel::None,
+                OptLevel::Less => z::OptLevel::Less,
+                OptLevel::More => z::OptLevel::More,
+                OptLevel::Aggressive => z::OptLevel::Aggressive,
+                OptLevel::Size => z::OptLevel::Size,
+                OptLevel::SizeMin => z::OptLevel::SizeMin,
+            },
+            overflow_checks: sess.overflow_checks(),
+            default_visibility: match sess.default_visibility() {
+                SymbolVisibility::Hidden => z::Visibility::Hidden,
+                SymbolVisibility::Protected => z::Visibility::Protected,
+                SymbolVisibility::Interposable => z::Visibility::Default,
+            },
+            files: self.files.finish(),
+            spans: self.spans.finish(),
+            types: self.types.finish(),
+            layouts: self.layouts.finish(),
+            fn_abis: self.fn_abis.finish(),
+            allocs: self.allocs.finish(),
+            symbols: self.symbols.finish(),
+            functions,
+            statics,
+            entry,
+            allocator_shim,
+        }
+    }
+
     // Items
 
     fn function(&mut self, instance: Instance, data: &MonoItemData) -> z::Function {
@@ -217,7 +278,29 @@ impl<'tcx> Encoder<'tcx> {
         // The same rule as rustc_codegen_ssa: the entry wrapper lives next to a local `main`, or in the primary unit
         // when `main` is re-exported from another crate.
         let here = if def_id.is_local() { cgu.contains_item(&mono::MonoItem::Fn(main)) } else { cgu.is_primary() };
-        here.then(|| z::Entry { main: self.fn_symbol(stable(main)), sigpipe })
+        if !here {
+            return None;
+        }
+
+        let tcx = self.tcx;
+        let target = &tcx.sess.target;
+        // The one entry point there is a recipe for: `int main(int argc, char **argv)`.
+        if target.os == Os::Uefi || !target.main_needs_argc_argv || target.entry_abi != CanonAbi::C {
+            self.unsupported("the entry point of this target is not supported yet")
+        }
+        // The runtime is started by the `start` lang item, which is generic over what `main` returns. `main` has no
+        // arguments, so nothing in its signature is bound late.
+        let returned = tcx.fn_sig(def_id).no_bound_vars().unwrap().output().no_bound_vars().unwrap();
+        let env = ty::TypingEnv::fully_monomorphized();
+        let returned = tcx.normalize_erasing_regions(env, Unnormalized::new_wip(returned));
+        let start = tcx.require_lang_item(LangItem::Start, DUMMY_SP);
+        let start = ty::Instance::expect_resolve(tcx, env, start, tcx.mk_args(&[returned.into()]), DUMMY_SP);
+        Some(z::Entry {
+            name: target.entry_name.to_string(),
+            main: self.fn_symbol(stable(main)),
+            start: self.fn_symbol(stable(start)),
+            sigpipe,
+        })
     }
 
     fn fn_symbol(&mut self, instance: Instance) -> z::SymbolId {

@@ -7,16 +7,18 @@ use std::process::Command;
 
 use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
 use rustc_codegen_ssa::back::link::link_binary;
+use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents};
 use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::WorkProductMap;
-use rustc_middle::mono::MonoItemPartitions;
+use rustc_middle::mono::{CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputFilenames;
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
+use rustc_span::def_id::LOCAL_CRATE;
 use smallvec::{SmallVec, smallvec};
 
 use crate::{encode, zrmir};
@@ -85,16 +87,25 @@ impl CodegenBackend for ZrustBackend {
 
         // One `run` for the whole crate: rustc_public's handles are only valid inside it.
         let encoded = rustc_public::rustc_internal::run(tcx, || {
-            let mut units = Vec::with_capacity(codegen_units.len());
-            for cgu in codegen_units {
-                let name = cgu.name();
-                let name = name.as_str();
-                let zrmir = outputs.temp_path_ext_for_cgu("zrmir", name);
-                let module = encode::encode_cgu(tcx, cgu, cpu.clone());
+            let mut units = Vec::with_capacity(codegen_units.len() + 1);
+            let mut add = |name: String, kind: ModuleKind, module: zrmir::Module| {
+                let zrmir = outputs.temp_path_ext_for_cgu("zrmir", &name);
                 if let Err(error) = write_module(&zrmir, &module) {
                     tcx.dcx().fatal(format!("zrust: cannot write {}: {error}", zrmir.display()));
                 }
-                units.push(Unit { name: name.to_owned(), zrmir, object: outputs.temp_path_for_cgu(OutputType::Object, name) });
+                let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
+                units.push(Unit { name, kind, zrmir, object });
+            };
+            for cgu in codegen_units {
+                add(cgu.name().to_string(), ModuleKind::Regular, encode::encode_cgu(tcx, cgu, cpu.clone()));
+            }
+            // rustc decides whether this crate is the one to route the allocator's calls, and names the module as its
+            // own code generators do.
+            if let Some(kind) = allocator_kind_for_codegen(tcx) {
+                let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"));
+                let methods = allocator_shim_contents(tcx, kind);
+                let module = encode::encode_allocator(tcx, name.to_string(), cpu.clone(), &methods);
+                add(name.to_string(), ModuleKind::Allocator, module);
             }
             units
         });
@@ -140,20 +151,27 @@ impl CodegenBackend for ZrustBackend {
                 warning.note(format!("wrote {}", unit.zrmir.display()));
             }
             warning.emit();
-            return Box::new(None::<Vec<CompiledModule>>);
+            return Box::new(CompiledModules { modules: Vec::new(), allocator_module: None });
         }
 
-        let modules = units.into_iter().map(|unit| CompiledModule {
-            name: unit.name,
-            kind: ModuleKind::Regular,
-            object: Some(unit.object),
-            global_asm_object: None,
-            dwarf_object: None,
-            bytecode: None,
-            assembly: None,
-            llvm_ir: None,
-        });
-        Box::new(Some(modules.collect::<Vec<_>>()))
+        let mut compiled = CompiledModules { modules: Vec::with_capacity(units.len()), allocator_module: None };
+        for unit in units {
+            let module = CompiledModule {
+                name: unit.name,
+                kind: unit.kind,
+                object: Some(unit.object),
+                global_asm_object: None,
+                dwarf_object: None,
+                bytecode: None,
+                assembly: None,
+                llvm_ir: None,
+            };
+            match unit.kind {
+                ModuleKind::Regular => compiled.modules.push(module),
+                ModuleKind::Allocator => compiled.allocator_module = Some(module),
+            }
+        }
+        Box::new(compiled)
     }
 
     fn join_codegen(
@@ -164,9 +182,8 @@ impl CodegenBackend for ZrustBackend {
         _outputs: &OutputFilenames,
         _crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        let modules = ongoing_codegen.downcast::<Option<Vec<CompiledModule>>>().expect("the value `codegen_crate` returned");
-        // A program with a global allocator needs a module that routes `__rust_alloc` to it; none is generated yet.
-        (CompiledModules { modules: modules.unwrap_or_default(), allocator_module: None }, WorkProductMap::default())
+        let compiled = ongoing_codegen.downcast::<CompiledModules>().expect("the value `codegen_crate` returned");
+        (*compiled, WorkProductMap::default())
     }
 
     fn link(
@@ -188,6 +205,7 @@ impl CodegenBackend for ZrustBackend {
 /// One codegen unit on its way through `zrust-codegen`.
 struct Unit {
     name: String,
+    kind: ModuleKind,
     zrmir: PathBuf,
     object: PathBuf,
 }

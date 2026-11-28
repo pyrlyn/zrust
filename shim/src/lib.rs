@@ -5,6 +5,8 @@
 
 #![feature(rustc_private)]
 
+extern crate rustc_abi;
+extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 // Not used by name, but the dylib must link against rustc's own driver library
@@ -16,6 +18,7 @@ extern crate rustc_public;
 extern crate rustc_public_bridge;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 extern crate serde;
 extern crate serde_json;
