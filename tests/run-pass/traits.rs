@@ -2,7 +2,8 @@
 // expect-stdout: meow
 // expect-stdout: 2 legs total 8
 // expect-stdout: dropped rex
-// unsupported: needs phase A6 (`std`)
+// rustc-flags: -C panic=abort
+// unsupported: needs phase A7 (the cast `box_deref_transmute`, the intrinsic `ptr_offset_from_unsigned`)
 
 trait Animal {
     fn name(&self) -> &str;

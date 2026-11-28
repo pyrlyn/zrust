@@ -3,7 +3,8 @@
 // expect-stdout: hello, world
 // expect-stdout: 3 words
 // expect-stdout: caught
-// unsupported: needs phase A6 (`std`)
+// rustc-flags: -C panic=abort
+// unsupported: needs phase A7 (the cast `box_deref_transmute`, the intrinsic `ptr_offset_from_unsigned`)
 
 use std::collections::BTreeMap;
 

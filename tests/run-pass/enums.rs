@@ -3,7 +3,7 @@
 // expect-stdout: none
 // expect-stdout: some 7
 // expect-stdout: less
-// unsupported: needs phase A6 (`std`)
+// rustc-flags: -C panic=abort
 
 use std::cmp::Ordering;
 
