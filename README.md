@@ -31,6 +31,8 @@ zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of eve
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
+RUSTC=$PWD/scripts/zrust-rustc cargo build              # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
+scripts/bench_tokio.py --tokio <tokio> --out <dir>      # clean-build benchmark against stock rustc
 zig build test                                          # everything below
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
 ```

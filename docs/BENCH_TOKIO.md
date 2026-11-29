@@ -1,0 +1,98 @@
+# ZRust on tokio: clean-build benchmark
+
+ZRust builds tokio's whole test build, every dependency, build script and proc macro included, and all
+1,607 tests of its 190 test binaries pass. This page compares the build with stock rustc's.
+
+## What was measured
+
+- tokio at `0dfdc6ac20029a0c0271626379504318d4f1c7f2`, its sources untouched.
+- One command for every variant, from an empty target directory, with Cargo 1.100.0:
+
+  ```sh
+  cargo test -p tokio --features full --lib --tests --no-run
+  ```
+
+- Only the compiler Cargo runs (`RUSTC`) differs:
+
+  | variant | `RUSTC` |
+  | --- | --- |
+  | stock rustc 1.100.0 | the stable toolchain's rustc, LLVM backend: the baseline |
+  | stock nightly | `nightly-2026-11-24`'s rustc, LLVM backend: the frontend ZRust runs on |
+  | stock nightly, line tables only | the same with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, all the debug info ZRust emits yet |
+  | ZRust | `scripts/zrust-rustc`: the pinned nightly with ZRust as its code generator |
+
+- Cargo's default `dev` profile: incremental on, full debug info requested.
+- Build time is the wall time of the command. The target size is the largest the directory reached while the build
+  ran (sampled every 2 s) and its size at the end, in SI megabytes of allocated blocks (`du -sk` × 1024 / 10^6), as in
+  the earlier D2 benchmark.
+- Three runs of each variant, interleaved, median reported. After the last run every test binary was run from the
+  package directory (`tokio/`) with a timeout per binary.
+- macOS arm64, 10 cores, on 29 November 2026. The machine was shared with other work, so single runs vary by up to a
+  third; the medians are what to compare.
+
+Command:
+
+```sh
+scripts/bench_tokio.py --tokio ~/src/tokio --out ~/bench-out --runs 3 --test
+```
+
+## Results
+
+Medians of three runs; the percentages are against stock rustc 1.100.0.
+
+| variant | build, s | vs stock | peak target, MB | vs stock | final target, MB | files |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| stock rustc 1.100.0 | 25.2 | — | 2,385.4 | — | 2,385.4 | 25,211 |
+| stock nightly | 28.3 | +12.3% | 2,329.0 | −2.4% | 2,329.0 | 25,155 |
+| stock nightly, line tables only | 22.8 | −9.5% | 1,753.7 | −26.5% | 1,753.7 | 25,155 |
+| **ZRust** | **34.2** | **+35.7%** | **2,016.5** | **−15.5%** | **1,966.4** | 13,993 |
+
+Every run:
+
+| variant | run 1 | run 2 | run 3 |
+| --- | --- | --- | --- |
+| stock rustc 1.100.0 | 25.2 s, 2,382.3 MB | 27.0 s, 2,385.8 MB | 25.2 s, 2,385.4 MB |
+| stock nightly | 28.3 s, 2,329.1 MB | 27.1 s, 2,329.0 MB | 33.6 s, 2,313.4 MB |
+| stock nightly, line tables only | 21.4 s, 1,753.7 MB | 22.8 s, 1,752.6 MB | 27.2 s, 1,755.3 MB |
+| ZRust | 34.2 s, 1,966.4 MB | 30.6 s, 2,016.5 MB | 43.5 s, 2,048.2 MB |
+
+Tests after the third run:
+
+| variant | binaries | passed | failed | binaries timed out |
+| --- | ---: | ---: | ---: | --- |
+| stock rustc 1.100.0 | 190 | 1,591 | 0 | `net_unix_pipe` |
+| stock nightly | 190 | 1,607 | 0 | |
+| stock nightly, line tables only | 190 | 1,607 | 0 | |
+| ZRust | 190 | 1,607 | 0 | |
+
+`net_unix_pipe`'s `fifo_multiple_writes` hangs now and then on macOS with stock rustc as well; it passed with ZRust.
+
+## Reading the numbers
+
+- **Speed.** ZRust builds tokio's tests 36% slower than stock rustc 1.100.0, 21% slower than the nightly it shares
+  the frontend with, and 50% slower than that nightly with the same debug info (line tables). Where the time goes
+  is what T15 measured on smaller crates: the shim writes every codegen unit out as JSON one after another, and
+  the code generator decodes it again (the binary ZRMIR in the roadmap).
+- **Size.** The target directory is 15% smaller than stock rustc's, but for the wrong reasons: ZRust emits line
+  tables only, and it hands rustc no work products, so the incremental directories keep no object files (hence
+  the 44% fewer files). Against stock rustc with line tables only, the fair comparison, ZRust's target is 15%
+  larger.
+- **Incremental rebuilds** reuse nothing of ZRust's code generation yet: every rebuilt crate compiles all its units.
+  A clean build, what this page measures, is not affected.
+
+## What tokio needed
+
+The first build stopped at these, each now compiled (T17):
+
+- SIMD vectors passed by value and the `simd_*` intrinsics (`memchr`, `getrandom`, `rustix`);
+- calls of C-variadic functions (`libc`'s `fcntl` in a build script) and of `llvm.*` intrinsics;
+- `saturating_add`/`saturating_sub`, `ptr_mask`;
+- a constructor of another crate used as a function (`Result::Err` as `FnOnce`);
+- `assert_zero_valid` and `assert_mem_uninitialized_valid` (`mem::zeroed`);
+- comparing wide pointers (`Arc<str>`, `*const dyn Trait`);
+- `size_of_val` of a struct that ends with an unsized field, `#[repr(packed)]` ones too (ZRMIR version 9 carries
+  the packing);
+- coroutines (every `async fn`): built unresumed, their states as variants, their captured fields;
+- a trait object passed by value to a method called through its vtable (calling a `Box<dyn FnOnce()>`).
+
+`tests/run-pass/tokio_needs.rs` exercises each of them against stock rustc.
