@@ -159,25 +159,69 @@ def build(variant: dict, tokio: Path, target: Path, out: Path, cap_bytes: int, l
     return elapsed, rc, sampler.peak, sampler.aborted
 
 
-def test_binaries(log_path: Path) -> list[Path]:
-    found = re.findall(r"Executable .*? \((/[^)]+)\)", log_path.read_text())
-    return [Path(path) for path in found]
+def resolve_file(path: Path) -> Path | None:
+    try:
+        resolved = path.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return resolved if resolved.is_file() else None
 
 
-def run_tests(binaries: list[Path], tokio: Path, log_path: Path) -> tuple[int, int, list[str]]:
+def under_root(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def test_binaries(log_path: Path, target: Path) -> list[Path]:
+    # Execute only files that still exist under this build's target directory. Cargo's log
+    # names the executables; the paths themselves come from walking that directory.
+    root = target.resolve()
+    allowed: set[Path] = set()
+    for dirpath, _, filenames in os.walk(root):
+        for name in filenames:
+            path = resolve_file(Path(dirpath) / name)
+            if path is not None and under_root(path, root) and os.access(path, os.X_OK):
+                allowed.add(path)
+    found: list[Path] = []
+    for raw in re.findall(r"Executable .*? \((/[^)]+)\)", log_path.read_text()):
+        reported = resolve_file(Path(raw))
+        # Use the path produced by walking `target`, not the string from the log.
+        for candidate in allowed:
+            if reported is not None and candidate == reported:
+                found.append(candidate)
+                break
+    return found
+
+
+def run_tests(binaries: list[Path], tokio: Path, target: Path, log_path: Path) -> tuple[int, int, list[str]]:
     passed = failed = 0
     timed_out: list[str] = []
     env = dict(os.environ)
-    env["CARGO_MANIFEST_DIR"] = str(tokio / TOKIO_PACKAGE)
+    cwd = (tokio / TOKIO_PACKAGE).resolve()
+    root = target.resolve()
+    env["CARGO_MANIFEST_DIR"] = str(cwd)
     with log_path.open("w") as output:
         for binary in binaries:
-            output.write(f"=== {binary}\n")
+            resolved = resolve_file(binary)
+            if resolved is None or not os.access(resolved, os.X_OK):
+                continue
+            try:
+                # Rebuild the argv path from the trusted target directory, not from the log.
+                executable = (root / resolved.relative_to(root)).resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if executable != resolved or not executable.is_file():
+                continue
+            output.write(f"=== {executable}\n")
             output.flush()
             try:
-                result = subprocess.run([str(binary)], cwd=tokio / TOKIO_PACKAGE, env=env, text=True, capture_output=True, timeout=TEST_BINARY_TIMEOUT_S)
+                result = subprocess.run([executable], cwd=cwd, env=env, text=True, capture_output=True, timeout=TEST_BINARY_TIMEOUT_S, shell=False)
                 text = result.stdout + result.stderr
             except subprocess.TimeoutExpired as expired:
-                timed_out.append(binary.name)
+                timed_out.append(executable.name)
                 text = (expired.stdout or b"").decode(errors="replace") if isinstance(expired.stdout, bytes) else (expired.stdout or "")
                 text += "\n=== timed out\n"
             output.write(text)
@@ -240,9 +284,9 @@ def main() -> int:
             if rc != 0 and not aborted:
                 row["notes"] = " ".join(build_log.read_text().strip().splitlines()[-3:])[:300]
             if args.test and run == args.runs and rc == 0:
-                binaries = test_binaries(build_log)
+                binaries = test_binaries(build_log, target)
                 log(f"test {name}: {len(binaries)} binaries")
-                passed, failed, timed_out = run_tests(binaries, tokio, out / f"test-{name}.log")
+                passed, failed, timed_out = run_tests(binaries, tokio, target, out / f"test-{name}.log")
                 row.update(test_binaries=len(binaries), tests_passed=passed, tests_failed=failed, binaries_timed_out=" ".join(timed_out))
             log(f"{name} run {run}: {elapsed:.1f} s, rc {rc}, peak {megabytes(row['peak_bytes'])} MB, final {megabytes(final)} MB")
             rows.append(row)
