@@ -96,3 +96,27 @@ The first build stopped at these, each now compiled (T17):
 - a trait object passed by value to a method called through its vtable (calling a `Box<dyn FnOnce()>`).
 
 `tests/run-pass/tokio_needs.rs` exercises each of them against stock rustc.
+
+## zjit (T18)
+
+Since T18 an unoptimized unit goes through zjit when zjit can compile it ([`ZJIT.md`](ZJIT.md)), and through LLVM
+otherwise. The same tokio test build, on the same machine on 29–30 November 2026:
+
+- `scripts/bench_tokio.py --runs 3 --test stock zrust` with the default `ZRUST_BACKEND=auto`: every build succeeded,
+  and after the third all 1,607 tests of the 190 test binaries passed, as with stock rustc 1.100.0.
+- One build with `ZRUST_ZJIT_VERBOSE=1`: of 11,561 codegen units zjit compiled 1,714 (14.8%), LLVM the other 9,847.
+  The reasons zjit gave: a call that may unwind 4,935 (Cargo builds tests with `panic=unwind`, and zjit writes no
+  unwind tables), returning a value in memory on AArch64 2,387, returning a pair of scalars 2,197, an intrinsic 182,
+  a `cast` pass mode of mixed registers 89, a thread-local static 22, other 35.
+- Wall time of clean builds, the three variants interleaved (stock, ZRust with `ZRUST_BACKEND=llvm`, ZRust with the
+  default), three rounds; the machine was shared, so stock rustc alone varied by 10%:
+
+  | variant | run 1 | run 2 | run 3 | median |
+  | --- | ---: | ---: | ---: | ---: |
+  | stock rustc 1.100.0 | 29 s | 30 s | 32 s | 30 s |
+  | ZRust, LLVM only | 38 s | 39 s | 39 s | 39 s |
+  | ZRust, zjit with LLVM fallback | 37 s | 36 s | 38 s | 37 s |
+
+zjit is ahead of LLVM alone in each round, by 1 to 3 s (about 5%), which is within what a shared machine moves. With
+one unit in seven on zjit, and with the JSON of every unit still written and decoded, the code generator is not
+where this build spends its time. The units zjit takes are compiled without line tables.
