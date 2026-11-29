@@ -1,4 +1,4 @@
-//! From a ZRMIR module to an object file, through LLVM.
+//! From a ZRMIR module to an object file, through LLVM or, for unoptimized objects, through zjit.
 
 const std = @import("std");
 const llvm = @import("llvm_c");
@@ -6,6 +6,7 @@ const llvm = @import("llvm_c");
 const emit = @import("codegen/emit.zig");
 const target = @import("codegen/target.zig");
 const zrmir = @import("zrmir.zig");
+const zjit = @import("codegen/zjit.zig");
 
 pub const lowerModule = @import("codegen/module.zig").lowerModule;
 pub const registerBackends = target.registerBackends;
@@ -20,6 +21,8 @@ pub const Options = struct {
     output: Output = .obj,
     /// Whether LLVM checks the IR the lowering built before anything else reads it (`ZRUST_VERIFY_IR`).
     verify: bool = false,
+    /// Which code generator compiles it (`ZRUST_BACKEND`).
+    backend: Backend = .auto,
 };
 
 /// Records why a module cannot be compiled, in the diagnostic the caller prints.
@@ -33,9 +36,60 @@ pub fn fail(
     return error.CodegenFailed;
 }
 
+/// Which code generator compiles a module, as `ZRUST_BACKEND` asks.
+pub const Backend = enum {
+    /// zjit for an unoptimized object, LLVM for the rest and for every module zjit refuses.
+    auto,
+    llvm,
+    /// zjit alone: a module it refuses is an error.
+    zjit,
+};
+
+/// What became of a module.
+pub const Compiled = union(enum) {
+    llvm,
+    zjit,
+    /// LLVM, after zjit refused the module for this reason.
+    fallback: []const u8,
+};
+
 /// Compiles `source` into the file at `path`. Modules may be compiled from several threads at once, each with its own
 /// arena, once `registerBackends` has run.
 pub fn compile(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    source: *const zrmir.schema.Module,
+    path: []const u8,
+    options: Options,
+    diagnostic: *zrmir.Diagnostic,
+) Error!Compiled {
+    const unoptimized_object = options.output == .obj and source.opt_level == .none;
+    switch (options.backend) {
+        .llvm => {},
+        .zjit => {
+            if (!unoptimized_object) return fail(diagnostic, arena, "zjit writes only unoptimized object files (opt-level 0, --emit=obj)", .{});
+            try zjit.compile(arena, io, source, path, diagnostic);
+            return .zjit;
+        },
+        .auto => if (unoptimized_object) {
+            if (zjit.compile(arena, io, source, path, diagnostic)) |_| {
+                return .zjit;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CodegenFailed => {
+                    const reason = diagnostic.message;
+                    diagnostic.* = .{};
+                    try compileLlvm(arena, source, path, options, diagnostic);
+                    return .{ .fallback = reason };
+                },
+            }
+        },
+    }
+    try compileLlvm(arena, source, path, options, diagnostic);
+    return .llvm;
+}
+
+fn compileLlvm(
     arena: std.mem.Allocator,
     source: *const zrmir.schema.Module,
     path: []const u8,

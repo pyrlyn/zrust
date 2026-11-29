@@ -5,3 +5,4 @@ target/
 *.zrmir
 .DS_Store
 .rtok/
+zig-pkg/

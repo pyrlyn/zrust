@@ -19,7 +19,11 @@ const usage =
     \\module names.
     \\
     \\Environment:
-    \\  ZRUST_VERIFY_IR=1   have LLVM verify the IR of every module before compiling it (the tests do)
+    \\  ZRUST_VERIFY_IR=1              have LLVM verify the IR of every module before compiling it (the tests do)
+    \\  ZRUST_BACKEND=auto|llvm|zjit   the code generator: `auto`, the default, writes an unoptimized object file
+    \\                                 with zjit and anything else with LLVM, and gives LLVM a module zjit refuses;
+    \\                                 `zjit` makes that refusal an error
+    \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
     \\
 ;
 
@@ -69,6 +73,10 @@ const Unit = struct {
 
     const Result = union(enum) {
         compiled,
+        /// Compiled by zjit, as `ZRUST_ZJIT_VERBOSE` reports.
+        zjit,
+        /// Compiled by LLVM after zjit refused it, for this reason.
+        fallback: []const u8,
         /// What `--check` says of a module that passed.
         checked: []const u8,
         /// Why the module was not compiled.
@@ -150,6 +158,13 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
 
+    const backend_name = init.environ_map.get("ZRUST_BACKEND") orelse "auto";
+    options.backend = std.meta.stringToEnum(codegen.Backend, backend_name) orelse {
+        std.debug.print("zrust-codegen: ZRUST_BACKEND is `{s}`, and is one of auto, llvm and zjit\n", .{backend_name});
+        return 2;
+    };
+    const verbose = if (init.environ_map.get("ZRUST_ZJIT_VERBOSE")) |value| std.mem.eql(u8, value, "1") else false;
+
     if (inputs.len == 0) {
         std.debug.print("zrust-codegen: no input modules\n{s}", .{usage});
         return 2;
@@ -183,6 +198,8 @@ pub fn main(init: std.process.Init) !u8 {
     var failed = false;
     for (units) |*unit| switch (unit.result) {
         .compiled => {},
+        .zjit => if (verbose) std.debug.print("zrust-codegen: {s}: zjit\n", .{unit.in}),
+        .fallback => |reason| if (verbose) std.debug.print("zrust-codegen: {s}: LLVM, zjit refused it: {s}\n", .{ unit.in, reason }),
         .checked => |summary| try out.print("{s}\n", .{summary}),
         .failed => |reason| {
             std.debug.print("zrust-codegen: {s}\n", .{reason});
@@ -276,11 +293,15 @@ fn process(
             module.allocs.len,
         }),
     };
-    codegen.compile(arena, &module, out_path, options, &diagnostic) catch |err| switch (err) {
+    const compiled = codegen.compile(arena, io, &module, out_path, options, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
-    return .compiled;
+    return switch (compiled) {
+        .llvm => .compiled,
+        .zjit => .zjit,
+        .fallback => |reason| .{ .fallback = try results.dupe(u8, reason) },
+    };
 }
 
 /// The diagnostic of a unit, copied out of the arena that dies with it.

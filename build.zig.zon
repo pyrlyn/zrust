@@ -3,7 +3,14 @@
     .version = "0.0.0",
     .fingerprint = 0xb53652cf69d6b6c7,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        // The code generator of unoptimized builds (`src/codegen/zjit.zig`, docs/ZJIT.md): pyrlyn/zjit at the merge
+        // of pyrlyn/zjit#86, which added object files and the IR they need.
+        .zjit = .{
+            .url = "git+https://github.com/pyrlyn/zjit#d3b92e21c0811882e6bcc1531fb0ebe57a4ae5c9",
+            .hash = "zjit-0.4.0-thJb0W8JHwEgnhyW3QpFchfEdOl31PZ5BlzMRkWGVULa",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

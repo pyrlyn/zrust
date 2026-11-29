@@ -116,3 +116,28 @@ varies far less and is the better measure of the change (−10%). All 1,607 test
 ```sh
 scripts/bench_tokio.py --tokio ~/src/tokio --out ~/bench-out --runs 3 --test --base ~/zrust-main stock nightly zrust-base zrust
 ```
+
+## zjit (T18)
+
+Since T18 an unoptimized unit goes through zjit when zjit can compile it ([`ZJIT.md`](ZJIT.md)), and through LLVM
+otherwise. The same tokio test build, on the same machine on 29–30 November 2026:
+
+- `scripts/bench_tokio.py --runs 3 --test stock zrust` with the default `ZRUST_BACKEND=auto`: every build succeeded,
+  and after the third all 1,607 tests of the 190 test binaries passed, as with stock rustc 1.100.0.
+- One build with `ZRUST_ZJIT_VERBOSE=1`: of 11,561 codegen units zjit compiled 1,714 (14.8%), LLVM the other 9,847.
+  The reasons zjit gave: a call that may unwind 4,935 (Cargo builds tests with `panic=unwind`, and zjit writes no
+  unwind tables), returning a value in memory on AArch64 2,387, returning a pair of scalars 2,197, an intrinsic 182,
+  a `cast` pass mode of mixed registers 89, a thread-local static 22, other 35.
+- Clean builds on top of T19, the three variants interleaved (stock, ZRust with `ZRUST_BACKEND=llvm`, ZRust with
+  the default), three rounds, wall time and CPU time (user + system of every process, `/usr/bin/time -p`). The
+  machine was shared, with a load average of 30 to 36:
+
+  | variant | wall, s (runs) | wall, median | CPU, s (runs) | CPU, median |
+  | --- | --- | ---: | --- | ---: |
+  | stock rustc 1.100.0 | 31.1, 32.6, 25.8 | 31.1 | 190.3, 191.7, 184.4 | 190.3 |
+  | ZRust, LLVM only | 41.6, 30.2, 30.1 | 30.2 | 232.2, 228.6, 223.6 | 228.6 |
+  | ZRust, zjit with LLVM fallback | 34.0, 28.3, 31.0 | 31.0 | 235.6, 225.7, 220.6 | 225.7 |
+
+zjit saves about 1% of CPU time against LLVM alone, less than the runs vary: **no measurable speed-up**. With one
+unit in seven on zjit, mostly small ones, and the JSON of every unit still written and decoded, the code generator is
+not where this build spends its time. The units zjit takes are compiled without line tables.

@@ -9,6 +9,6 @@ Approved work that is not in `plan/` yet. Phases and their exit criteria are def
 - **A binary encoding of ZRMIR.** After T15, decoding JSON is a third of the time the code generator spends on an
   unoptimized codegen unit, and the shim spends three times longer writing it than rustc's front end spends on the
   crate (the numbers are in `plan/README.md`).
-- **A code generator on [`pyrlyn/zjit`](https://github.com/pyrlyn/zjit) for unoptimized builds**, selected instead of
-  LLVM when nothing is optimized. It needs first, in zjit: object file output (Mach-O and ELF, relocations, data
-  sections, unwind tables) and the lowering of floats, wide integers and aggregates.
+- **More of the unoptimized build on zjit** (T18 put units on zjit where it can, `docs/ZJIT.md`). zjit needs, in
+  zjit itself: unwind tables (compact unwind and `.eh_frame`), indirect calls, two-register returns, the `x8` result
+  pointer on AArch64, stack-passed arguments, and DWARF line tables; zrust then lowers what they allow.

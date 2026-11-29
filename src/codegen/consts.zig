@@ -126,10 +126,15 @@ fn bytesOf(l: *const Lowering, memory: *const schema.Memory, from: usize, len: u
 
 /// The integer in `size` initialised bytes, at most sixteen of them, as LLVM takes one: the low word first.
 pub fn integer(l: *const Lowering, memory: *const schema.Memory, from: usize, size: usize) [2]u64 {
+    return integerOf(l.source, memory, from, size);
+}
+
+/// `integer` for a module being compiled by any code generator.
+pub fn integerOf(source: *const schema.Module, memory: *const schema.Memory, from: usize, size: usize) [2]u64 {
     var words = [2]u64{ 0, 0 };
     for (0..size) |at| {
         const byte: u64 = byteAt(memory, from + at).?;
-        const significance = switch (l.source.target.endian) {
+        const significance = switch (source.target.endian) {
             .little => at,
             .big => size - 1 - at,
         };
@@ -139,7 +144,7 @@ pub fn integer(l: *const Lowering, memory: *const schema.Memory, from: usize, si
 }
 
 /// The byte at an index, or null where the constant is not initialised.
-fn byteAt(memory: *const schema.Memory, at: usize) ?u8 {
+pub fn byteAt(memory: *const schema.Memory, at: usize) ?u8 {
     const digits = memory.bytes[at * 2 ..][0..2];
     if (std.mem.eql(u8, digits, "__")) return null;
     // The validator has checked the digits.

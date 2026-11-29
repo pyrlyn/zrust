@@ -35,7 +35,11 @@ RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (toki
 scripts/bench_tokio.py --tokio <tokio> --out <dir>      # clean-build benchmark against stock rustc
 zig build test                                          # everything below
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
+ZRUST_BACKEND=llvm zig-out/bin/zrust build hello.rs     # code generator: auto (default), llvm or zjit (docs/ZJIT.md)
 ```
+
+Unoptimized codegen units are compiled by [zjit](docs/ZJIT.md) where it can compile them, and by LLVM otherwise; `-O`
+builds use LLVM. `ZRUST_ZJIT_VERBOSE=1` reports which code generator took each unit.
 
 The driver starts the pinned nightly's rustc by the path `rustup which` gave when it was built, and replaces itself with it (`rustup run` if that file is gone). `zig-out/bin/zrust-rustc` is the same program as `zrust rustc`, for Cargo's `RUSTC`.
 
@@ -52,6 +56,7 @@ Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before i
 | `// expect-panic: <what fails>` | The program must die from a failed assertion instead of exiting: from the `abort` in the program's own panic handler. |
 | `// rustc-flags: <flags>` | Extra arguments for both compilers. |
 | `// unsupported: <reason>` | ZRust cannot build the program yet: the test expects its "is not supported yet" error instead of a binary. |
+| `// zjit: strict` | The unoptimized build uses zjit alone (`ZRUST_BACKEND=zjit`), and LLVM's tools read its object file. |
 
 Stock rustc builds and runs every program too, so a header that is wrong about Rust fails on its own. ZRust builds each supported program twice, with and without `-O`.
 

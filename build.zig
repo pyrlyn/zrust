@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     }).step);
 
     const llvm = findLlvm(b, llvm_config);
+    const llvm_bin_dir = trim(b.run(&.{ llvm_config, "--bindir" }));
     const llvm_c = b.addTranslateC(.{
         .root_source_file = b.path("src/llvm/c.h"),
         .target = target,
@@ -63,6 +64,10 @@ pub fn build(b: *std.Build) void {
     // libLLVM lives outside the system search path (mise or a versioned prefix), so the binary carries its location.
     codegen.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
     codegen.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
+    // zjit compiles unoptimized builds without LLVM (docs/ZJIT.md). Only its x86-64 and AArch64 code generators are
+    // needed, and none of its bytecode front end.
+    const zjit = b.dependency("zjit", .{ .target = target, .optimize = optimize, .bc2jit = false, .targets = "x86_64,aarch64" });
+    codegen.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
     b.installArtifact(codegen);
 
     const shim = installShim(b);
@@ -88,7 +93,9 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(addDumpTest(b, program.source, program.rustc_flags));
         test_step.dependOn(addDumpTest(b, program.source, concat(b, program.rustc_flags, &.{"-O"})));
         addRunPassTests(b, run_pass_step, program);
+        if (program.zjit_strict) test_step.dependOn(addZjitObjectTest(b, program, llvm_bin_dir));
     }
+    addZjitRefusalTests(b, test_step);
 
     // The largest Rust program in the repository whose license is ours to test with: about two thousand lines that
     // lean on generics, closures, trait objects and `std` collections far harder than `tests/run-pass` does.
@@ -202,6 +209,7 @@ fn installShim(b: *std.Build) Shim {
 ///     // expect-panic: <the assertion that fails>       (the program dies instead of exiting)
 ///     // rustc-flags: <arguments every compilation of the program needs>
 ///     // unsupported: <why zrust cannot compile the program yet>
+///     // zjit: strict                                   (the unoptimized build is zjit's alone, with no fallback)
 const Program = struct {
     name: []const u8,
     source: std.Build.LazyPath,
@@ -210,6 +218,7 @@ const Program = struct {
     exit_code: u8 = 0,
     panics: bool = false,
     unsupported: bool = false,
+    zjit_strict: bool = false,
 };
 
 fn runPassPrograms(b: *std.Build) []const Program {
@@ -256,6 +265,9 @@ fn runPassPrograms(b: *std.Build) []const Program {
                 program.rustc_flags = flags.items;
             } else if (std.mem.eql(u8, key, "unsupported")) {
                 program.unsupported = true;
+            } else if (std.mem.eql(u8, key, "zjit")) {
+                if (!std.mem.eql(u8, value, "strict")) std.process.fatal("{s}: `zjit: {s}` is not `zjit: strict`", .{ path, value });
+                program.zjit_strict = true;
             } else {
                 // A misspelled directive would otherwise read as a comment and the test would check less than it says.
                 std.process.fatal("{s}: unknown directive `{s}`", .{ path, key });
@@ -404,12 +416,83 @@ fn addRunPassTests(b: *std.Build, step: *std.Build.Step, program: *const Program
 
     for ([_][]const []const u8{ &.{}, &.{"-O"} }) |variant| {
         const rustc_args = concat(b, program.rustc_flags, variant);
-        const zrust = addZrustRustc(b, describe(b, "zrust", program.name, rustc_args), program.source, rustc_args);
+        // An unoptimized build goes through zjit wherever it can; `zjit: strict` takes away the fallback to LLVM.
+        const strict = program.zjit_strict and variant.len == 0;
+        const verb = if (strict) "zrust (zjit)" else "zrust";
+        const zrust = addZrustRustc(b, describe(b, verb, program.name, rustc_args), program.source, rustc_args);
+        if (strict) zrust.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
         zrust.addArg("-o");
         const exe = zrust.addOutputFileArg(stem);
         zrust.expectExitCode(0);
         step.dependOn(addRun(b, describe(b, "run", program.name, variant), exe, program, end));
     }
+}
+
+/// Writes the object file of a `zjit: strict` program with zjit and has LLVM's tools read all of it: the headers,
+/// sections, symbols and relocations, and the code. Linking and running it is the run-pass test.
+fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []const u8) *std.Build.Step {
+    const stem = std.fs.path.stem(program.name);
+    const rustc_args = concat(b, program.rustc_flags, &.{ "--emit=obj", "-C", "codegen-units=1" });
+    const zrust = addZrustRustc(b, describe(b, "zrust (zjit)", program.name, rustc_args), program.source, rustc_args);
+    zrust.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    // The object is named after its codegen unit, as rustc names it, in the directory it is asked for.
+    zrust.addArg("--out-dir");
+    const objects = zrust.addOutputDirectoryArg(b.fmt("{s}-objects", .{stem}));
+    zrust.expectExitCode(0);
+
+    // A shell finds the one object by its extension; the tools read all of it.
+    const tools = b.fmt(
+        \\set -e
+        \\for object in "$1"/*.o; do
+        \\  "{0s}/llvm-readobj" --file-headers --sections --symbols --relocations "$object"
+        \\  "{0s}/llvm-objdump" --disassemble --reloc "$object" > /dev/null
+        \\done
+    , .{llvm_bin_dir});
+    const check = std.Build.Step.Run.create(b, b.fmt("llvm-readobj and llvm-objdump {s} (zjit)", .{stem}));
+    check.addArgs(&.{ "sh", "-c", tools, "sh" });
+    check.addDirectoryArg(objects);
+    // A symbol the program defines, which the tool finds only by reading the symbol table to its end.
+    check.expectStdOutMatch("main");
+    check.expectExitCode(0);
+    return &check.step;
+}
+
+/// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
+fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
+    // 128-bit integers are beyond zjit's registers on either target.
+    const wide = b.path("tests/run-pass/ops.rs");
+    const flags: []const []const u8 = &.{ "-C", "panic=abort", "-C", "default-linker-libraries" };
+    const strict = addZrustRustc(b, "refuse i128 under ZRUST_BACKEND=zjit", wide, flags);
+    strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    strict.addArg("-o");
+    _ = strict.addOutputFileArg("ops");
+    strict.expectStdErrMatch("an integer of 128 bits is not supported by zjit");
+    strict.expectExitCode(1);
+    step.dependOn(&strict.step);
+
+    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", wide, flags);
+    fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
+    fallback.addArg("-o");
+    _ = fallback.addOutputFileArg("ops");
+    fallback.expectStdErrMatch("LLVM, zjit refused it: ");
+    fallback.expectExitCode(0);
+    step.dependOn(&fallback.step);
+
+    const optimized = addZrustRustc(b, "refuse -O under ZRUST_BACKEND=zjit", b.path("tests/run-pass/exit42.rs"), &.{ "-O", "-C", "panic=abort" });
+    optimized.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    optimized.addArg("-o");
+    _ = optimized.addOutputFileArg("exit42");
+    optimized.expectStdErrMatch("zjit writes only unoptimized object files");
+    optimized.expectExitCode(1);
+    step.dependOn(&optimized.step);
+
+    const unknown = addZrustRustc(b, "refuse an unknown ZRUST_BACKEND", b.path("tests/run-pass/exit42.rs"), &.{ "-C", "panic=abort" });
+    unknown.setEnvironmentVariable("ZRUST_BACKEND", "cranelift");
+    unknown.addArg("-o");
+    _ = unknown.addOutputFileArg("exit42");
+    unknown.expectStdErrMatch("ZRUST_BACKEND is `cranelift`, and is one of auto, llvm and zjit");
+    unknown.expectExitCode(1);
+    step.dependOn(&unknown.step);
 }
 
 fn addRun(
