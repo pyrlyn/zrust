@@ -4,6 +4,7 @@
 // expect-stdout: gamma
 // expect-stdout: a C string
 // expect-stdout: the last line, through a static of the C library
+// zjit: strict
 // rustc-flags: --edition 2024 -C panic=abort -C default-linker-libraries
 
 #![no_std]

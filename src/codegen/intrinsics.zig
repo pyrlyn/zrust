@@ -428,7 +428,7 @@ const Site = struct {
     fn constArg(site: Site, index: usize) codegen.Error!u128 {
         const l = site.f.l;
         switch ((try site.genericArg(index)).*) {
-            .@"const" => |*constant| if (function.bitsOf(l, constant)) |bits| return bits,
+            .@"const" => |*constant| if (function.bitsOf(l.source, constant)) |bits| return bits,
             else => {},
         }
         return l.malformed("generic argument {d} of `{s}` is not a constant written out", .{ index, site.intrinsic.name });

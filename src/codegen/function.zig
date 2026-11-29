@@ -139,7 +139,7 @@ pub fn unsized(layout: *const schema.Layout) bool {
 
 /// What a terminator does when its callee unwinds, for a callee of this ABI. One that cannot unwind never takes the
 /// path the MIR has for that: rustc decides by the ABI in the same way.
-fn unwindOf(fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) schema.UnwindAction {
+pub fn unwindOf(fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) schema.UnwindAction {
     return if (fn_abi.can_unwind) unwind else .@"unreachable";
 }
 
@@ -158,18 +158,18 @@ fn unwindsInto(
 
 /// The ABI a call is made through. Null for the two callees that are no functions to call: an intrinsic rustc has no
 /// body for, which is lowered where it stands, and an LLVM intrinsic.
-fn calledThrough(l: *const Lowering, call: *const @FieldType(schema.TerminatorKind, "call")) ?*const schema.FnAbi {
+pub fn calledThrough(source: *const schema.Module, call: *const @FieldType(schema.TerminatorKind, "call")) ?*const schema.FnAbi {
     switch (call.callee) {
         .intrinsic => |intrinsic| if (intrinsic.fallback == null) return null,
         else => {},
     }
-    return &l.source.fn_abis[(call.abi orelse return null).index()];
+    return &source.fn_abis[(call.abi orelse return null).index()];
 }
 
 /// Whether an assertion is checked at all. The ones on arithmetic are in the MIR of a function whoever compiles it,
 /// and it is the crate being compiled that says whether arithmetic is checked: rustc leaves them out here in the same
 /// way.
-fn checked(l: *const Lowering, assert: *const @FieldType(schema.TerminatorKind, "assert")) bool {
+pub fn checked(source: *const schema.Module, assert: *const @FieldType(schema.TerminatorKind, "assert")) bool {
     const optional = switch (assert.msg) {
         .overflow_neg => true,
         .overflow => |overflow| switch (overflow.op) {
@@ -178,7 +178,7 @@ fn checked(l: *const Lowering, assert: *const @FieldType(schema.TerminatorKind, 
         },
         else => false,
     };
-    return !optional or l.source.overflow_checks;
+    return !optional or source.overflow_checks;
 }
 
 pub const Function = struct {
@@ -325,7 +325,7 @@ pub const Function = struct {
             var next: std.ArrayList(schema.BlockId) = .empty;
             switch (blocks[index].terminator.kind) {
                 .goto => |goto| try next.append(l.arena, goto.target),
-                .switch_int => |*switch_int| if (decided(l, &blocks[index])) |only| {
+                .switch_int => |*switch_int| if (decided(l.source, &blocks[index])) |only| {
                     try next.append(l.arena, only);
                 } else {
                     for (switch_int.branches) |branch| try next.append(l.arena, branch.target);
@@ -342,11 +342,11 @@ pub const Function = struct {
                 },
                 .call => |*call| {
                     if (call.target) |target| try next.append(l.arena, target);
-                    if (calledThrough(l, call)) |fn_abi| try unwindsInto(l, &next, fn_abi, call.unwind);
+                    if (calledThrough(l.source, call)) |fn_abi| try unwindsInto(l, &next, fn_abi, call.unwind);
                 },
                 .assert => |*assert| {
                     try next.append(l.arena, assert.target);
-                    if (checked(l, assert)) try unwindsInto(l, &next, try l.abiOf(assert.panic), assert.unwind);
+                    if (checked(l.source, assert)) try unwindsInto(l, &next, try l.abiOf(assert.panic), assert.unwind);
                 },
                 .inline_asm => |inline_asm| if (inline_asm.destination) |target| try next.append(l.arena, target),
                 .@"resume", .abort, .@"return", .@"unreachable" => {},
@@ -950,7 +950,7 @@ pub const Function = struct {
         switch (terminator.kind) {
             .goto => |goto| _ = llvm.LLVMBuildBr(l.builder, f.blocks[goto.target.index()]),
             .switch_int => |*switch_int| {
-                if (decided(l, &f.body.blocks[f.at.?.block])) |only| {
+                if (decided(l.source, &f.body.blocks[f.at.?.block])) |only| {
                     _ = llvm.LLVMBuildBr(l.builder, f.blocks[only.index()]);
                     return;
                 }
@@ -990,7 +990,7 @@ pub const Function = struct {
     fn lowerAssert(f: *Function, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
         const l = f.l;
         const target = f.blocks[assert.target.index()];
-        if (!checked(l, assert)) {
+        if (!checked(l.source, assert)) {
             _ = llvm.LLVMBuildBr(l.builder, target);
             return;
         }
@@ -1211,7 +1211,7 @@ pub const Function = struct {
 
     fn lowerCall(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const l = f.l;
-        const fn_abi = calledThrough(l, call) orelse switch (call.callee) {
+        const fn_abi = calledThrough(l.source, call) orelse switch (call.callee) {
             // rustc has no body for it: what it does is for the code generator to know.
             .intrinsic => |*intrinsic| return intrinsics.lower(f, call, intrinsic),
             // The only other callee without an ABI, as the validator has checked.
@@ -1825,7 +1825,7 @@ pub const Function = struct {
 ///
 /// This has to find exactly what rustc finds (`try_const_mono_switchint`): rustc leaves out the functions that only
 /// the other sides of such a switch call, so a block this took for one that can run would call what nobody defines.
-fn decided(l: *const Lowering, block: *const schema.Block) ?schema.BlockId {
+pub fn decided(source: *const schema.Module, block: *const schema.Block) ?schema.BlockId {
     const switch_int = switch (block.terminator.kind) {
         .switch_int => |*switch_int| switch_int,
         else => return null,
@@ -1833,7 +1833,7 @@ fn decided(l: *const Lowering, block: *const schema.Block) ?schema.BlockId {
     const value: u128 = switch (switch_int.discr) {
         // The answer to a runtime check, which rustc has given.
         .runtime_checks => |checks| @intFromBool(checks.value),
-        .constant => |*constant| bitsOf(l, constant) orelse return null,
+        .constant => |*constant| bitsOf(source, constant) orelse return null,
         // A constant condition reaches the switch through a local: `_1 = const _; switchInt(move _1)`.
         .copy, .move => |discr| assigned: {
             var index = block.statements.len;
@@ -1848,7 +1848,7 @@ fn decided(l: *const Lowering, block: *const schema.Block) ?schema.BlockId {
             if (discr.projection.len != 0 or last.place.projection.len != 0 or last.place.local != discr.local) return null;
             break :assigned switch (last.rvalue) {
                 .use => |operand| switch (operand) {
-                    .constant => |*constant| bitsOf(l, constant) orelse return null,
+                    .constant => |*constant| bitsOf(source, constant) orelse return null,
                     else => return null,
                 },
                 else => return null,
@@ -1860,7 +1860,7 @@ fn decided(l: *const Lowering, block: *const schema.Block) ?schema.BlockId {
 }
 
 /// The bits of a constant that is an integer written out in full, and null for any other.
-pub fn bitsOf(l: *const Lowering, constant: *const schema.Const) ?u128 {
+pub fn bitsOf(source: *const schema.Module, constant: *const schema.Const) ?u128 {
     const memory = switch (constant.value) {
         .memory => |*memory| memory,
         .zero_sized => return null,
@@ -1868,7 +1868,7 @@ pub fn bitsOf(l: *const Lowering, constant: *const schema.Const) ?u128 {
     const size = memory.bytes.len / 2;
     if (memory.relocs.len != 0 or size == 0 or size > @sizeOf(u128)) return null;
     if (std.mem.find(u8, memory.bytes, "__") != null) return null;
-    const low, const high = consts.integer(l, memory, 0, size);
+    const low, const high = consts.integerOf(source, memory, 0, size);
     return @as(u128, high) << 64 | low;
 }
 

@@ -1,0 +1,2129 @@
+//! Lowers one MIR body to zjit IR, as text for `zjit.ir.parse`.
+//!
+//! The lowering is the one of `function.zig` without LLVM: every local lives in a frame slot, and every use reads or
+//! writes it there. A scalar is loaded into a virtual register as a 64-bit integer (extended as its type is signed or
+//! not) or as an `f32`/`f64`, worked on, and stored back with the width of its type, which is what wraps it. Anything
+//! else is so many bytes, copied from place to place.
+//!
+//! zjit has no instructions for some of what MIR does; those are built from the ones it has (comparisons into a
+//! boolean are branches, unsigned 64-bit division is a few signed steps). What cannot be built is refused.
+
+const std = @import("std");
+
+const codegen = @import("../../codegen.zig");
+const schema = @import("../../zrmir/schema.zig");
+const function = @import("../function.zig");
+const consts = @import("../consts.zig");
+const zjit = @import("../zjit.zig");
+
+const Unit = zjit.Unit;
+const VReg = u32;
+
+/// The largest alignment zjit gives a frame slot. A local that asks for more gets a larger slot, and its address is
+/// rounded up.
+const slot_align_max = 16;
+/// Copies of up to this many bytes are made of loads and stores; longer ones call `memcpy`.
+const inline_copy_max = 64;
+/// Bytes in a word, a pointer and a general-purpose register.
+const word = zjit.pointer_bytes;
+/// Integer and floating-point argument registers in zjit's calling conventions (System V, AAPCS64), counted apart.
+const gp_arg_regs_x86_64 = 6;
+const gp_arg_regs_aarch64 = 8;
+const fp_arg_regs = 8;
+/// The bit that is the sign of a float of either width, as an integer of that width.
+const f32_sign = 0x8000_0000;
+const f64_sign: i64 = std.math.minInt(i64);
+
+/// A pointer: a frame slot or a virtual register, and a distance from it.
+const Addr = struct {
+    base: Base,
+    disp: i64 = 0,
+
+    const Base = union(enum) { slot: u32, vreg: VReg };
+
+    fn offset(a: Addr, by: u64) Addr {
+        return .{ .base = a.base, .disp = a.disp +% @as(i64, @bitCast(by)) };
+    }
+};
+
+/// Where a value lives, as `function.Place`.
+const Place = struct {
+    addr: Addr,
+    ty: schema.TypeId,
+    layout: *const schema.Layout,
+    /// What the wide pointer the place was reached through carries: a length or a vtable.
+    extra: ?VReg = null,
+    /// The variant an enum is seen as.
+    variant: ?u32 = null,
+};
+
+const Value = struct { v: VReg, kind: schema.Scalar };
+
+const Read = union(enum) {
+    nothing,
+    scalar: Value,
+    memory: Place,
+};
+
+/// The type a virtual register holds.
+const Ty = enum {
+    i64,
+    f32,
+    f64,
+
+    fn suffix(t: Ty) []const u8 {
+        return switch (t) {
+            .i64 => "",
+            .f32 => ".f32",
+            .f64 => ".f64",
+        };
+    }
+};
+
+/// How a value travels between a caller and a callee, as `abi.Passed`.
+const Passed = union(enum) {
+    ignore,
+    direct: schema.Scalar,
+    pair: Pair,
+    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of.
+    cast: struct { unit: u64, count: u64 },
+    /// In memory, by a pointer aligned to this.
+    indirect: u64,
+
+    const Pair = @FieldType(schema.ValueRepr, "scalar_pair");
+};
+
+const boolean: schema.Scalar = .{ .primitive = .bool, .valid_range = null };
+const usize_kind: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = 64, .signed = false } }, .valid_range = null };
+
+pub fn lower(u: *Unit, item: *const schema.Function, fn_abi: *const schema.FnAbi) codegen.Error![]const u8 {
+    var b: Body = .{ .u = u, .mir = &item.body, .fn_abi = fn_abi, .track_caller = item.track_caller };
+    b.lowerBody() catch |err| {
+        if (err == error.CodegenFailed) if (b.at) |at| {
+            u.diagnostic.message = try std.fmt.allocPrint(u.arena, "bb{d}[{d}]: {s}", .{ at.block, at.statement, u.diagnostic.message });
+        };
+        return err;
+    };
+    return b.finish();
+}
+
+const Body = struct {
+    u: *Unit,
+    mir: *const schema.Body,
+    fn_abi: *const schema.FnAbi,
+    track_caller: bool,
+    /// The instructions, after the header `finish` writes.
+    out: std.ArrayList(u8) = .empty,
+    slots: std.ArrayList(SlotDecl) = .empty,
+    params: std.ArrayList(Ty) = .empty,
+    ret_ty: Ty = .i64,
+    /// The next virtual register; the parameters come first.
+    next: VReg = 0,
+    labels: u32 = 0,
+    locals: []Place = &.{},
+    ret: Passed = .ignore,
+    /// The pointer the caller passed for a result returned in memory, which is returned again.
+    ret_pointer: ?VReg = null,
+    /// Where the location of the caller is kept, in a function that is given it.
+    location_slot: ?Addr = null,
+    at: ?struct { block: usize, statement: usize } = null,
+
+    const SlotDecl = struct { size: u64, @"align": u64 };
+
+    fn unsupported(b: *const Body, comptime what: []const u8, args: anytype) codegen.Error {
+        return b.u.unsupported(what, args);
+    }
+
+    fn malformed(b: *const Body, comptime what: []const u8, args: anytype) codegen.Error {
+        return b.u.malformed(what, args);
+    }
+
+    // ---- Text -----------------------------------------------------------------------------------------------------
+
+    fn emit(b: *Body, comptime format: []const u8, args: anytype) codegen.Error!void {
+        try b.out.print(b.u.arena, "  " ++ format ++ "\n", args);
+    }
+
+    fn vreg(b: *Body) VReg {
+        defer b.next += 1;
+        return b.next;
+    }
+
+    fn label(b: *Body) u32 {
+        defer b.labels += 1;
+        return b.labels;
+    }
+
+    fn bind(b: *Body, l: u32) codegen.Error!void {
+        try b.out.print(b.u.arena, "z{d}:\n", .{l});
+    }
+
+    fn finish(b: *Body) codegen.Error![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        const arena = b.u.arena;
+        try text.print(arena, "func f {d}", .{b.params.items.len});
+        const typed_signature = b.ret_ty != .i64 or for (b.params.items) |t| {
+            if (t != .i64) break true;
+        } else false;
+        if (typed_signature) {
+            for (b.params.items) |t| try text.print(arena, " {s}", .{@tagName(t)});
+            try text.print(arena, " -> {s}", .{@tagName(b.ret_ty)});
+        }
+        try text.append(arena, '\n');
+        for (b.slots.items) |s| try text.print(arena, "slot {d} {d}\n", .{ s.size, s.@"align" });
+        try text.appendSlice(arena, b.out.items);
+        return text.items;
+    }
+
+    fn constant(b: *Body, value: i64) codegen.Error!VReg {
+        const v = b.vreg();
+        try b.emit("v{d} = const {d}", .{ v, value });
+        return v;
+    }
+
+    fn arith(b: *Body, op: []const u8, x: VReg, y: VReg) codegen.Error!VReg {
+        const v = b.vreg();
+        try b.emit("v{d} = {s} v{d} v{d}", .{ v, op, x, y });
+        return v;
+    }
+
+    fn arithImm(b: *Body, op: []const u8, x: VReg, imm: i64) codegen.Error!VReg {
+        return b.arith(op, x, try b.constant(imm));
+    }
+
+    /// Jumps to the code after a call that does not return, which never runs: zjit asks every block to end in a jump.
+    fn deadEnd(b: *Body) codegen.Error!void {
+        const l = b.label();
+        try b.emit("br z{d}", .{l});
+        try b.bind(l);
+        try b.emit("br z{d}", .{l});
+    }
+
+    // ---- Memory ---------------------------------------------------------------------------------------------------
+
+    /// A frame slot of `size` bytes aligned to `alignment`.
+    fn slot(b: *Body, size: u64, alignment: u64) codegen.Error!Addr {
+        const al = @max(alignment, 1);
+        const index: u32 = @intCast(b.slots.items.len);
+        if (al <= slot_align_max) {
+            try b.slots.append(b.u.arena, .{ .size = @max(size, 1), .@"align" = al });
+            return .{ .base = .{ .slot = index } };
+        }
+        // Room to round the address up to the alignment.
+        try b.slots.append(b.u.arena, .{ .size = size + al - slot_align_max, .@"align" = slot_align_max });
+        const start = try b.slotAddress(index);
+        const rounded = try b.arithImm("add", start, @intCast(al - 1));
+        return .{ .base = .{ .vreg = try b.arithImm("and", rounded, -@as(i64, @intCast(al))) } };
+    }
+
+    fn slotAddress(b: *Body, index: u32) codegen.Error!VReg {
+        const v = b.vreg();
+        try b.emit("v{d} = slot {d}", .{ v, index });
+        return v;
+    }
+
+    /// The base register of an address and a displacement that fits an instruction.
+    fn based(b: *Body, a: Addr) codegen.Error!struct { VReg, i32 } {
+        const base = switch (a.base) {
+            .slot => |index| try b.slotAddress(index),
+            .vreg => |v| v,
+        };
+        if (std.math.cast(i32, a.disp)) |disp| return .{ base, disp };
+        return .{ try b.arithImm("add", base, a.disp), 0 };
+    }
+
+    /// The address as a value.
+    fn pointer(b: *Body, a: Addr) codegen.Error!VReg {
+        const base, const disp = try b.based(a);
+        if (disp == 0) return base;
+        return b.arithImm("add", base, disp);
+    }
+
+    fn loadKind(b: *const Body, kind: schema.Scalar) codegen.Error!struct { []const u8, Ty } {
+        return switch (kind.primitive) {
+            .bool => .{ "load.u8", .i64 },
+            .int => |int| switch (int.bits) {
+                8 => .{ if (int.signed) "load.s8" else "load.u8", .i64 },
+                16 => .{ if (int.signed) "load.s16" else "load.u16", .i64 },
+                32 => .{ if (int.signed) "load.s32" else "load.u32", .i64 },
+                64 => .{ "load", .i64 },
+                else => b.unsupported("an integer of {d} bits", .{int.bits}),
+            },
+            .pointer => .{ "load", .i64 },
+            .float => |float| switch (float.format) {
+                .f32 => .{ "load.f32", .f32 },
+                .f64 => .{ "load.f64", .f64 },
+                else => b.unsupported("the float format `{s}`", .{@tagName(float.format)}),
+            },
+        };
+    }
+
+    fn storeKind(b: *const Body, kind: schema.Scalar) codegen.Error![]const u8 {
+        return switch (kind.primitive) {
+            .bool => "store.i8",
+            .int => |int| switch (int.bits) {
+                8 => "store.i8",
+                16 => "store.i16",
+                32 => "store.i32",
+                64 => "store",
+                else => b.unsupported("an integer of {d} bits", .{int.bits}),
+            },
+            .pointer => "store",
+            .float => |float| switch (float.format) {
+                .f32 => "store.f32",
+                .f64 => "store.f64",
+                else => b.unsupported("the float format `{s}`", .{@tagName(float.format)}),
+            },
+        };
+    }
+
+    fn tyOf(b: *const Body, kind: schema.Scalar) codegen.Error!Ty {
+        _, const ty = try b.loadKind(kind);
+        return ty;
+    }
+
+    fn loadScalar(b: *Body, from: Addr, kind: schema.Scalar) codegen.Error!Value {
+        const op, _ = try b.loadKind(kind);
+        const base, const disp = try b.based(from);
+        const v = b.vreg();
+        try b.emit("v{d} = {s} v{d} {d}", .{ v, op, base, disp });
+        return .{ .v = v, .kind = kind };
+    }
+
+    fn storeScalar(b: *Body, value: Value, into: Addr, kind: schema.Scalar) codegen.Error!void {
+        // A float goes only where a float of the same width belongs; integers, booleans and pointers are one class
+        // here, and the store takes the width of the place.
+        if (isFloat(value.kind) or isFloat(kind)) {
+            if (!std.meta.eql(value.kind.primitive, kind.primitive)) return b.malformed("a value of one kind is assigned to a place of another", .{});
+        }
+        const op = try b.storeKind(kind);
+        const base, const disp = try b.based(into);
+        try b.emit("{s} v{d} {d} v{d}", .{ op, base, disp, value.v });
+    }
+
+    fn loadPair(b: *Body, from: Addr, pair: Passed.Pair) codegen.Error![2]Value {
+        return .{ try b.loadScalar(from, pair.a), try b.loadScalar(from.offset(pair.b_offset), pair.b) };
+    }
+
+    fn storePair(b: *Body, into: Addr, pair: Passed.Pair, x: Value, y: Value) codegen.Error!void {
+        try b.storeScalar(x, into, pair.a);
+        try b.storeScalar(y, into.offset(pair.b_offset), pair.b);
+    }
+
+    /// MIR never assigns a value to a place that overlaps it.
+    fn copyBytes(b: *Body, into: Addr, from: Addr, size: u64) codegen.Error!void {
+        if (size == 0) return;
+        if (size > inline_copy_max) {
+            const n = try b.constant(@intCast(size));
+            _ = try b.callC("memcpy", &.{ try b.pointer(into), try b.pointer(from), n }, .i64);
+            return;
+        }
+        const Chunk = struct { bytes: u64, load: []const u8, store: []const u8 };
+        const chunks = [_]Chunk{
+            .{ .bytes = 8, .load = "load", .store = "store" },
+            .{ .bytes = 4, .load = "load.u32", .store = "store.i32" },
+            .{ .bytes = 2, .load = "load.u16", .store = "store.i16" },
+            .{ .bytes = 1, .load = "load.u8", .store = "store.i8" },
+        };
+        const src_base, const src_disp = try b.based(from);
+        const dst_base, const dst_disp = try b.based(into);
+        var done: u64 = 0;
+        for (chunks) |chunk| {
+            while (size - done >= chunk.bytes) : (done += chunk.bytes) {
+                const v = b.vreg();
+                const at: i64 = @intCast(done);
+                try b.emit("v{d} = {s} v{d} {d}", .{ v, chunk.load, src_base, src_disp + at });
+                try b.emit("{s} v{d} {d} v{d}", .{ chunk.store, dst_base, dst_disp + at, v });
+            }
+        }
+    }
+
+    /// Calls a function of the platform's C library by name.
+    fn callC(b: *Body, name: []const u8, args: []const VReg, ret: Ty) codegen.Error!VReg {
+        _ = try b.u.named(name);
+        return b.callNamed(name, args, ret);
+    }
+
+    fn callNamed(b: *Body, name: []const u8, args: []const VReg, ret: Ty) codegen.Error!VReg {
+        const v = b.vreg();
+        try b.out.print(b.u.arena, "  v{d} = call{s} @{s}", .{ v, ret.suffix(), name });
+        for (args) |arg| try b.out.print(b.u.arena, " v{d}", .{arg});
+        try b.out.append(b.u.arena, '\n');
+        return v;
+    }
+
+    /// Stops the program, where it is wrong to get to.
+    fn trap(b: *Body) codegen.Error!void {
+        _ = try b.callC("abort", &.{}, .i64);
+        try b.deadEnd();
+    }
+
+    // ---- Types and ABIs -------------------------------------------------------------------------------------------
+
+    fn laidOut(b: *const Body, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
+        const ty = b.u.typeOf(id);
+        return b.u.layoutOf(ty.layout orelse return b.unsupported(what ++ " of `{s}`, a type without a layout", .{ty.name}));
+    }
+
+    fn sized(b: *const Body, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
+        const layout = try b.laidOut(id, what);
+        if (function.unsized(layout)) return b.unsupported(what ++ " of the unsized type `{s}`", .{b.u.typeOf(id).name});
+        return layout;
+    }
+
+    fn local(b: *Body, ty: schema.TypeId) codegen.Error!Place {
+        const layout = try b.sized(ty, "a local");
+        return .{ .addr = try b.slot(layout.size, layout.@"align"), .ty = ty, .layout = layout };
+    }
+
+    fn classify(b: *const Body, arg: *const schema.ArgAbi) codegen.Error!Passed {
+        const layout = b.u.layoutOf(arg.layout);
+        const name = b.u.typeOf(arg.ty).name;
+        switch (arg.mode) {
+            .ignore => return .ignore,
+            .direct => return switch (layout.repr) {
+                .scalar => |repr| .{ .direct = repr.scalar },
+                else => b.unsupported("passing `{s}`, which is not a scalar, directly", .{name}),
+            },
+            .pair => return switch (layout.repr) {
+                .scalar_pair => |pair| .{ .pair = pair },
+                else => b.malformed("`{s}` is passed as a pair of scalars and is not one", .{name}),
+            },
+            .cast => |cast| {
+                const unit = cast.rest.unit;
+                const simple = cast.pad_i32_count == 0 and cast.rest_offset == null and cast.prefix.len == 0 and
+                    unit.kind == .integer and unit.size >= 1 and unit.size <= word and std.math.isPowerOfTwo(unit.size);
+                if (!simple) return b.unsupported("passing `{s}` in registers of mixed kinds", .{name});
+                const count = std.math.divCeil(u64, cast.rest.total, unit.size) catch unreachable;
+                return .{ .cast = .{ .unit = unit.size, .count = count } };
+            },
+            .indirect => |indirect| {
+                if (indirect.address_space orelse 0 != 0) return b.unsupported("passing `{s}` in another address space", .{name});
+                if (indirect.mode != .pointer) return b.unsupported("passing `{s}` on the stack", .{name});
+                return .{ .indirect = indirect.attrs.pointee_align orelse layout.@"align" };
+            },
+            .indirect_unsized => return b.unsupported("passing `{s}`, which has no size known when compiling", .{name}),
+        }
+    }
+
+    /// Checks that zjit can make or take calls of this ABI.
+    fn callable(b: *const Body, fn_abi: *const schema.FnAbi, defining: bool) codegen.Error!void {
+        if (fn_abi.c_variadic) return b.unsupported("a C-variadic function", .{});
+        switch (fn_abi.conv) {
+            .c, .rust => {},
+            // These callees keep more registers than C asks of them, so a call as to C is a correct call of them.
+            // A definition would keep too few.
+            .cold, .preserve_most, .preserve_all => if (defining) {
+                return b.unsupported("defining a function of the `{s}` calling convention", .{@tagName(fn_abi.conv)});
+            },
+            else => return b.unsupported("the calling convention `{s}`", .{@tagName(fn_abi.conv)}),
+        }
+    }
+
+    /// Checks that values of these types fit the argument registers: zjit passes nothing on the stack.
+    fn registersFit(b: *const Body, tys: []const Ty) codegen.Error!void {
+        var gp: u32 = 0;
+        var fp: u32 = 0;
+        for (tys) |t| switch (t) {
+            .i64 => gp += 1,
+            .f32, .f64 => fp += 1,
+        };
+        const gp_regs: u32 = if (b.u.module.target.arch == .x86_64) gp_arg_regs_x86_64 else gp_arg_regs_aarch64;
+        if (gp > gp_regs or fp > fp_arg_regs) return b.unsupported("passing more arguments than there are registers for them", .{});
+    }
+
+    // ---- The body -------------------------------------------------------------------------------------------------
+
+    fn param(b: *Body, ty: Ty) codegen.Error!VReg {
+        try b.params.append(b.u.arena, ty);
+        return b.vreg();
+    }
+
+    fn lowerBody(b: *Body) codegen.Error!void {
+        const u = b.u;
+        const mir = b.mir;
+        try b.callable(b.fn_abi, true);
+        const args = mir.locals[1..][0..mir.arg_count];
+        const taken_apart: []const schema.TypeId = if (mir.spread_arg) |last| fields: {
+            if (args.len == 0 or last.index() != args.len) {
+                return b.malformed("the argument a caller passes field by field is not the last one", .{});
+            }
+            const ty = u.typeOf(args[args.len - 1].ty);
+            break :fields switch (ty.kind) {
+                .tuple => |tuple| tuple.fields,
+                else => return b.malformed("`{s}` is passed field by field and is not a tuple", .{ty.name}),
+            };
+        } else &.{};
+        const whole = args.len - @intFromBool(mir.spread_arg != null);
+        if (b.fn_abi.args.len != whole + taken_apart.len + @intFromBool(b.track_caller)) {
+            return b.unsupported("a function whose ABI has arguments the body does not name", .{});
+        }
+
+        // The parameters first: their registers are v0, v1, ... in the order the ABI passes them.
+        b.ret = try b.classify(&b.fn_abi.ret);
+        switch (b.ret) {
+            .indirect => {
+                // AArch64 passes the pointer in x8, outside the argument registers zjit knows.
+                if (u.module.target.arch != .x86_64) return b.unsupported("returning a value in memory on AArch64", .{});
+                b.ret_pointer = try b.param(.i64);
+            },
+            .pair => return b.unsupported("returning a pair of scalars", .{}),
+            .cast => |cast| if (cast.count > 1) return b.unsupported("returning a value in two registers", .{}),
+            .direct => |kind| b.ret_ty = try b.tyOf(kind),
+            .ignore => {},
+        }
+        const Incoming = struct { arg: *const schema.ArgAbi, passed: Passed, first: VReg };
+        const incoming = try u.arena.alloc(Incoming, b.fn_abi.args.len);
+        for (b.fn_abi.args, incoming) |*arg, *in| {
+            const passed = try b.classify(arg);
+            in.* = .{ .arg = arg, .passed = passed, .first = b.next };
+            switch (passed) {
+                .ignore => {},
+                .direct => |kind| _ = try b.param(try b.tyOf(kind)),
+                .pair => |pair| {
+                    _ = try b.param(try b.tyOf(pair.a));
+                    _ = try b.param(try b.tyOf(pair.b));
+                },
+                .cast => |cast| for (0..cast.count) |_| {
+                    _ = try b.param(.i64);
+                },
+                .indirect => _ = try b.param(.i64),
+            }
+        }
+        try b.registersFit(b.params.items);
+
+        try b.out.appendSlice(u.arena, "entry:\n");
+        const locals = try u.arena.alloc(Place, mir.locals.len);
+        locals[0] = if (b.ret_pointer) |p| .{
+            .addr = .{ .base = .{ .vreg = p } },
+            .ty = mir.locals[0].ty,
+            .layout = try b.sized(mir.locals[0].ty, "a result"),
+        } else try b.local(mir.locals[0].ty);
+        for (incoming[0..whole], args[0..whole], locals[1..][0..whole]) |in, declared, *place| {
+            place.* = try b.argument(in.arg, in.passed, in.first, declared.ty);
+        }
+        if (mir.spread_arg != null) {
+            const tuple = try b.local(args[whole].ty);
+            for (incoming[whole..][0..taken_apart.len], taken_apart, 0..) |in, field, index| {
+                const passed = try b.argument(in.arg, in.passed, in.first, field);
+                try b.write(try b.fieldOf(tuple, @intCast(index), field), try b.readPlace(passed));
+            }
+            locals[1 + whole] = tuple;
+        }
+        if (b.track_caller) {
+            const in = incoming[whole + taken_apart.len];
+            if (in.passed != .direct or in.passed.direct.primitive != .pointer) {
+                return b.malformed("the location of a caller is not passed as a pointer", .{});
+            }
+            // Kept in a slot: a register would have to live through the whole function.
+            const kept = try b.slot(word, word);
+            const base, const disp = try b.based(kept);
+            try b.emit("store v{d} {d} v{d}", .{ base, disp, in.first });
+            b.location_slot = kept;
+        }
+        for (mir.locals[1 + args.len ..], locals[1 + args.len ..]) |declared, *place| place.* = try b.local(declared.ty);
+        b.locals = locals;
+        try b.emit("br b0", .{});
+
+        const live = try b.reachable();
+        for (mir.blocks, live, 0..) |*block, is_live, index| {
+            try b.out.print(u.arena, "b{d}:\n", .{index});
+            if (!is_live) {
+                try b.emit("br b{d}", .{index});
+                continue;
+            }
+            for (block.statements, 0..) |*statement, statement_index| {
+                b.at = .{ .block = index, .statement = statement_index };
+                try b.lowerStatement(statement);
+            }
+            b.at = .{ .block = index, .statement = block.statements.len };
+            try b.lowerTerminator(&block.terminator);
+        }
+    }
+
+    /// The memory of an argument, with the value the caller passed in it.
+    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, ty: schema.TypeId) codegen.Error!Place {
+        const layout = try b.sized(ty, "an argument");
+        if (b.u.layoutOf(arg.layout).size != layout.size) return b.malformed("`{s}` is passed as a value of another size", .{b.u.typeOf(ty).name});
+        const place = try b.local(ty);
+        switch (passed) {
+            .ignore => {},
+            .direct => |kind| try b.storeScalar(.{ .v = first, .kind = kind }, place.addr, kind),
+            .pair => |pair| try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = first + 1, .kind = pair.b }),
+            .cast => |cast| try b.fromCast(first, cast.unit, cast.count, place.addr, layout.size),
+            // The caller made this memory for the call. It is copied into a slot all the same: the register would
+            // have to live through the whole function.
+            .indirect => try b.copyBytes(place.addr, .{ .base = .{ .vreg = first } }, layout.size),
+        }
+        return place;
+    }
+
+    /// Stores the registers of a `cast` pass mode into a value of `size` bytes.
+    fn fromCast(b: *Body, first: VReg, unit: u64, count: u64, into: Addr, size: u64) codegen.Error!void {
+        const scratch = try b.slot(unit * count, word);
+        const base, const disp = try b.based(scratch);
+        const store = try b.storeOfUnit(unit);
+        for (0..count) |k| {
+            try b.emit("{s} v{d} {d} v{d}", .{ store, base, disp + @as(i64, @intCast(k * unit)), first + @as(VReg, @intCast(k)) });
+        }
+        try b.copyBytes(into, scratch, @min(size, unit * count));
+    }
+
+    /// Loads a value of `size` bytes into the registers of a `cast` pass mode.
+    fn toCast(b: *Body, from: Addr, unit: u64, count: u64, size: u64) codegen.Error![]VReg {
+        const total = unit * count;
+        const scratch = try b.slot(total, word);
+        // The registers may be larger than the value: what is past its end must not be read from it.
+        if (size < total) {
+            const zero = try b.constant(0);
+            const base, const disp = try b.based(scratch);
+            const store = try b.storeOfUnit(unit);
+            var done: u64 = 0;
+            while (done < total) : (done += unit) try b.emit("{s} v{d} {d} v{d}", .{ store, base, disp + @as(i64, @intCast(done)), zero });
+        }
+        try b.copyBytes(scratch, from, @min(size, total));
+        const regs = try b.u.arena.alloc(VReg, count);
+        const base, const disp = try b.based(scratch);
+        const load = try b.loadOfUnit(unit);
+        for (regs, 0..) |*reg, k| {
+            reg.* = b.vreg();
+            try b.emit("v{d} = {s} v{d} {d}", .{ reg.*, load, base, disp + @as(i64, @intCast(k * unit)) });
+        }
+        return regs;
+    }
+
+    fn storeOfUnit(b: *const Body, unit: u64) codegen.Error![]const u8 {
+        return switch (unit) {
+            1 => "store.i8",
+            2 => "store.i16",
+            4 => "store.i32",
+            8 => "store",
+            else => b.malformed("an integer register of {d} bytes", .{unit}),
+        };
+    }
+
+    fn loadOfUnit(b: *const Body, unit: u64) codegen.Error![]const u8 {
+        return switch (unit) {
+            1 => "load.u8",
+            2 => "load.u16",
+            4 => "load.u32",
+            8 => "load",
+            else => b.malformed("an integer register of {d} bytes", .{unit}),
+        };
+    }
+
+    /// The blocks a run of the function can get to (`Function.reachable`), checking on the way that no callee
+    /// unwinds through this function: zjit writes no unwind tables, so nothing could unwind past it.
+    fn reachable(b: *Body) codegen.Error![]const bool {
+        const u = b.u;
+        const blocks = b.mir.blocks;
+        const live = try u.arena.alloc(bool, blocks.len);
+        @memset(live, false);
+        var pending: std.ArrayList(usize) = .empty;
+        live[0] = true;
+        try pending.append(u.arena, 0);
+        while (pending.pop()) |index| {
+            var next: std.ArrayList(schema.BlockId) = .empty;
+            b.at = .{ .block = index, .statement = blocks[index].statements.len };
+            switch (blocks[index].terminator.kind) {
+                .goto => |goto| try next.append(u.arena, goto.target),
+                .switch_int => |*switch_int| if (function.decided(u.source, &blocks[index])) |only| {
+                    try next.append(u.arena, only);
+                } else {
+                    for (switch_int.branches) |branch| try next.append(u.arena, branch.target);
+                    try next.append(u.arena, switch_int.otherwise);
+                },
+                .drop => |*drop| {
+                    try next.append(u.arena, drop.target);
+                    const glue: ?*const schema.FnAbi = switch (drop.glue) {
+                        .none => null,
+                        .direct => |direct| try u.abiOf(direct.symbol),
+                        .virtual => |virtual| &u.source.fn_abis[virtual.abi.index()],
+                    };
+                    if (glue) |fn_abi| try b.noUnwinding(fn_abi, drop.unwind);
+                },
+                .call => |*call| {
+                    if (call.target) |target| try next.append(u.arena, target);
+                    if (function.calledThrough(u.source, call)) |fn_abi| try b.noUnwinding(fn_abi, call.unwind);
+                },
+                .assert => |*assert| {
+                    try next.append(u.arena, assert.target);
+                    if (function.checked(u.source, assert)) try b.noUnwinding(try u.abiOf(assert.panic), assert.unwind);
+                },
+                .inline_asm => |inline_asm| if (inline_asm.destination) |target| try next.append(u.arena, target),
+                .@"resume", .abort, .@"return", .@"unreachable" => {},
+            }
+            for (next.items) |target| {
+                if (live[target.index()]) continue;
+                live[target.index()] = true;
+                try pending.append(u.arena, target.index());
+            }
+        }
+        b.at = null;
+        return live;
+    }
+
+    fn noUnwinding(b: *const Body, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) codegen.Error!void {
+        switch (function.unwindOf(fn_abi, unwind)) {
+            // A callee that unwinds where it must not is undefined behaviour, for zjit's code as for LLVM's.
+            .@"unreachable" => {},
+            .@"continue", .cleanup, .terminate => return b.unsupported("a call that may unwind (zjit writes no unwind tables; build with `-C panic=abort`)", .{}),
+        }
+    }
+
+    // ---- Statements -----------------------------------------------------------------------------------------------
+
+    fn lowerStatement(b: *Body, statement: *const schema.Statement) codegen.Error!void {
+        switch (statement.kind) {
+            .assign => |*assign| try b.lowerAssign(&assign.place, &assign.rvalue),
+            .storage_live, .storage_dead => {},
+            // A promise for an optimizer; there is none.
+            .assume => {},
+            .copy_nonoverlapping => |*copy| {
+                const from = try b.typed(&copy.src);
+                const src = try b.scalarIn(from.read, .pointer);
+                const dst = try b.scalarOf(&copy.dst, .pointer);
+                const count = try b.scalarOf(&copy.count, .int);
+                const element = try b.sized(try b.pointeeOf(from.ty), "a copy of values");
+                const size = try b.arithImm("mul", count.v, @intCast(element.size));
+                _ = try b.callC("memcpy", &.{ dst.v, src.v, size }, .i64);
+            },
+            .set_discriminant => |*set| try b.setDiscriminant(try b.variantOf(try b.placeOf(&set.place), set.variant)),
+        }
+    }
+
+    fn lowerAssign(b: *Body, place: *const schema.Place, assigned: *const schema.Rvalue) codegen.Error!void {
+        const into = try b.placeOf(place);
+        const value: Value = switch (assigned.*) {
+            .use => |*operand| return b.write(into, try b.read(operand)),
+            .copy_for_deref => |*source| return b.write(into, try b.readPlace(try b.placeOf(source))),
+            .aggregate => |*aggregate| return b.lowerAggregate(into, aggregate),
+            .repeat => |*repeat| return b.lowerRepeat(into, &repeat.operand, repeat.count),
+            .ref => |*ref| return b.pointerTo(into, &ref.place),
+            .address_of => |*raw| return b.pointerTo(into, &raw.place),
+            .binary_op => |*op| switch (op.op) {
+                .offset => moved: {
+                    const p = try b.typed(&op.left);
+                    const target = try b.sized(try b.pointeeOf(p.ty), "a pointer offset between values");
+                    const count = try b.scalarOf(&op.right, .int);
+                    const bytes = try b.arithImm("mul", count.v, @intCast(target.size));
+                    const base = try b.scalarIn(p.read, .pointer);
+                    break :moved .{ .v = try b.arith("add", base.v, bytes), .kind = base.kind };
+                },
+                .cmp => try b.threeWay(try b.scalarOf(&op.left, null), try b.scalarOf(&op.right, null), try b.scalarAt(into, "an ordering")),
+                else => operated: {
+                    const left = try b.read(&op.left);
+                    if (left == .memory) return b.unsupported("the operator `{s}` on wide pointers", .{@tagName(op.op)});
+                    break :operated try b.binary(op.op, try b.scalarIn(left, null), try b.scalarOf(&op.right, null), into);
+                },
+            },
+            .checked_binary_op => |*op| {
+                const pair = switch (into.layout.repr) {
+                    .scalar_pair => |pair| pair,
+                    else => return b.malformed("a checked operator assigns to a place that is not a pair of scalars", .{}),
+                };
+                const result, const overflowed = try b.checkedOp(op.op, try b.scalarOf(&op.left, .int), try b.scalarOf(&op.right, .int));
+                return b.storePair(into.addr, pair, result, overflowed);
+            },
+            .unary_op => |*op| switch (op.op) {
+                .ptr_metadata => return b.lowerMetadata(into, &op.operand),
+                else => try b.unary(op.op, try b.scalarOf(&op.operand, null)),
+            },
+            .cast => |*cast| return b.lowerCast(into, cast),
+            .discriminant => |*source| try b.discriminantOf(try b.placeOf(source), try b.scalarAt(into, "a discriminant")),
+            else => |*other| return b.unsupported("the rvalue `{s}`", .{@tagName(other.*)}),
+        };
+        try b.write(into, .{ .scalar = value });
+    }
+
+    fn scalarAt(b: *const Body, into: Place, comptime what: []const u8) codegen.Error!schema.Scalar {
+        return switch (into.layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => b.malformed(what ++ " is assigned to a place that holds no scalar", .{}),
+        };
+    }
+
+    // ---- Arithmetic -----------------------------------------------------------------------------------------------
+
+    const IntInfo = struct { bits: u32, signed: bool };
+
+    fn intInfo(b: *const Body, kind: schema.Scalar) codegen.Error!IntInfo {
+        return switch (kind.primitive) {
+            .int => |int| if (int.bits > 64) b.unsupported("an integer of {d} bits", .{int.bits}) else .{ .bits = int.bits, .signed = int.signed },
+            .bool => .{ .bits = 8, .signed = false },
+            .pointer => .{ .bits = 64, .signed = false },
+            .float => b.malformed("a float where an integer belongs", .{}),
+        };
+    }
+
+    fn isFloat(kind: schema.Scalar) bool {
+        return kind.primitive == .float;
+    }
+
+    /// A boolean (0 or 1) from a comparison of two registers.
+    fn compare(b: *Body, cond: []const u8, x: VReg, y: VReg) codegen.Error!VReg {
+        const result = b.vreg();
+        const yes = b.label();
+        const no = b.label();
+        const join = b.label();
+        try b.emit("cbr {s} v{d} v{d} z{d} z{d}", .{ cond, x, y, yes, no });
+        try b.bind(yes);
+        try b.emit("v{d} = const 1", .{result});
+        try b.emit("br z{d}", .{join});
+        try b.bind(no);
+        try b.emit("v{d} = const 0", .{result});
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return result;
+    }
+
+    fn condOf(op: schema.BinOp, signed: bool) ?[]const u8 {
+        return switch (op) {
+            .eq => "eq",
+            .ne => "ne",
+            .lt => if (signed) "lt" else "ult",
+            .le => if (signed) "le" else "ule",
+            .gt => if (signed) "gt" else "ugt",
+            .ge => if (signed) "ge" else "uge",
+            else => null,
+        };
+    }
+
+    fn binary(b: *Body, op: schema.BinOp, left: Value, right: Value, into: Place) codegen.Error!Value {
+        if (isFloat(left.kind)) {
+            const t = try b.tyOf(left.kind);
+            const name = @tagName(t);
+            switch (op) {
+                .add, .sub, .mul, .div => {
+                    const v = b.vreg();
+                    try b.emit("v{d} = {s}.{s} v{d} v{d}", .{ v, @tagName(op), name, left.v, right.v });
+                    return .{ .v = v, .kind = left.kind };
+                },
+                .rem => return .{ .v = try b.callC(if (t == .f32) "fmodf" else "fmod", &.{ left.v, right.v }, t), .kind = left.kind },
+                .eq, .ne, .lt, .le, .gt, .ge => {
+                    const v = b.vreg();
+                    try b.emit("v{d} = fcmp.{s} {s} v{d} v{d}", .{ v, name, @tagName(op), left.v, right.v });
+                    return .{ .v = v, .kind = boolean };
+                },
+                else => return b.unsupported("the operator `{s}` on floats", .{@tagName(op)}),
+            }
+        }
+        const info = try b.intInfo(left.kind);
+        if (condOf(op, info.signed)) |cond| return .{ .v = try b.compare(cond, left.v, right.v), .kind = boolean };
+        const result_kind = switch (into.layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => left.kind,
+        };
+        const v: VReg = switch (op) {
+            .add, .add_unchecked => try b.arith("add", left.v, right.v),
+            .sub, .sub_unchecked => try b.arith("sub", left.v, right.v),
+            .mul, .mul_unchecked => try b.arith("mul", left.v, right.v),
+            .bit_and => try b.arith("and", left.v, right.v),
+            .bit_or => try b.arith("or", left.v, right.v),
+            .bit_xor => try b.arith("xor", left.v, right.v),
+            .div, .rem => divided: {
+                if (info.bits == 64 and !info.signed) {
+                    const q, const r = try b.udiv(left.v, right.v);
+                    break :divided if (op == .div) q else r;
+                }
+                // Narrower unsigned values are not negative as 64-bit integers, and signed ones are extended: a
+                // signed division gives what Rust's does. MIR has checked the divisor and the overflow.
+                break :divided try b.arith(if (op == .div) "sdiv" else "srem", left.v, right.v);
+            },
+            .shl, .shl_unchecked, .shr, .shr_unchecked => shifted: {
+                // The amount is taken modulo the width, as rustc's backends do.
+                const amount = try b.arithImm("and", right.v, info.bits - 1);
+                const name: []const u8 = switch (op) {
+                    .shl, .shl_unchecked => "shl",
+                    else => if (info.signed) "sar" else "shr",
+                };
+                break :shifted try b.arith(name, left.v, amount);
+            },
+            else => return b.unsupported("the operator `{s}`", .{@tagName(op)}),
+        };
+        return .{ .v = v, .kind = result_kind };
+    }
+
+    /// Unsigned 64-bit division and remainder, from zjit's signed ones.
+    fn udiv(b: *Body, n: VReg, d: VReg) codegen.Error!struct { VReg, VReg } {
+        const q = b.vreg();
+        const r = b.vreg();
+        const zero = try b.constant(0);
+        const one = try b.constant(1);
+        const big_divisor = b.label();
+        const small_divisor = b.label();
+        const big_dividend = b.label();
+        const plain = b.label();
+        const fixed = b.label();
+        const join = b.label();
+        // A divisor of 2^63 or more goes into the dividend at most once.
+        try b.emit("cbr lt v{d} v{d} z{d} z{d}", .{ d, zero, big_divisor, small_divisor });
+        try b.bind(big_divisor);
+        const once = try b.compare("uge", n, d);
+        try b.emit("v{d} = copy v{d}", .{ q, once });
+        const taken = try b.arith("mul", once, d);
+        try b.emit("v{d} = sub v{d} v{d}", .{ r, n, taken });
+        try b.emit("br z{d}", .{join});
+        try b.bind(small_divisor);
+        try b.emit("cbr lt v{d} v{d} z{d} z{d}", .{ n, zero, big_dividend, plain });
+        try b.bind(plain);
+        try b.emit("v{d} = sdiv v{d} v{d}", .{ q, n, d });
+        try b.emit("v{d} = srem v{d} v{d}", .{ r, n, d });
+        try b.emit("br z{d}", .{join});
+        // The dividend halved fits: the quotient of the half, doubled, is at most one short.
+        try b.bind(big_dividend);
+        const half = try b.arith("shr", n, one);
+        const half_q = try b.arith("sdiv", half, d);
+        try b.emit("v{d} = shl v{d} v{d}", .{ q, half_q, one });
+        const product = try b.arith("mul", q, d);
+        try b.emit("v{d} = sub v{d} v{d}", .{ r, n, product });
+        try b.emit("cbr uge v{d} v{d} z{d} z{d}", .{ r, d, fixed, join });
+        try b.bind(fixed);
+        try b.emit("v{d} = add v{d} v{d}", .{ q, q, one });
+        try b.emit("v{d} = sub v{d} v{d}", .{ r, r, d });
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return .{ q, r };
+    }
+
+    /// Re-extends the low `bits` of a register as the type does.
+    fn extend(b: *Body, v: VReg, info: IntInfo) codegen.Error!VReg {
+        if (info.bits >= 64) return v;
+        const shift: i64 = 64 - @as(i64, info.bits);
+        const up = try b.arithImm("shl", v, shift);
+        return b.arithImm(if (info.signed) "sar" else "shr", up, shift);
+    }
+
+    fn checkedOp(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!struct { Value, Value } {
+        const info = try b.intInfo(left.kind);
+        const name: []const u8 = switch (op) {
+            .add => "add",
+            .sub => "sub",
+            .mul => "mul",
+            else => return b.unsupported("the checked operator `{s}`", .{@tagName(op)}),
+        };
+        const r = try b.arith(name, left.v, right.v);
+        const overflowed: VReg = if (info.bits < 64)
+            // The operands are extended, so the exact result fits 64 bits; it overflowed if it does not survive the
+            // trip through the type.
+            try b.compare("ne", try b.extend(r, info), r)
+        else switch (op) {
+            .add => if (info.signed) signed: {
+                const x = try b.arith("xor", left.v, r);
+                const y = try b.arith("xor", right.v, r);
+                break :signed try b.compare("lt", try b.arith("and", x, y), try b.constant(0));
+            } else try b.compare("ult", r, left.v),
+            .sub => if (info.signed) signed: {
+                const x = try b.arith("xor", left.v, right.v);
+                const y = try b.arith("xor", left.v, r);
+                break :signed try b.compare("lt", try b.arith("and", x, y), try b.constant(0));
+            } else try b.compare("ult", left.v, right.v),
+            else => try b.mulOverflow(left.v, right.v, r, info.signed),
+        };
+        return .{ .{ .v = r, .kind = left.kind }, .{ .v = overflowed, .kind = boolean } };
+    }
+
+    /// Whether `r`, the wrapped product of `x` and `y`, is not the exact one: it is not when dividing it by `x`
+    /// does not give `y` back.
+    fn mulOverflow(b: *Body, x: VReg, y: VReg, r: VReg, signed: bool) codegen.Error!VReg {
+        const result = b.vreg();
+        const zero = try b.constant(0);
+        const nonzero = b.label();
+        const join = b.label();
+        try b.emit("v{d} = const 0", .{result});
+        try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ x, zero, nonzero, join });
+        try b.bind(nonzero);
+        if (signed) {
+            // `minInt / -1` traps: with -1 as `x`, the product overflows exactly when `y` is `minInt`.
+            const minus_one = try b.constant(-1);
+            const special = b.label();
+            const divide = b.label();
+            try b.emit("cbr eq v{d} v{d} z{d} z{d}", .{ x, minus_one, special, divide });
+            try b.bind(special);
+            const is_min = try b.compare("eq", y, try b.constant(std.math.minInt(i64)));
+            try b.emit("v{d} = copy v{d}", .{ result, is_min });
+            try b.emit("br z{d}", .{join});
+            try b.bind(divide);
+            const back = try b.arith("sdiv", r, x);
+            try b.emit("v{d} = copy v{d}", .{ result, try b.compare("ne", back, y) });
+        } else {
+            const back, _ = try b.udiv(r, x);
+            try b.emit("v{d} = copy v{d}", .{ result, try b.compare("ne", back, y) });
+        }
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return result;
+    }
+
+    /// `Ord::cmp` of two scalars: -1, 0 or 1 in the ordering's integer.
+    fn threeWay(b: *Body, left: Value, right: Value, to: schema.Scalar) codegen.Error!Value {
+        if (isFloat(left.kind)) return b.unsupported("a three-way comparison of floats", .{});
+        const info = try b.intInfo(left.kind);
+        const less = try b.compare(if (info.signed) "lt" else "ult", left.v, right.v);
+        const greater = try b.compare(if (info.signed) "gt" else "ugt", left.v, right.v);
+        return .{ .v = try b.arith("sub", greater, less), .kind = to };
+    }
+
+    fn unary(b: *Body, op: schema.UnOp, operand: Value) codegen.Error!Value {
+        if (isFloat(operand.kind)) {
+            if (op != .neg) return b.malformed("the operator `{s}` on a float", .{@tagName(op)});
+            // Flips the sign bit, through memory: zjit has no moves between float and integer registers.
+            const t = try b.tyOf(operand.kind);
+            const scratch = try b.slot(word, word);
+            const base, const disp = try b.based(scratch);
+            try b.emit("store{s} v{d} {d} v{d}", .{ t.suffix(), base, disp, operand.v });
+            const bits = b.vreg();
+            try b.emit("v{d} = {s} v{d} {d}", .{ bits, if (t == .f32) "load.u32" else "load", base, disp });
+            const flipped = try b.arithImm("xor", bits, if (t == .f32) f32_sign else f64_sign);
+            try b.emit("{s} v{d} {d} v{d}", .{ if (t == .f32) "store.i32" else "store", base, disp, flipped });
+            const v = b.vreg();
+            try b.emit("v{d} = load{s} v{d} {d}", .{ v, t.suffix(), base, disp });
+            return .{ .v = v, .kind = operand.kind };
+        }
+        const v = switch (op) {
+            .not => try b.arithImm("xor", operand.v, if (operand.kind.primitive == .bool) 1 else -1),
+            .neg => try b.arith("sub", try b.constant(0), operand.v),
+            .ptr_metadata => return b.malformed("pointer metadata as an operator", .{}),
+        };
+        return .{ .v = v, .kind = operand.kind };
+    }
+
+    // ---- Casts ----------------------------------------------------------------------------------------------------
+
+    fn lowerCast(b: *Body, into: Place, cast: *const @FieldType(schema.Rvalue, "cast")) codegen.Error!void {
+        const u = b.u;
+        const scalar: ?schema.Scalar = switch (into.layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => null,
+        };
+        switch (cast.kind) {
+            inline .reify_fn_pointer, .closure_fn_pointer => |reified| {
+                const kind = scalar orelse return b.malformed("a function pointer that is not a scalar", .{});
+                const v = try b.symbolAddress(try u.symbolOf(reified.symbol), 0, u.internal[reified.symbol.index()]);
+                return b.write(into, .{ .scalar = .{ .v = v, .kind = kind } });
+            },
+            .unsize => |unsize| return b.lowerUnsize(into, try b.read(&cast.operand), unsize.metadata),
+            .transmute, .box_deref_transmute => return b.lowerTransmute(into, try b.read(&cast.operand)),
+            .ptr_to_ptr, .mut_to_const_pointer => {
+                const operand = try b.read(&cast.operand);
+                if (operand == .memory) {
+                    const from = operand.memory;
+                    const pair = switch (from.layout.repr) {
+                        .scalar_pair => |pair| pair,
+                        else => return b.malformed("a pointer cast of a value that is no pointer", .{}),
+                    };
+                    if (scalar) |thin| {
+                        const address = try b.loadScalar(from.addr, pair.a);
+                        return b.write(into, .{ .scalar = .{ .v = address.v, .kind = thin } });
+                    }
+                    return b.write(into, operand);
+                }
+                const to = scalar orelse return b.malformed("a pointer cast to a value that is no pointer", .{});
+                return b.write(into, .{ .scalar = .{ .v = (try b.scalarIn(operand, null)).v, .kind = to } });
+            },
+            else => {},
+        }
+        const to = scalar orelse return b.unsupported("the cast `{s}` to a value that is not a scalar", .{@tagName(cast.kind)});
+        const from = try b.scalarOf(&cast.operand, null);
+        const v: VReg = switch (cast.kind) {
+            .int_to_float => try b.intToFloat(from, to),
+            .float_to_int => try b.floatToInt(from, to),
+            .float_to_float => converted: {
+                const t_from = try b.tyOf(from.kind);
+                const t_to = try b.tyOf(to);
+                if (t_from == t_to) break :converted from.v;
+                const v = b.vreg();
+                try b.emit("v{d} = cvt.{s}.{s} v{d}", .{ v, @tagName(t_to), @tagName(t_from), from.v });
+                break :converted v;
+            },
+            // Between integers and pointers: the store takes the width of the result, and the load extended the
+            // operand as its type is signed or not, which together is what `as` does.
+            .int_to_int, .pointer_expose_address, .pointer_with_exposed_provenance, .fn_ptr_to_ptr, .unsafe_fn_pointer, .array_to_pointer, .subtype => same: {
+                if (isFloat(from.kind) or isFloat(to)) return b.malformed("the cast `{s}` of a float", .{@tagName(cast.kind)});
+                break :same from.v;
+            },
+            else => return b.unsupported("the cast `{s}`", .{@tagName(cast.kind)}),
+        };
+        try b.write(into, .{ .scalar = .{ .v = v, .kind = to } });
+    }
+
+    fn intToFloat(b: *Body, from: Value, to: schema.Scalar) codegen.Error!VReg {
+        const info = try b.intInfo(from.kind);
+        const t = try b.tyOf(to);
+        const v = b.vreg();
+        if (info.bits < 64 or info.signed) {
+            try b.emit("v{d} = cvt.{s}.i64 v{d}", .{ v, @tagName(t), from.v });
+            return v;
+        }
+        // An unsigned value of 2^63 or more: halved with the low bit kept, so that it rounds the same, and doubled.
+        const zero = try b.constant(0);
+        const plain = b.label();
+        const big = b.label();
+        const join = b.label();
+        try b.emit("cbr lt v{d} v{d} z{d} z{d}", .{ from.v, zero, big, plain });
+        try b.bind(plain);
+        try b.emit("v{d} = cvt.{s}.i64 v{d}", .{ v, @tagName(t), from.v });
+        try b.emit("br z{d}", .{join});
+        try b.bind(big);
+        const half = try b.arithImm("shr", from.v, 1);
+        const low = try b.arithImm("and", from.v, 1);
+        const kept = try b.arith("or", half, low);
+        const h = b.vreg();
+        try b.emit("v{d} = cvt.{s}.i64 v{d}", .{ h, @tagName(t), kept });
+        try b.emit("v{d} = add.{s} v{d} v{d}", .{ v, @tagName(t), h, h });
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return v;
+    }
+
+    /// A float as an integer the way Rust's `as` does it: toward zero, saturating at the ends of the type, and 0 for
+    /// NaN.
+    fn floatToInt(b: *Body, from: Value, to: schema.Scalar) codegen.Error!VReg {
+        const info = try b.intInfo(to);
+        const t = try b.tyOf(from.kind);
+        const name = @tagName(t);
+        const result = b.vreg();
+        const join = b.label();
+        const bits_shift: u6 = @intCast(64 - info.bits);
+        const max_value: i64 = if (info.signed) @as(i64, std.math.maxInt(i64)) >> bits_shift else if (info.bits == 64) -1 else (@as(i64, 1) << @intCast(info.bits)) - 1;
+        const min_value: i64 = if (info.signed) @as(i64, std.math.minInt(i64)) >> bits_shift else 0;
+        // Powers of two, exact in either float width: at or past the first, the result is the largest value; at or
+        // before the second, the smallest.
+        const upper = try b.floatConst(t, std.math.ldexp(@as(f64, 1), @intCast(if (info.signed) info.bits - 1 else info.bits)));
+        const lowest = try b.floatConst(t, if (info.signed) -std.math.ldexp(@as(f64, 1), @intCast(info.bits - 1)) else -1.0);
+        const zero = try b.constant(0);
+
+        const nan = b.vreg();
+        try b.emit("v{d} = fcmp.{s} ne v{d} v{d}", .{ nan, name, from.v, from.v });
+        try b.emit("v{d} = const 0", .{result});
+        const not_nan = b.label();
+        try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ nan, zero, join, not_nan });
+        try b.bind(not_nan);
+        const too_big = b.vreg();
+        try b.emit("v{d} = fcmp.{s} ge v{d} v{d}", .{ too_big, name, from.v, upper });
+        try b.emit("v{d} = const {d}", .{ result, max_value });
+        const not_above = b.label();
+        try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ too_big, zero, join, not_above });
+        try b.bind(not_above);
+        const too_small = b.vreg();
+        try b.emit("v{d} = fcmp.{s} le v{d} v{d}", .{ too_small, name, from.v, lowest });
+        try b.emit("v{d} = const {d}", .{ result, min_value });
+        const inside = b.label();
+        try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ too_small, zero, join, inside });
+        try b.bind(inside);
+        if (info.bits == 64 and !info.signed) {
+            // 2^63 and up do not fit a signed conversion: what is past 2^63 is converted, and 2^63 added back.
+            const half = try b.floatConst(t, std.math.ldexp(@as(f64, 1), 63));
+            const high = b.vreg();
+            try b.emit("v{d} = fcmp.{s} ge v{d} v{d}", .{ high, name, from.v, half });
+            const upper_half = b.label();
+            const lower_half = b.label();
+            try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ high, zero, upper_half, lower_half });
+            try b.bind(upper_half);
+            const rest = b.vreg();
+            try b.emit("v{d} = sub.{s} v{d} v{d}", .{ rest, name, from.v, half });
+            const converted = b.vreg();
+            try b.emit("v{d} = cvt.i64.{s} v{d}", .{ converted, name, rest });
+            try b.emit("v{d} = xor v{d} v{d}", .{ result, converted, try b.constant(std.math.minInt(i64)) });
+            try b.emit("br z{d}", .{join});
+            try b.bind(lower_half);
+        }
+        try b.emit("v{d} = cvt.i64.{s} v{d}", .{ result, name, from.v });
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return result;
+    }
+
+    fn floatConst(b: *Body, t: Ty, value: f64) codegen.Error!VReg {
+        const v = b.vreg();
+        const bits: u64 = if (t == .f32) @as(u32, @bitCast(@as(f32, @floatCast(value)))) else @bitCast(value);
+        try b.emit("v{d} = fconst.{s} bits:{d}", .{ v, @tagName(t), bits });
+        return v;
+    }
+
+    fn lowerUnsize(b: *Body, into: Place, operand: Read, metadata: schema.UnsizeMetadata) codegen.Error!void {
+        const pair = switch (into.layout.repr) {
+            .scalar_pair => |pair| pair,
+            else => return b.unsupported("an unsizing cast to `{s}`, which is not a pair of scalars", .{b.u.typeOf(into.ty).name}),
+        };
+        const address: Value, const carried: ?Value = switch (operand) {
+            .scalar => |thin| .{ thin, null },
+            .memory => |wide| switch (wide.layout.repr) {
+                .scalar_pair => |from| both: {
+                    const x, const y = try b.loadPair(wide.addr, from);
+                    break :both .{ x, y };
+                },
+                else => return b.unsupported("an unsizing cast of a value that is not a pair of scalars", .{}),
+            },
+            .nothing => return b.malformed("an unsizing cast of a value without a size", .{}),
+        };
+        if (address.kind.primitive != .pointer) return b.malformed("an unsizing cast of a value that is no pointer", .{});
+        if ((carried != null) != (metadata == .upcast)) return b.malformed("an unsizing cast of a pointer that carries what it should not", .{});
+        const extra: VReg = switch (metadata) {
+            .length => |length| try b.constant(@bitCast(length.count)),
+            .vtable => |vtable| try b.allocPointer(vtable.alloc, 0),
+            .upcast => |upcast| if (upcast.slot) |entry| upcast_entry: {
+                const v = b.vreg();
+                try b.emit("v{d} = load v{d} {d}", .{ v, carried.?.v, entry * word });
+                break :upcast_entry v;
+            } else carried.?.v,
+        };
+        try b.storePair(into.addr, pair, .{ .v = address.v, .kind = pair.a }, .{ .v = extra, .kind = pair.b });
+    }
+
+    fn lowerTransmute(b: *Body, into: Place, value: Read) codegen.Error!void {
+        switch (value) {
+            .nothing => try b.write(into, .nothing),
+            // Stored as what it is: the place holds the same bytes whatever they are read as later.
+            .scalar => |scalar| {
+                if (try b.scalarBits(scalar.kind) != into.layout.size * 8) return b.malformed("a transmute between values of different sizes", .{});
+                try b.storeScalar(scalar, into.addr, scalar.kind);
+            },
+            .memory => |from| {
+                if (from.layout.size != into.layout.size) return b.malformed("a transmute between values of different sizes", .{});
+                try b.copyBytes(into.addr, from.addr, into.layout.size);
+            },
+        }
+    }
+
+    fn scalarBits(b: *const Body, kind: schema.Scalar) codegen.Error!u64 {
+        return switch (kind.primitive) {
+            .bool => 8,
+            .int => |int| int.bits,
+            .pointer => word * 8,
+            .float => |float| switch (float.format) {
+                .f32 => 32,
+                .f64 => 64,
+                else => b.unsupported("the float format `{s}`", .{@tagName(float.format)}),
+            },
+        };
+    }
+
+    // ---- Values ---------------------------------------------------------------------------------------------------
+
+    /// The address of an object symbol plus an offset.
+    fn symbolAddress(b: *Body, sym: u32, addend: u64, direct: bool) codegen.Error!VReg {
+        const v = b.vreg();
+        const name = b.u.module.symbols.items[sym].name;
+        const how: []const u8 = if (direct) ".direct" else "";
+        const offset: i64 = @bitCast(addend);
+        if (std.math.cast(i32, offset)) |small| {
+            try b.emit("v{d} = addr{s} @{s} {d}", .{ v, how, name, small });
+            return v;
+        }
+        try b.emit("v{d} = addr{s} @{s} 0", .{ v, how, name });
+        return b.arithImm("add", v, offset);
+    }
+
+    fn allocPointer(b: *Body, id: schema.AllocId, offset: u64) codegen.Error!VReg {
+        return switch (try b.u.allocAddress(id, offset)) {
+            .number => |number| b.constant(@bitCast(number)),
+            .symbol => |target| b.symbolAddress(target.sym, target.addend, target.direct),
+        };
+    }
+
+    const Typed = struct { read: Read, ty: ?schema.TypeId };
+
+    fn typed(b: *Body, operand: *const schema.Operand) codegen.Error!Typed {
+        switch (operand.*) {
+            .copy, .move => |*source| {
+                const place = try b.placeOf(source);
+                return .{ .read = try b.readPlace(place), .ty = place.ty };
+            },
+            .constant => |*c| {
+                const memory = switch (c.value) {
+                    .zero_sized => return .{ .read = .nothing, .ty = c.ty },
+                    .memory => |*memory| memory,
+                };
+                const layout = try b.sized(c.ty, "a constant");
+                if (layout.size == 0) return .{ .read = .nothing, .ty = c.ty };
+                if (memory.bytes.len / 2 != layout.size) {
+                    return b.malformed("a constant of {d} bytes for a type of {d}", .{ memory.bytes.len / 2, layout.size });
+                }
+                const value: Read = switch (layout.repr) {
+                    .scalar => |repr| .{ .scalar = try b.scalarConstant(memory, repr.scalar) },
+                    else => in_memory: {
+                        const sym = try b.u.constant(memory, layout.@"align");
+                        const v = try b.symbolAddress(sym, 0, true);
+                        break :in_memory .{ .memory = .{ .addr = .{ .base = .{ .vreg = v } }, .ty = c.ty, .layout = layout } };
+                    },
+                };
+                return .{ .read = value, .ty = c.ty };
+            },
+            .runtime_checks => |checks| return .{
+                .read = .{ .scalar = .{ .v = try b.constant(@intFromBool(checks.value)), .kind = boolean } },
+                .ty = null,
+            },
+        }
+    }
+
+    fn scalarConstant(b: *Body, memory: *const schema.Memory, kind: schema.Scalar) codegen.Error!Value {
+        const size = memory.bytes.len / 2;
+        if (memory.relocs.len != 0) {
+            if (kind.primitive != .pointer) return b.malformed("a `{s}` constant that holds a pointer", .{@tagName(kind.primitive)});
+            const reloc = memory.relocs[0];
+            if (memory.relocs.len != 1 or reloc.offset != 0 or size != word) return b.malformed("a pointer constant that is not one pointer", .{});
+            const addend = consts.integerOf(b.u.source, memory, 0, word)[0];
+            return .{ .v = try b.allocPointer(reloc.alloc, addend), .kind = kind };
+        }
+        const uninit = std.mem.count(u8, memory.bytes, "__");
+        if (uninit != 0 and uninit != size) return b.unsupported("a scalar constant that is initialised in part", .{});
+        if (size > word) return b.unsupported("a scalar constant of {d} bytes", .{size});
+        // An undefined value may be anything.
+        const bits: u64 = if (uninit == size) 0 else consts.integerOf(b.u.source, memory, 0, size)[0];
+        if (isFloat(kind)) {
+            const t = try b.tyOf(kind);
+            const v = b.vreg();
+            try b.emit("v{d} = fconst.{s} bits:{d}", .{ v, @tagName(t), bits });
+            return .{ .v = v, .kind = kind };
+        }
+        // The register holds the value extended as its type is signed or not, as a load would leave it.
+        return .{ .v = try b.constant(try b.truncated(bits, try b.intInfo(kind))), .kind = kind };
+    }
+
+    /// The bits of `value` that fit the type, extended as a load of it would leave them.
+    fn truncated(b: *const Body, value: u128, info: IntInfo) codegen.Error!i64 {
+        _ = b;
+        const low: u64 = @truncate(value);
+        if (info.bits >= 64) return @bitCast(low);
+        const shift: u6 = @intCast(64 - info.bits);
+        if (info.signed) return @as(i64, @bitCast(low << shift)) >> shift;
+        return @bitCast(low & ((@as(u64, 1) << @intCast(info.bits)) - 1));
+    }
+
+    fn read(b: *Body, operand: *const schema.Operand) codegen.Error!Read {
+        return (try b.typed(operand)).read;
+    }
+
+    fn scalarOf(b: *Body, operand: *const schema.Operand, kind: ?std.meta.Tag(schema.Primitive)) codegen.Error!Value {
+        return b.scalarIn(try b.read(operand), kind);
+    }
+
+    fn scalarIn(b: *const Body, value: Read, kind: ?std.meta.Tag(schema.Primitive)) codegen.Error!Value {
+        const scalar = switch (value) {
+            .scalar => |scalar| scalar,
+            .nothing => return b.malformed("a value without a size where a scalar belongs", .{}),
+            .memory => return b.malformed("a value that is not a scalar where one belongs", .{}),
+        };
+        if (kind) |expected| if (scalar.kind.primitive != expected) {
+            return b.malformed("a `{s}` where a `{s}` belongs", .{ @tagName(scalar.kind.primitive), @tagName(expected) });
+        };
+        return scalar;
+    }
+
+    fn readPlace(b: *Body, place: Place) codegen.Error!Read {
+        if (function.unsized(place.layout)) return b.unsupported("a value of the unsized type `{s}`", .{b.u.typeOf(place.ty).name});
+        if (place.layout.size == 0) return .nothing;
+        return switch (place.layout.repr) {
+            .scalar => |repr| .{ .scalar = try b.loadScalar(place.addr, repr.scalar) },
+            else => .{ .memory = place },
+        };
+    }
+
+    fn write(b: *Body, into: Place, value: Read) codegen.Error!void {
+        if (function.unsized(into.layout)) return b.unsupported("a value of the unsized type `{s}`", .{b.u.typeOf(into.ty).name});
+        switch (value) {
+            .nothing => if (into.layout.size != 0) return b.malformed("a value without a size is assigned to a place that has one", .{}),
+            .scalar => |scalar| switch (into.layout.repr) {
+                .scalar => |repr| try b.storeScalar(scalar, into.addr, repr.scalar),
+                else => return b.malformed("a scalar is assigned to a place that holds none", .{}),
+            },
+            .memory => |from| {
+                if (from.layout.size != into.layout.size) {
+                    return b.malformed("a value of {d} bytes is assigned to a place of {d}", .{ from.layout.size, into.layout.size });
+                }
+                try b.copyBytes(into.addr, from.addr, into.layout.size);
+            },
+        }
+    }
+
+    fn pointeeOf(b: *const Body, ptr: ?schema.TypeId) codegen.Error!schema.TypeId {
+        const ty = b.u.typeOf(ptr orelse return b.malformed("the answer to a runtime check is used as a pointer", .{}));
+        return switch (ty.kind) {
+            .ref => |ref| ref.pointee,
+            .raw_ptr => |raw| raw.pointee,
+            else => b.unsupported("a dereference of `{s}`", .{ty.name}),
+        };
+    }
+
+    fn tailOf(b: *const Body, id: schema.TypeId) schema.TypeId {
+        var current = id;
+        while (true) {
+            const fields: []const schema.TypeId = switch (b.u.typeOf(current).kind) {
+                .adt => |adt| {
+                    if (adt.kind != .@"struct" or adt.variants.len != 1 or adt.variants[0].fields.len == 0) return current;
+                    current = adt.variants[0].fields[adt.variants[0].fields.len - 1].ty;
+                    continue;
+                },
+                .tuple => |tuple| tuple.fields,
+                else => return current,
+            };
+            if (fields.len == 0) return current;
+            current = fields[fields.len - 1];
+        }
+    }
+
+    // ---- Places ---------------------------------------------------------------------------------------------------
+
+    fn placeOf(b: *Body, place: *const schema.Place) codegen.Error!Place {
+        var current = b.locals[place.local.index()];
+        for (place.projection) |*element| current = switch (element.*) {
+            .deref => try b.pointeeAt(current),
+            .field => |field| try b.fieldOf(current, field.index, field.ty),
+            .downcast => |downcast| try b.variantOf(current, downcast.variant),
+            .index => |index| at: {
+                const array = try b.arrayOf(current);
+                const position = try b.scalarIn(try b.readPlace(b.locals[index.local.index()]), .int);
+                break :at try b.elementAt(current, array, position.v);
+            },
+            .constant_index => |c| at: {
+                const array = try b.arrayOf(current);
+                switch (array.count) {
+                    .fixed => |count| {
+                        const valid = if (c.from_end) c.offset != 0 and c.offset <= count else c.offset < count;
+                        if (!valid) return b.malformed("element {d} of an array of {d}", .{ c.offset, count });
+                        const index = if (c.from_end) count - c.offset else c.offset;
+                        break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                    },
+                    .carried => |len| {
+                        const offset = try b.constant(@bitCast(c.offset));
+                        const index = if (c.from_end) try b.arith("sub", len, offset) else offset;
+                        break :at try b.elementAt(current, array, index);
+                    },
+                }
+            },
+            .subslice => |part| kept: {
+                const array = try b.arrayOf(current);
+                const len = switch (array.count) {
+                    .carried => |len| len,
+                    .fixed => return b.unsupported("a place that is a part of an array", .{}),
+                };
+                if (!part.from_end) return b.malformed("a part of a slice whose end is counted from its start", .{});
+                const dropped = std.math.add(u64, part.from, part.to) catch {
+                    return b.malformed("a part of a slice without {d} and {d} elements", .{ part.from, part.to });
+                };
+                break :kept .{
+                    .addr = current.addr.offset(part.from * array.stride),
+                    .ty = current.ty,
+                    .layout = current.layout,
+                    .extra = try b.arith("sub", len, try b.constant(@bitCast(dropped))),
+                };
+            },
+            else => |*other| return b.unsupported("a place through `{s}`", .{@tagName(other.*)}),
+        };
+        return current;
+    }
+
+    fn pointeeAt(b: *Body, ptr: Place) codegen.Error!Place {
+        const target = try b.pointeeOf(ptr.ty);
+        const layout = try b.laidOut(target, "a place");
+        const name = b.u.typeOf(target).name;
+        switch (try b.readPlace(ptr)) {
+            .scalar => |thin| {
+                if (thin.kind.primitive != .pointer) return b.malformed("a dereference of a `{s}`", .{@tagName(thin.kind.primitive)});
+                if (function.unsized(layout)) return b.unsupported("a place of the type `{s}`, whose size nothing here knows", .{name});
+                return .{ .addr = .{ .base = .{ .vreg = thin.v } }, .ty = target, .layout = layout };
+            },
+            .memory => |wide| {
+                const pair = switch (wide.layout.repr) {
+                    .scalar_pair => |pair| pair,
+                    else => return b.malformed("a dereference of a value that is no pointer", .{}),
+                };
+                if (!function.unsized(layout)) return b.malformed("a wide pointer to `{s}`, which has a size", .{name});
+                switch (b.u.typeOf(b.tailOf(target)).kind) {
+                    .slice, .str, .dynamic => {},
+                    else => return b.unsupported("a place of the type `{s}`", .{name}),
+                }
+                const address, const carried = try b.loadPair(wide.addr, pair);
+                return .{ .addr = .{ .base = .{ .vreg = address.v } }, .ty = target, .layout = layout, .extra = carried.v };
+            },
+            .nothing => return b.malformed("a dereference of a value without a size", .{}),
+        }
+    }
+
+    fn fieldOf(b: *Body, parent: Place, index: u32, ty: schema.TypeId) codegen.Error!Place {
+        const layout = try b.laidOut(ty, "a field");
+        const offset = try b.fieldOffset(parent, index);
+        if (function.unsized(layout)) {
+            const extra = parent.extra orelse return b.malformed("an unsized field of a value that has a size", .{});
+            // Where a trait object starts after other fields depends on its alignment, which only its vtable knows.
+            if (offset != 0 and b.u.typeOf(b.tailOf(ty)).kind == .dynamic) return b.unsupported("a trait object after other fields", .{});
+            return .{ .addr = parent.addr.offset(offset), .ty = ty, .layout = layout, .extra = extra };
+        }
+        if (offset > parent.layout.size or parent.layout.size - offset < layout.size) return b.malformed("a field that does not fit into its value", .{});
+        return .{ .addr = parent.addr.offset(offset), .ty = ty, .layout = layout };
+    }
+
+    /// Whether the place is seen as a variant no value of its enum is of (`function.absent`).
+    fn absent(place: Place) bool {
+        const variant = place.variant orelse return false;
+        return switch (place.layout.variants) {
+            .single => |single| single.index != variant,
+            .multiple => false,
+            .empty => true,
+        };
+    }
+
+    fn fieldOffset(b: *const Body, parent: Place, index: u32) codegen.Error!u64 {
+        const name = b.u.typeOf(parent.ty).name;
+        // The fields of a variant that cannot exist hold nothing, and rustc puts them where the value starts.
+        if (absent(parent)) return 0;
+        const offsets = switch (parent.layout.variants) {
+            .single => switch (parent.layout.fields) {
+                .arbitrary => |fields| return if (index < fields.offsets.len) fields.offsets[index] else {
+                    return b.malformed("field {d} of a value with {d} fields", .{ index, fields.offsets.len });
+                },
+                .@"union" => |fields| return if (index < fields.count) 0 else {
+                    return b.malformed("field {d} of a union with {d} fields", .{ index, fields.count });
+                },
+                else => |other| return b.unsupported("a field of a value laid out as `{s}`", .{@tagName(other)}),
+            },
+            .multiple => |multiple| by_variant: {
+                const variant = parent.variant orelse return b.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                if (variant >= multiple.variants.len) return b.malformed("`{s}` has no layout for variant {d}", .{ name, variant });
+                break :by_variant multiple.variants[variant].offsets;
+            },
+            .empty => return b.unsupported("a field of `{s}`, a type without values", .{name}),
+        };
+        if (index >= offsets.len) return b.malformed("field {d} of a variant with {d} fields", .{ index, offsets.len });
+        return offsets[index];
+    }
+
+    const Array = struct {
+        element: schema.TypeId,
+        layout: *const schema.Layout,
+        stride: u64,
+        count: union(enum) { fixed: u64, carried: VReg },
+    };
+
+    fn arrayOf(b: *const Body, place: Place) codegen.Error!Array {
+        const ty = b.u.typeOf(place.ty);
+        const element, const is_slice = switch (ty.kind) {
+            .array => |array| .{ array.elem, false },
+            .slice => |slice| .{ slice.elem, true },
+            else => return b.unsupported("an element of `{s}`", .{ty.name}),
+        };
+        const shape = switch (place.layout.fields) {
+            .array => |array| array,
+            else => return b.malformed("`{s}` is not laid out as an array", .{ty.name}),
+        };
+        const layout = try b.sized(element, "an element");
+        if (layout.size > shape.stride) return b.malformed("the elements of `{s}` overlap", .{ty.name});
+        if (is_slice) {
+            const len = place.extra orelse return b.malformed("a slice without a length", .{});
+            return .{ .element = element, .layout = layout, .stride = shape.stride, .count = .{ .carried = len } };
+        }
+        return .{ .element = element, .layout = layout, .stride = shape.stride, .count = .{ .fixed = shape.count } };
+    }
+
+    fn elementAt(b: *Body, place: Place, array: Array, index: VReg) codegen.Error!Place {
+        const start = try b.pointer(place.addr);
+        const offset = try b.arithImm("mul", index, @intCast(array.stride));
+        return .{ .addr = .{ .base = .{ .vreg = try b.arith("add", start, offset) } }, .ty = array.element, .layout = array.layout };
+    }
+
+    fn variantOf(b: *const Body, place: Place, variant: u32) codegen.Error!Place {
+        const ty = b.u.typeOf(place.ty);
+        const count = switch (ty.kind) {
+            .adt => |adt| if (adt.kind == .@"enum") adt.variants.len else 0,
+            else => return b.unsupported("a variant of `{s}`", .{ty.name}),
+        };
+        if (variant >= count) return b.malformed("`{s}` has no variant {d}", .{ ty.name, variant });
+        var seen = place;
+        seen.variant = variant;
+        return seen;
+    }
+
+    fn pointerTo(b: *Body, into: Place, place: *const schema.Place) codegen.Error!void {
+        const target = try b.placeOf(place);
+        const address = try b.pointer(target.addr);
+        switch (into.layout.repr) {
+            .scalar => |repr| {
+                if (target.extra != null) return b.malformed("a thin pointer to a value of an unsized type", .{});
+                try b.write(into, .{ .scalar = .{ .v = address, .kind = repr.scalar } });
+            },
+            .scalar_pair => |pair| {
+                const extra = target.extra orelse return b.malformed("a wide pointer to a value of a type with a size", .{});
+                try b.storePair(into.addr, pair, .{ .v = address, .kind = pair.a }, .{ .v = extra, .kind = pair.b });
+            },
+            else => return b.malformed("a pointer that is neither a scalar nor a pair of them", .{}),
+        }
+    }
+
+    fn lowerMetadata(b: *Body, into: Place, operand: *const schema.Operand) codegen.Error!void {
+        switch (try b.read(operand)) {
+            .scalar => |p| {
+                if (p.kind.primitive != .pointer) return b.malformed("the metadata of a value that is no pointer", .{});
+                try b.write(into, .nothing);
+            },
+            .memory => |p| switch (p.layout.repr) {
+                .scalar_pair => |pair| try b.write(into, .{ .scalar = try b.loadScalar(p.addr.offset(pair.b_offset), pair.b) }),
+                else => return b.malformed("the metadata of a value that is no pointer", .{}),
+            },
+            .nothing => return b.malformed("the metadata of a value without a size", .{}),
+        }
+    }
+
+    // ---- Enums ----------------------------------------------------------------------------------------------------
+
+    fn tagOf(b: *const Body, place: Place, field: u32, tag: schema.Scalar) codegen.Error!Addr {
+        const offset = switch (place.layout.fields) {
+            .arbitrary => |fields| if (field < fields.offsets.len) fields.offsets[field] else {
+                return b.malformed("an enum whose tag is field {d} of {d}", .{ field, fields.offsets.len });
+            },
+            else => return b.malformed("an enum whose tag is not one of its fields", .{}),
+        };
+        if (offset > place.layout.size or place.layout.size - offset < try b.scalarBits(tag) / 8) {
+            return b.malformed("a tag that does not fit into its enum", .{});
+        }
+        return place.addr.offset(offset);
+    }
+
+    /// The discriminant of the enum in a place (`Function.discriminantOf`, `enums.discriminant`).
+    fn discriminantOf(b: *Body, of: Place, to: schema.Scalar) codegen.Error!Value {
+        const ty = b.u.typeOf(of.ty);
+        if (to.primitive != .int) return b.malformed("a discriminant that is not an integer", .{});
+        switch (of.layout.variants) {
+            .single => |single| {
+                const discr: u128 = switch (ty.kind) {
+                    .adt => |adt| if (single.index < adt.variants.len) adt.variants[single.index].discr else {
+                        return b.malformed("`{s}` has no variant {d}", .{ ty.name, single.index });
+                    },
+                    // rustc defines the discriminant of a type that is no enum as the index of its only variant.
+                    else => single.index,
+                };
+                return .{ .v = try b.constant(try b.truncated(discr, try b.intInfo(to))), .kind = to };
+            },
+            .multiple => |multiple| {
+                if (multiple.tag.primitive == .float) return b.malformed("a tag that is a float", .{});
+                const tag = try b.loadScalar(try b.tagOf(of, multiple.tag_field, multiple.tag), multiple.tag);
+                const tag_info = try b.intInfo(multiple.tag);
+                switch (multiple.tag_encoding) {
+                    // The tag is the discriminant: the load extended it as its type is signed or not, and the store
+                    // into the place takes the width of the discriminant.
+                    .direct => return .{ .v = tag.v, .kind = to },
+                    .niche => |niche| {
+                        if (niche.last_niche_variant < niche.first_niche_variant) return b.malformed("a niche that stands for no variant", .{});
+                        // How far the tag is past the first value that stands for a variant, wrapping in the width of
+                        // the tag, so that a value before that one ends up above the last as well.
+                        const start = try b.constant(@bitCast(@as(u64, @truncate(niche.niche_start))));
+                        var distance = try b.arith("sub", tag.v, start);
+                        if (tag_info.bits < 64) distance = try b.extend(distance, .{ .bits = tag_info.bits, .signed = false });
+                        const last = try b.constant(niche.last_niche_variant - niche.first_niche_variant);
+                        const result = b.vreg();
+                        const inside = b.label();
+                        const join = b.label();
+                        try b.emit("v{d} = const {d}", .{ result, niche.untagged_variant });
+                        try b.emit("cbr ule v{d} v{d} z{d} z{d}", .{ distance, last, inside, join });
+                        try b.bind(inside);
+                        try b.emit("v{d} = add v{d} v{d}", .{ result, distance, try b.constant(niche.first_niche_variant) });
+                        try b.emit("br z{d}", .{join});
+                        try b.bind(join);
+                        return .{ .v = result, .kind = to };
+                    },
+                }
+            },
+            // No value of the type exists, so the code that reads one is never run.
+            .empty => return .{ .v = try b.constant(0), .kind = to },
+        }
+    }
+
+    /// Makes the enum in a place the variant the place is seen as (`Function.setDiscriminant`, `enums.tag`).
+    fn setDiscriminant(b: *Body, place: Place) codegen.Error!void {
+        const ty = b.u.typeOf(place.ty);
+        const variant = place.variant.?;
+        const discr: u128 = switch (ty.kind) {
+            .adt => |adt| adt.variants[variant].discr,
+            else => variant,
+        };
+        // No value is of such a variant, so the program is wrong to get here.
+        if (absent(place)) return b.abortHere();
+        switch (place.layout.variants) {
+            .single, .empty => {},
+            .multiple => |multiple| {
+                const pattern: u128 = switch (multiple.tag_encoding) {
+                    .direct => discr,
+                    .niche => |niche| stored: {
+                        if (variant == niche.untagged_variant) return;
+                        if (variant < niche.first_niche_variant or variant > niche.last_niche_variant) {
+                            return b.malformed("variant {d} has no value in the niche", .{variant});
+                        }
+                        break :stored niche.niche_start +% (variant - niche.first_niche_variant);
+                    },
+                };
+                if (multiple.tag.primitive == .float) return b.malformed("a tag that is a float", .{});
+                const v = try b.constant(@bitCast(@as(u64, @truncate(pattern))));
+                try b.storeScalar(.{ .v = v, .kind = multiple.tag }, try b.tagOf(place, multiple.tag_field, multiple.tag), multiple.tag);
+            },
+        }
+    }
+
+    /// Stops the program in the middle of a block, where the code after it is never reached but still built.
+    fn abortHere(b: *Body) codegen.Error!void {
+        _ = try b.callC("abort", &.{}, .i64);
+    }
+
+    // ---- Aggregates -----------------------------------------------------------------------------------------------
+
+    fn lowerAggregate(b: *Body, into: Place, aggregate: *const @FieldType(schema.Rvalue, "aggregate")) codegen.Error!void {
+        const ty = b.u.typeOf(aggregate.ty);
+        const operands = aggregate.operands;
+        switch (aggregate.kind) {
+            .array => {
+                const array = try b.arrayOf(into);
+                const count = switch (array.count) {
+                    .fixed => |count| count,
+                    .carried => return b.malformed("a slice where an array belongs", .{}),
+                };
+                if (operands.len != count) return b.malformed("an array of {d} is built from {d} values", .{ count, operands.len });
+                for (operands, 0..) |*operand, index| {
+                    const element: Place = .{ .addr = into.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                    try b.write(element, try b.read(operand));
+                }
+            },
+            .tuple => {
+                const fields = switch (ty.kind) {
+                    .tuple => |tuple| tuple.fields,
+                    else => return b.malformed("`{s}` is built as a tuple", .{ty.name}),
+                };
+                if (operands.len != fields.len) return b.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                for (operands, fields, 0..) |*operand, field, index| try b.write(try b.fieldOf(into, @intCast(index), field), try b.read(operand));
+            },
+            .adt => |adt| {
+                const declared = switch (ty.kind) {
+                    .adt => |declared| declared,
+                    else => return b.malformed("`{s}` is built as a struct", .{ty.name}),
+                };
+                if (adt.variant >= declared.variants.len) return b.malformed("`{s}` has no variant {d}", .{ ty.name, adt.variant });
+                const fields = declared.variants[adt.variant].fields;
+                const is_enum = declared.kind == .@"enum";
+                const target = if (is_enum) try b.variantOf(into, adt.variant) else into;
+                if (adt.active_field) |active| {
+                    if (operands.len != 1 or active >= fields.len) return b.malformed("`{s}` is built from a field it does not have", .{ty.name});
+                    return b.write(try b.fieldOf(target, active, fields[active].ty), try b.read(&operands[0]));
+                }
+                if (operands.len != fields.len) return b.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                for (operands, fields, 0..) |*operand, field, index| try b.write(try b.fieldOf(target, @intCast(index), field.ty), try b.read(operand));
+                // After the fields: in a niche the tag is the field of another variant, and the tag has to stay.
+                if (is_enum) try b.setDiscriminant(target);
+            },
+            .raw_ptr => {
+                if (operands.len != 2) return b.malformed("a pointer is built from {d} values", .{operands.len});
+                const address = try b.scalarOf(&operands[0], .pointer);
+                const carried = try b.read(&operands[1]);
+                switch (into.layout.repr) {
+                    .scalar => |repr| {
+                        if (carried != .nothing) return b.malformed("a thin pointer is built with metadata", .{});
+                        try b.write(into, .{ .scalar = .{ .v = address.v, .kind = repr.scalar } });
+                    },
+                    .scalar_pair => |pair| try b.storePair(into.addr, pair, .{ .v = address.v, .kind = pair.a }, try b.scalarIn(carried, null)),
+                    else => return b.malformed("a pointer that is neither a scalar nor a pair of them", .{}),
+                }
+            },
+            .closure => {
+                const captures = switch (into.layout.fields) {
+                    .arbitrary => |fields| fields.offsets.len,
+                    else => return b.malformed("the closure `{s}` is not laid out as a struct", .{ty.name}),
+                };
+                if (operands.len != captures) return b.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                for (operands, 0..) |*operand, index| {
+                    const captured = try b.typed(operand);
+                    const field = captured.ty orelse return b.malformed("a closure captures the answer to a runtime check", .{});
+                    try b.write(try b.fieldOf(into, @intCast(index), field), captured.read);
+                }
+            },
+            else => |other| return b.unsupported("a value built as `{s}`", .{@tagName(other)}),
+        }
+    }
+
+    /// Writes one value into every element of an array, in a loop whose index lives in a slot.
+    fn lowerRepeat(b: *Body, into: Place, operand: *const schema.Operand, count: u64) codegen.Error!void {
+        const array = try b.arrayOf(into);
+        const declared = switch (array.count) {
+            .fixed => |n| n,
+            .carried => return b.malformed("a slice where an array belongs", .{}),
+        };
+        if (declared != count) return b.malformed("an array of {d} is filled with {d} values", .{ declared, count });
+        const value = try b.read(operand);
+        if (count == 0 or array.layout.size == 0) return;
+        // The value is read once, before the loop: the registers it is in are defined only here.
+        const index_slot = try b.slot(word, word);
+        try b.storeScalar(.{ .v = try b.constant(0), .kind = usize_kind }, index_slot, usize_kind);
+        const loop = b.label();
+        const done = b.label();
+        try b.emit("br z{d}", .{loop});
+        try b.bind(loop);
+        const index = try b.loadScalar(index_slot, usize_kind);
+        try b.write(try b.elementAt(into, array, index.v), value);
+        const next = try b.arithImm("add", index.v, 1);
+        try b.storeScalar(.{ .v = next, .kind = usize_kind }, index_slot, usize_kind);
+        const limit = try b.constant(@bitCast(count));
+        try b.emit("cbr ult v{d} v{d} z{d} z{d}", .{ next, limit, loop, done });
+        try b.bind(done);
+    }
+
+    // ---- Terminators ----------------------------------------------------------------------------------------------
+
+    fn jump(b: *Body, target: schema.BlockId) codegen.Error!void {
+        try b.emit("br b{d}", .{target.index()});
+    }
+
+    fn lowerTerminator(b: *Body, terminator: *const schema.Terminator) codegen.Error!void {
+        switch (terminator.kind) {
+            .goto => |goto| try b.jump(goto.target),
+            .switch_int => |*switch_int| {
+                if (function.decided(b.u.source, &b.mir.blocks[b.at.?.block])) |only| return b.jump(only);
+                const discr = try b.scalarOf(&switch_int.discr, null);
+                switch (discr.kind.primitive) {
+                    .bool, .int => {},
+                    else => return b.malformed("a switch on a value that is neither an integer nor a boolean", .{}),
+                }
+                const info = try b.intInfo(discr.kind);
+                // zjit has no jump table: a chain of comparisons, against values extended as the load extended the
+                // discriminant.
+                for (switch_int.branches) |branch| {
+                    const value = try b.constant(try b.truncated(branch.value, info));
+                    const next = b.label();
+                    try b.emit("cbr eq v{d} v{d} b{d} z{d}", .{ discr.v, value, branch.target.index(), next });
+                    try b.bind(next);
+                }
+                try b.jump(switch_int.otherwise);
+            },
+            .@"return" => try b.lowerReturn(),
+            // The program is wrong to get here; stopping it is one of the things it may then do.
+            .@"unreachable" => try b.trap(),
+            .assert => |*assert| try b.lowerAssert(assert),
+            .drop => |*drop| try b.lowerDrop(drop),
+            .call => |*call| try b.lowerCall(call),
+            .@"resume" => return b.unsupported("unwinding (zjit writes no unwind tables; build with `-C panic=abort`)", .{}),
+            .abort => |abort| {
+                try b.callScalars(abort.panic, &.{});
+                try b.deadEnd();
+            },
+            .inline_asm => return b.unsupported("the terminator `inline_asm`", .{}),
+        }
+    }
+
+    fn lowerReturn(b: *Body) codegen.Error!void {
+        const result = b.locals[0];
+        switch (b.ret) {
+            .ignore => try b.emit("ret v{d}", .{try b.constant(0)}),
+            // The result is where the caller wants it, and the pointer to it goes back, as System V asks.
+            .indirect => try b.emit("ret v{d}", .{b.ret_pointer.?}),
+            .direct => |kind| {
+                const value = try b.scalarIn(try b.readPlace(result), null);
+                if (!std.meta.eql(value.kind.primitive, kind.primitive)) {
+                    return b.malformed("a function returns a value of another kind than its ABI names", .{});
+                }
+                try b.emit("ret v{d}", .{value.v});
+            },
+            .cast => |cast| {
+                const regs = try b.toCast(result.addr, cast.unit, cast.count, result.layout.size);
+                try b.emit("ret v{d}", .{regs[0]});
+            },
+            .pair => unreachable,
+        }
+    }
+
+    /// The location a call passes to a callee that asks where it is called from (`Function.locationOf`).
+    fn locationOf(b: *Body, location: *const schema.CallerLocation) codegen.Error!VReg {
+        switch (location.*) {
+            .inherited => {
+                const kept = b.location_slot orelse return b.malformed("a call passes on a caller's location the function is not given", .{});
+                const base, const disp = try b.based(kept);
+                const v = b.vreg();
+                try b.emit("v{d} = load v{d} {d}", .{ v, base, disp });
+                return v;
+            },
+            .@"const" => |c| {
+                const operand: schema.Operand = .{ .constant = c };
+                return (try b.scalarOf(&operand, .pointer)).v;
+            },
+        }
+    }
+
+    /// Calls a function the compiler calls on its own, a panic function or drop glue, which takes integer scalars and
+    /// returns nothing (`Function.callWithScalars`).
+    fn callScalars(b: *Body, callee: schema.SymbolId, args: []const VReg) codegen.Error!void {
+        const fn_abi = try b.u.abiOf(callee);
+        try b.callable(fn_abi, false);
+        if (try b.classify(&fn_abi.ret) != .ignore) return b.malformed("a function the compiler calls returns a value", .{});
+        var count: usize = 0;
+        for (fn_abi.args) |*arg| count += switch (try b.classify(arg)) {
+            .ignore => 0,
+            .direct => |kind| if (isFloat(kind)) return b.malformed("a function the compiler calls takes a float", .{}) else 1,
+            .pair => |pair| if (isFloat(pair.a) or isFloat(pair.b)) return b.malformed("a function the compiler calls takes a float", .{}) else 2,
+            .cast, .indirect => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
+        };
+        if (count != args.len) return b.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
+        const tys = try b.u.arena.alloc(Ty, args.len);
+        @memset(tys, .i64);
+        try b.registersFit(tys);
+        _ = try b.u.symbolOf(callee);
+        _ = try b.callNamed(b.u.source.symbols[callee.index()].name, args, .i64);
+    }
+
+    /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
+    fn lowerAssert(b: *Body, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
+        if (!function.checked(b.u.source, assert)) return b.jump(assert.target);
+        const cond = try b.scalarOf(&assert.cond, .bool);
+        const zero = try b.constant(0);
+        const failed = b.label();
+        try b.emit("cbr {s} v{d} v{d} b{d} z{d}", .{ if (assert.expected) "ne" else "eq", cond.v, zero, assert.target.index(), failed });
+        try b.bind(failed);
+        var args: std.ArrayList(VReg) = .empty;
+        switch (assert.msg) {
+            .bounds_check => |*check| {
+                try args.append(b.u.arena, (try b.scalarOf(&check.index, .int)).v);
+                try args.append(b.u.arena, (try b.scalarOf(&check.len, .int)).v);
+            },
+            .misaligned_pointer_dereference => |*misaligned| {
+                try args.append(b.u.arena, (try b.scalarOf(&misaligned.required, .int)).v);
+                try args.append(b.u.arena, (try b.scalarOf(&misaligned.found, .int)).v);
+            },
+            .invalid_enum_construction => |*invalid| try args.append(b.u.arena, (try b.scalarOf(&invalid.operand, .int)).v),
+            else => {},
+        }
+        try args.append(b.u.arena, try b.locationOf(&assert.caller_location));
+        try b.callScalars(assert.panic, args.items);
+        try b.deadEnd();
+    }
+
+    /// Runs the drop glue of the value in a place, if its type has any.
+    fn lowerDrop(b: *Body, drop: *const @FieldType(schema.TerminatorKind, "drop")) codegen.Error!void {
+        switch (drop.glue) {
+            .none => {},
+            .direct => |direct| {
+                const place = try b.placeOf(&drop.place);
+                const address = try b.pointer(place.addr);
+                // The glue takes a pointer to the value, a wide one where the type has no size of its own.
+                if (place.extra) |extra| try b.callScalars(direct.symbol, &.{ address, extra }) else try b.callScalars(direct.symbol, &.{address});
+            },
+            .virtual => return b.unsupported("a drop through a vtable (zjit has no indirect calls)", .{}),
+        }
+        try b.jump(drop.target);
+    }
+
+    // ---- Calls ----------------------------------------------------------------------------------------------------
+
+    /// One value a call passes.
+    const Passing = struct {
+        value: Read,
+        /// Whether the caller is done with the value, which is what a moved operand says.
+        given_up: bool,
+    };
+
+    /// The registers a call passes, with the type of each.
+    const Args = struct {
+        regs: std.ArrayList(VReg) = .empty,
+        tys: std.ArrayList(Ty) = .empty,
+
+        fn add(a: *Args, arena: std.mem.Allocator, v: VReg, t: Ty) codegen.Error!void {
+            try a.regs.append(arena, v);
+            try a.tys.append(arena, t);
+        }
+    };
+
+    fn lowerCall(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
+        const u = b.u;
+        const fn_abi = function.calledThrough(u.source, call) orelse switch (call.callee) {
+            .intrinsic => |*intrinsic| return b.lowerIntrinsic(call, intrinsic),
+            .llvm_intrinsic => |intrinsic| return b.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
+            else => return b.malformed("a call without an ABI", .{}),
+        };
+        const callee: schema.SymbolId = switch (call.callee) {
+            .direct => |direct| direct.symbol,
+            // The body rustc has for an intrinsic a backend may leave alone does what the intrinsic does.
+            .intrinsic => |intrinsic| intrinsic.fallback.?,
+            .llvm_intrinsic => |intrinsic| return b.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
+            .virtual => return b.unsupported("a call through a vtable (zjit has no indirect calls)", .{}),
+            .indirect => return b.unsupported("a call through a function pointer (zjit has no indirect calls)", .{}),
+        };
+        try b.callable(fn_abi, false);
+
+        var passing: std.ArrayList(Passing) = .empty;
+        if (call.rust_call and call.args.len == 0) return b.malformed("a `rust-call` call without the tuple of its arguments", .{});
+        const whole = call.args[0 .. call.args.len - @intFromBool(call.rust_call)];
+        for (whole) |*operand| try passing.append(u.arena, .{ .value = try b.read(operand), .given_up = operand.* == .move });
+        if (call.rust_call) try b.spread(&passing, &call.args[whole.len]);
+        if (fn_abi.args.len != passing.items.len + @intFromBool(call.caller_location != null)) {
+            return b.malformed("a call passes {d} arguments to an ABI of {d}", .{ passing.items.len, fn_abi.args.len });
+        }
+
+        const destination = try b.placeOf(&call.destination);
+        const returned = try b.classify(&fn_abi.ret);
+        if (returned != .ignore and u.layoutOf(fn_abi.ret.layout).size != destination.layout.size) {
+            return b.malformed("a call returns a value of another size than its destination", .{});
+        }
+        var ret_ty: Ty = .i64;
+        var args: Args = .{};
+        // Where the callee writes a result it returns in memory: the destination itself, which is aligned for it,
+        // unless the call does not return and has no destination worth the name.
+        var result_memory: ?Addr = null;
+        switch (returned) {
+            .ignore => {},
+            .direct => |kind| ret_ty = try b.tyOf(kind),
+            .indirect => {
+                if (u.module.target.arch != .x86_64) return b.unsupported("a call that returns a value in memory on AArch64", .{});
+                const memory = if (call.target != null) destination.addr else try b.slot(destination.layout.size, destination.layout.@"align");
+                try args.add(u.arena, try b.pointer(memory), .i64);
+                result_memory = memory;
+            },
+            .pair => return b.unsupported("a call that returns a pair of scalars", .{}),
+            .cast => |cast| if (cast.count > 1) return b.unsupported("a call that returns a value in two registers", .{}),
+        }
+
+        for (fn_abi.args[0..passing.items.len], passing.items) |*arg, value| try b.passArgument(&args, arg, value);
+        if (call.caller_location) |*location| {
+            const arg = &fn_abi.args[passing.items.len];
+            const passed = try b.classify(arg);
+            if (passed != .direct or passed.direct.primitive != .pointer) return b.malformed("the location of a caller is not passed as a pointer", .{});
+            try args.add(u.arena, try b.locationOf(location), .i64);
+        }
+        try b.registersFit(args.tys.items);
+
+        _ = try u.symbolOf(callee);
+        const result = try b.callNamed(u.source.symbols[callee.index()].name, args.regs.items, ret_ty);
+        const target = call.target orelse return b.deadEnd();
+        switch (returned) {
+            .ignore, .pair => {},
+            .direct => |kind| try b.write(destination, .{ .scalar = .{ .v = result, .kind = kind } }),
+            .cast => |cast| try b.fromCast(result, cast.unit, cast.count, destination.addr, destination.layout.size),
+            .indirect => {},
+        }
+        try b.jump(target);
+    }
+
+    /// Appends the fields of the tuple a `rust-call` call ends with: its callee takes them as arguments of their own.
+    fn spread(b: *Body, passing: *std.ArrayList(Passing), operand: *const schema.Operand) codegen.Error!void {
+        const tuple = try b.typed(operand);
+        const id = tuple.ty orelse return b.malformed("a `rust-call` call ends with the answer to a runtime check", .{});
+        const fields = switch (b.u.typeOf(id).kind) {
+            .tuple => |declared| declared.fields,
+            else => return b.malformed("a `rust-call` call ends with `{s}`, which is not a tuple", .{b.u.typeOf(id).name}),
+        };
+        const whole: ?Place = switch (tuple.read) {
+            .nothing => null,
+            .memory => |in| in,
+            // The fields are found by their offsets, which a value in a register does not have.
+            .scalar => in_memory: {
+                const kept = try b.local(id);
+                try b.write(kept, tuple.read);
+                break :in_memory kept;
+            },
+        };
+        for (fields, 0..) |field, index| {
+            const value: Read = if (whole) |place| try b.readPlace(try b.fieldOf(place, @intCast(index), field)) else .nothing;
+            try passing.append(b.u.arena, .{ .value = value, .given_up = false });
+        }
+    }
+
+    /// Appends what a call passes for one argument, in the form its pass mode asks for.
+    fn passArgument(b: *Body, args: *Args, arg: *const schema.ArgAbi, passing: Passing) codegen.Error!void {
+        const arena = b.u.arena;
+        const layout = b.u.layoutOf(arg.layout);
+        switch (try b.classify(arg)) {
+            .ignore => {},
+            .direct => |kind| {
+                const passed = try b.scalarIn(passing.value, null);
+                if (!std.meta.eql(passed.kind.primitive, kind.primitive)) {
+                    return b.malformed("a call passes a value of another kind than its ABI names", .{});
+                }
+                try args.add(arena, passed.v, try b.tyOf(kind));
+            },
+            .pair => |pair| {
+                const place = try b.inMemory(passing.value, arg, layout.@"align");
+                const first, const second = try b.loadPair(place.addr, pair);
+                try args.add(arena, first.v, try b.tyOf(pair.a));
+                try args.add(arena, second.v, try b.tyOf(pair.b));
+            },
+            .cast => |cast| {
+                const place = try b.inMemory(passing.value, arg, layout.@"align");
+                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.add(arena, reg, .i64);
+            },
+            .indirect => |alignment| {
+                const required = @max(alignment, layout.@"align");
+                const value = passing.value;
+                // The callee may change the memory it is given. A moved value is given up, so its own memory will do
+                // when it is aligned enough; a copied one or a constant has to stay as it is, and is copied.
+                const own = passing.given_up and value == .memory and value.memory.layout.@"align" >= required;
+                const place = if (own) try b.inMemory(value, arg, required) else try b.copied(value, arg, required);
+                try args.add(arena, try b.pointer(place.addr), .i64);
+            },
+        }
+    }
+
+    /// A value where a pass mode needs it, in memory: where it already is, or in new memory if it is not in any.
+    fn inMemory(b: *Body, value: Read, arg: *const schema.ArgAbi, alignment: u64) codegen.Error!Place {
+        switch (value) {
+            .memory => |place| {
+                if (place.layout.size != b.u.layoutOf(arg.layout).size) {
+                    return b.malformed("a call passes a value of another size than its ABI names", .{});
+                }
+                return place;
+            },
+            .nothing, .scalar => return b.copied(value, arg, alignment),
+        }
+    }
+
+    /// A value in memory made for it.
+    fn copied(b: *Body, value: Read, arg: *const schema.ArgAbi, alignment: u64) codegen.Error!Place {
+        const layout = b.u.layoutOf(arg.layout);
+        const place: Place = .{ .addr = try b.slot(layout.size, @max(alignment, layout.@"align")), .ty = arg.ty, .layout = layout };
+        try b.write(place, value);
+        return place;
+    }
+
+    /// The few intrinsics without a body that zjit builds itself; the rest are refused.
+    fn lowerIntrinsic(
+        b: *Body,
+        call: *const @FieldType(schema.TerminatorKind, "call"),
+        intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
+    ) codegen.Error!void {
+        const name = intrinsic.name;
+        const Known = enum { abort_immediate, black_box, caller_location, copy, write_bytes };
+        const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
+        const args = call.args;
+        const expected: usize = switch (known) {
+            .abort_immediate, .caller_location => 0,
+            .black_box => 1,
+            .copy, .write_bytes => 3,
+        };
+        if (args.len != expected) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
+        const destination = try b.placeOf(&call.destination);
+        switch (known) {
+            .abort_immediate => return b.trap(),
+            // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
+            .black_box => try b.write(destination, try b.read(&args[0])),
+            .caller_location => {
+                const location = if (call.caller_location) |*location| location else {
+                    return b.malformed("`caller_location` without the location to give", .{});
+                };
+                const kind = try b.scalarAt(destination, "the location of a caller");
+                try b.write(destination, .{ .scalar = .{ .v = try b.locationOf(location), .kind = kind } });
+            },
+            .copy, .write_bytes => {
+                if (intrinsic.generic_args.len == 0 or intrinsic.generic_args[0] != .type) {
+                    return b.malformed("`{s}` without the type of its values", .{name});
+                }
+                const element = try b.sized(intrinsic.generic_args[0].type.ty, "a copy of values");
+                if (known == .copy) {
+                    const src = try b.scalarOf(&args[0], .pointer);
+                    const dst = try b.scalarOf(&args[1], .pointer);
+                    const count = try b.scalarOf(&args[2], .int);
+                    const size = try b.arithImm("mul", count.v, @intCast(element.size));
+                    // The two may overlap, which is what tells `copy` from `copy_nonoverlapping`.
+                    _ = try b.callC("memmove", &.{ dst.v, src.v, size }, .i64);
+                } else {
+                    const dst = try b.scalarOf(&args[0], .pointer);
+                    const byte = try b.scalarOf(&args[1], .int);
+                    const count = try b.scalarOf(&args[2], .int);
+                    const size = try b.arithImm("mul", count.v, @intCast(element.size));
+                    _ = try b.callC("memset", &.{ dst.v, byte.v, size }, .i64);
+                }
+            },
+        }
+        const target = call.target orelse return b.deadEnd();
+        try b.jump(target);
+    }
+};

@@ -1,4 +1,5 @@
 // expect-panic: attempt to add with overflow
+// zjit: strict
 // rustc-flags: -C panic=abort -C default-linker-libraries -C overflow-checks=on
 
 #![no_std]

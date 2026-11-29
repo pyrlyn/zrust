@@ -224,7 +224,13 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
 fn run_codegen(codegen: &OsStr, arguments: impl FnOnce(&mut Command) -> &mut Command) -> Result<(), String> {
     let mut command = Command::new(codegen);
     match arguments(&mut command).output() {
-        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) if output.status.success() => {
+            // What it reports of a unit it compiled, such as `ZRUST_ZJIT_VERBOSE` asks for, goes on to the user.
+            if !output.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            }
+            Ok(())
+        }
         Ok(output) => Err(format!(" ({}):\n{}", output.status, String::from_utf8_lossy(&output.stderr).trim_end())),
         Err(error) => Err(format!(": it cannot be run: {error}")),
     }

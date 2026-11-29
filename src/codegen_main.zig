@@ -17,6 +17,10 @@ const usage =
     \\The modules are dealt with in parallel. The target, the CPU and the optimization level are the ones each
     \\module names.
     \\
+    \\ZRUST_BACKEND=auto|llvm|zjit picks the code generator. `auto`, the default, writes an unoptimized object file
+    \\with zjit and anything else with LLVM, and gives a module zjit refuses to LLVM; `zjit` makes that refusal an
+    \\error. ZRUST_ZJIT_VERBOSE=1 prints which modules zjit compiled and why it refused the others.
+    \\
 ;
 
 /// One module on its way through the code generator, and what came of it.
@@ -28,6 +32,10 @@ const Unit = struct {
 
     const Result = union(enum) {
         compiled,
+        /// Compiled by zjit, as `ZRUST_ZJIT_VERBOSE` reports.
+        zjit,
+        /// Compiled by LLVM after zjit refused it, for this reason.
+        fallback: []const u8,
         /// What `--check` says of a module that passed.
         checked: []const u8,
         /// Why the module was not compiled.
@@ -95,6 +103,13 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
+    const backend_name = init.environ_map.get("ZRUST_BACKEND") orelse "auto";
+    const backend = std.meta.stringToEnum(codegen.Backend, backend_name) orelse {
+        std.debug.print("zrust-codegen: ZRUST_BACKEND is `{s}`, and is one of auto, llvm and zjit\n", .{backend_name});
+        return 2;
+    };
+    const verbose = if (init.environ_map.get("ZRUST_ZJIT_VERBOSE")) |value| std.mem.eql(u8, value, "1") else false;
+
     if (inputs.len == 0) {
         std.debug.print("zrust-codegen: no input modules\n{s}", .{usage});
         return 2;
@@ -117,9 +132,9 @@ pub fn main(init: std.process.Init) !u8 {
     var group: std.Io.Group = .init;
     for (units) |*unit| {
         if (parallel) {
-            group.async(init.io, run, .{ init.gpa, results, init.io, unit, output });
+            group.async(init.io, run, .{ init.gpa, results, init.io, unit, output, backend });
         } else {
-            run(init.gpa, results, init.io, unit, output);
+            run(init.gpa, results, init.io, unit, output, backend);
         }
     }
     try group.await(init.io);
@@ -128,6 +143,8 @@ pub fn main(init: std.process.Init) !u8 {
     var failed = false;
     for (units) |*unit| switch (unit.result) {
         .compiled => {},
+        .zjit => if (verbose) std.debug.print("zrust-codegen: {s}: zjit\n", .{unit.in}),
+        .fallback => |reason| if (verbose) std.debug.print("zrust-codegen: {s}: LLVM, zjit refused it: {s}\n", .{ unit.in, reason }),
         .checked => |summary| try out.print("{s}\n", .{summary}),
         .failed => |reason| {
             std.debug.print("zrust-codegen: {s}\n", .{reason});
@@ -149,8 +166,15 @@ fn files(args: []const []const u8, at: *usize) []const []const u8 {
     return args[first .. at.* + 1];
 }
 
-fn run(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, unit: *Unit, output: codegen.Output) void {
-    unit.result = process(gpa, results, io, unit, output) catch .out_of_memory;
+fn run(
+    gpa: std.mem.Allocator,
+    results: std.mem.Allocator,
+    io: std.Io,
+    unit: *Unit,
+    output: codegen.Output,
+    backend: codegen.Backend,
+) void {
+    unit.result = process(gpa, results, io, unit, output, backend) catch .out_of_memory;
 }
 
 fn process(
@@ -159,6 +183,7 @@ fn process(
     io: std.Io,
     unit: *const Unit,
     output: codegen.Output,
+    backend: codegen.Backend,
 ) error{OutOfMemory}!Unit.Result {
     compiling = unit.in;
     defer compiling = null;
@@ -185,11 +210,15 @@ fn process(
             module.allocs.len,
         }),
     };
-    codegen.compile(arena, &module, out_path, output, &diagnostic) catch |err| switch (err) {
+    const compiled = codegen.compile(arena, io, &module, out_path, output, backend, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
-    return .compiled;
+    return switch (compiled) {
+        .llvm => .compiled,
+        .zjit => .zjit,
+        .fallback => |reason| .{ .fallback = try results.dupe(u8, reason) },
+    };
 }
 
 /// The diagnostic of a unit, copied out of the arena that dies with it.

@@ -1,4 +1,5 @@
 // expect-panic: index out of bounds
+// zjit: strict
 // rustc-flags: -C panic=abort -C default-linker-libraries
 
 #![no_std]

@@ -1,0 +1,26 @@
+# build output
+zig-out/
+.zig-cache/
+# local reference clone of AsmJit (third-party, not vendored; see third_party/THIRD_PARTY.txt)
+/third_party/asmjit
+# AsmJit build trees and benchmark outputs
+bench/asmjit-build/
+bench/build-asmjit/
+bench/out/
+bench/bins/
+bench/asmjit_bench
+*.log
+# binaries
+*.o
+*.a
+*.dylib
+*.so
+*.exe
+scripts/.gp_forms.json
+scripts/__pycache__/
+# CMake adapter build trees / local install prefix
+/_install/
+/_b/
+/_c/
+/_d/
+/build/
