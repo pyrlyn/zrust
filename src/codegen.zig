@@ -8,6 +8,7 @@ const target = @import("codegen/target.zig");
 const zrmir = @import("zrmir.zig");
 
 pub const lowerModule = @import("codegen/module.zig").lowerModule;
+pub const registerBackends = target.registerBackends;
 
 pub const Error = error{ CodegenFailed, OutOfMemory };
 
@@ -25,7 +26,8 @@ pub fn fail(
     return error.CodegenFailed;
 }
 
-/// Compiles `source` into the file at `path`.
+/// Compiles `source` into the file at `path`. Modules may be compiled from several threads at once, each with its own
+/// arena, once `registerBackends` has run.
 pub fn compile(
     arena: std.mem.Allocator,
     source: *const zrmir.schema.Module,

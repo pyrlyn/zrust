@@ -12,7 +12,10 @@ pub fn createMachine(
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!llvm.LLVMTargetMachineRef {
     const target = &source.target;
-    try initialize(arena, target.llvm_target, diagnostic);
+    if (archOf(target.llvm_target) == null) {
+        const name = archName(target.llvm_target);
+        return codegen.fail(diagnostic, arena, "the architecture `{s}` is not supported yet", .{name});
+    }
 
     const triple = try arena.dupeSentinel(u8, target.llvm_target, 0);
     var found: llvm.LLVMTargetRef = null;
@@ -65,12 +68,11 @@ fn archName(llvm_target: []const u8) []const u8 {
     return llvm_target[0 .. std.mem.findScalarPos(u8, llvm_target, 0, '-') orelse llvm_target.len];
 }
 
-/// Registers the one LLVM backend the module needs.
-fn initialize(arena: std.mem.Allocator, llvm_target: []const u8, diagnostic: *zrmir.Diagnostic) codegen.Error!void {
-    const arch = archOf(llvm_target) orelse {
-        return codegen.fail(diagnostic, arena, "the architecture `{s}` is not supported yet", .{archName(llvm_target)});
-    };
-    switch (arch) {
+/// Registers the LLVM backend of every architecture code is generated for. LLVM keeps its targets in one list for
+/// the whole process and does not guard it, so this runs once, before the first module, and never from the threads
+/// that compile them.
+pub fn registerBackends() void {
+    for (std.enums.values(Arch)) |arch| switch (arch) {
         .aarch64 => {
             llvm.LLVMInitializeAArch64TargetInfo();
             llvm.LLVMInitializeAArch64Target();
@@ -83,5 +85,5 @@ fn initialize(arena: std.mem.Allocator, llvm_target: []const u8, diagnostic: *zr
             llvm.LLVMInitializeX86TargetMC();
             llvm.LLVMInitializeX86AsmPrinter();
         },
-    }
+    };
 }

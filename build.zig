@@ -7,7 +7,13 @@ const llvm_major = "22";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // Optimized unless asked otherwise: a debug build of the code generator takes several times longer over a crate,
+    // most of it decoding ZRMIR. The safety checks stay on, so a fault in the lowering is a panic that names its line.
+    const optimize = b.option(
+        std.builtin.Optimize,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: safe)",
+    ) orelse .safe;
     const llvm_config = b.option(
         []const u8,
         "llvm-config",
@@ -84,6 +90,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addDriverlessTest(b, shim));
     test_step.dependOn(addFailingCodegenTest(b, shim, true));
     test_step.dependOn(addFailingCodegenTest(b, shim, false));
+    test_step.dependOn(addEveryFailureTest(b, codegen));
+    test_step.dependOn(addUnpairedOutputTest(b, codegen));
 }
 
 /// The channel rust-toolchain.toml pins. The driver asks rustup for exactly this toolchain: the shim is built
@@ -339,10 +347,31 @@ fn addFailingCodegenTest(b: *std.Build, shim: Shim, zrmir_only: bool) *std.Build
     } else {
         rustc.setName("fail the build when a module is not compiled");
         rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
-        rustc.expectStdErrMatch("error: zrust: false could not compile `hello.");
+        rustc.expectStdErrMatch("error: zrust: false could not compile the crate");
     }
     rustc.expectExitCode(1);
     return &rustc.step;
+}
+
+/// A crate is fixed in one round only if the code generator names every module it could not compile, not the first.
+fn addEveryFailureTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("report every module that is not compiled");
+    run.addArgs(&.{ "--in", "missing-1.zrmir", "missing-2.zrmir", "--out", "1.o", "2.o" });
+    run.expectStdErrMatch("zrust-codegen: cannot read missing-1.zrmir: FileNotFound");
+    run.expectStdErrMatch("zrust-codegen: cannot read missing-2.zrmir: FileNotFound");
+    run.expectExitCode(1);
+    return &run.step;
+}
+
+/// Modules and outputs are paired by position, so a count that does not match is refused before anything is written.
+fn addUnpairedOutputTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("refuse modules without an output each");
+    run.addArgs(&.{ "--in", "1.zrmir", "2.zrmir", "--out", "1.o" });
+    run.expectStdErrMatch("zrust-codegen: compiling takes one --out file for each --in module");
+    run.expectExitCode(2);
+    return &run.step;
 }
 
 /// rustc on `tests/run-pass/hello.rs` with the shim as its backend, bypassing the driver.

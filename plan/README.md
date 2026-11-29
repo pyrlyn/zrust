@@ -21,7 +21,7 @@ Phases A0–A8 come from [`docs/AGENT_PROMPT.md`](../docs/AGENT_PROMPT.md) §9. 
 - **The data layout of an LLVM module comes from LLVM's target machine**, not from the string rustc reports. rustc's string describes rustc's LLVM (23), ours is 22; sizes and alignments of values come from the ZRMIR layouts either way, and every `alloca`, `load` and `store` carries its alignment explicitly.
 - **Refuse, never approximate.** A construct the code generator does not implement is an error that names the function, the block and the statement. A program is either compiled the way rustc means it or not compiled.
 - **`default<O0>` runs too.** Every module goes through `LLVMVerifyModule` and the pass pipeline of its level, so the unoptimized path is the same code as the optimized one.
-- **One `zrust-codegen` process per codegen unit, one after another.** Running them in parallel is A8.
+- **One `zrust-codegen` process per crate, a thread per core** (T15). The shim passes every codegen unit in one call and schedules nothing itself. Each unit has its own arena, LLVM context and target machine; the pool is the standard library's (`std.Io.Group`), where the calling thread takes a unit whenever the others are busy. LLVM's list of targets is global and unguarded, so the backends are registered once, before the first unit. An LLVM built without threads compiles the units one at a time.
 - **No Zig file lives in a directory named `llvm`.** Zig's LLVM backend names a function after its file path, `llvm.emit.write`, and LLVM rejects a definition whose name starts with `llvm.` as an intrinsic. `src/llvm/` holds only `c.h`; the code that drives LLVM is in `src/codegen/`.
 - **Run-pass tests state their expectations in header comments** (`expect-stdout`, `expect-exit`, `expect-panic`, `rustc-flags`, `unsupported`; see `README.md`). Stock rustc runs against the same header, and a program marked `unsupported` is checked to be refused, so the mark cannot outlive the gap it describes.
 - **The shim crate is the large test input.** `zig build test` dumps `shim/src/lib.rs` (over 2000 lines, heavy use of generics, closures, traits and std) next to `tests/run-pass/`, each with and without `-O`. It is what found the LLVM-intrinsic calls version 1 of the format got wrong.
@@ -78,6 +78,25 @@ Phases A0–A8 come from [`docs/AGENT_PROMPT.md`](../docs/AGENT_PROMPT.md) §9. 
 - **A scope inside a function is not a block of its own in the debug info.** rustc gives every source scope a lexical block; nothing but variables is found by one, and there are no variables yet. An instruction is in the function it was written in.
 - **The builder's location is cleared where code belongs to no statement.** One LLVM builder builds a whole module, and it keeps the last location it was given: stack memory is taken in the entry block with the location put aside, and a function ends by clearing it.
 - **The lines of a backtrace are counted from a line of the test itself** (`tests/run-pass/line_tables.rs`): the header in front of a test program holds what it prints, and would otherwise move the lines it reports.
+- **`zig build` installs optimized binaries** (`-Doptimize=safe` is the default, T15). A debug build of `zrust-codegen` spent up to 85% of a unit's time decoding ZRMIR. The safety checks stay on: a fault in the lowering is a panic that names its line, not undefined behaviour, and `safe` measured within a tenth of `fast`. A clean `zig build` takes about 22 s instead of 7 s.
+- **What the code generator prints does not depend on timing**: the units' diagnostics come in the order the units were given, after all of them are done. A panic names the module its thread was compiling, because the crash ends the whole process and the stack trace does not say which module it was.
+
+## Build time
+
+Measured in T15 on macOS arm64 (10 cores), best of three runs, unoptimized builds. "Before" is `main` as `zig build` built it then: debug binaries, a process per unit.
+
+| What | Stock rustc | Before | After |
+| --- | --- | --- | --- |
+| `hello.rs` | 0.29 s | 0.37 s | 0.30 s |
+| `attributes.rs` (200 lines) | 0.29 s | 0.44 s | 0.35 s |
+| `unwinding.rs` (151 lines) | 0.31 s | 0.51 s | 0.39 s |
+| `line_tables.rs` with `-g` | 0.56 s | 0.77 s | 0.60 s |
+| The shim crate (2035 lines, 16 units, 89 MB of ZRMIR): written and checked | 0.78 s for the whole build | 6.15 s | 1.44 s |
+| `zrust-codegen --check` of those 16 units | | 4.96 s | 0.14 s |
+| Compiling the three of them that compile yet | | 1.10 s | 0.17 s |
+| `zig build test`, binaries built (wall clock, CPU) | | 10.2 s, 41.9 s | 8.9 s, 26.7 s |
+
+Where the rest goes: a unit of 3.7 MB takes 0.13–0.16 s from ZRMIR to its object file, 0.05 s of it decoding and validating the JSON. Of the 1.44 s for the shim crate, rustc's front end takes 0.33 s (what `--emit=metadata` takes) and the check 0.14 s; the rest, about a second, is the shim encoding and writing JSON, one unit after another.
 
 ## Known gaps after the fourth part of A7
 
@@ -96,6 +115,8 @@ What the code generator accepts today is compiled correctly but plainly. Missing
 - Filling an array (`[value; N]`) is a loop over its elements, also where a `memset` would do.
 - `-C target-feature` is refused by the shim. A7.
 - Debug info: line tables only. No variables, no types (every function has the type of one that takes and returns nothing, also at `-C debuginfo=2`), no lexical blocks, no generic parameters, no statics, no `.debug_gdb_scripts` section. What LLVM's C API cannot say is left at LLVM's default: the entry function is not marked as the main subprogram; the compile unit does not turn the name tables off, so an ELF build at DWARF 4 or older with `-g` gets `.debug_pubnames` and `.debug_pubtypes` sections rustc's has not; inlined copies of one function called twice on a line carry no discriminator. `-C debuginfo=line-directives-only` is refused for the same reason, by the code generator. CodeView (MSVC), split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression` are refused by the shim. The line tables were compared with rustc's on aarch64 macOS; ELF is only run by CI, through the backtrace of `line_tables.rs`. A7.
+- Build time: ZRMIR is JSON, which the shim writes one unit after another, three times longer than rustc's front end works on the crate, and which the code generator decodes for a third of the time an unoptimized unit takes it (see the roadmap). The number of threads is the number of cores; rustc's jobserver is not asked, which matters under Cargo. A8.
+- A crash of the code generator ends the compilation of every unit of the crate, and the diagnostics of the units that were merely refused are lost with it.
 - `--emit=metadata`-only builds are not special-cased.
 - `zrust-codegen --emit=bc`.
 - `rustfmt` is not part of the pinned toolchain, so the shim is formatted by hand.

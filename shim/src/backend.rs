@@ -117,17 +117,17 @@ impl CodegenBackend for ZrustBackend {
             tcx.dcx().fatal(format!("zrust: {CODEGEN_ENV} is not set; run rustc through the `zrust` driver"))
         };
 
-        // One process per module, one after another. The modules are independent, so this can become a pool.
+        // One process for the whole crate: it compiles the modules in parallel and reports on each of them.
+        let zrmirs = units.iter().map(|unit| &unit.zrmir);
         let failure = if zrmir_only {
-            run_codegen(&codegen, |command| command.arg("--check").arg("--in").args(units.iter().map(|unit| &unit.zrmir)))
+            run_codegen(&codegen, |command| command.arg("--check").arg("--in").args(zrmirs))
                 .err()
                 .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
         } else {
-            units.iter().find_map(|unit| {
-                run_codegen(&codegen, |command| command.arg("--in").arg(&unit.zrmir).arg("--out").arg(&unit.object))
-                    .err()
-                    .map(|output| format!("zrust: {} could not compile `{}`{output}", codegen.display(), unit.name))
-            })
+            let objects = units.iter().map(|unit| &unit.object);
+            run_codegen(&codegen, |command| command.arg("--in").args(zrmirs).arg("--out").args(objects))
+                .err()
+                .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
         };
 
         if !keep {
