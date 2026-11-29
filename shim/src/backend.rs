@@ -87,6 +87,7 @@ impl CodegenBackend for ZrustBackend {
 
         // One `run` for the whole crate: rustc_public's handles are only valid inside it.
         let encoded = rustc_public::rustc_internal::run(tcx, || {
+            let mut cache = encode::CrateCache::default();
             let mut units = Vec::with_capacity(codegen_units.len() + 1);
             let mut add = |name: String, kind: ModuleKind, module: zrmir::Module| {
                 let zrmir = outputs.temp_path_ext_for_cgu("zrmir", &name);
@@ -97,14 +98,14 @@ impl CodegenBackend for ZrustBackend {
                 units.push(Unit { name, kind, zrmir, object });
             };
             for cgu in codegen_units {
-                add(cgu.name().to_string(), ModuleKind::Regular, encode::encode_cgu(tcx, cgu, cpu.clone()));
+                add(cgu.name().to_string(), ModuleKind::Regular, encode::encode_cgu(tcx, cgu, cpu.clone(), &mut cache));
             }
             // rustc decides whether this crate is the one to route the allocator's calls, and names the module as its
             // own code generators do.
             if let Some(kind) = allocator_kind_for_codegen(tcx) {
                 let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"));
                 let methods = allocator_shim_contents(tcx, kind);
-                let module = encode::encode_allocator(tcx, name.to_string(), cpu.clone(), &methods);
+                let module = encode::encode_allocator(tcx, name.to_string(), cpu.clone(), &methods, &mut cache);
                 add(name.to_string(), ModuleKind::Allocator, module);
             }
             units
