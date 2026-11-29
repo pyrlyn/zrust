@@ -103,7 +103,7 @@ Where the rest goes: a unit of 3.7 MB takes 0.13–0.16 s from ZRMIR to its obje
 
 ## tokio
 
-Since T17 ZRust builds tokio's test build and all its tests pass: 34.2 s against 25.2 s for stock rustc 1.100.0 (+35.7%), a 2,016.5 MB target directory against 2,385.4 MB (−15.5%, from line tables only and no incremental work products). After T19: 32.5 s and 217 CPU-s against 35.3 s and 241 CPU-s before (median of six). See [`docs/BENCH_TOKIO.md`](../docs/BENCH_TOKIO.md). Since T18 zjit compiles 14.8% of its units and the tests still pass; the build is about 5% faster than with LLVM alone (37 s against 39 s, interleaved medians).
+Since T17 ZRust builds tokio's test build and all its tests pass: 34.2 s against 25.2 s for stock rustc 1.100.0 (+35.7%), a 2,016.5 MB target directory against 2,385.4 MB (−15.5%, from line tables only and no incremental work products). After T19: 32.5 s and 217 CPU-s against 35.3 s and 241 CPU-s before (median of six). See [`docs/BENCH_TOKIO.md`](../docs/BENCH_TOKIO.md). Since T18 zjit compiles 14.8% of its units and the tests still pass; CPU time is within 1% of LLVM alone (225.7 s against 228.6 s, interleaved medians): no measurable speed-up.
 
 ## Known gaps after the fourth part of A7
 

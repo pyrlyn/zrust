@@ -70,4 +70,4 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t18). In short: the test build succeeds and all its tests pass with zjit
 on by default, but zjit takes only about one unit in seven, almost all others refused for unwinding, pair returns and
-AArch64 in-memory returns, and the build is no faster than with LLVM alone.
+AArch64 in-memory returns, and the build is no faster than with LLVM alone (within 1% of CPU time).

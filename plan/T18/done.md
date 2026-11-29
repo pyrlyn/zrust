@@ -17,11 +17,11 @@ How it works and what it refuses: [`docs/ZJIT.md`](../../docs/ZJIT.md).
 
 ## How it was checked
 
-- `zig build test --summary all` (numbers in the pull request), `zig fmt --check`.
+- `zig build test --summary all`: 409/409 steps, 15/15 tests; `zig fmt --check` is clean; CI on macOS arm64 and Linux x86-64.
 - Nine run-pass programs marked `zjit: strict`, `floats.rs` new among them, are built by zjit alone, linked and run;
   their objects are read by `llvm-readobj` and `llvm-objdump`. Refusals and the fallback have their own tests.
 - tokio: the test build succeeds and all 1,607 tests pass with zjit on; zjit takes 14.8% of the units, and the build
-  is about 5% faster than ZRust with LLVM alone (`docs/BENCH_TOKIO.md`).
+  takes as long as with LLVM alone, within 1% of CPU time (`docs/BENCH_TOKIO.md`).
 
 ## Left as it was
 

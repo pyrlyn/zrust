@@ -128,15 +128,16 @@ otherwise. The same tokio test build, on the same machine on 29–30 November 20
   The reasons zjit gave: a call that may unwind 4,935 (Cargo builds tests with `panic=unwind`, and zjit writes no
   unwind tables), returning a value in memory on AArch64 2,387, returning a pair of scalars 2,197, an intrinsic 182,
   a `cast` pass mode of mixed registers 89, a thread-local static 22, other 35.
-- Wall time of clean builds, the three variants interleaved (stock, ZRust with `ZRUST_BACKEND=llvm`, ZRust with the
-  default), three rounds; the machine was shared, so stock rustc alone varied by 10%:
+- Clean builds on top of T19, the three variants interleaved (stock, ZRust with `ZRUST_BACKEND=llvm`, ZRust with
+  the default), three rounds, wall time and CPU time (user + system of every process, `/usr/bin/time -p`). The
+  machine was shared, with a load average of 30 to 36:
 
-  | variant | run 1 | run 2 | run 3 | median |
-  | --- | ---: | ---: | ---: | ---: |
-  | stock rustc 1.100.0 | 29 s | 30 s | 32 s | 30 s |
-  | ZRust, LLVM only | 38 s | 39 s | 39 s | 39 s |
-  | ZRust, zjit with LLVM fallback | 37 s | 36 s | 38 s | 37 s |
+  | variant | wall, s (runs) | wall, median | CPU, s (runs) | CPU, median |
+  | --- | --- | ---: | --- | ---: |
+  | stock rustc 1.100.0 | 31.1, 32.6, 25.8 | 31.1 | 190.3, 191.7, 184.4 | 190.3 |
+  | ZRust, LLVM only | 41.6, 30.2, 30.1 | 30.2 | 232.2, 228.6, 223.6 | 228.6 |
+  | ZRust, zjit with LLVM fallback | 34.0, 28.3, 31.0 | 31.0 | 235.6, 225.7, 220.6 | 225.7 |
 
-zjit is ahead of LLVM alone in each round, by 1 to 3 s (about 5%), which is within what a shared machine moves. With
-one unit in seven on zjit, and with the JSON of every unit still written and decoded, the code generator is not
-where this build spends its time. The units zjit takes are compiled without line tables.
+zjit saves about 1% of CPU time against LLVM alone, less than the runs vary: **no measurable speed-up**. With one
+unit in seven on zjit, mostly small ones, and the JSON of every unit still written and decoded, the code generator is
+not where this build spends its time. The units zjit takes are compiled without line tables.
