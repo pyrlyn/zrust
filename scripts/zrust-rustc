@@ -1,3 +1,0 @@
-#!/bin/sh
-# Cargo's RUSTC: runs the pinned nightly rustc with ZRust as its code generator.
-exec "$(dirname "$0")/../zig-out/bin/zrust" rustc "$@"

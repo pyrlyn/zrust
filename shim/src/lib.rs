@@ -9,6 +9,7 @@ extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
+extern crate rustc_data_structures;
 // Not used by name, but the dylib must link against rustc's own driver library
 // to resolve compiler symbols once rustc loads it.
 extern crate rustc_driver;

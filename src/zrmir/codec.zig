@@ -13,9 +13,9 @@ const excerpt_len = 48;
 /// point into it wherever they need no unescaping.
 pub fn decode(arena: Allocator, input: []const u8, diagnostic: *Diagnostic) Diagnostic.Error!schema.Module {
     // Read on its own first: a file of another version fails the full parse somewhere in the middle, with a message
-    // about a field nobody recognises instead of the one thing that is actually wrong.
-    const Header = struct { magic: []const u8, version: u32 };
-    const header = parse(Header, arena, input, .{ .ignore_unknown_fields = true }, diagnostic) catch |err| switch (err) {
+    // about a field nobody recognises instead of the one thing that is actually wrong. A canonical file starts with
+    // the header, which is then read in place; any other file is scanned for it.
+    const header = canonicalHeader(input) orelse parse(Header, arena, input, .{ .ignore_unknown_fields = true }, diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Malformed => return diagnostic.fail(arena, "not a ZRMIR module: {s}", .{diagnostic.message}),
     };
@@ -30,6 +30,34 @@ pub fn decode(arena: Allocator, input: []const u8, diagnostic: *Diagnostic) Diag
         );
     }
     return parse(schema.Module, arena, input, .{}, diagnostic);
+}
+
+/// The fields that say what a file is. The canonical form writes them first, in this order.
+pub const Header = struct { magic: []const u8, version: u32 };
+
+/// How a canonical file starts: the magic, then the version.
+const magic_prefix = "{\"magic\":\"";
+const version_infix = "\",\"version\":";
+
+/// The header of a file that starts the way a canonical one does, read without scanning the rest; null for any other
+/// start, which `decode` leaves to the JSON parser. Only the start is looked at, so the file may still turn out to be
+/// malformed or not canonical further on.
+pub fn canonicalHeader(input: []const u8) ?Header {
+    if (!std.mem.startsWith(u8, input, magic_prefix)) return null;
+    const magic_end = std.mem.findAnyPos(u8, input, magic_prefix.len, "\"\\") orelse return null;
+    // An escape in the magic would need unescaping: the parser does that.
+    if (input[magic_end] != '"') return null;
+    const rest = input[magic_end..];
+    if (!std.mem.startsWith(u8, rest, version_infix)) return null;
+    const digits_start = magic_end + version_infix.len;
+    var digits_end = digits_start;
+    while (digits_end < input.len and std.ascii.isDigit(input[digits_end])) digits_end += 1;
+    // The version is followed by the next field or by the end of the object; a number with a sign, a fraction or an
+    // exponent is not canonical, and the parser reports it.
+    if (digits_end == digits_start or digits_end == input.len) return null;
+    if (input[digits_end] != ',' and input[digits_end] != '}') return null;
+    const version = std.fmt.parseInt(u32, input[digits_start..digits_end], 10) catch return null;
+    return .{ .magic = input[magic_prefix.len..magic_end], .version = version };
 }
 
 fn parse(

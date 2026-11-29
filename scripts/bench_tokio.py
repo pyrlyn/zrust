@@ -10,15 +10,18 @@ and only the compiler Cargo runs differs (`RUSTC`):
 * `stock`: the stable toolchain's rustc (LLVM backend), the baseline;
 * `nightly`: the pinned nightly's rustc (LLVM backend): the same frontend ZRust runs on;
 * `nightly-lines`: the same with `debug = "line-tables-only"`, which is all the debug info ZRust emits yet;
-* `zrust`: the pinned nightly with ZRust as its code generator (`scripts/zrust-rustc`).
+* `zrust`: the pinned nightly with ZRust as its code generator (`zig-out/bin/zrust-rustc`);
+* `zrust-cores`: the same with a code generator thread per core for every crate, as before the jobserver was asked
+  (`ZRUST_CODEGEN_THREADS`);
+* `zrust-base`: another checkout of ZRust, built, named by `--base` (to compare a change with what it changes).
 
 The profile is Cargo's default `dev` one (incremental on, full debug info) unless a variant says otherwise. The
-script records the wall time of the build, the largest size the target directory reaches while it runs (sampled), its
+script records the wall time of the build, the CPU time of every process it ran (user plus system), the largest size the target directory reaches while it runs (sampled), its
 final size and its number of files, and optionally runs every test binary. Sizes are SI megabytes of allocated disk
 blocks (`du -sk` × 1024 / 10^6), the method of the earlier D2 benchmark.
 
 Usage:
-    scripts/bench_tokio.py --tokio ~/src/tokio --out ~/bench-out [--runs 2] [--test] [variant ...]
+    scripts/bench_tokio.py --tokio ~/src/tokio --out ~/bench-out [--runs 2] [--test] [--base ~/zrust-main] [variant ...]
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ import csv
 import json
 import os
 import re
+import resource
 import shutil
 import statistics
 import subprocess
@@ -38,7 +42,8 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-ZRUST_RUSTC = REPO / "scripts" / "zrust-rustc"
+# Where a checkout of ZRust keeps its rustc wrapper, newest first; `zrust-base` may be older than this one.
+WRAPPERS = [Path("zig-out") / "bin" / "zrust-rustc", Path("scripts") / "zrust-rustc"]
 ZRUST_DRIVER = REPO / "zig-out" / "bin" / "zrust"
 
 STABLE_TOOLCHAIN = "1.100.0"
@@ -70,11 +75,18 @@ VARIANTS: dict[str, dict] = {
         "env": {"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"},
     },
     "zrust": {"label": f"ZRust ({NIGHTLY_TOOLCHAIN} frontend)", "toolchain": NIGHTLY_TOOLCHAIN, "zrust": True, "env": {}},
+    "zrust-cores": {
+        "label": "ZRust, a code generator thread per core",
+        "toolchain": NIGHTLY_TOOLCHAIN,
+        "zrust": True,
+        "env": {"ZRUST_CODEGEN_THREADS": str(os.cpu_count() or 1)},
+    },
+    "zrust-base": {"label": "ZRust, the --base checkout", "toolchain": NIGHTLY_TOOLCHAIN, "zrust": True, "base": True, "env": {}},
 }
 DEFAULT_VARIANTS = ["stock", "nightly", "nightly-lines", "zrust"]
 
 FIELDS = [
-    "variant", "label", "run", "build_s", "build_rc", "peak_bytes", "final_bytes", "files",
+    "variant", "label", "run", "build_s", "cpu_s", "build_rc", "peak_bytes", "final_bytes", "files",
     "test_binaries", "tests_passed", "tests_failed", "binaries_timed_out", "notes",
 ]
 
@@ -136,13 +148,24 @@ class Sampler(threading.Thread):
                 return
 
 
-def build(variant: dict, tokio: Path, target: Path, out: Path, cap_bytes: int, log_path: Path) -> tuple[float, int, int, str]:
+def wrapper(repo: Path) -> Path | None:
+    return next((repo / path for path in WRAPPERS if (repo / path).is_file()), None)
+
+
+def children_cpu_s() -> float:
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def build(variant: dict, rustc: str, tokio: Path, target: Path, out: Path, cap_bytes: int, log_path: Path) -> tuple[float, float, int, int, str]:
     env = dict(os.environ)
     env.update(variant["env"])
     env["CARGO_TARGET_DIR"] = str(target)
-    env["RUSTC"] = str(ZRUST_RUSTC) if variant["zrust"] else toolchain_rustc(variant["toolchain"])
+    env["RUSTC"] = rustc
     env.pop("RUSTC_WRAPPER", None)
     with log_path.open("w") as output:
+        # Every process of the build is a descendant Cargo waits for, so its CPU time ends up in Cargo's.
+        cpu_start = children_cpu_s()
         start = time.monotonic()
         process = subprocess.Popen(cargo_command() + BUILD_ARGS, cwd=tokio, env=env, stdout=output, stderr=subprocess.STDOUT)
         sampler = Sampler(target, out, cap_bytes, process)
@@ -154,9 +177,10 @@ def build(variant: dict, tokio: Path, target: Path, out: Path, cap_bytes: int, l
             rc = process.wait()
             sampler.aborted = sampler.aborted or "build timed out"
         elapsed = time.monotonic() - start
+        cpu = children_cpu_s() - cpu_start
         sampler.stopping.set()
         sampler.join()
-    return elapsed, rc, sampler.peak, sampler.aborted
+    return elapsed, cpu, rc, sampler.peak, sampler.aborted
 
 
 def resolve_file(path: Path) -> Path | None:
@@ -248,6 +272,7 @@ def main() -> int:
     parser.add_argument("--test", action="store_true", help="run every test binary after the last build of a variant")
     parser.add_argument("--keep", action="store_true", help="keep the target directories")
     parser.add_argument("--cap-bytes", type=int, default=DEFAULT_CAP_BYTES)
+    parser.add_argument("--base", type=Path, help="a built checkout of ZRust, for the variant zrust-base")
     args = parser.parse_args()
 
     unknown = [name for name in args.variants if name not in VARIANTS]
@@ -259,6 +284,14 @@ def main() -> int:
     if any(VARIANTS[name]["zrust"] for name in args.variants) and not ZRUST_DRIVER.is_file():
         log(f"build ZRust first: {ZRUST_DRIVER} is missing")
         return 2
+    base = wrapper(args.base.expanduser().resolve()) if args.base else None
+    if "zrust-base" in args.variants and base is None:
+        parser.error("zrust-base needs --base, a built checkout of ZRust")
+    rustcs = {
+        name: str(base) if variant.get("base") else str(wrapper(REPO)) if variant["zrust"] else toolchain_rustc(variant["toolchain"])
+        for name, variant in VARIANTS.items()
+        if name in args.variants
+    }
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tokio, text=True, capture_output=True).stdout.strip()
     log(f"tokio {head}, variants {args.variants}, runs {args.runs}")
 
@@ -274,10 +307,10 @@ def main() -> int:
             shutil.rmtree(target, ignore_errors=True)
             build_log = out / f"build-{name}-{run}.log"
             log(f"build {name} run {run}")
-            elapsed, rc, peak, aborted = build(variant, tokio, target, out, args.cap_bytes, build_log)
+            elapsed, cpu, rc, peak, aborted = build(variant, rustcs[name], tokio, target, out, args.cap_bytes, build_log)
             final = du_bytes(target)
             row = {
-                "variant": name, "label": variant["label"], "run": run, "build_s": f"{elapsed:.1f}", "build_rc": rc,
+                "variant": name, "label": variant["label"], "run": run, "build_s": f"{elapsed:.1f}", "cpu_s": f"{cpu:.1f}", "build_rc": rc,
                 "peak_bytes": max(peak, final), "final_bytes": final, "files": file_count(target),
                 "test_binaries": "", "tests_passed": "", "tests_failed": "", "binaries_timed_out": "", "notes": aborted,
             }
@@ -288,7 +321,7 @@ def main() -> int:
                 log(f"test {name}: {len(binaries)} binaries")
                 passed, failed, timed_out = run_tests(binaries, tokio, target, out / f"test-{name}.log")
                 row.update(test_binaries=len(binaries), tests_passed=passed, tests_failed=failed, binaries_timed_out=" ".join(timed_out))
-            log(f"{name} run {run}: {elapsed:.1f} s, rc {rc}, peak {megabytes(row['peak_bytes'])} MB, final {megabytes(final)} MB")
+            log(f"{name} run {run}: {elapsed:.1f} s, CPU {cpu:.1f} s, rc {rc}, peak {megabytes(row['peak_bytes'])} MB, final {megabytes(final)} MB")
             rows.append(row)
             if not args.keep:
                 shutil.rmtree(target, ignore_errors=True)
@@ -306,13 +339,22 @@ def main() -> int:
         mine = [row for row in rows if row["variant"] == name and row["build_rc"] == 0]
         if not mine:
             continue
-        summary.append((name, statistics.median(float(row["build_s"]) for row in mine), statistics.median(row["peak_bytes"] for row in mine), statistics.median(row["final_bytes"] for row in mine)))
+        summary.append((
+            name,
+            statistics.median(float(row["build_s"]) for row in mine),
+            statistics.median(float(row["cpu_s"]) for row in mine),
+            statistics.median(row["peak_bytes"] for row in mine),
+            statistics.median(row["final_bytes"] for row in mine),
+        ))
     if summary:
-        _, base_s, base_peak, base_final = summary[0]
-        print("\n| variant | build, s | vs first | peak target, MB | vs first | final target, MB |")
-        print("| --- | ---: | ---: | ---: | ---: | ---: |")
-        for name, build_s, peak, final in summary:
-            print(f"| {VARIANTS[name]['label']} | {build_s:.1f} | {percent(build_s, base_s)} | {megabytes(peak)} | {percent(peak, base_peak)} | {megabytes(final)} |")
+        _, base_s, base_cpu, base_peak, base_final = summary[0]
+        print("\n| variant | build, s | vs first | CPU, s | vs first | peak target, MB | vs first | final target, MB |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for name, build_s, cpu, peak, final in summary:
+            print(
+                f"| {VARIANTS[name]['label']} | {build_s:.1f} | {percent(build_s, base_s)} | {cpu:.1f} | {percent(cpu, base_cpu)} "
+                f"| {megabytes(peak)} | {percent(peak, base_peak)} | {megabytes(final)} |"
+            )
     log(f"results in {csv_path}")
     return 0
 
