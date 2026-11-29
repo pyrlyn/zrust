@@ -172,7 +172,9 @@ fn process(
     };
 
     var diagnostic: zrmir.Diagnostic = .{};
-    const module = zrmir.check(arena, input, &diagnostic) catch |err| switch (err) {
+    // Only a check proves the file canonical; a build needs the module, not that proof.
+    const read = if (unit.out == null) &zrmir.check else &zrmir.load;
+    const module = read(arena, input, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
