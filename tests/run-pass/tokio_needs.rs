@@ -25,6 +25,8 @@ use std::path::Path;
 use std::pin::pin;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::SimdInt;
+#[cfg(not(target_arch = "aarch64"))]
+use std::simd::num::SimdUint;
 use std::simd::{Select, Simd, simd_swizzle};
 use std::task::{Context, Poll, Waker};
 
