@@ -962,8 +962,7 @@ pub const Function = struct {
             .direct => |direct| {
                 const place = try f.placeOf(&drop.place);
                 // The glue takes a pointer to the value, a wide one where the type has no size of its own.
-                const pointer = [_]llvm.LLVMValueRef{ place.address.pointer, if (place.extra) |extra| extra.value else null };
-                const passed = pointer[0 .. 1 + @intFromBool(place.extra != null)];
+                const passed: []const llvm.LLVMValueRef = if (place.extra) |extra| &.{ place.address.pointer, extra.value } else &.{place.address.pointer};
                 _ = try f.callWithScalars(try l.abiOf(direct.symbol), try l.functionOf(direct.symbol), passed, drop.unwind);
             },
             // Which type is behind a trait object is known when the program runs, and its vtable starts with the
