@@ -22,7 +22,9 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
-    options.addOption([]const u8, "rust_toolchain", rustToolchain(b));
+    const rust_toolchain = rustToolchain(b);
+    options.addOption([]const u8, "rust_toolchain", rust_toolchain);
+    options.addOption([]const u8, "rustc_path", pinnedRustc(b, rust_toolchain));
 
     const zrust = b.addExecutable(.{
         .name = "zrust",
@@ -34,6 +36,10 @@ pub fn build(b: *std.Build) void {
     });
     zrust.root_module.addOptions("build_options", options);
     b.installArtifact(zrust);
+    // The same program under the name that makes it `zrust rustc`, for Cargo's RUSTC.
+    b.getInstallStep().dependOn(&b.addInstallArtifact(zrust, .{
+        .dest_sub_path = b.fmt("zrust-rustc{s}", .{target.result.exeFileExt()}),
+    }).step);
 
     const llvm = findLlvm(b, llvm_config);
     const llvm_bin_dir = trim(b.run(&.{ llvm_config, "--bindir" }));
@@ -79,6 +85,10 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(zrmir_tests).step);
 
+    // The code generator's own unit tests, linked against LLVM like the program.
+    const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
+    test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
+
     for (runPassPrograms(b)) |*program| {
         test_step.dependOn(addDumpTest(b, program.source, program.rustc_flags));
         test_step.dependOn(addDumpTest(b, program.source, concat(b, program.rustc_flags, &.{"-O"})));
@@ -97,8 +107,29 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addDriverlessTest(b, shim));
     test_step.dependOn(addFailingCodegenTest(b, shim, true));
     test_step.dependOn(addFailingCodegenTest(b, shim, false));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{ .name = "pass the jobserver's thread count to the code generator", .expect = "--threads " }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "pass one thread to the code generator for -j1",
+        .rustc_args = &.{ "-Zunstable-options", "-j1" },
+        .expect = "--threads 1 --in ",
+    }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "pass ZRUST_CODEGEN_THREADS to the code generator",
+        .threads = "3",
+        .expect = "--threads 3 --in ",
+    }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "refuse a ZRUST_CODEGEN_THREADS that is not a count",
+        .threads = "0",
+        .expect = "error: zrust: ZRUST_CODEGEN_THREADS is `0`; set it to a count of at least 1",
+    }));
+    test_step.dependOn(addThreadCountTest(b, codegen));
     test_step.dependOn(addEveryFailureTest(b, codegen));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
+    test_step.dependOn(addVerifyValueTest(b, codegen));
+    test_step.dependOn(addUnverifiedBuildTest(b));
+    test_step.dependOn(addRustcNameTest(b));
+    test_step.dependOn(addMissingRustcTest(b));
 }
 
 /// The channel rust-toolchain.toml pins. The driver asks rustup for exactly this toolchain: the shim is built
@@ -113,6 +144,14 @@ fn rustToolchain(b: *std.Build) []const u8 {
     const start = (std.mem.find(u8, text, key) orelse std.process.fatal("{s} has no channel", .{file})) + key.len;
     const end = std.mem.findScalarPos(u8, text, start, '"') orelse std.process.fatal("{s} has no channel", .{file});
     return text[start..end];
+}
+
+/// The rustc of the pinned nightly, found once here rather than by `rustup run` on every compilation, which costs a
+/// rustup process each time. Empty when rustup cannot say: the driver then falls back to `rustup run`.
+fn pinnedRustc(b: *std.Build, channel: []const u8) []const u8 {
+    var code: u8 = undefined;
+    const output = b.runAllowFail(&.{ "rustup", "which", "--toolchain", channel, "rustc" }, &code, .ignore) catch return "";
+    return trim(output);
 }
 
 const Llvm = struct {
@@ -252,9 +291,74 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
     zrust.setCwd(b.path("."));
     // Its real inputs (the installed binaries, the sysroot) are invisible to the build graph.
     zrust.has_side_effects = true;
+    // Every test program is compiled with LLVM's verifier on: invalid IR is a bug in the lowering, which a build
+    // would not notice before LLVM crashes on it or miscompiles.
+    zrust.setEnvironmentVariable(verify_env, "1");
     zrust.addFileArg(source);
     zrust.addArgs(rustc_args);
     return zrust;
+}
+
+/// Turns LLVM's verifier on in `zrust-codegen`, which is off by default.
+const verify_env = "ZRUST_VERIFY_IR";
+
+/// A value of `ZRUST_VERIFY_IR` other than 1 or nothing is a mistake, not a quiet "off".
+fn addVerifyValueTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("refuse a ZRUST_VERIFY_IR that is not 1");
+    run.setEnvironmentVariable(verify_env, "yes");
+    run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
+    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or leave it empty");
+    run.expectExitCode(2);
+    return &run.step;
+}
+
+/// A build as users run it, with the verifier left off, makes the same program as the tests' builds with it on.
+fn addUnverifiedBuildTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/hello.rs");
+    const zrust = addZrustRustc(b, "zrust hello.rs without IR verification", source, &.{});
+    zrust.removeEnvironmentVariable(verify_env);
+    zrust.addArg("-o");
+    const exe = zrust.addOutputFileArg("hello");
+    zrust.expectExitCode(0);
+    const run = std.Build.Step.Run.create(b, "run hello.rs built without IR verification");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// The installed `zrust-rustc`, which Cargo runs as its RUSTC.
+fn addRustcNamed(b: *std.Build, name: []const u8) *std.Build.Step.Run {
+    const run = std.Build.Step.Run.create(b, name);
+    run.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+    run.step.dependOn(b.getInstallStep());
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.addFileArg(b.path("tests/run-pass/hello.rs"));
+    return run;
+}
+
+/// `zrust-rustc` is `zrust rustc`, and runs the pinned nightly whatever toolchain the environment selects: it starts
+/// that nightly's rustc by path, so `RUSTUP_TOOLCHAIN` (which outranks rust-toolchain.toml) changes nothing.
+fn addRustcNameTest(b: *std.Build) *std.Build.Step {
+    const zrust = addRustcNamed(b, "zrust-rustc hello.rs with another toolchain selected");
+    zrust.setEnvironmentVariable("RUSTUP_TOOLCHAIN", "stable");
+    zrust.addArg("-o");
+    const exe = zrust.addOutputFileArg("hello");
+    zrust.expectExitCode(0);
+    const run = std.Build.Step.Run.create(b, "run hello.rs built by zrust-rustc");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// A rustc that is not there is reported by its path.
+fn addMissingRustcTest(b: *std.Build) *std.Build.Step {
+    const zrust = addRustcNamed(b, "report a ZRUST_RUSTC that does not exist");
+    zrust.setEnvironmentVariable("ZRUST_RUSTC", "/nonexistent/rustc");
+    zrust.expectStdErrMatch("zrust: cannot run `/nonexistent/rustc`: FileNotFound");
+    zrust.expectExitCode(2);
+    return &zrust.step;
 }
 
 /// What the shim says when it has written the ZRMIR and stops there.
@@ -434,6 +538,41 @@ fn addFailingCodegenTest(b: *std.Build, shim: Shim, zrmir_only: bool) *std.Build
     }
     rustc.expectExitCode(1);
     return &rustc.step;
+}
+
+/// Overrides the number of threads the shim gives `zrust-codegen`, which is otherwise what the jobserver allows.
+const threads_env = "ZRUST_CODEGEN_THREADS";
+
+const CodegenThreads = struct {
+    name: []const u8,
+    rustc_args: []const []const u8 = &.{},
+    /// The value of `ZRUST_CODEGEN_THREADS`, or null to leave it unset.
+    threads: ?[]const u8 = null,
+    /// What the standard error must say.
+    expect: []const u8,
+};
+
+/// The number of threads the shim passes to the code generator, seen by a stand-in that only repeats its arguments.
+fn addCodegenThreadsTest(b: *std.Build, shim: Shim, case: CodegenThreads) *std.Build.Step {
+    const rustc = addShimRustc(b, shim);
+    rustc.setName(case.name);
+    rustc.addArgs(case.rustc_args);
+    rustc.setEnvironmentVariable("ZRUST_CODEGEN", b.root.joinString(b.allocator, "tests/support/codegen-args.sh") catch @panic("OOM"));
+    rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
+    if (case.threads) |threads| rustc.setEnvironmentVariable(threads_env, threads) else rustc.removeEnvironmentVariable(threads_env);
+    rustc.expectStdErrMatch(case.expect);
+    rustc.expectExitCode(1);
+    return &rustc.step;
+}
+
+/// `--threads` takes a count of at least one; no thread at all would compile nothing.
+fn addThreadCountTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("refuse --threads 0");
+    run.addArgs(&.{ "--threads", "0", "--in", "1.zrmir", "--out", "1.o" });
+    run.expectStdErrMatch("zrust-codegen: --threads takes a count of at least 1, not `0`");
+    run.expectExitCode(2);
+    return &run.step;
 }
 
 /// A crate is fixed in one round only if the code generator names every module it could not compile, not the first.

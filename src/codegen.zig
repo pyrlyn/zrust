@@ -16,6 +16,15 @@ pub const Error = error{ CodegenFailed, OutOfMemory };
 /// What `--emit` can ask for.
 pub const Output = enum { obj, @"llvm-ir" };
 
+/// How a module is compiled, beyond what the module itself says.
+pub const Options = struct {
+    output: Output = .obj,
+    /// Whether LLVM checks the IR the lowering built before anything else reads it (`ZRUST_VERIFY_IR`).
+    verify: bool = false,
+    /// Which code generator compiles it (`ZRUST_BACKEND`).
+    backend: Backend = .auto,
+};
+
 /// Records why a module cannot be compiled, in the diagnostic the caller prints.
 pub fn fail(
     diagnostic: *zrmir.Diagnostic,
@@ -51,12 +60,11 @@ pub fn compile(
     io: std.Io,
     source: *const zrmir.schema.Module,
     path: []const u8,
-    output: Output,
-    backend: Backend,
+    options: Options,
     diagnostic: *zrmir.Diagnostic,
 ) Error!Compiled {
-    const unoptimized_object = output == .obj and source.opt_level == .none;
-    switch (backend) {
+    const unoptimized_object = options.output == .obj and source.opt_level == .none;
+    switch (options.backend) {
         .llvm => {},
         .zjit => {
             if (!unoptimized_object) return fail(diagnostic, arena, "zjit writes only unoptimized object files (opt-level 0, --emit=obj)", .{});
@@ -71,13 +79,13 @@ pub fn compile(
                 error.CodegenFailed => {
                     const reason = diagnostic.message;
                     diagnostic.* = .{};
-                    try compileLlvm(arena, source, path, output, diagnostic);
+                    try compileLlvm(arena, source, path, options, diagnostic);
                     return .{ .fallback = reason };
                 },
             }
         },
     }
-    try compileLlvm(arena, source, path, output, diagnostic);
+    try compileLlvm(arena, source, path, options, diagnostic);
     return .llvm;
 }
 
@@ -85,7 +93,7 @@ fn compileLlvm(
     arena: std.mem.Allocator,
     source: *const zrmir.schema.Module,
     path: []const u8,
-    output: Output,
+    options: Options,
     diagnostic: *zrmir.Diagnostic,
 ) Error!void {
     const machine = try target.createMachine(arena, source, diagnostic);
@@ -95,7 +103,7 @@ fn compileLlvm(
     defer llvm.LLVMContextDispose(context);
 
     const module = try lowerModule(arena, source, context, machine, diagnostic);
-    try emit.verify(arena, module, diagnostic);
+    if (options.verify) try emit.verify(arena, module, diagnostic);
     try emit.optimize(arena, module, machine, source.opt_level, diagnostic);
-    try emit.write(arena, module, machine, path, output, diagnostic);
+    try emit.write(arena, module, machine, path, options.output, diagnostic);
 }

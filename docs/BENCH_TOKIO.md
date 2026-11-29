@@ -19,7 +19,7 @@ ZRust builds tokio's whole test build, every dependency, build script and proc m
   | stock rustc 1.100.0 | the stable toolchain's rustc, LLVM backend: the baseline |
   | stock nightly | `nightly-2026-11-24`'s rustc, LLVM backend: the frontend ZRust runs on |
   | stock nightly, line tables only | the same with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, all the debug info ZRust emits yet |
-  | ZRust | `scripts/zrust-rustc`: the pinned nightly with ZRust as its code generator |
+  | ZRust | `zig-out/bin/zrust-rustc` (`scripts/zrust-rustc` before T19): the pinned nightly with ZRust as its code generator |
 
 - Cargo's default `dev` profile: incremental on, full debug info requested.
 - Build time is the wall time of the command. The target size is the largest the directory reached while the build
@@ -27,7 +27,7 @@ ZRust builds tokio's whole test build, every dependency, build script and proc m
   the earlier D2 benchmark.
 - Three runs of each variant, interleaved, median reported. After the last run every test binary was run from the
   package directory (`tokio/`) with a timeout per binary.
-- macOS arm64, 10 cores, on 29 November 2026. The machine was shared with other work, so single runs vary by up to a
+- macOS arm64 (Apple M3 Max), 16 cores (12P+4E), on 29 November 2026. The machine was shared with other work, so single runs vary by up to a
   third; the medians are what to compare.
 
 Command:
@@ -96,6 +96,26 @@ The first build stopped at these, each now compiled (T17):
 - a trait object passed by value to a method called through its vtable (calling a `Box<dyn FnOnce()>`).
 
 `tests/run-pass/tokio_needs.rs` exercises each of them against stock rustc.
+
+## After T19
+
+The quick fixes of T19 (header read in place, no verifier and no canonical check in builds, a shim cache, the
+jobserver, `exec` of the pinned rustc by path), measured against `main` before them with the variant `zrust-base`,
+interleaved, median of six runs each (three for stock), CPU time recorded too:
+
+| variant | build, s | CPU, s | final target, MB |
+| --- | ---: | ---: | ---: |
+| stock rustc 1.100.0 | 29.4 | 178.5 | 2,386.5 |
+| stock nightly | 28.2 | 183.6 | 2,328.1 |
+| ZRust before T19 | 35.3 | 240.8 | 1,964.9 |
+| ZRust after T19 | 32.5 | 217.2 | 1,983.8 |
+
+The load of the machine went from 6 to 50 during these runs, so single builds ranged from 28.8 to 47.4 s; CPU time
+varies far less and is the better measure of the change (−10%). All 1,607 tests pass after T19.
+
+```sh
+scripts/bench_tokio.py --tokio ~/src/tokio --out ~/bench-out --runs 3 --test --base ~/zrust-main stock nightly zrust-base zrust
+```
 
 ## zjit (T18)
 

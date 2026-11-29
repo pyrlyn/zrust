@@ -31,7 +31,7 @@ zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of eve
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
-RUSTC=$PWD/scripts/zrust-rustc cargo build              # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
+RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
 scripts/bench_tokio.py --tokio <tokio> --out <dir>      # clean-build benchmark against stock rustc
 zig build test                                          # everything below
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
@@ -41,7 +41,9 @@ ZRUST_BACKEND=llvm zig-out/bin/zrust build hello.rs     # code generator: auto (
 Unoptimized codegen units are compiled by [zjit](docs/ZJIT.md) where it can compile them, and by LLVM otherwise; `-O`
 builds use LLVM. `ZRUST_ZJIT_VERBOSE=1` reports which code generator took each unit.
 
-The driver finds the pinned nightly through `rustup run`.
+The driver starts the pinned nightly's rustc by the path `rustup which` gave when it was built, and replaces itself with it (`rustup run` if that file is gone). `zig-out/bin/zrust-rustc` is the same program as `zrust rustc`, for Cargo's `RUSTC`.
+
+Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free; `ZRUST_RUSTC=<path>` runs that rustc instead of the pinned nightly's (it must be that nightly's: the shim loads into no other). [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
 
 ## Tests
 

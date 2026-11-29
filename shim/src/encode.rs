@@ -44,8 +44,19 @@ use rustc_target::spec::{
 
 use crate::zrmir as z;
 
-pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String) -> z::Module {
-    let mut encoder = Encoder::new(tcx);
+/// What encoding one codegen unit finds out that holds for every unit of the crate. Each module has tables of its own
+/// (a file is self-contained), but the name of a type and the ABI of a function are the same in all of them, and a
+/// crate's units name the same types and call the same functions over and over: printing a type's name is most of
+/// what encoding it costs. Valid for one `rustc_public` run, whose handles it holds.
+#[derive(Default)]
+pub struct CrateCache<'tcx> {
+    type_names: HashMap<Ty, String>,
+    /// The ABI of a call of an instance that passes these extra arguments, as `rustc_public` describes it.
+    fn_abis: HashMap<(ty::Instance<'tcx>, &'tcx ty::List<ty::Ty<'tcx>>), pabi::FnAbi>,
+}
+
+pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String, cache: &mut CrateCache<'tcx>) -> z::Module {
+    let mut encoder = Encoder::new(tcx, cache);
     let mut functions = Vec::new();
     let mut statics = Vec::new();
     for (item, data) in cgu.items_in_deterministic_order(tcx) {
@@ -61,7 +72,13 @@ pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String)
 
 /// The module of the functions the allocator is called through, which rustc asks a code generator to make up when
 /// the program is the one to bring them: `methods` is rustc's list of what the module has to route where.
-pub fn encode_allocator(tcx: TyCtxt<'_>, name: String, cpu: String, methods: &[AllocatorMethod]) -> z::Module {
+pub fn encode_allocator<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: String,
+    cpu: String,
+    methods: &[AllocatorMethod],
+    cache: &mut CrateCache<'tcx>,
+) -> z::Module {
     let mut shims: Vec<_> = methods
         .iter()
         .map(|method| z::AllocatorShim {
@@ -90,7 +107,7 @@ pub fn encode_allocator(tcx: TyCtxt<'_>, name: String, cpu: String, methods: &[A
         ret: z::AllocatorReturn::Unit,
         special: None,
     });
-    Encoder::new(tcx).finish(name, cpu, Vec::new(), Vec::new(), None, shims)
+    Encoder::new(tcx, cache).finish(name, cpu, Vec::new(), Vec::new(), None, shims)
 }
 
 fn allocator_params(ty: AllocatorTy) -> Vec<z::AllocatorParam> {
@@ -157,8 +174,9 @@ struct BodyCx<'a, 'tcx> {
     track_caller: bool,
 }
 
-struct Encoder<'tcx> {
+struct Encoder<'c, 'tcx> {
     tcx: TyCtxt<'tcx>,
+    cache: &'c mut CrateCache<'tcx>,
     /// By the file, and without one for the file of a place rustc has no source for.
     files: Table<Option<StableSourceFileId>, z::File>,
     spans: Table<Span, z::Span>,
@@ -173,10 +191,11 @@ struct Encoder<'tcx> {
     symbols: Table<SymbolKey, z::Symbol>,
 }
 
-impl<'tcx> Encoder<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>) -> Self {
+impl<'c, 'tcx> Encoder<'c, 'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, cache: &'c mut CrateCache<'tcx>) -> Self {
         Encoder {
             tcx,
+            cache,
             files: Table::new(),
             spans: Table::new(),
             namespaces: Table::new(),
@@ -680,12 +699,21 @@ impl<'tcx> Encoder<'tcx> {
             return id;
         }
         let id = self.types.reserve(ty);
-        let name = with_no_trimmed_paths!(internal(self.tcx, ty).to_string());
+        let name = self.type_name(ty);
         // rustc refuses a layout only for types no value of which exists at run time (too large, for one).
         let layout = ty.layout().ok().map(|layout| self.layout(layout));
         let kind = self.ty_kind(ty, &name);
         self.types.fill(id, z::Type { name, layout, kind });
         id
+    }
+
+    fn type_name(&mut self, ty: Ty) -> String {
+        if let Some(name) = self.cache.type_names.get(&ty) {
+            return name.clone();
+        }
+        let name = with_no_trimmed_paths!(internal(self.tcx, ty).to_string());
+        self.cache.type_names.insert(ty, name.clone());
+        name
     }
 
     fn ty_kind(&mut self, ty: Ty, name: &str) -> z::TypeKind {
@@ -864,16 +892,29 @@ impl<'tcx> Encoder<'tcx> {
     /// The ABI of a call of `instance` that passes `extra` after the arguments its signature names.
     fn abi_of_instance(&mut self, instance: ty::Instance<'tcx>, extra: &'tcx ty::List<ty::Ty<'tcx>>) -> z::FnAbiId {
         let env = ty::TypingEnv::fully_monomorphized();
-        match self.tcx.fn_abi_of_instance(env.as_query_input((instance, extra))) {
-            Ok(abi) => self.fn_abi(abi),
+        let original = match self.tcx.fn_abi_of_instance(env.as_query_input((instance, extra))) {
+            Ok(abi) => abi,
             Err(error) => self.unsupported(format!("cannot compute the ABI of `{instance}`: {error:?}")),
-        }
+        };
+        let abi = match self.cache.fn_abis.get(&(instance, extra)) {
+            Some(abi) => abi.clone(),
+            None => {
+                let abi: pabi::FnAbi = stable(original);
+                self.cache.fn_abis.insert((instance, extra), abi.clone());
+                abi
+            }
+        };
+        self.encode_fn_abi(original, &abi)
     }
 
-    // rustc's own ABI and not the one of `rustc_public`, which does not say whether the callee can unwind.
-    fn fn_abi(&mut self, abi: &FnAbi<'tcx, ty::Ty<'tcx>>) -> z::FnAbiId {
-        let original = abi;
+    /// rustc's own ABI and not the one of `rustc_public`, which does not say whether the callee can unwind.
+    fn fn_abi(&mut self, original: &FnAbi<'tcx, ty::Ty<'tcx>>) -> z::FnAbiId {
         let abi: pabi::FnAbi = stable(original);
+        self.encode_fn_abi(original, &abi)
+    }
+
+    /// `abi` is `original` as `rustc_public` describes it.
+    fn encode_fn_abi(&mut self, original: &FnAbi<'tcx, ty::Ty<'tcx>>, abi: &pabi::FnAbi) -> z::FnAbiId {
         let value = z::FnAbi {
             conv: call_conv(abi.conv),
             c_variadic: abi.c_variadic,

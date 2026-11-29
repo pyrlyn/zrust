@@ -595,15 +595,15 @@ A call of drop glue that does nothing (`drop_in_place::<u8>(p)`) is no `call`: r
 ## 8. Reading: `zrust-codegen`
 
 ```
-zrust-codegen --check --in <file.zrmir>...
-zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]
+zrust-codegen --check --in <file.zrmir>... [--threads <n>]
+zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>]
 ```
 
-Both forms take any number of modules and deal with them in parallel, a thread for each core; what they print is in the order the modules were given. The second form takes one `--out` file for each `--in` module, in the same order, and exits with `1` after `zrust-codegen: <path>: <message>` on stderr for each module it could not compile; the others are compiled all the same. If the code generator crashes, it names the module it was compiling before the stack trace, and no module of that run is to be trusted.
+Both forms take any number of modules and deal with them in parallel, on `--threads` threads (the calling one included) or, without it, a thread for each core. Every thread takes the next module as soon as it is free, the largest files first, so that a large module does not start last and keep the others waiting. What they print is in the order the modules were given. The second form takes one `--out` file for each `--in` module, in the same order, and exits with `1` after `zrust-codegen: <path>: <message>` on stderr for each module it could not compile; the others are compiled all the same. If the code generator crashes, it names the module it was compiling before the stack trace, and no module of that run is to be trusted.
 
 The first form reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
-1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
+1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":9,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
    - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, of an `abort` and of a `terminate` action, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
@@ -618,7 +618,9 @@ The first form reads every file and exits with `0` when all pass, printing one l
    - With `debug`: `dwarf_version` is 2 to 5, every function has a `subprogram`, every body has scopes, and every statement and terminator has a `scope`.
 3. **Canonical form.** The decoded module is encoded again and compared with the file byte for byte. This also rejects what a lenient JSON parser lets through, and it proves that the Rust and the Zig declarations of the format describe the same thing for every value that occurs in the file.
 
-The second form compiles one module: after the same three checks it lowers the module to LLVM IR, has LLVM verify the result, runs the pass pipeline of the module's `opt_level` and writes an object file, or the textual IR with `--emit=llvm-ir`. The target, the CPU, the features, the relocation model and the optimization level all come from the module; the command line names only files. A construct the code generator does not implement yet is an error that names the function, the block and the statement (`` `main`, bb0[3]: the rvalue `aggregate` is not supported yet ``) and no output is written; nothing is ever approximated.
+The second form compiles one module: after decoding and validation (but not the check of canonical form, which re-encodes the whole module and proves nothing new about a file the shim has just written; every test dumps its modules through the first form, so the tests keep checking it) it lowers the module to LLVM IR, has LLVM verify the result when `ZRUST_VERIFY_IR=1` is set (the tests set it; a build leaves it off, see below), runs the pass pipeline of the module's `opt_level` and writes an object file, or the textual IR with `--emit=llvm-ir`. The target, the CPU, the features, the relocation model and the optimization level all come from the module; the command line names only files. A construct the code generator does not implement yet is an error that names the function, the block and the statement (`` `main`, bb0[3]: the rvalue `aggregate` is not supported yet ``) and no output is written; nothing is ever approximated.
+
+`ZRUST_VERIFY_IR` turns on `LLVMVerifyModule` for every module: unset or empty is off, `1` is on, and any other value is refused with exit code `2`, so that a misspelled value does not leave the check off unnoticed. Invalid IR is a bug in the lowering, which LLVM's later stages crash on or miscompile; every program `zig build test` compiles is verified, and a build that fails in LLVM is worth rerunning with the variable set to get LLVM's own message.
 
 What LLVM is told besides types is decided here from the facts in the module, the way rustc's own LLVM backend decides it, so that both compile a function under the same assumptions:
 
@@ -646,7 +648,10 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 | `ZRUST_CODEGEN` | The path of `zrust-codegen`. Required; the `zrust` driver sets it. |
 | `ZRUST_ZRMIR_ONLY` | Set and not empty: stop after the ZRMIR. |
 | `ZRUST_KEEP_ZRMIR` | Set and not empty: do not delete the files afterwards. |
+| `ZRUST_VERIFY_IR` | `1`: `zrust-codegen` has LLVM verify every module (§8). Read by `zrust-codegen` itself, which inherits it through rustc. |
+| `ZRUST_CODEGEN_THREADS` | A count of at least 1: the `--threads` the shim passes, instead of what the jobserver allows (below). Any other value that is not empty is an error. |
 
+- **Threads.** The shim passes `--threads <n>`: one for the token the rustc process holds anyway, and one for each token it takes from rustc's jobserver without waiting, up to the number of units and to `-j` (all the cores by default). Under Cargo that jobserver is Cargo's, so the crates compiled at the same time share the cores instead of each starting a thread per core; a rustc run on its own owns a jobserver with a token per core. The tokens go back when `zrust-codegen` exits. A jobserver whose pipe cannot be read without blocking (Cargo's on macOS) is asked how many tokens it has free, and those are taken, which may wait for one if another process takes it first. Tokens that come free while the crate compiles are not picked up.
 - **A build.** The shim runs `zrust-codegen --in <units>.zrmir --out <units>.o` once, for all units of the crate, and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output, which names every unit it refused. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
