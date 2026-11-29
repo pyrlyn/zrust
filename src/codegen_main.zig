@@ -17,7 +17,31 @@ const usage =
     \\The modules are dealt with in parallel. The target, the CPU and the optimization level are the ones each
     \\module names.
     \\
+    \\Environment:
+    \\  ZRUST_VERIFY_IR=1   have LLVM verify the IR of every module before compiling it (the tests do)
+    \\
 ;
+
+/// Turns LLVM's verifier on. Invalid IR is a bug in the lowering that LLVM's later stages would crash on or miscompile,
+/// but every test program is compiled with the check, and in a build it costs a pass over every module for nothing.
+const verify_env = "ZRUST_VERIFY_IR";
+
+/// What `ZRUST_VERIFY_IR` says: unset or empty is off, `1` is on, anything else is a mistake worth stopping for, since
+/// a misspelled value would otherwise silently leave the check off.
+fn verifyRequested(value: ?[]const u8) error{InvalidValue}!bool {
+    const set = value orelse return false;
+    if (set.len == 0) return false;
+    if (std.mem.eql(u8, set, "1")) return true;
+    return error.InvalidValue;
+}
+
+test verifyRequested {
+    try std.testing.expect(!try verifyRequested(null));
+    try std.testing.expect(!try verifyRequested(""));
+    try std.testing.expect(try verifyRequested("1"));
+    try std.testing.expectError(error.InvalidValue, verifyRequested("yes"));
+    try std.testing.expectError(error.InvalidValue, verifyRequested("0"));
+}
 
 /// One module on its way through the code generator, and what came of it.
 const Unit = struct {
@@ -57,7 +81,7 @@ pub fn main(init: std.process.Init) !u8 {
     var check = false;
     var inputs: []const []const u8 = &.{};
     var outputs: []const []const u8 = &.{};
-    var output: codegen.Output = .obj;
+    var options: codegen.Options = .{};
     var at: usize = 1;
     while (at < args.len) : (at += 1) {
         const arg = args[at];
@@ -85,7 +109,7 @@ pub fn main(init: std.process.Init) !u8 {
             outputs = files(args, &at);
         } else if (std.mem.startsWith(u8, arg, "--emit=")) {
             const kind = arg["--emit=".len..];
-            output = std.meta.stringToEnum(codegen.Output, kind) orelse {
+            options.output = std.meta.stringToEnum(codegen.Output, kind) orelse {
                 std.debug.print("zrust-codegen: unknown output kind `{s}`\n{s}", .{ kind, usage });
                 return 2;
             };
@@ -94,6 +118,11 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
     }
+
+    options.verify = verifyRequested(init.environ_map.get(verify_env)) catch {
+        std.debug.print("zrust-codegen: {s} is `{s}`; set it to 1 or leave it empty\n", .{ verify_env, init.environ_map.get(verify_env).? });
+        return 2;
+    };
 
     if (inputs.len == 0) {
         std.debug.print("zrust-codegen: no input modules\n{s}", .{usage});
@@ -117,9 +146,9 @@ pub fn main(init: std.process.Init) !u8 {
     var group: std.Io.Group = .init;
     for (units) |*unit| {
         if (parallel) {
-            group.async(init.io, run, .{ init.gpa, results, init.io, unit, output });
+            group.async(init.io, run, .{ init.gpa, results, init.io, unit, options });
         } else {
-            run(init.gpa, results, init.io, unit, output);
+            run(init.gpa, results, init.io, unit, options);
         }
     }
     try group.await(init.io);
@@ -149,8 +178,8 @@ fn files(args: []const []const u8, at: *usize) []const []const u8 {
     return args[first .. at.* + 1];
 }
 
-fn run(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, unit: *Unit, output: codegen.Output) void {
-    unit.result = process(gpa, results, io, unit, output) catch .out_of_memory;
+fn run(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, unit: *Unit, options: codegen.Options) void {
+    unit.result = process(gpa, results, io, unit, options) catch .out_of_memory;
 }
 
 fn process(
@@ -158,7 +187,7 @@ fn process(
     results: std.mem.Allocator,
     io: std.Io,
     unit: *const Unit,
-    output: codegen.Output,
+    options: codegen.Options,
 ) error{OutOfMemory}!Unit.Result {
     compiling = unit.in;
     defer compiling = null;
@@ -187,7 +216,7 @@ fn process(
             module.allocs.len,
         }),
     };
-    codegen.compile(arena, &module, out_path, output, &diagnostic) catch |err| switch (err) {
+    codegen.compile(arena, &module, out_path, options, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };

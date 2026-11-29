@@ -74,6 +74,10 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(zrmir_tests).step);
 
+    // The code generator's own unit tests, linked against LLVM like the program.
+    const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
+    test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
+
     for (runPassPrograms(b)) |*program| {
         test_step.dependOn(addDumpTest(b, program.source, program.rustc_flags));
         test_step.dependOn(addDumpTest(b, program.source, concat(b, program.rustc_flags, &.{"-O"})));
@@ -92,6 +96,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addFailingCodegenTest(b, shim, false));
     test_step.dependOn(addEveryFailureTest(b, codegen));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
+    test_step.dependOn(addVerifyValueTest(b, codegen));
+    test_step.dependOn(addUnverifiedBuildTest(b));
 }
 
 /// The channel rust-toolchain.toml pins. The driver asks rustup for exactly this toolchain: the shim is built
@@ -240,9 +246,40 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
     zrust.setCwd(b.path("."));
     // Its real inputs (the installed binaries, the sysroot) are invisible to the build graph.
     zrust.has_side_effects = true;
+    // Every test program is compiled with LLVM's verifier on: invalid IR is a bug in the lowering, which a build
+    // would not notice before LLVM crashes on it or miscompiles.
+    zrust.setEnvironmentVariable(verify_env, "1");
     zrust.addFileArg(source);
     zrust.addArgs(rustc_args);
     return zrust;
+}
+
+/// Turns LLVM's verifier on in `zrust-codegen`, which is off by default.
+const verify_env = "ZRUST_VERIFY_IR";
+
+/// A value of `ZRUST_VERIFY_IR` other than 1 or nothing is a mistake, not a quiet "off".
+fn addVerifyValueTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("refuse a ZRUST_VERIFY_IR that is not 1");
+    run.setEnvironmentVariable(verify_env, "yes");
+    run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
+    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or leave it empty");
+    run.expectExitCode(2);
+    return &run.step;
+}
+
+/// A build as users run it, with the verifier left off, makes the same program as the tests' builds with it on.
+fn addUnverifiedBuildTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/hello.rs");
+    const zrust = addZrustRustc(b, "zrust hello.rs without IR verification", source, &.{});
+    zrust.removeEnvironmentVariable(verify_env);
+    zrust.addArg("-o");
+    const exe = zrust.addOutputFileArg("hello");
+    zrust.expectExitCode(0);
+    const run = std.Build.Step.Run.create(b, "run hello.rs built without IR verification");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+    return &run.step;
 }
 
 /// What the shim says when it has written the ZRMIR and stops there.

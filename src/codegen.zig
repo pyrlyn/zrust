@@ -15,6 +15,13 @@ pub const Error = error{ CodegenFailed, OutOfMemory };
 /// What `--emit` can ask for.
 pub const Output = enum { obj, @"llvm-ir" };
 
+/// How a module is compiled, beyond what the module itself says.
+pub const Options = struct {
+    output: Output = .obj,
+    /// Whether LLVM checks the IR the lowering built before anything else reads it (`ZRUST_VERIFY_IR`).
+    verify: bool = false,
+};
+
 /// Records why a module cannot be compiled, in the diagnostic the caller prints.
 pub fn fail(
     diagnostic: *zrmir.Diagnostic,
@@ -32,7 +39,7 @@ pub fn compile(
     arena: std.mem.Allocator,
     source: *const zrmir.schema.Module,
     path: []const u8,
-    output: Output,
+    options: Options,
     diagnostic: *zrmir.Diagnostic,
 ) Error!void {
     const machine = try target.createMachine(arena, source, diagnostic);
@@ -42,7 +49,7 @@ pub fn compile(
     defer llvm.LLVMContextDispose(context);
 
     const module = try lowerModule(arena, source, context, machine, diagnostic);
-    try emit.verify(arena, module, diagnostic);
+    if (options.verify) try emit.verify(arena, module, diagnostic);
     try emit.optimize(arena, module, machine, source.opt_level, diagnostic);
-    try emit.write(arena, module, machine, path, output, diagnostic);
+    try emit.write(arena, module, machine, path, options.output, diagnostic);
 }

@@ -39,6 +39,8 @@ zig build test-run-pass                                 # build and run tests/ru
 
 The driver finds the pinned nightly through `rustup run`.
 
+Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build. [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
+
 ## Tests
 
 `zig build test` runs the unit tests, dumps the ZRMIR of every program in `tests/run-pass/` and of the shim crate, and runs `test-run-pass`. Each program in `tests/run-pass/` says in its first comment lines what it must do:
