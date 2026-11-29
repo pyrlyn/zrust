@@ -102,7 +102,7 @@ Where the rest goes: a unit of 3.7 MB takes 0.13–0.16 s from ZRMIR to its obje
 
 ## tokio
 
-Since T17 ZRust builds tokio's test build and all its tests pass: 34.2 s against 25.2 s for stock rustc 1.100.0 (+35.7%), a 2,016.5 MB target directory against 2,385.4 MB (−15.5%, from line tables only and no incremental work products). See [`docs/BENCH_TOKIO.md`](../docs/BENCH_TOKIO.md).
+Since T17 ZRust builds tokio's test build and all its tests pass: 34.2 s against 25.2 s for stock rustc 1.100.0 (+35.7%), a 2,016.5 MB target directory against 2,385.4 MB (−15.5%, from line tables only and no incremental work products). After T19: 32.5 s and 217 CPU-s against 35.3 s and 241 CPU-s before (median of six). See [`docs/BENCH_TOKIO.md`](../docs/BENCH_TOKIO.md).
 
 ## Known gaps after the fourth part of A7
 

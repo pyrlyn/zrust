@@ -96,3 +96,23 @@ The first build stopped at these, each now compiled (T17):
 - a trait object passed by value to a method called through its vtable (calling a `Box<dyn FnOnce()>`).
 
 `tests/run-pass/tokio_needs.rs` exercises each of them against stock rustc.
+
+## After T19
+
+The quick fixes of T19 (header read in place, no verifier and no canonical check in builds, a shim cache, the
+jobserver, `exec` of the pinned rustc by path), measured against `main` before them with the variant `zrust-base`,
+interleaved, median of six runs each (three for stock), CPU time recorded too:
+
+| variant | build, s | CPU, s | final target, MB |
+| --- | ---: | ---: | ---: |
+| stock rustc 1.100.0 | 29.4 | 178.5 | 2,386.5 |
+| stock nightly | 28.2 | 183.6 | 2,328.1 |
+| ZRust before T19 | 35.3 | 240.8 | 1,964.9 |
+| ZRust after T19 | 32.5 | 217.2 | 1,983.8 |
+
+The load of the machine went from 6 to 50 during these runs, so single builds ranged from 28.8 to 47.4 s; CPU time
+varies far less and is the better measure of the change (−10%). All 1,607 tests pass after T19.
+
+```sh
+scripts/bench_tokio.py --tokio ~/src/tokio --out ~/bench-out --runs 3 --test --base ~/zrust-main stock nightly zrust-base zrust
+```
