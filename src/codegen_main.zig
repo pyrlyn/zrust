@@ -5,7 +5,7 @@ const codegen = @import("codegen.zig");
 const zrmir = @import("zrmir.zig");
 
 const usage =
-    \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]
+    \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>]
     \\       zrust-codegen --check --in <file.zrmir>...
     \\       zrust-codegen --version
     \\
@@ -13,6 +13,7 @@ const usage =
     \\  --out      where to write the results: one file for each module, in the same order
     \\  --emit     what to write: object files (the default) or the LLVM IR as text
     \\  --check    decode and validate the modules, generate nothing
+    \\  --threads  how many modules to deal with at a time, this thread included (the default: one per core)
     \\
     \\The modules are dealt with in parallel. The target, the CPU and the optimization level are the ones each
     \\module names.
@@ -33,6 +34,22 @@ fn verifyRequested(value: ?[]const u8) error{InvalidValue}!bool {
     if (set.len == 0) return false;
     if (std.mem.eql(u8, set, "1")) return true;
     return error.InvalidValue;
+}
+
+/// What `--threads` says: a count of at least one. The shim passes what rustc's jobserver let it have.
+fn threadCount(text: []const u8) error{InvalidValue}!usize {
+    const count = std.fmt.parseInt(usize, text, 10) catch return error.InvalidValue;
+    if (count == 0) return error.InvalidValue;
+    return count;
+}
+
+test threadCount {
+    try std.testing.expectEqual(1, try threadCount("1"));
+    try std.testing.expectEqual(12, try threadCount("12"));
+    try std.testing.expectError(error.InvalidValue, threadCount("0"));
+    try std.testing.expectError(error.InvalidValue, threadCount(""));
+    try std.testing.expectError(error.InvalidValue, threadCount("-1"));
+    try std.testing.expectError(error.InvalidValue, threadCount("four"));
 }
 
 test verifyRequested {
@@ -82,6 +99,8 @@ pub fn main(init: std.process.Init) !u8 {
     var inputs: []const []const u8 = &.{};
     var outputs: []const []const u8 = &.{};
     var options: codegen.Options = .{};
+    // Null leaves the pool of the process as it is: a thread per core.
+    var threads: ?usize = null;
     var at: usize = 1;
     while (at < args.len) : (at += 1) {
         const arg = args[at];
@@ -107,6 +126,13 @@ pub fn main(init: std.process.Init) !u8 {
             inputs = files(args, &at);
         } else if (std.mem.eql(u8, arg, "--out")) {
             outputs = files(args, &at);
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            at += 1;
+            const text = if (at < args.len) args[at] else "";
+            threads = threadCount(text) catch {
+                std.debug.print("zrust-codegen: --threads takes a count of at least 1, not `{s}`\n{s}", .{ text, usage });
+                return 2;
+            };
         } else if (std.mem.startsWith(u8, arg, "--emit=")) {
             const kind = arg["--emit=".len..];
             options.output = std.meta.stringToEnum(codegen.Output, kind) orelse {
@@ -141,17 +167,17 @@ pub fn main(init: std.process.Init) !u8 {
     codegen.registerBackends();
     // An LLVM built without threads leaves its shared state unguarded, so its modules are compiled one at a time.
     const parallel = llvm.LLVMIsMultithreaded() != 0;
-    // The pool of the standard library: a thread for each core, this one included, which takes a unit itself
-    // whenever the others are busy.
+    const wanted = threads orelse std.Thread.getCpuCount() catch 1;
+    const workers = if (parallel) @min(wanted, units.len) else 1;
+    // The pool of the standard library has a thread for each core but this one; `--threads` makes one of its size.
+    var limited: ?std.Io.Threaded = if (threads) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
+    defer if (limited) |*pool| pool.deinit();
+    const io = if (limited) |*pool| pool.io() else init.io;
+    var queue: Queue = .{ .units = units, .order = try largestFirst(results, io, units) };
     var group: std.Io.Group = .init;
-    for (units) |*unit| {
-        if (parallel) {
-            group.async(init.io, run, .{ init.gpa, results, init.io, unit, options });
-        } else {
-            run(init.gpa, results, init.io, unit, options);
-        }
-    }
-    try group.await(init.io);
+    for (1..workers) |_| group.async(io, work, .{ init.gpa, results, io, &queue, options });
+    work(init.gpa, results, io, &queue, options);
+    try group.await(io);
 
     // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
     var failed = false;
@@ -176,6 +202,40 @@ fn files(args: []const []const u8, at: *usize) []const []const u8 {
     const first = at.* + 1;
     while (at.* + 1 < args.len and !std.mem.startsWith(u8, args[at.* + 1], "--")) at.* += 1;
     return args[first .. at.* + 1];
+}
+
+/// The modules still to start, for every thread to take the next of as soon as it is free: a thread never waits for
+/// another to hand it work, so as many modules are compiled at a time as there are threads.
+const Queue = struct {
+    units: []Unit,
+    /// Indices into `units`, in the order to start them.
+    order: []const usize,
+    next: std.atomic.Value(usize) = .init(0),
+};
+
+fn work(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, queue: *Queue, options: codegen.Options) void {
+    while (true) {
+        const at = queue.next.fetchAdd(1, .monotonic);
+        if (at >= queue.order.len) return;
+        run(gpa, results, io, &queue.units[queue.order[at]], options);
+    }
+}
+
+/// The units by the size of their modules, the largest first: a large module started last would leave the other
+/// threads idle while it finishes. A file that cannot be read counts as empty; reading it reports why.
+fn largestFirst(allocator: std.mem.Allocator, io: std.Io, units: []const Unit) error{OutOfMemory}![]const usize {
+    const sizes = try allocator.alloc(u64, units.len);
+    const order = try allocator.alloc(usize, units.len);
+    for (units, sizes, order, 0..) |unit, *size, *index, at| {
+        size.* = if (std.Io.Dir.cwd().statFile(io, unit.in, .{})) |stat| stat.size else |_| 0;
+        index.* = at;
+    }
+    std.mem.sort(usize, order, sizes, struct {
+        fn larger(by: []const u64, a: usize, b: usize) bool {
+            return by[a] > by[b];
+        }
+    }.larger);
+    return order;
 }
 
 fn run(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, unit: *Unit, options: codegen.Options) void {

@@ -94,6 +94,23 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addDriverlessTest(b, shim));
     test_step.dependOn(addFailingCodegenTest(b, shim, true));
     test_step.dependOn(addFailingCodegenTest(b, shim, false));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{ .name = "pass the jobserver's thread count to the code generator", .expect = "--threads " }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "pass one thread to the code generator for -j1",
+        .rustc_args = &.{ "-Zunstable-options", "-j1" },
+        .expect = "--threads 1 --in ",
+    }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "pass ZRUST_CODEGEN_THREADS to the code generator",
+        .threads = "3",
+        .expect = "--threads 3 --in ",
+    }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "refuse a ZRUST_CODEGEN_THREADS that is not a count",
+        .threads = "0",
+        .expect = "error: zrust: ZRUST_CODEGEN_THREADS is `0`; set it to a count of at least 1",
+    }));
+    test_step.dependOn(addThreadCountTest(b, codegen));
     test_step.dependOn(addEveryFailureTest(b, codegen));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
@@ -388,6 +405,41 @@ fn addFailingCodegenTest(b: *std.Build, shim: Shim, zrmir_only: bool) *std.Build
     }
     rustc.expectExitCode(1);
     return &rustc.step;
+}
+
+/// Overrides the number of threads the shim gives `zrust-codegen`, which is otherwise what the jobserver allows.
+const threads_env = "ZRUST_CODEGEN_THREADS";
+
+const CodegenThreads = struct {
+    name: []const u8,
+    rustc_args: []const []const u8 = &.{},
+    /// The value of `ZRUST_CODEGEN_THREADS`, or null to leave it unset.
+    threads: ?[]const u8 = null,
+    /// What the standard error must say.
+    expect: []const u8,
+};
+
+/// The number of threads the shim passes to the code generator, seen by a stand-in that only repeats its arguments.
+fn addCodegenThreadsTest(b: *std.Build, shim: Shim, case: CodegenThreads) *std.Build.Step {
+    const rustc = addShimRustc(b, shim);
+    rustc.setName(case.name);
+    rustc.addArgs(case.rustc_args);
+    rustc.setEnvironmentVariable("ZRUST_CODEGEN", b.root.joinString(b.allocator, "tests/support/codegen-args.sh") catch @panic("OOM"));
+    rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
+    if (case.threads) |threads| rustc.setEnvironmentVariable(threads_env, threads) else rustc.removeEnvironmentVariable(threads_env);
+    rustc.expectStdErrMatch(case.expect);
+    rustc.expectExitCode(1);
+    return &rustc.step;
+}
+
+/// `--threads` takes a count of at least one; no thread at all would compile nothing.
+fn addThreadCountTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("refuse --threads 0");
+    run.addArgs(&.{ "--threads", "0", "--in", "1.zrmir", "--out", "1.o" });
+    run.expectStdErrMatch("zrust-codegen: --threads takes a count of at least 1, not `0`");
+    run.expectExitCode(2);
+    return &run.step;
 }
 
 /// A crate is fixed in one round only if the code generator names every module it could not compile, not the first.

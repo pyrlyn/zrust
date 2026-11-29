@@ -595,11 +595,11 @@ A call of drop glue that does nothing (`drop_in_place::<u8>(p)`) is no `call`: r
 ## 8. Reading: `zrust-codegen`
 
 ```
-zrust-codegen --check --in <file.zrmir>...
-zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]
+zrust-codegen --check --in <file.zrmir>... [--threads <n>]
+zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>]
 ```
 
-Both forms take any number of modules and deal with them in parallel, a thread for each core; what they print is in the order the modules were given. The second form takes one `--out` file for each `--in` module, in the same order, and exits with `1` after `zrust-codegen: <path>: <message>` on stderr for each module it could not compile; the others are compiled all the same. If the code generator crashes, it names the module it was compiling before the stack trace, and no module of that run is to be trusted.
+Both forms take any number of modules and deal with them in parallel, on `--threads` threads (the calling one included) or, without it, a thread for each core. Every thread takes the next module as soon as it is free, the largest files first, so that a large module does not start last and keep the others waiting. What they print is in the order the modules were given. The second form takes one `--out` file for each `--in` module, in the same order, and exits with `1` after `zrust-codegen: <path>: <message>` on stderr for each module it could not compile; the others are compiled all the same. If the code generator crashes, it names the module it was compiling before the stack trace, and no module of that run is to be trusted.
 
 The first form reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
@@ -649,7 +649,9 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 | `ZRUST_ZRMIR_ONLY` | Set and not empty: stop after the ZRMIR. |
 | `ZRUST_KEEP_ZRMIR` | Set and not empty: do not delete the files afterwards. |
 | `ZRUST_VERIFY_IR` | `1`: `zrust-codegen` has LLVM verify every module (§8). Read by `zrust-codegen` itself, which inherits it through rustc. |
+| `ZRUST_CODEGEN_THREADS` | A count of at least 1: the `--threads` the shim passes, instead of what the jobserver allows (below). Any other value that is not empty is an error. |
 
+- **Threads.** The shim passes `--threads <n>`: one for the token the rustc process holds anyway, and one for each token it takes from rustc's jobserver without waiting, up to the number of units and to `-j` (all the cores by default). Under Cargo that jobserver is Cargo's, so the crates compiled at the same time share the cores instead of each starting a thread per core; a rustc run on its own owns a jobserver with a token per core. The tokens go back when `zrust-codegen` exits. A jobserver whose pipe cannot be read without blocking (Cargo's on macOS) is asked how many tokens it has free, and those are taken, which may wait for one if another process takes it first. Tokens that come free while the crate compiles are not picked up.
 - **A build.** The shim runs `zrust-codegen --in <units>.zrmir --out <units>.o` once, for all units of the crate, and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output, which names every unit it refused. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 

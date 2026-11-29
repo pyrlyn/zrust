@@ -11,6 +11,7 @@ use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_content
 use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
+use rustc_data_structures::jobserver::{self, Acquired};
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::{CodegenUnitNameBuilder, MonoItemPartitions};
@@ -29,6 +30,8 @@ const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
 const KEEP_ENV: &str = "ZRUST_KEEP_ZRMIR";
 /// When set, the ZRMIR files are all the compilation produces: no code is generated and nothing is linked.
 const ZRMIR_ONLY_ENV: &str = "ZRUST_ZRMIR_ONLY";
+/// When set, the number of threads `zrust-codegen` gets, instead of what the jobserver lets the crate have.
+const THREADS_ENV: &str = "ZRUST_CODEGEN_THREADS";
 
 pub struct ZrustBackend;
 
@@ -118,18 +121,24 @@ impl CodegenBackend for ZrustBackend {
             tcx.dcx().fatal(format!("zrust: {CODEGEN_ENV} is not set; run rustc through the `zrust` driver"))
         };
 
-        // One process for the whole crate: it compiles the modules in parallel and reports on each of them.
+        // One process for the whole crate: it compiles the modules in parallel and reports on each of them, on as
+        // many threads as the jobserver has tokens for. The tokens go back when `threads` is dropped, after it exits.
+        let threads = codegen_threads(tcx.sess, units.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
+        let count = threads.count.to_string();
         let zrmirs = units.iter().map(|unit| &unit.zrmir);
         let failure = if zrmir_only {
-            run_codegen(&codegen, |command| command.arg("--check").arg("--in").args(zrmirs))
+            run_codegen(&codegen, |command| command.arg("--threads").arg(&count).arg("--check").arg("--in").args(zrmirs))
                 .err()
                 .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
         } else {
             let objects = units.iter().map(|unit| &unit.object);
-            run_codegen(&codegen, |command| command.arg("--in").args(zrmirs).arg("--out").args(objects))
-                .err()
-                .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
+            run_codegen(&codegen, |command| {
+                command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects)
+            })
+            .err()
+            .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
         };
+        drop(threads);
 
         if !keep {
             for unit in &units {
@@ -209,6 +218,52 @@ struct Unit {
     kind: ModuleKind,
     zrmir: PathBuf,
     object: PathBuf,
+}
+
+/// The threads `zrust-codegen` may run, and the jobserver tokens that pay for all of them but the first.
+struct Threads {
+    count: usize,
+    /// Released when dropped.
+    _tokens: Vec<Acquired>,
+}
+
+/// How many threads `zrust-codegen` gets: one for the token this rustc holds anyway, and one for each token the
+/// jobserver has free right now, up to the number of units and to `--jobs` (all the cores by default). Under Cargo the
+/// jobserver is Cargo's, so the crates built at the same time share the cores instead of each taking all of them; a
+/// rustc run on its own owns a jobserver with a token per core. Tokens freed while the crate compiles are not picked
+/// up: the count is fixed when `zrust-codegen` starts.
+fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
+    if let Some(value) = std::env::var_os(THREADS_ENV).filter(|value| !value.is_empty()) {
+        let count = value.to_str().and_then(|text| text.parse::<usize>().ok()).filter(|&count| count > 0);
+        let Some(count) = count else {
+            return Err(format!("zrust: {THREADS_ENV} is `{}`; set it to a count of at least 1", value.display()));
+        };
+        return Ok(Threads { count, _tokens: Vec::new() });
+    }
+    // `--jobs 1` asks for one thread, and leaves rustc without a jobserver to ask.
+    let backend = sess.opts.jobs.backend;
+    if !backend.is_parallel() {
+        return Ok(Threads { count: 1, _tokens: Vec::new() });
+    }
+    let wanted = units.min(backend.limit().get()).saturating_sub(1);
+    let client = jobserver::client();
+    let mut tokens = Vec::with_capacity(wanted);
+    while tokens.len() < wanted {
+        match client.try_acquire() {
+            Ok(Some(token)) => tokens.push(token),
+            Ok(None) => break,
+            // A jobserver of inherited pipes cannot be asked without blocking (Cargo's on macOS). It says how many
+            // tokens it has, which another process may take first, so `acquire` may wait for the next to come back.
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                let free = client.available().unwrap_or(0).min(wanted - tokens.len());
+                tokens.extend((0..free).map_while(|_| client.acquire().ok()));
+                break;
+            }
+            // Fewer threads are a slower build, not a wrong one.
+            Err(_) => break,
+        }
+    }
+    Ok(Threads { count: 1 + tokens.len(), _tokens: tokens })
 }
 
 fn is_set(variable: &str) -> bool {

@@ -39,7 +39,7 @@ zig build test-run-pass                                 # build and run tests/ru
 
 The driver finds the pinned nightly through `rustup run`.
 
-Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build. [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
+Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free. [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
 
 ## Tests
 
