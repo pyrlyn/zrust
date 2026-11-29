@@ -22,7 +22,9 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
-    options.addOption([]const u8, "rust_toolchain", rustToolchain(b));
+    const rust_toolchain = rustToolchain(b);
+    options.addOption([]const u8, "rust_toolchain", rust_toolchain);
+    options.addOption([]const u8, "rustc_path", pinnedRustc(b, rust_toolchain));
 
     const zrust = b.addExecutable(.{
         .name = "zrust",
@@ -34,6 +36,10 @@ pub fn build(b: *std.Build) void {
     });
     zrust.root_module.addOptions("build_options", options);
     b.installArtifact(zrust);
+    // The same program under the name that makes it `zrust rustc`, for Cargo's RUSTC.
+    b.getInstallStep().dependOn(&b.addInstallArtifact(zrust, .{
+        .dest_sub_path = b.fmt("zrust-rustc{s}", .{target.result.exeFileExt()}),
+    }).step);
 
     const llvm = findLlvm(b, llvm_config);
     const llvm_c = b.addTranslateC(.{
@@ -115,6 +121,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
+    test_step.dependOn(addRustcNameTest(b));
+    test_step.dependOn(addMissingRustcTest(b));
 }
 
 /// The channel rust-toolchain.toml pins. The driver asks rustup for exactly this toolchain: the shim is built
@@ -129,6 +137,14 @@ fn rustToolchain(b: *std.Build) []const u8 {
     const start = (std.mem.find(u8, text, key) orelse std.process.fatal("{s} has no channel", .{file})) + key.len;
     const end = std.mem.findScalarPos(u8, text, start, '"') orelse std.process.fatal("{s} has no channel", .{file});
     return text[start..end];
+}
+
+/// The rustc of the pinned nightly, found once here rather than by `rustup run` on every compilation, which costs a
+/// rustup process each time. Empty when rustup cannot say: the driver then falls back to `rustup run`.
+fn pinnedRustc(b: *std.Build, channel: []const u8) []const u8 {
+    var code: u8 = undefined;
+    const output = b.runAllowFail(&.{ "rustup", "which", "--toolchain", channel, "rustc" }, &code, .ignore) catch return "";
+    return trim(output);
 }
 
 const Llvm = struct {
@@ -297,6 +313,40 @@ fn addUnverifiedBuildTest(b: *std.Build) *std.Build.Step {
     run.addFileArg(exe);
     run.expectStdOutEqual("hello\n");
     return &run.step;
+}
+
+/// The installed `zrust-rustc`, which Cargo runs as its RUSTC.
+fn addRustcNamed(b: *std.Build, name: []const u8) *std.Build.Step.Run {
+    const run = std.Build.Step.Run.create(b, name);
+    run.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+    run.step.dependOn(b.getInstallStep());
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.addFileArg(b.path("tests/run-pass/hello.rs"));
+    return run;
+}
+
+/// `zrust-rustc` is `zrust rustc`, and runs the pinned nightly whatever toolchain the environment selects: it starts
+/// that nightly's rustc by path, so `RUSTUP_TOOLCHAIN` (which outranks rust-toolchain.toml) changes nothing.
+fn addRustcNameTest(b: *std.Build) *std.Build.Step {
+    const zrust = addRustcNamed(b, "zrust-rustc hello.rs with another toolchain selected");
+    zrust.setEnvironmentVariable("RUSTUP_TOOLCHAIN", "stable");
+    zrust.addArg("-o");
+    const exe = zrust.addOutputFileArg("hello");
+    zrust.expectExitCode(0);
+    const run = std.Build.Step.Run.create(b, "run hello.rs built by zrust-rustc");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// A rustc that is not there is reported by its path.
+fn addMissingRustcTest(b: *std.Build) *std.Build.Step {
+    const zrust = addRustcNamed(b, "report a ZRUST_RUSTC that does not exist");
+    zrust.setEnvironmentVariable("ZRUST_RUSTC", "/nonexistent/rustc");
+    zrust.expectStdErrMatch("zrust: cannot run `/nonexistent/rustc`: FileNotFound");
+    zrust.expectExitCode(2);
+    return &zrust.step;
 }
 
 /// What the shim says when it has written the ZRMIR and stops there.

@@ -19,7 +19,7 @@ ZRust builds tokio's whole test build, every dependency, build script and proc m
   | stock rustc 1.100.0 | the stable toolchain's rustc, LLVM backend: the baseline |
   | stock nightly | `nightly-2026-11-24`'s rustc, LLVM backend: the frontend ZRust runs on |
   | stock nightly, line tables only | the same with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, all the debug info ZRust emits yet |
-  | ZRust | `scripts/zrust-rustc`: the pinned nightly with ZRust as its code generator |
+  | ZRust | `zig-out/bin/zrust-rustc` (`scripts/zrust-rustc` before T19): the pinned nightly with ZRust as its code generator |
 
 - Cargo's default `dev` profile: incremental on, full debug info requested.
 - Build time is the wall time of the command. The target size is the largest the directory reached while the build
@@ -27,7 +27,7 @@ ZRust builds tokio's whole test build, every dependency, build script and proc m
   the earlier D2 benchmark.
 - Three runs of each variant, interleaved, median reported. After the last run every test binary was run from the
   package directory (`tokio/`) with a timeout per binary.
-- macOS arm64, 10 cores, on 29 November 2026. The machine was shared with other work, so single runs vary by up to a
+- macOS arm64 (Apple M3 Max), 16 cores (12P+4E), on 29 November 2026. The machine was shared with other work, so single runs vary by up to a
   third; the medians are what to compare.
 
 Command:

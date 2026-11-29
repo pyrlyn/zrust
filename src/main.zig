@@ -12,7 +12,18 @@ const usage =
     \\  build        the same, writing into `target/` unless told where to
     \\  dump-zrmir   write the ZRMIR of every codegen unit instead of compiling, and print the paths
     \\
+    \\Installed as `zrust-rustc`, the program is `zrust rustc`: Cargo's RUSTC.
+    \\
+    \\Environment:
+    \\  ZRUST_RUSTC=<path>   the rustc of the pinned nightly to run, instead of the one found when zrust was built
+    \\
 ;
+
+/// The name under which the program behaves as `zrust rustc`, for Cargo's `RUSTC`, which takes no arguments.
+const rustc_name = "zrust-rustc";
+
+/// Names the rustc to run instead of the one `zig build` found for the pinned nightly.
+const rustc_env = "ZRUST_RUSTC";
 
 /// Where `build` puts its output when the command line names no place.
 const default_out_dir = "target";
@@ -24,6 +35,11 @@ pub fn main(init: std.process.Init) !u8 {
     var buffer: [1024]u8 = undefined;
     var stdout: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
     const out = &stdout.interface;
+
+    // Cargo runs `RUSTC` itself, with rustc's arguments: the name says which command it is.
+    if (std.mem.eql(u8, std.fs.path.stem(std.fs.path.basename(args[0])), rustc_name)) {
+        return runRustc(init, args[1..], .{ .replace = true });
+    }
 
     if (args.len < 2) {
         std.debug.print("{s}", .{usage});
@@ -43,11 +59,11 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, command, "rustc")) {
-        return runRustc(init, rest, .{});
+        return runRustc(init, rest, .{ .replace = true });
     }
     if (std.mem.eql(u8, command, "build")) {
-        if (namesOutput(rest)) return runRustc(init, rest, .{});
-        return runRustc(init, try std.mem.concat(arena, []const u8, &.{ rest, &.{ "--out-dir", default_out_dir } }), .{});
+        if (namesOutput(rest)) return runRustc(init, rest, .{ .replace = true });
+        return runRustc(init, try std.mem.concat(arena, []const u8, &.{ rest, &.{ "--out-dir", default_out_dir } }), .{ .replace = true });
     }
     if (std.mem.eql(u8, command, "dump-zrmir")) {
         return dumpZrmir(init, rest, out);
@@ -66,9 +82,12 @@ fn namesOutput(rustc_args: []const []const u8) bool {
 
 const RustcOptions = struct {
     zrmir_only: bool = false,
+    /// Become rustc rather than wait for it, when nothing is left to do afterwards: no process stays in between, and
+    /// rustc's exit status and signals are the caller's directly.
+    replace: bool = false,
 };
 
-/// Runs the pinned rustc with the shim as its backend, and returns rustc's exit code.
+/// Runs the pinned rustc with the shim as its backend. Returns rustc's exit code, unless rustc replaces this process.
 fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: RustcOptions) !u8 {
     const arena = init.arena.allocator();
 
@@ -92,16 +111,23 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     try environ.put("ZRUST_CODEGEN", codegen);
     if (options.zrmir_only) try environ.put("ZRUST_ZRMIR_ONLY", "1");
 
-    // `rustup run` rather than a bare `rustc`: the shim is built against one nightly's unstable compiler crates and
-    // loads into no other, whatever toolchain the directory or the environment would otherwise select.
+    // The pinned nightly's own rustc, not whatever `rustc` the directory or the environment selects: the shim is
+    // built against that nightly's unstable compiler crates and loads into no other.
+    const rustc = try pinnedRustc(init, arena);
     const argv = try std.mem.concat(arena, []const u8, &.{
-        &.{ "rustup", "run", build_options.rust_toolchain, "rustc" },
+        rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
         rustc_args,
     });
+    const shown = try std.mem.join(arena, " ", rustc);
 
+    if (options.replace and std.process.can_replace) {
+        const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &environ });
+        std.debug.print("zrust: cannot run `{s}`: {s}\n", .{ shown, @errorName(err) });
+        return 2;
+    }
     var child = std.process.spawn(init.io, .{ .argv = argv, .environ_map = &environ }) catch |err| {
-        std.debug.print("zrust: cannot run `rustup run {s} rustc`: {s}\n", .{ build_options.rust_toolchain, @errorName(err) });
+        std.debug.print("zrust: cannot run `{s}`: {s}\n", .{ shown, @errorName(err) });
         return 2;
     };
     return switch (try child.wait(init.io)) {
@@ -111,6 +137,22 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
             return 1;
         },
     };
+}
+
+/// The command that starts the pinned nightly's rustc: `ZRUST_RUSTC` if set, else the rustc `zig build` found for the
+/// channel (`rustup which`), else, if that file is gone (the toolchain was removed or reinstalled elsewhere),
+/// `rustup run <channel> rustc`, which costs a rustup process on every compilation but finds it wherever it is.
+fn pinnedRustc(init: std.process.Init, arena: std.mem.Allocator) ![]const []const u8 {
+    if (init.environ_map.get(rustc_env)) |path| {
+        if (path.len != 0) return try arena.dupe([]const u8, &.{path});
+    }
+    const found = build_options.rustc_path;
+    if (found.len != 0) {
+        if (std.Io.Dir.cwd().access(init.io, found, .{})) |_| {
+            return try arena.dupe([]const u8, &.{found});
+        } else |_| {}
+    }
+    return try arena.dupe([]const u8, &.{ "rustup", "run", build_options.rust_toolchain, "rustc" });
 }
 
 fn dumpZrmir(init: std.process.Init, rustc_args: []const []const u8, out: *std.Io.Writer) !u8 {

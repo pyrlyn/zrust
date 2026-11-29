@@ -7,7 +7,7 @@
 | zig 0.17.1 | mise (`mise.toml`) | Builds the driver and the backend; runs the build | https://github.com/ziglang/zig |
 | LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`) | Code generation in `zrust-codegen`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
 | rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | rustup (`rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup | https://github.com/rust-lang/rust |
-| rustup | https://rustup.rs | Installs the pinned nightly; the `zrust` driver starts rustc through `rustup run <pinned nightly>` | https://github.com/rust-lang/rustup |
+| rustup | https://rustup.rs | Installs the pinned nightly; `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
 
 ## mise
 
