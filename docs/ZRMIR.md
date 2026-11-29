@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 8**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 9**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -185,7 +185,7 @@ Every type is monomorphic. A type says what a value *is*; how it is stored is th
 | `int` | `width`: `isize \| i8 \| i16 \| i32 \| i64 \| i128` | |
 | `uint` | `width`: `usize \| u8 \| u16 \| u32 \| u64 \| u128` | |
 | `float` | `width`: `f16 \| f32 \| f64 \| f128` | |
-| `adt` | `name`: string, `kind`: `struct \| enum \| union`, `variants`: [Variant] | A struct or a union has exactly one variant. |
+| `adt` | `name`: string, `kind`: `struct \| enum \| union`, `variants`: [Variant], `pack`: u64? | A struct or a union has exactly one variant. `pack` is the alignment `#[repr(packed(N))]` caps the fields at, null without it. |
 | `foreign` | `name`: string | An `extern type`. |
 | `array` | `elem`: TypeId, `len`: u64 | |
 | `pat` | `base`: TypeId | A pattern type; stored like `base`. |
@@ -650,7 +650,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **A build.** The shim runs `zrust-codegen --in <units>.zrmir --out <units>.o` once, for all units of the crate, and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output, which names every unit it refused. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 8 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
+The shim stops with an error, prefixed `zrust:`, for what version 9 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
 
 ## 10. Versioning and known gaps
 
@@ -669,7 +669,9 @@ Versions so far:
 
 - **8** (phase A7): what line tables need. The module says which debug info is asked for (`debug`) and names the functions it describes (`subprograms`, `namespaces`); a file has a directory and a checksum; a body has rustc's source scopes, with what was inlined where, and every statement and terminator names its scope; a call says where the call itself is written (`fn_span`). Spans are the ones debug info uses: columns count bytes, a span out of a macro is the macro call, and a span that is nowhere is line `0`.
 
-What version 8 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **9** (phase A8): what the crates of tokio's test build need. An `adt` says how it is packed (`pack`), which decides where a trait object that is its last field starts. An assertion that a type may be left zeroed or uninitialised (`assert_zero_valid`, `assert_mem_uninitialized_valid`) that holds is written as a `goto`, as rustc's backends emit nothing for it.
+
+What version 9 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.

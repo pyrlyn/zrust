@@ -113,6 +113,14 @@ const Validator = struct {
                 .bool, .float, .pointer => {},
             },
             schema.Const => try v.constant(value),
+            schema.TypeKind => switch (value.*) {
+                .adt => |adt| if (adt.pack) |pack| {
+                    if (!std.math.isPowerOfTwo(pack) or pack > max_align) {
+                        return v.fail("a type packed to {d} bytes, which is not a power of two up to {d}", .{ pack, max_align });
+                    }
+                },
+                else => {},
+            },
             schema.FnAttrs => if (value.alignment) |alignment| {
                 if (!std.math.isPowerOfTwo(alignment) or alignment > max_align) {
                     return v.fail("a function aligned to {d} bytes, which is not a power of two up to {d}", .{ alignment, max_align });

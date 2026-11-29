@@ -12,6 +12,7 @@ const attributes = @import("attributes.zig");
 const function = @import("function.zig");
 const Lowering = @import("module.zig").Lowering;
 const rvalue = @import("rvalue.zig");
+const simd = @import("simd.zig");
 const types = @import("types.zig");
 
 const Function = function.Function;
@@ -55,9 +56,12 @@ const Known = enum {
     ctpop,
     cttz,
     cttz_nonzero,
+    ptr_mask,
     ptr_offset_from,
     ptr_offset_from_unsigned,
     raw_eq,
+    saturating_add,
+    saturating_sub,
     size_of_val,
     write_bytes,
 };
@@ -66,6 +70,7 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
     const l = f.l;
     const b = l.builder;
     const name = intrinsic.name;
+    if (simd.handles(name)) return simd.lower(f, call, name);
     const known = std.meta.stringToEnum(Known, name) orelse return l.unsupported("the intrinsic `{s}`", .{name});
     const site: Site = .{ .f = f, .call = call, .intrinsic = intrinsic };
     const destination = try f.placeOf(&call.destination);
@@ -165,6 +170,26 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
             // A count is a `u32` whatever it was counted in.
             const kind = try site.returns(destination, .int);
             break :counted .{ .value = rvalue.resize(l, value, from, kind.primitive.int.bits, false), .kind = kind };
+        },
+        .ptr_mask => masked: {
+            const operands = try site.operands(2);
+            const pointer = try f.scalarOf(&operands[0], .pointer);
+            const mask = try f.scalarOf(&operands[1], .int);
+            const kind = try site.returns(destination, .pointer);
+            const value = l.callIntrinsic("llvm.ptrmask", &.{ llvm.LLVMTypeOf(pointer.value), llvm.LLVMTypeOf(mask.value) }, &.{ pointer.value, mask.value });
+            break :masked .{ .value = value, .kind = kind };
+        },
+        .saturating_add, .saturating_sub => saturated: {
+            const operands = try site.operands(2);
+            const x = try f.scalarOf(&operands[0], .int);
+            const y = try f.scalarOf(&operands[1], .int);
+            const signed = x.kind.primitive.int.signed;
+            const intrinsic_name = if (known == .saturating_add)
+                (if (signed) "llvm.sadd.sat" else "llvm.uadd.sat")
+            else
+                (if (signed) "llvm.ssub.sat" else "llvm.usub.sat");
+            const kind = try site.returns(destination, .int);
+            break :saturated .{ .value = l.callIntrinsic(intrinsic_name, &.{llvm.LLVMTypeOf(x.value)}, &.{ x.value, y.value }), .kind = kind };
         },
         .ptr_offset_from, .ptr_offset_from_unsigned => distance: {
             const operands = try site.operands(2);
@@ -328,6 +353,51 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
     _ = if (call.target) |target| llvm.LLVMBuildBr(b, f.blocks[target.index()]) else llvm.LLVMBuildUnreachable(b);
 }
 
+/// A call of an LLVM intrinsic, declared in Rust as an `extern "unadjusted"` function with its LLVM name. Its
+/// arguments and its result are passed as the LLVM values their layouts make them: a scalar as one, a SIMD value as
+/// one vector. This is how rustc's LLVM backend calls them too.
+pub fn lowerLlvm(f: *Function, call: *const Call, name: []const u8) codegen.Error!void {
+    const l = f.l;
+    const b = l.builder;
+    const destination = try f.placeOf(&call.destination);
+    var args: std.ArrayList(llvm.LLVMValueRef) = .empty;
+    var params: std.ArrayList(llvm.LLVMTypeRef) = .empty;
+    for (call.args) |*operand| {
+        const value = switch (try f.read(operand)) {
+            .nothing => continue,
+            .scalar => |scalar| scalar.value,
+            .memory => |place| switch (place.layout.repr) {
+                .vector => vector: {
+                    const ty = try types.vector(l, place.layout);
+                    const loaded = llvm.LLVMBuildLoad2(b, ty, place.address.pointer, "");
+                    llvm.LLVMSetAlignment(loaded, @intCast(place.address.alignment));
+                    break :vector loaded;
+                },
+                else => return l.unsupported("passing `{s}` to the LLVM intrinsic `{s}`", .{ l.typeOf(place.ty).name, name }),
+            },
+        };
+        try args.append(l.arena, value);
+        try params.append(l.arena, llvm.LLVMTypeOf(value));
+    }
+    const ret: llvm.LLVMTypeRef = if (destination.layout.size == 0) llvm.LLVMVoidTypeInContext(l.context) else switch (destination.layout.repr) {
+        .scalar => |repr| try types.scalar(l, repr.scalar, .immediate),
+        .vector => try types.vector(l, destination.layout),
+        else => return l.unsupported("the LLVM intrinsic `{s}`, which gives `{s}`", .{ name, l.typeOf(destination.ty).name }),
+    };
+    const ty = llvm.LLVMFunctionType(ret, params.items.ptr, @intCast(params.items.len), 0);
+    const name_z = try l.arena.dupeSentinel(u8, name, 0);
+    const callee = llvm.LLVMGetNamedFunction(l.module, name_z) orelse llvm.LLVMAddFunction(l.module, name_z, ty);
+    const result = llvm.LLVMBuildCall2(b, ty, callee, args.items.ptr, @intCast(args.items.len), "");
+    if (destination.layout.size != 0) switch (destination.layout.repr) {
+        .scalar => |repr| try f.write(destination, .{ .scalar = .{ .value = result, .kind = repr.scalar } }),
+        else => {
+            const stored = llvm.LLVMBuildStore(b, result, destination.address.pointer);
+            llvm.LLVMSetAlignment(stored, @intCast(destination.address.alignment));
+        },
+    };
+    _ = if (call.target) |target| llvm.LLVMBuildBr(b, f.blocks[target.index()]) else llvm.LLVMBuildUnreachable(b);
+}
+
 /// One call of an intrinsic, and what it is asked with.
 const Site = struct {
     f: *Function,
@@ -474,7 +544,7 @@ fn existing(l: *const Lowering, count: llvm.LLVMValueRef, size: u64) llvm.LLVMVa
 
 /// The size and the alignment of a value, both as wide as a pointer. `carried` is what a wide pointer to the value
 /// has besides its address, for a type whose values do not all have one size.
-fn sizeAndAlign(f: *Function, ty: schema.TypeId, carried: ?Value) codegen.Error![2]llvm.LLVMValueRef {
+pub fn sizeAndAlign(f: *Function, ty: schema.TypeId, carried: ?Value) codegen.Error![2]llvm.LLVMValueRef {
     const l = f.l;
     const word = types.pointerSized(l);
     const layout = try f.laidOut(ty, "the size of a value");
@@ -498,10 +568,44 @@ fn sizeAndAlign(f: *Function, ty: schema.TypeId, carried: ?Value) codegen.Error!
             const vtable = carried orelse return l.malformed("a thin pointer to `{s}`", .{name});
             return .{ try f.vtableWord(vtable, 1), try f.vtableWord(vtable, 2) };
         },
-        // A struct that ends with such a value: its size depends on the alignment of that field, and on how the
-        // struct is packed, which the ZRMIR does not say.
-        .adt, .tuple => return l.unsupported("the size of a value of `{s}`, a type that ends with an unsized field", .{name}),
+        // A struct or a tuple that ends with such a value, as rustc computes it (`size_and_align_of_dst`): the
+        // last field starts after the others, the value is aligned to the larger of the two alignments, and its size
+        // is rounded up to that.
+        .adt, .tuple => {
+            const last, const pack = switch (l.typeOf(ty).kind) {
+                .adt => |adt| struct_tail: {
+                    if (adt.kind != .@"struct" or adt.variants.len != 1 or adt.variants[0].fields.len == 0) {
+                        return l.malformed("`{s}` is unsized and no struct with a last field", .{name});
+                    }
+                    break :struct_tail .{ adt.variants[0].fields[adt.variants[0].fields.len - 1].ty, adt.pack };
+                },
+                .tuple => |tuple| tuple_tail: {
+                    if (tuple.fields.len == 0) return l.malformed("`{s}` is unsized and has no fields", .{name});
+                    break :tuple_tail .{ tuple.fields[tuple.fields.len - 1], null };
+                },
+                else => unreachable,
+            };
+            const offsets = switch (layout.fields) {
+                .arbitrary => |fields| fields.offsets,
+                else => return l.malformed("`{s}` is not laid out as a struct", .{name}),
+            };
+            if (offsets.len == 0) return l.malformed("`{s}` is laid out without fields", .{name});
+            const tail_size, var tail_align = try sizeAndAlign(f, last, carried);
+            if (pack) |packed_to| tail_align = l.callIntrinsic("llvm.umin", &.{word}, &.{ tail_align, llvm.LLVMConstInt(word, packed_to, 0) });
+            const full_align = l.callIntrinsic("llvm.umax", &.{word}, &.{ llvm.LLVMConstInt(word, layout.@"align", 0), tail_align });
+            const unrounded = llvm.LLVMBuildNUWAdd(l.builder, llvm.LLVMConstInt(word, offsets[offsets.len - 1], 0), tail_size, "");
+            return .{ roundUp(l, unrounded, full_align), full_align };
+        },
         // An `extern type`, whose size is for foreign code to know. rustc has the program panic.
         else => return l.unsupported("the size of a value of `{s}`", .{name}),
     }
+}
+
+/// `value` rounded up to a multiple of `alignment`, a power of two; both are as wide as a pointer.
+pub fn roundUp(l: *const Lowering, value: llvm.LLVMValueRef, alignment: llvm.LLVMValueRef) llvm.LLVMValueRef {
+    const b = l.builder;
+    const word = types.pointerSized(l);
+    const mask = llvm.LLVMBuildSub(b, alignment, llvm.LLVMConstInt(word, 1, 0), "");
+    const raised = llvm.LLVMBuildAdd(b, value, mask, "");
+    return llvm.LLVMBuildAnd(b, raised, llvm.LLVMBuildNeg(b, alignment, ""), "");
 }

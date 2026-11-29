@@ -17,6 +17,7 @@ use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{AssertKind, BasicBlock, SourceInfo, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
+use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, TyCtxt, Unnormalized};
 use rustc_public::abi as pabi;
@@ -323,9 +324,28 @@ impl<'tcx> Encoder<'tcx> {
 
     // Items
 
-    fn function(&mut self, instance: Instance, data: &MonoItemData) -> z::Function {
-        let Some(body) = instance.body() else {
+    /// The MIR of an instance `rustc_public` has no body for although rustc has one: the constructor of a tuple
+    /// struct or of a tuple variant of another crate, used as a function (`.map(Some)`). rustc builds its MIR on
+    /// demand, and it is made monomorphic here as `rustc_public` makes the bodies it does have.
+    fn body_without_rustc_public(&mut self, instance: Instance) -> mir::Body {
+        let tcx = self.tcx;
+        let rustc = internal(tcx, instance);
+        if !matches!(rustc.def, ty::InstanceKind::Item(def_id) if tcx.is_constructor(def_id)) {
             self.unsupported(format!("`{}` has no MIR body", instance.name()))
+        }
+        let generic = tcx.instance_mir(rustc.def).clone();
+        let mono = rustc.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            ty::TypingEnv::fully_monomorphized(),
+            ty::EarlyBinder::bind(tcx, generic),
+        );
+        stable(&mono)
+    }
+
+    fn function(&mut self, instance: Instance, data: &MonoItemData) -> z::Function {
+        let body = match instance.body() {
+            Some(body) => body,
+            None => self.body_without_rustc_public(instance),
         };
         let original = self.tcx.instance_mir(internal(self.tcx, instance).def);
         // Block for block and statement for statement, because each is read from both.
@@ -727,7 +747,10 @@ impl<'tcx> Encoder<'tcx> {
                             .collect(),
                     })
                     .collect();
-                z::TypeKind::Adt { name: def.name(), kind, variants }
+                // How far `#[repr(packed)]` lowers the alignment of the fields, which decides where an unsized last
+                // field starts and how large a value with it is.
+                let pack = internal(self.tcx, def).repr().pack.map(|align| align.bytes());
+                z::TypeKind::Adt { name: def.name(), kind, variants, pack }
             }
             RigidTy::Foreign(def) => z::TypeKind::Foreign { name: def.name() },
             RigidTy::Array(elem, len) => {
@@ -1379,6 +1402,19 @@ impl<'tcx> Encoder<'tcx> {
         if glue.is_empty_shim() { z::DropGlue::None {} } else { z::DropGlue::Direct { symbol: self.fn_symbol(glue) } }
     }
 
+    /// Whether `instance` is `assert_zero_valid` or `assert_mem_uninitialized_valid` of a type that meets what the
+    /// intrinsic asks of it.
+    fn validity_holds(&mut self, instance: Instance) -> bool {
+        let rustc = internal(self.tcx, instance);
+        let requirement = match ValidityRequirement::from_rustc_intrinsic(self.tcx.item_name(rustc.def_id())) {
+            Some(requirement @ (ValidityRequirement::Zero | ValidityRequirement::UninitMitigated0x01Fill)) => requirement,
+            _ => return false,
+        };
+        let ty = rustc.args.type_at(0);
+        let env = ty::TypingEnv::fully_monomorphized();
+        self.tcx.check_validity_requirement((requirement, env.as_query_input(ty))).unwrap_or(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
@@ -1404,6 +1440,15 @@ impl<'tcx> Encoder<'tcx> {
             let Some(target) = target else { self.unsupported("a call of drop glue that does not return") };
             return z::TerminatorKind::Goto { target: target as u32 };
         }
+        // An assertion that a type may be left zeroed or uninitialised, which holds: rustc's backends emit nothing for
+        // it. One that does not hold stays a call, which the code generator refuses.
+        if let Some(instance) = instance
+            && instance.kind == InstanceKind::Intrinsic
+            && self.validity_holds(instance)
+        {
+            let Some(target) = target else { self.unsupported("a validity assertion that does not return") };
+            return z::TerminatorKind::Goto { target: target as u32 };
+        }
         let callee = match instance {
             None => z::Callee::Indirect {},
             Some(instance) => match instance.kind {
@@ -1412,7 +1457,12 @@ impl<'tcx> Encoder<'tcx> {
                 InstanceKind::Intrinsic => z::Callee::Intrinsic {
                     name: instance.intrinsic_name().expect("an intrinsic instance has an intrinsic name"),
                     generic_args: instance.args().0.iter().map(|arg| self.generic_arg(arg)).collect(),
-                    fallback: instance.has_body().then(|| self.fn_symbol(instance)),
+                    // The fallback body is an item of its own (`InstanceKind::Item`), which is the instance rustc's
+                    // collector makes and names: under shared generics it may be an upstream crate's.
+                    fallback: instance.has_body().then(|| {
+                        let rustc = internal(self.tcx, instance);
+                        self.fn_symbol(stable(ty::Instance::new_raw(rustc.def_id(), rustc.args)))
+                    }),
                 },
                 InstanceKind::Virtual { idx } => z::Callee::Virtual { index: idx as u64 },
             },

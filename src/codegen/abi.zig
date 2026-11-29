@@ -83,6 +83,9 @@ pub fn classify(l: *const Lowering, arg: *const schema.ArgAbi) codegen.Error!Pas
         .ignore => return .ignore,
         .direct => return switch (layout.repr) {
             .scalar => |repr| .{ .direct = repr.scalar },
+            // A SIMD value travels as one LLVM vector, which is moved through memory like the registers of a
+            // `cast` pass mode.
+            .vector => .{ .cast = try types.vector(l, layout) },
             else => l.unsupported("passing `{s}`, which is not a scalar, directly", .{name}),
         },
         .pair => return switch (layout.repr) {
@@ -103,9 +106,11 @@ pub fn classify(l: *const Lowering, arg: *const schema.ArgAbi) codegen.Error!Pas
 ///
 /// The parameters come in the order `passing` and both ends of a call count them in: the pointer to the memory
 /// of a result returned indirectly, then one or two per argument that is passed at all.
+///
+/// A C-variadic function has the parameters of its fixed arguments only. The ABI of one call of it also describes the
+/// arguments that call passes after them, which LLVM takes as the variadic ones: the function's type is the same for
+/// every call.
 pub fn signature(l: *const Lowering, fn_abi: *const schema.FnAbi) codegen.Error!llvm.LLVMTypeRef {
-    if (fn_abi.c_variadic) return l.unsupported("a C-variadic function", .{});
-
     const pointer = llvm.LLVMPointerTypeInContext(l.context, 0);
     var params: std.ArrayList(llvm.LLVMTypeRef) = .empty;
     const ret = switch (try classify(l, &fn_abi.ret)) {
@@ -122,7 +127,8 @@ pub fn signature(l: *const Lowering, fn_abi: *const schema.FnAbi) codegen.Error!
             break :in_memory llvm.LLVMVoidTypeInContext(l.context);
         },
     };
-    for (fn_abi.args) |*arg| switch (try classify(l, arg)) {
+    const fixed = if (fn_abi.c_variadic) fn_abi.args[0..@min(fn_abi.fixed_count, fn_abi.args.len)] else fn_abi.args;
+    for (fixed) |*arg| switch (try classify(l, arg)) {
         .ignore => {},
         .direct => |kind| try params.append(l.arena, try types.scalar(l, kind, .immediate)),
         .pair => |pair| {
@@ -132,7 +138,7 @@ pub fn signature(l: *const Lowering, fn_abi: *const schema.FnAbi) codegen.Error!
         .cast => |ty| try params.append(l.arena, ty),
         .indirect => try params.append(l.arena, pointer),
     };
-    return llvm.LLVMFunctionType(ret, params.items.ptr, @intCast(params.items.len), 0);
+    return llvm.LLVMFunctionType(ret, params.items.ptr, @intCast(params.items.len), @intFromBool(fn_abi.c_variadic));
 }
 
 pub fn convention(l: *const Lowering, fn_abi: *const schema.FnAbi) codegen.Error!c_uint {

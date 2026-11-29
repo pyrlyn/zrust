@@ -64,6 +64,17 @@ pub fn memory(l: *const Lowering, layout: *const schema.Layout) codegen.Error!ll
     };
 }
 
+/// The LLVM vector a SIMD value of this layout is computed with and passed in. Its elements are scalars in memory
+/// form: rustc gives no SIMD type `bool` elements.
+pub fn vector(l: *const Lowering, layout: *const schema.Layout) codegen.Error!llvm.LLVMTypeRef {
+    const repr = switch (layout.repr) {
+        .vector => |repr| repr,
+        else => return l.malformed("a SIMD operation on a value that is not a vector", .{}),
+    };
+    const count = std.math.cast(c_uint, repr.count) orelse return l.malformed("a vector of {d} elements", .{repr.count});
+    return llvm.LLVMVectorType(try scalar(l, repr.element, .memory), count);
+}
+
 /// So many bytes, which is all LLVM is told about a value that is not a scalar.
 pub fn bytes(l: *const Lowering, size: u64) llvm.LLVMTypeRef {
     return llvm.LLVMArrayType2(llvm.LLVMInt8TypeInContext(l.context), size);
@@ -110,7 +121,8 @@ fn register(l: *const Lowering, reg: schema.Reg) codegen.Error!llvm.LLVMTypeRef 
             16 => llvm.LLVMFP128TypeInContext(l.context),
             else => l.malformed("a float register of {d} bytes", .{reg.size}),
         },
-        .vector => l.unsupported("a vector register", .{}),
+        // rustc's LLVM backend spells a vector register as so many bytes.
+        .vector => llvm.LLVMVectorType(llvm.LLVMInt8TypeInContext(l.context), std.math.cast(c_uint, reg.size) orelse return l.malformed("a vector register of {d} bytes", .{reg.size})),
     };
 }
 

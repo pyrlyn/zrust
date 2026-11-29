@@ -65,6 +65,9 @@ pub const Address = struct {
     }
 };
 
+/// The variant a coroutine is in before it first runs (`CoroutineArgs::UNRESUMED`).
+const unresumed = 0;
+
 /// An address that is a multiple of the alignment stays one after adding a multiple of it; this is the largest power
 /// of two a nonzero distance is a multiple of.
 fn lowestBit(distance: u64) u64 {
@@ -234,6 +237,8 @@ pub const Function = struct {
         const slots = try l.arena.alloc(Place, body.locals.len);
         var param: c_uint = 0;
         // Local 0 is the return place. A result returned in memory is written straight into the caller's.
+        // The variadic arguments of a definition arrive in a `VaList`, which needs `va_start` and its kin.
+        if (f.fn_abi.c_variadic) return l.unsupported("defining a C-variadic function", .{});
         f.ret = try abi.classify(l, &f.fn_abi.ret);
         slots[0] = switch (f.ret) {
             .indirect => in_memory: {
@@ -501,7 +506,7 @@ pub const Function = struct {
                 else => operated: {
                     const left = try f.read(&op.left);
                     // Wide pointers, which compare part by part.
-                    if (left == .memory) return l.unsupported("the operator `{s}` on values that are not scalars", .{@tagName(op.op)});
+                    if (left == .memory) break :operated try f.compareWide(op.op, left.memory, try f.read(&op.right), into);
                     break :operated try rvalue.binary(l, op.op, try f.scalarIn(left, null), try f.scalarOf(&op.right, null));
                 },
             },
@@ -527,6 +532,46 @@ pub const Function = struct {
     }
 
     /// The scalar a place holds, for a result that can only be one.
+    /// Compares two wide pointers as rustc's backends do: by the address first, then by what the pointers carry,
+    /// both unsigned.
+    fn compareWide(f: *Function, op: schema.BinOp, left: Place, right: Read, into: Place) codegen.Error!Value {
+        const l = f.l;
+        const b = l.builder;
+        const pair = switch (left.layout.repr) {
+            .scalar_pair => |pair| pair,
+            else => return l.unsupported("the operator `{s}` on values that are not scalars", .{@tagName(op)}),
+        };
+        const other = switch (right) {
+            .memory => |place| place,
+            else => return l.malformed("the operator `{s}` on a wide pointer and a scalar", .{@tagName(op)}),
+        };
+        const kind = try f.scalarAt(into, "a comparison");
+        const a0, const a1 = try f.loadPair(left.address, pair);
+        const b0, const b1 = try f.loadPair(other.address, pair);
+        const value = switch (op) {
+            .eq => llvm.LLVMBuildAnd(b, llvm.LLVMBuildICmp(b, llvm.LLVMIntEQ, a0.value, b0.value, ""), llvm.LLVMBuildICmp(b, llvm.LLVMIntEQ, a1.value, b1.value, ""), ""),
+            .ne => llvm.LLVMBuildOr(b, llvm.LLVMBuildICmp(b, llvm.LLVMIntNE, a0.value, b0.value, ""), llvm.LLVMBuildICmp(b, llvm.LLVMIntNE, a1.value, b1.value, ""), ""),
+            .lt, .le, .gt, .ge => ordered: {
+                const strict: llvm.LLVMIntPredicate = switch (op) {
+                    .lt, .le => llvm.LLVMIntULT,
+                    else => llvm.LLVMIntUGT,
+                };
+                const second: llvm.LLVMIntPredicate = switch (op) {
+                    .lt => llvm.LLVMIntULT,
+                    .le => llvm.LLVMIntULE,
+                    .gt => llvm.LLVMIntUGT,
+                    else => llvm.LLVMIntUGE,
+                };
+                const first_decides = llvm.LLVMBuildICmp(b, strict, a0.value, b0.value, "");
+                const first_equal = llvm.LLVMBuildICmp(b, llvm.LLVMIntEQ, a0.value, b0.value, "");
+                const then_second = llvm.LLVMBuildAnd(b, first_equal, llvm.LLVMBuildICmp(b, second, a1.value, b1.value, ""), "");
+                break :ordered llvm.LLVMBuildOr(b, first_decides, then_second, "");
+            },
+            else => return l.unsupported("the operator `{s}` on values that are not scalars", .{@tagName(op)}),
+        };
+        return .{ .value = value, .kind = kind };
+    }
+
     fn scalarAt(f: *Function, into: Place, comptime what: []const u8) codegen.Error!schema.Scalar {
         return switch (into.layout.repr) {
             .scalar => |repr| repr.scalar,
@@ -555,7 +600,12 @@ pub const Function = struct {
                 const tag = try f.loadScalar(try f.tagOf(of, multiple.tag_field, multiple.tag), multiple.tag);
                 return enums.discriminant(l, multiple.tag_encoding, tag, to);
             },
-            .empty => return l.unsupported("the discriminant of `{s}`, a type without values", .{ty.name}),
+            // No value of the type exists, so the code that reads one is never run: rustc's LLVM backend gives
+            // poison here as well.
+            .empty => {
+                if (to.primitive != .int) return l.malformed("a discriminant that is not an integer", .{});
+                return .{ .value = llvm.LLVMGetPoison(try types.scalar(l, to, .immediate)), .kind = to };
+            },
         }
     }
 
@@ -566,7 +616,11 @@ pub const Function = struct {
         const ty = l.typeOf(place.ty);
         // `variantOf` has checked both.
         const variant = place.variant.?;
-        const discr = ty.kind.adt.variants[variant].discr;
+        const discr: u128 = switch (ty.kind) {
+            .adt => |adt| adt.variants[variant].discr,
+            // rustc numbers the states of a coroutine by their variants.
+            else => variant,
+        };
         // No value is of such a variant, so the program is wrong to get here. rustc has it stop.
         if (absent(place)) {
             _ = l.callIntrinsic("llvm.trap", &.{}, &.{});
@@ -603,7 +657,13 @@ pub const Function = struct {
         const ty = l.typeOf(place.ty);
         const count = switch (ty.kind) {
             .adt => |adt| if (adt.kind == .@"enum") adt.variants.len else 0,
-            // The state of a coroutine is laid out in variants too.
+            // The state of a coroutine is laid out in variants too: unresumed, returned, panicked, and one per
+            // suspension point. Its type does not list them; its layout does.
+            .coroutine => switch (place.layout.variants) {
+                .multiple => |multiple| multiple.variants.len,
+                .single => |single| single.index + 1,
+                .empty => 0,
+            },
             else => return l.unsupported("a variant of `{s}`", .{ty.name}),
         };
         if (variant >= count) return l.malformed("`{s}` has no variant {d}", .{ ty.name, variant });
@@ -722,6 +782,16 @@ pub const Function = struct {
                     const field = captured.ty orelse return l.malformed("a closure captures the answer to a runtime check", .{});
                     try f.write(try f.fieldOf(into, @intCast(index), field), captured.read);
                 }
+            },
+            // A coroutine is built in its first state, unresumed, from what it captures: those are the fields of
+            // the coroutine as a whole, which every state shares (`codegen_rvalue` in rustc's backends).
+            .coroutine => {
+                for (operands, 0..) |*operand, index| {
+                    const captured = try f.typed(operand);
+                    const field = captured.ty orelse return l.malformed("a coroutine captures the answer to a runtime check", .{});
+                    try f.write(try f.fieldOf(into, @intCast(index), field), captured.read);
+                }
+                try f.setDiscriminant(try f.variantOf(into, unresumed));
             },
             else => |other| return l.unsupported("a value built as `{s}`", .{@tagName(other)}),
         }
@@ -1145,7 +1215,8 @@ pub const Function = struct {
             // rustc has no body for it: what it does is for the code generator to know.
             .intrinsic => |*intrinsic| return intrinsics.lower(f, call, intrinsic),
             // The only other callee without an ABI, as the validator has checked.
-            else => return l.unsupported("a call of an LLVM intrinsic", .{}),
+            .llvm_intrinsic => |intrinsic| return intrinsics.lowerLlvm(f, call, intrinsic.name),
+            else => return l.malformed("a call without an ABI", .{}),
         };
 
         // What the call passes, one entry per argument of the ABI. A `rust-call` call names the arguments of the
@@ -1153,7 +1224,13 @@ pub const Function = struct {
         var passing: std.ArrayList(Passing) = .empty;
         if (call.rust_call and call.args.len == 0) return l.malformed("a `rust-call` call without the tuple of its arguments", .{});
         const whole = call.args[0 .. call.args.len - @intFromBool(call.rust_call)];
-        for (whole) |*operand| try passing.append(l.arena, .{ .value = try f.read(operand), .given_up = operand.* == .move });
+        // A trait object passed by value to a method called through its vtable (`Box<dyn FnOnce()>` calling the
+        // closure in it): the place has no size of its own, and the method is passed its address alone.
+        const unsized_receiver = try f.unsizedReceiver(call);
+        for (whole, 0..) |*operand, index| {
+            const value: Read = if (index == 0 and unsized_receiver != null) .nothing else try f.read(operand);
+            try passing.append(l.arena, .{ .value = value, .given_up = operand.* == .move });
+        }
         if (call.rust_call) try f.spread(&passing, &call.args[whole.len]);
         // A callee that asks where it is called from is passed that after its own arguments.
         if (fn_abi.args.len != passing.items.len + @intFromBool(call.caller_location != null)) {
@@ -1191,6 +1268,13 @@ pub const Function = struct {
             .llvm_intrinsic => |intrinsic| return l.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
             .virtual => |virtual| method: {
                 if (passing.items.len == 0) return l.malformed("a call through a vtable without a receiver", .{});
+                if (unsized_receiver) |receiver| {
+                    const data: Value = .{ .value = receiver.address.pointer, .kind = .{ .primitive = .{ .pointer = .{ .address_space = 0 } }, .valid_range = null } };
+                    try f.passedAsThinPointer(&fn_abi.args[0], data);
+                    try args.append(l.arena, data.value);
+                    passed = 1;
+                    break :method try f.vtableEntry(receiver.extra.?, virtual.index);
+                }
                 const receiver = switch (passing.items[0].value) {
                     .memory => |receiver| receiver,
                     else => return l.malformed("a call through a vtable with a receiver that is no wide pointer", .{}),
@@ -1238,6 +1322,21 @@ pub const Function = struct {
             },
         }
         _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
+    }
+
+    /// The receiver of a call through a vtable when it is a trait object itself, passed by value, rather than a
+    /// pointer to one.
+    fn unsizedReceiver(f: *Function, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!?Place {
+        if (call.callee != .virtual or call.args.len == 0) return null;
+        const place = switch (call.args[0]) {
+            .copy, .move => |*place| try f.placeOf(place),
+            else => return null,
+        };
+        if (!unsized(place.layout)) return null;
+        if (f.l.typeOf(f.tailOf(place.ty)).kind != .dynamic or place.extra == null) {
+            return f.l.unsupported("passing a value of the unsized type `{s}`", .{f.l.typeOf(place.ty).name});
+        }
+        return place;
     }
 
     /// One value a call passes.
@@ -1554,9 +1653,22 @@ pub const Function = struct {
             // Only the last field of a struct may have no size, and what a pointer to the struct carries is about
             // that field.
             const extra = parent.extra orelse return l.malformed("an unsized field of a value that has a size", .{});
-            // Where a trait object starts after other fields depends on its alignment, which only its vtable knows.
+            // Where a trait object starts after other fields depends on its alignment, which only its vtable knows:
+            // the offset the layout has for it is rounded up to that, capped by how the parent is packed
+            // (`project_field` in rustc's backends). Whatever the rounding, the result stays a multiple of every
+            // power of two the unrounded offset is a multiple of.
             if (offset != 0 and l.typeOf(f.tailOf(ty)).kind == .dynamic) {
-                return l.unsupported("a field of the type `{s}` that other fields come before", .{l.typeOf(ty).name});
+                const word = types.pointerSized(l);
+                _, var alignment = try intrinsics.sizeAndAlign(f, ty, extra);
+                const pack: ?u64 = switch (l.typeOf(parent.ty).kind) {
+                    .adt => |adt| adt.pack,
+                    else => null,
+                };
+                if (pack) |packed_to| alignment = l.callIntrinsic("llvm.umin", &.{word}, &.{ alignment, llvm.LLVMConstInt(word, packed_to, 0) });
+                var start = intrinsics.roundUp(l, llvm.LLVMConstInt(word, offset, 0), alignment);
+                const pointer = llvm.LLVMBuildInBoundsGEP2(l.builder, llvm.LLVMInt8TypeInContext(l.context), parent.address.pointer, &start, 1, "");
+                const address: Address = .{ .pointer = pointer, .alignment = @min(parent.address.alignment, lowestBit(offset)) };
+                return .{ .address = address, .ty = ty, .layout = layout, .extra = extra };
             }
             return .{ .address = parent.address.offset(l, offset), .ty = ty, .layout = layout, .extra = extra };
         }
@@ -1573,7 +1685,11 @@ pub const Function = struct {
         if (absent(parent)) {
             // `variantOf` has checked that the type has the variant. Its fields hold nothing, and rustc puts them
             // all where the value starts.
-            const count = l.typeOf(parent.ty).kind.adt.variants[parent.variant.?].fields.len;
+            const count = switch (l.typeOf(parent.ty).kind) {
+                .adt => |adt| adt.variants[parent.variant.?].fields.len,
+                // The type of a coroutine does not list the fields of its states.
+                else => return 0,
+            };
             if (index >= count) return l.malformed("field {d} of a variant with {d} fields", .{ index, count });
             return 0;
         }
@@ -1591,8 +1707,15 @@ pub const Function = struct {
                 }
             },
             .multiple => |multiple| by_variant: {
-                // The layout's own fields are only the tag.
-                const variant = parent.variant orelse return l.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                // The layout's own fields are only the tag; of a coroutine, also what it captures, which every state
+                // shares and the body reaches without naming a state.
+                const variant = parent.variant orelse {
+                    if (l.typeOf(parent.ty).kind != .coroutine) return l.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                    break :by_variant switch (parent.layout.fields) {
+                        .arbitrary => |fields| fields.offsets,
+                        else => return l.malformed("the coroutine `{s}` is not laid out as a struct", .{name}),
+                    };
+                };
                 if (variant >= multiple.variants.len) return l.malformed("`{s}` has no layout for variant {d}", .{ name, variant });
                 break :by_variant multiple.variants[variant].offsets;
             },
