@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -238,7 +238,7 @@ pub enum TypeKind {
     Int { width: IntWidth },
     Uint { width: UintWidth },
     Float { width: FloatWidth },
-    Adt { name: String, kind: AdtKind, variants: Vec<Variant> },
+    Adt { name: String, kind: AdtKind, variants: Vec<Variant>, pack: Option<u64> },
     Foreign { name: String },
     Array { elem: TypeId, len: u64 },
     Pat { base: TypeId },
