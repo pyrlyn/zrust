@@ -186,7 +186,7 @@ def test_binaries(log_path: Path, target: Path) -> list[Path]:
             if path is not None and under_root(path, root) and os.access(path, os.X_OK):
                 allowed.add(path)
     found: list[Path] = []
-    for raw in re.findall(r"Executable .*? \((/[^)]+)\)", log_path.read_text()):
+    for raw in re.findall(r"Executable [^(\n]* \((/[^)]+)\)", log_path.read_text()):
         reported = resolve_file(Path(raw))
         # Use the path produced by walking `target`, not the string from the log.
         for candidate in allowed:
