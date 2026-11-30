@@ -22,6 +22,9 @@ const VReg = u32;
 /// The largest alignment zjit gives a frame slot. A local that asks for more gets a larger slot, and its address is
 /// rounded up.
 const slot_align_max = 16;
+/// The variant a coroutine is in before it first runs (`CoroutineArgs::UNRESUMED`).
+const unresumed = 0;
+
 /// Copies of up to this many bytes are made of loads and stores; longer ones call `memcpy`.
 const inline_copy_max = 64;
 /// Bytes in a word, a pointer and a general-purpose register.
@@ -1964,7 +1967,15 @@ const Body = struct {
                 else => |other| return b.unsupported("a field of a value laid out as `{s}`", .{@tagName(other)}),
             },
             .multiple => |multiple| by_variant: {
-                const variant = parent.variant orelse return b.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                // The layout's own fields are only the tag; of a coroutine, also what it captures, which every state
+                // shares and the body reaches without naming a state.
+                const variant = parent.variant orelse {
+                    if (b.u.typeOf(parent.ty).kind != .coroutine) return b.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                    break :by_variant switch (parent.layout.fields) {
+                        .arbitrary => |fields| fields.offsets,
+                        else => return b.malformed("the coroutine `{s}` is not laid out as a struct", .{name}),
+                    };
+                };
                 if (variant >= multiple.variants.len) return b.malformed("`{s}` has no layout for variant {d}", .{ name, variant });
                 break :by_variant multiple.variants[variant].offsets;
             },
@@ -2011,6 +2022,13 @@ const Body = struct {
         const ty = b.u.typeOf(place.ty);
         const count = switch (ty.kind) {
             .adt => |adt| if (adt.kind == .@"enum") adt.variants.len else 0,
+            // The state of a coroutine is laid out in variants too: unresumed, returned, panicked, and one per
+            // suspension point. Its type does not list them; its layout does.
+            .coroutine => switch (place.layout.variants) {
+                .multiple => |multiple| multiple.variants.len,
+                .single => |single| single.index + 1,
+                .empty => 0,
+            },
             else => return b.unsupported("a variant of `{s}`", .{ty.name}),
         };
         if (variant >= count) return b.malformed("`{s}` has no variant {d}", .{ ty.name, variant });
@@ -2119,6 +2137,7 @@ const Body = struct {
         const variant = place.variant.?;
         const discr: u128 = switch (ty.kind) {
             .adt => |adt| adt.variants[variant].discr,
+            // rustc numbers the states of a coroutine by their variants.
             else => variant,
         };
         // No value is of such a variant, so the program is wrong to get here.
@@ -2216,6 +2235,16 @@ const Body = struct {
                     const field = captured.ty orelse return b.malformed("a closure captures the answer to a runtime check", .{});
                     try b.write(try b.fieldOf(into, @intCast(index), field), captured.read);
                 }
+            },
+            // A coroutine is built in its first state, unresumed, from what it captures: those are the fields of the
+            // coroutine as a whole, which every state shares (`codegen_rvalue` in rustc's backends).
+            .coroutine => {
+                for (operands, 0..) |*operand, index| {
+                    const captured = try b.typed(operand);
+                    const field = captured.ty orelse return b.malformed("a coroutine captures the answer to a runtime check", .{});
+                    try b.write(try b.fieldOf(into, @intCast(index), field), captured.read);
+                }
+                try b.setDiscriminant(try b.variantOf(into, unresumed));
             },
             else => |other| return b.unsupported("a value built as `{s}`", .{@tagName(other)}),
         }
