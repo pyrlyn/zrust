@@ -14,6 +14,19 @@ and only the compiler Cargo runs differs (`RUSTC`):
 * `zrust-cores`: the same with a code generator thread per core for every crate, as before the jobserver was asked
   (`ZRUST_CODEGEN_THREADS`);
 * `zrust-base`: another checkout of ZRust, built, named by `--base` (to compare a change with what it changes).
+* `zrust-clean`: ZRust set up for a clean build (`docs/BENCH_TOKIO.md`, "Clean-build settings"): no incremental
+  compilation (`CARGO_INCREMENTAL=0`, whose cache ZRust has no use for in a build from scratch) and, on macOS,
+  `SDKROOT` set once, so rustc does not run `xcrun` for every link. The benchmark is unchanged: the same command,
+  the same crates, the same debug info.
+* `zrust-threads8`: `zrust-clean` with rustc's parallel frontend (`-Z threads=8`).
+* `zrust-debug-speed`: `zrust-clean` without debug info and with the local symbols of the executables stripped
+  (`-C debuginfo=0`, `-Wl,-S,-x`): a smaller, faster build that has no line numbers. Unwind tables stay: tests
+  catch panics (`#[should_panic]`, `catch_unwind`), which needs them.
+* `zrust-dynamic`: `zrust-debug-speed` with the test executables linked to `libstd` dynamically (`-C prefer-dynamic`):
+  one copy of `std` instead of one per executable. Running them needs `std`'s dylib on the library path.
+
+The last three change what is built (the debug info, the frontend, the linking), so they are not the clean benchmark;
+they are measured on their own.
 
 The profile is Cargo's default `dev` one (incremental on, full debug info) unless a variant says otherwise. The
 script records the wall time of the build, the CPU time of every process it ran (user plus system), the largest size the target directory reaches while it runs (sampled), its
@@ -83,7 +96,41 @@ VARIANTS: dict[str, dict] = {
     },
     "zrust-base": {"label": "ZRust, the --base checkout", "toolchain": NIGHTLY_TOOLCHAIN, "zrust": True, "base": True, "env": {}},
 }
+# What `zrust-debug-speed` adds to the flags: no debug info, and the linker drops the local symbols (`-x`) and the
+# debug map (`-S`) of every executable it writes.
+DEBUG_SPEED_RUSTFLAGS = "-C debuginfo=0 -C link-arg=-Wl,-S,-x"
+CLEAN_ENV = {"CARGO_INCREMENTAL": "0"}
+VARIANTS["zrust-clean"] = {"label": "ZRust, clean-build settings", "toolchain": NIGHTLY_TOOLCHAIN, "zrust": True, "sdkroot": True, "env": dict(CLEAN_ENV)}
+VARIANTS["zrust-threads8"] = {
+    "label": "ZRust, clean-build settings, -Z threads=8",
+    "toolchain": NIGHTLY_TOOLCHAIN,
+    "zrust": True,
+    "sdkroot": True,
+    "env": {**CLEAN_ENV, "RUSTFLAGS": "-Z threads=8"},
+}
+VARIANTS["zrust-debug-speed"] = {
+    "label": "ZRust, debug-speed (no debug info, no local symbols)",
+    "toolchain": NIGHTLY_TOOLCHAIN,
+    "zrust": True,
+    "sdkroot": True,
+    "env": {**CLEAN_ENV, "RUSTFLAGS": DEBUG_SPEED_RUSTFLAGS},
+}
+VARIANTS["zrust-dynamic"] = {
+    "label": "ZRust, debug-speed, std linked dynamically",
+    "toolchain": NIGHTLY_TOOLCHAIN,
+    "zrust": True,
+    "sdkroot": True,
+    "env": {**CLEAN_ENV, "RUSTFLAGS": DEBUG_SPEED_RUSTFLAGS + " -C prefer-dynamic"},
+}
 DEFAULT_VARIANTS = ["stock", "nightly", "nightly-lines", "zrust"]
+
+
+def sdkroot() -> str | None:
+    """The SDK `xcrun` finds, asked once; rustc asks for it on every link unless `SDKROOT` is set."""
+    if sys.platform != "darwin":
+        return None
+    result = subprocess.run(["xcrun", "--show-sdk-path"], text=True, capture_output=True)
+    return result.stdout.strip() or None if result.returncode == 0 else None
 
 FIELDS = [
     "variant", "label", "run", "build_s", "cpu_s", "build_rc", "peak_bytes", "final_bytes", "files",
@@ -160,6 +207,10 @@ def children_cpu_s() -> float:
 def build(variant: dict, rustc: str, tokio: Path, target: Path, out: Path, cap_bytes: int, log_path: Path) -> tuple[float, float, int, int, str]:
     env = dict(os.environ)
     env.update(variant["env"])
+    if variant.get("sdkroot") and "SDKROOT" not in env:
+        found = sdkroot()
+        if found:
+            env["SDKROOT"] = found
     env["CARGO_TARGET_DIR"] = str(target)
     env["RUSTC"] = rustc
     env.pop("RUSTC_WRAPPER", None)
