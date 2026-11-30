@@ -1919,8 +1919,20 @@ const Body = struct {
         const offset = try b.fieldOffset(parent, index);
         if (function.unsized(layout)) {
             const extra = parent.extra orelse return b.malformed("an unsized field of a value that has a size", .{});
-            // Where a trait object starts after other fields depends on its alignment, which only its vtable knows.
-            if (offset != 0 and b.u.typeOf(b.tailOf(ty)).kind == .dynamic) return b.unsupported("a trait object after other fields", .{});
+            // Where a trait object starts after other fields depends on its alignment, which only its vtable knows: the
+            // offset is rounded up to it, clamped to the packing of the parent, as rustc does it.
+            if (offset != 0 and b.u.typeOf(b.tailOf(ty)).kind == .dynamic) {
+                _, var alignment = try b.sizeAndAlign(ty, extra);
+                const pack: ?u64 = switch (b.u.typeOf(parent.ty).kind) {
+                    .adt => |adt| adt.pack,
+                    else => null,
+                };
+                if (pack) |packed_to| alignment = try b.pick("ult", alignment, try b.constant(@intCast(packed_to)));
+                const raised = try b.arithImm("add", alignment, @intCast(offset));
+                const start = try b.arith("and", try b.arithImm("sub", raised, 1), try b.arith("sub", try b.constant(0), alignment));
+                const address = try b.arith("add", try b.pointer(parent.addr), start);
+                return .{ .addr = .{ .base = .{ .vreg = address } }, .ty = ty, .layout = layout, .extra = extra };
+            }
             return .{ .addr = parent.addr.offset(offset), .ty = ty, .layout = layout, .extra = extra };
         }
         if (offset > parent.layout.size or parent.layout.size - offset < layout.size) return b.malformed("a field that does not fit into its value", .{});
