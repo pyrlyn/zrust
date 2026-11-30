@@ -98,7 +98,8 @@ const Passed = union(enum) {
     cast: struct { unit: u64, count: u64 },
     /// In memory, by a pointer aligned to this.
     indirect: u64,
-    /// A 128-bit integer: in two integer registers, low half first (on AArch64 an even-numbered pair).
+    /// A 128-bit integer: in two integer registers, low half first (on AArch64 other than Apple's an even-numbered
+    /// pair).
     wide,
 
     const Pair = @FieldType(schema.ValueRepr, "scalar_pair");
@@ -660,11 +661,13 @@ const Body = struct {
     }
 
     /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it: AAPCS64
-    /// passes it in an even-numbered pair. One that does not fit the registers would go on the stack, aligned as zjit
-    /// does not align arguments, and is refused.
+    /// passes it in an even-numbered pair, but Apple's AArch64 does not, and takes the next two registers whatever
+    /// their numbers. One that does not fit the registers would go on the stack, aligned as zjit does not align
+    /// arguments, and is refused.
     fn wideNeedsPadding(b: *const Body, gp: usize) codegen.Error!bool {
-        const aarch64 = b.u.module.target.arch == .aarch64;
-        const pad = aarch64 and gp % 2 == 1;
+        const target = b.u.module.target;
+        const aarch64 = target.arch == .aarch64;
+        const pad = aarch64 and target.format != .macho and gp % 2 == 1;
         const regs: usize = if (aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
         if (gp + @intFromBool(pad) + 2 > regs) return b.unsupported("passing a 128-bit integer on the stack", .{});
         return pad;

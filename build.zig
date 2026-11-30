@@ -751,6 +751,8 @@ fn addCodegenThreadsTest(b: *std.Build, shim: Shim, case: CodegenThreads) *std.B
     rustc.addArgs(case.rustc_args);
     rustc.setEnvironmentVariable("ZRUST_CODEGEN", b.root.joinString(b.allocator, "tests/support/codegen-args.sh") catch @panic("OOM"));
     rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
+    // A kept dump goes to files, not through `--stdin`, which the expectations name.
+    rustc.removeEnvironmentVariable("ZRUST_KEEP_ZRMIR");
     if (case.threads) |threads| rustc.setEnvironmentVariable(threads_env, threads) else rustc.removeEnvironmentVariable(threads_env);
     rustc.expectStdErrMatch(case.expect);
     rustc.expectExitCode(1);

@@ -100,7 +100,7 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 - **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters.
 - **128-bit integers**: two halves in memory, add and subtract with the carry, compare, shift, multiply and divide
   through compiler-rt (`__multi3`, `__udivti3`, ...), checked operations, casts to and from 64-bit integers, `switch`
-  on them, passed in two registers (an even pair on AArch64).
+  on them, passed in two registers (an even pair on AArch64, but the next two whatever their numbers on Apple's AArch64, as rustc does there; `tests/run-pass/wide_args.rs` checks both directions against LLVM).
 - Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
   wide pointers.
 - **Line tables.** Under `-g` every statement and call says its file, line and column (`loc`), and zjit writes DWARF 4
