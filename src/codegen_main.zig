@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const llvm = @import("llvm_c");
 const codegen = @import("codegen.zig");
 const zrmir = @import("zrmir.zig");
+const zjit = @import("codegen/zjit.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>]
@@ -24,6 +25,7 @@ const usage =
     \\                                 with zjit and anything else with LLVM, and gives LLVM a module zjit refuses;
     \\                                 `zjit` makes that refusal an error
     \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
+    \\  ZRUST_ZJIT_VERBOSE=2           also list every refusal of a module zjit refused, with its place and ZRMIR
     \\
 ;
 
@@ -75,15 +77,54 @@ const Unit = struct {
         compiled,
         /// Compiled by zjit, as `ZRUST_ZJIT_VERBOSE` reports.
         zjit,
-        /// Compiled by LLVM after zjit refused it, for this reason.
-        fallback: []const u8,
+        /// Compiled by LLVM after zjit refused it.
+        fallback: Fallback,
         /// What `--check` says of a module that passed.
         checked: []const u8,
         /// Why the module was not compiled.
         failed: []const u8,
         out_of_memory,
     };
+
+    const Fallback = struct {
+        /// The first refusal, with its place.
+        reason: []const u8,
+        /// Every refusal, a line or two each (`zjit.describeRefusals`); empty unless `ZRUST_ZJIT_VERBOSE=2`.
+        details: []const u8,
+    };
 };
+
+/// What `ZRUST_ZJIT_VERBOSE` asks to be told.
+const Verbosity = enum {
+    quiet,
+    /// Which code generator took each module, and the first refusal of each one zjit refused.
+    units,
+    /// That, and every refusal of those modules.
+    refusals,
+
+    /// The values that turn it on; anything else, unset included, leaves it quiet.
+    const units_value = "1";
+    const refusals_value = "2";
+
+    fn of(value: ?[]const u8) Verbosity {
+        const given = value orelse return .quiet;
+        if (std.mem.eql(u8, given, units_value)) return .units;
+        if (std.mem.eql(u8, given, refusals_value)) return .refusals;
+        return .quiet;
+    }
+};
+
+test Verbosity {
+    try std.testing.expectEqual(Verbosity.quiet, Verbosity.of(null));
+    try std.testing.expectEqual(Verbosity.quiet, Verbosity.of("0"));
+    try std.testing.expectEqual(Verbosity.units, Verbosity.of("1"));
+    try std.testing.expectEqual(Verbosity.refusals, Verbosity.of("2"));
+}
+
+test {
+    // The tests of the zjit lowering's own helpers.
+    _ = zjit;
+}
 
 /// The module this thread is compiling, for a panic to name: a crash takes every module of the process with it, and
 /// its stack trace does not say which one was at fault.
@@ -163,7 +204,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("zrust-codegen: ZRUST_BACKEND is `{s}`, and is one of auto, llvm and zjit\n", .{backend_name});
         return 2;
     };
-    const verbose = if (init.environ_map.get("ZRUST_ZJIT_VERBOSE")) |value| std.mem.eql(u8, value, "1") else false;
+    const verbosity: Verbosity = .of(init.environ_map.get("ZRUST_ZJIT_VERBOSE"));
+    const verbose = verbosity != .quiet;
+    options.report = verbosity == .refusals;
 
     if (inputs.len == 0) {
         std.debug.print("zrust-codegen: no input modules\n{s}", .{usage});
@@ -199,7 +242,11 @@ pub fn main(init: std.process.Init) !u8 {
     for (units) |*unit| switch (unit.result) {
         .compiled => {},
         .zjit => if (verbose) std.debug.print("zrust-codegen: {s}: zjit\n", .{unit.in}),
-        .fallback => |reason| if (verbose) std.debug.print("zrust-codegen: {s}: LLVM, zjit refused it: {s}\n", .{ unit.in, reason }),
+        .fallback => |fallback| if (verbose) {
+            std.debug.print("zrust-codegen: {s}: LLVM, zjit refused it: {s}\n", .{ unit.in, fallback.reason });
+            var lines = std.mem.splitScalar(u8, fallback.details, '\n');
+            while (lines.next()) |line| if (line.len != 0) std.debug.print("zrust-codegen: {s}: {s}\n", .{ unit.in, line });
+        },
         .checked => |summary| try out.print("{s}\n", .{summary}),
         .failed => |reason| {
             std.debug.print("zrust-codegen: {s}\n", .{reason});
@@ -300,7 +347,10 @@ fn process(
     return switch (compiled) {
         .llvm => .compiled,
         .zjit => .zjit,
-        .fallback => |reason| .{ .fallback = try results.dupe(u8, reason) },
+        .fallback => |fallback| .{ .fallback = .{
+            .reason = try results.dupe(u8, fallback.reason),
+            .details = try zjit.describeRefusals(results, fallback.refusals),
+        } },
     };
 }
 

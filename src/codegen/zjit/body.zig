@@ -115,13 +115,25 @@ const sign_shift = 63;
 const usize_kind: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = 64, .signed = false } }, .valid_range = null };
 
 pub fn lower(u: *Unit, item: *const schema.Function, fn_abi: *const schema.FnAbi) codegen.Error![]const u8 {
-    var b: Body = .{ .u = u, .mir = &item.body, .fn_abi = fn_abi, .track_caller = item.track_caller };
+    var b: Body = .{
+        .u = u,
+        .mir = &item.body,
+        .fn_abi = fn_abi,
+        .track_caller = item.track_caller,
+        .name = u.source.symbols[item.symbol.index()].name,
+    };
     b.lowerBody() catch |err| {
-        if (err == error.CodegenFailed) if (b.at) |at| {
-            u.diagnostic.message = try std.fmt.allocPrint(u.arena, "bb{d}[{d}]: {s}", .{ at.block, at.statement, u.diagnostic.message });
-        };
+        if (err == error.CodegenFailed) {
+            // What the body could not get past (its signature, say) is the last of its refusals.
+            if (u.reporting()) try b.record();
+            if (!u.reporting()) if (b.at) |at| {
+                u.diagnostic.message = try std.fmt.allocPrint(u.arena, "bb{d}[{d}]: {s}", .{ at.block, at.statement, u.diagnostic.message });
+            };
+        }
         return err;
     };
+    // The refusals are recorded; the text of a body with holes in it is of no use.
+    if (b.refused) return error.CodegenFailed;
     return b.finish();
 }
 
@@ -155,10 +167,24 @@ const Body = struct {
     /// Where the location of the caller is kept, in a function that is given it.
     location_slot: ?Addr = null,
     at: ?struct { block: usize, statement: usize } = null,
+    /// The symbol of the function, for a refusal to name.
+    name: []const u8,
+    /// The statement or terminator being lowered, for a refusal to quote.
+    current: Current = .none,
+    /// The argument or result whose pass mode was refused, for a refusal outside any statement to quote.
+    refused_abi: ?*const schema.ArgAbi = null,
+    /// Whether a refusal was recorded and the lowering went on past it (`ZRUST_ZJIT_VERBOSE=2`).
+    refused: bool = false,
     /// The span the last `loc` named, so that a line is said once for the instructions it has in a row.
     last_span: ?schema.SpanId = null,
 
     const SlotDecl = struct { size: u64, @"align": u64 };
+
+    const Current = union(enum) {
+        none,
+        statement: *const schema.Statement,
+        terminator: *const schema.Terminator,
+    };
 
     /// A landing pad: what a callee throws lands there, and goes on to a cleanup block or ends the program.
     const Pad = struct {
@@ -174,6 +200,31 @@ const Body = struct {
 
     fn unsupported(b: *const Body, comptime what: []const u8, args: anytype) codegen.Error {
         return b.u.unsupported(what, args);
+    }
+
+    /// After a statement or a terminator failed with `err`: when every refusal is reported, records it and lets the
+    /// lowering go on with the next one. Anything else is passed on.
+    fn keepGoing(b: *Body, err: codegen.Error) codegen.Error!void {
+        if (err != error.CodegenFailed or !b.u.reporting()) return err;
+        try b.record();
+        b.refused = true;
+    }
+
+    /// Records the refusal in the diagnostic, at the block and statement being lowered.
+    fn record(b: *Body) codegen.Error!void {
+        const u = b.u;
+        const span: ?schema.SpanId, const snippet: ?[]const u8 = switch (b.current) {
+            .none => .{ null, if (b.refused_abi) |arg| try zjit.snippetOf(u.arena, arg.mode) else null },
+            .statement => |statement| .{ statement.span, try zjit.snippetOf(u.arena, statement.kind) },
+            .terminator => |terminator| .{ terminator.span, try zjit.snippetOf(u.arena, terminator.kind) },
+        };
+        try u.record(.{
+            .item = b.name,
+            .at = if (b.at) |at| .{ .block = at.block, .statement = at.statement } else null,
+            .span = if (span) |id| try u.spanText(id) else null,
+            .reason = u.diagnostic.message,
+            .snippet = snippet,
+        });
     }
 
     fn malformed(b: *const Body, comptime what: []const u8, args: anytype) codegen.Error {
@@ -508,7 +559,14 @@ const Body = struct {
         return .{ .addr = try b.slot(layout.size, layout.@"align"), .ty = ty, .layout = layout };
     }
 
-    fn classify(b: *const Body, arg: *const schema.ArgAbi) codegen.Error!Passed {
+    fn classify(b: *Body, arg: *const schema.ArgAbi) codegen.Error!Passed {
+        return b.classifyMode(arg) catch |err| {
+            if (err == error.CodegenFailed) b.refused_abi = arg;
+            return err;
+        };
+    }
+
+    fn classifyMode(b: *const Body, arg: *const schema.ArgAbi) codegen.Error!Passed {
         const layout = b.u.layoutOf(arg.layout);
         const name = b.u.typeOf(arg.ty).name;
         switch (arg.mode) {
@@ -733,15 +791,22 @@ const Body = struct {
             b.last_span = null;
             for (block.statements, 0..) |*statement, statement_index| {
                 b.at = .{ .block = index, .statement = statement_index };
-                try b.locate(statement.span, statement.scope);
-                try b.lowerStatement(statement);
+                b.current = .{ .statement = statement };
+                b.locate(statement.span, statement.scope) catch |err| {
+                    try b.keepGoing(err);
+                    continue;
+                };
+                b.lowerStatement(statement) catch |err| try b.keepGoing(err);
             }
             b.at = .{ .block = index, .statement = block.statements.len };
-            try b.locate(block.terminator.span, block.terminator.scope);
-            try b.lowerTerminator(&block.terminator);
+            b.current = .{ .terminator = &block.terminator };
+            if (b.locate(block.terminator.span, block.terminator.scope)) |_| {
+                b.lowerTerminator(&block.terminator) catch |err| try b.keepGoing(err);
+            } else |err| try b.keepGoing(err);
         }
         b.at = null;
-        try b.lowerPads();
+        b.current = .none;
+        b.lowerPads() catch |err| try b.keepGoing(err);
     }
 
     /// Says which line and column of the source the instructions that follow come from, where the module has debug
@@ -2976,7 +3041,11 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = count, .kind = try b.scalarAt(destination, "a distance") } });
             },
             .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
-                const operand = try b.scalarOf(&args[0], .int);
+                // A 128-bit integer is two halves in memory, which these are not built for: a refusal, where reading it
+                // as a scalar would blame the ZRMIR.
+                const value = try b.read(&args[0]);
+                if (value == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const operand = try b.scalarIn(value, .int);
                 const info = try b.intInfo(operand.kind);
                 // The bits of the type alone: a signed value was loaded extended.
                 const x = if (info.bits < 64) try b.arithImm("and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;

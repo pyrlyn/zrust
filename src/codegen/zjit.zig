@@ -22,6 +22,89 @@ const object = zjit.object;
 /// The pointer width zjit generates code for.
 pub const pointer_bytes = 8;
 
+/// The longest excerpt of ZRMIR a refusal quotes, in bytes: a longer one is cut and ends in `snippet_ellipsis`.
+pub const snippet_max = 160;
+const snippet_ellipsis = "...";
+/// Line 0 is no line of any file.
+const no_line = 0;
+
+/// One thing zjit refused in a unit, and where, for `ZRUST_ZJIT_VERBOSE=2` (`describeRefusals`).
+pub const Refusal = struct {
+    /// The function or static it is in; empty when it is the unit as a whole (its debug info).
+    item: []const u8 = "",
+    /// The block and the statement in the body of `item`; the statement after the last is the terminator.
+    at: ?Location = null,
+    /// Where that statement is in the source, as `file:line:column`.
+    span: ?[]const u8 = null,
+    /// Why, in the words of the diagnostic, without the place.
+    reason: []const u8,
+    /// The ZRMIR the refusal is about, as JSON, cut at `snippet_max` bytes.
+    snippet: ?[]const u8 = null,
+
+    pub const Location = struct { block: usize, statement: usize };
+};
+
+/// The JSON of a piece of ZRMIR, cut at `snippet_max` bytes, and never inside a UTF-8 sequence.
+pub fn snippetOf(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+    const json = try std.json.Stringify.valueAlloc(arena, value, .{});
+    if (json.len <= snippet_max) return json;
+    var cut = snippet_max - snippet_ellipsis.len;
+    while (cut > 0 and json[cut] & utf8_continuation_mask == utf8_continuation) cut -= 1;
+    return std.mem.concat(arena, u8, &.{ json[0..cut], snippet_ellipsis });
+}
+
+/// The top bits of a byte that continues a UTF-8 sequence.
+const utf8_continuation_mask = 0xc0;
+const utf8_continuation = 0x80;
+
+/// The lines `ZRUST_ZJIT_VERBOSE=2` prints under a unit zjit refused: one for each refusal, numbered, with its item,
+/// block and statement and source position where it has them, and an indented line with its ZRMIR.
+pub fn describeRefusals(arena: std.mem.Allocator, refusals: []const Refusal) error{OutOfMemory}![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (refusals, 1..) |refusal, number| {
+        try text.print(arena, "refused {d}/{d} in ", .{ number, refusals.len });
+        if (refusal.item.len == 0) try text.appendSlice(arena, "the unit") else try text.print(arena, "`{s}`", .{refusal.item});
+        if (refusal.at) |at| try text.print(arena, " bb{d}[{d}]", .{ at.block, at.statement });
+        if (refusal.span) |span| try text.print(arena, " at {s}", .{span});
+        try text.print(arena, ": {s}\n", .{refusal.reason});
+        if (refusal.snippet) |snippet| try text.print(arena, "    zrmir: {s}\n", .{snippet});
+    }
+    return text.items;
+}
+
+test describeRefusals {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try describeRefusals(arena, &.{
+        .{ .reason = "debug info of line directives alone is not supported by zjit" },
+        .{ .item = "f", .at = .{ .block = 3, .statement = 1 }, .span = "src/main.rs:7:5", .reason = "the intrinsic `atomic_load` is not supported by zjit", .snippet = "{\"call\":{}}" },
+        .{ .item = "g", .reason = "a C-variadic function is not supported by zjit" },
+    });
+    try std.testing.expectEqualStrings(
+        \\refused 1/3 in the unit: debug info of line directives alone is not supported by zjit
+        \\refused 2/3 in `f` bb3[1] at src/main.rs:7:5: the intrinsic `atomic_load` is not supported by zjit
+        \\    zrmir: {"call":{}}
+        \\refused 3/3 in `g`: a C-variadic function is not supported by zjit
+        \\
+    , text);
+}
+
+test snippetOf {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("{\"a\":1}", try snippetOf(arena, .{ .a = 1 }));
+    // A two-byte character over and over: the cut must not fall inside one.
+    const accented = "\u{e9}";
+    const text = try arena.alloc(u8, accented.len * snippet_max);
+    for (0..snippet_max) |at| @memcpy(text[at * accented.len ..][0..accented.len], accented);
+    const long = try snippetOf(arena, .{ .text = text });
+    try std.testing.expect(long.len <= snippet_max);
+    try std.testing.expect(std.mem.endsWith(u8, long, snippet_ellipsis));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long));
+}
+
 /// Everything the lowering of one module shares.
 pub const Unit = struct {
     arena: std.mem.Allocator,
@@ -35,6 +118,40 @@ pub const Unit = struct {
     internal: []bool,
     /// How many constants have been given memory of their own, to name the next one.
     constants: u32 = 0,
+    /// Every refusal of the unit, when all of them are reported (`ZRUST_ZJIT_VERBOSE=2`). Null stops at the first.
+    refusals: ?*std.ArrayList(Refusal) = null,
+
+    /// Whether the lowering goes on past a refusal, to report every one.
+    pub fn reporting(u: *const Unit) bool {
+        return u.refusals != null;
+    }
+
+    /// How many refusals are recorded so far.
+    pub fn recorded(u: *const Unit) usize {
+        return if (u.refusals) |list| list.items.len else 0;
+    }
+
+    /// Records a refusal, whose reason is the diagnostic, and clears the diagnostic for the next one.
+    pub fn record(u: *const Unit, refusal: Refusal) codegen.Error!void {
+        try u.refusals.?.append(u.arena, refusal);
+        u.diagnostic.* = .{};
+    }
+
+    /// After `item` failed with `err`: when every refusal is reported, records it (unless the body recorded its own
+    /// since `before`) and lets the caller go on with the next item. Anything else is passed on.
+    fn keepGoing(u: *const Unit, err: codegen.Error, item: []const u8, before: usize) codegen.Error!void {
+        if (err != error.CodegenFailed or !u.reporting()) return err;
+        if (u.recorded() == before) return u.record(.{ .item = item, .reason = u.diagnostic.message });
+        u.diagnostic.* = .{};
+    }
+
+    /// Where a span is in the source, as `file:line:column`; null for one at no line.
+    pub fn spanText(u: *const Unit, id: schema.SpanId) codegen.Error!?[]const u8 {
+        const span = &u.source.spans[id.index()];
+        if (span.start_line == no_line) return null;
+        const file = &u.source.files[span.file.index()];
+        return try std.fmt.allocPrint(u.arena, "{s}:{d}:{d}", .{ file.name, span.start_line, span.start_col });
+    }
 
     /// Refuses what zjit does not compile. The caller falls back to LLVM, which can.
     /// The path a `loc` names a file by: as it is where it is absolute, otherwise under the directory it was found in.
@@ -231,13 +348,15 @@ fn targetOf(source: *const schema.Module, diagnostic: *zrmir.Diagnostic, arena: 
     return .{ .format = format, .arch = arch };
 }
 
-/// Compiles `source` into the object file at `path` with zjit, or refuses with a diagnostic.
+/// Compiles `source` into the object file at `path` with zjit, or refuses with a diagnostic. With `refusals`, a
+/// refusal does not stop the lowering: every one is appended there, and the diagnostic names the first.
 pub fn compile(
     arena: std.mem.Allocator,
     io: std.Io,
     source: *const schema.Module,
     path: []const u8,
     diagnostic: *zrmir.Diagnostic,
+    refusals: ?*std.ArrayList(Refusal),
 ) codegen.Error!void {
     const target = try targetOf(source, diagnostic, arena);
     var module: object.Module = .init(arena, target);
@@ -248,22 +367,49 @@ pub fn compile(
         .module = &module,
         .allocs = try arena.alloc(?u32, source.allocs.len),
         .internal = try arena.alloc(bool, source.symbols.len),
+        .refusals = refusals,
     };
     @memset(unit.allocs, null);
     @memset(unit.internal, false);
     for (source.functions) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
     for (source.statics) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
 
-    if (source.debug) |*described| module.debug = try debugOf(&unit, described);
-    for (source.statics) |*item| try static(&unit, item);
-    for (source.functions) |*item| try function(&unit, item);
-    if (source.entry) |*item| try entry(&unit, item);
-    for (source.allocator_shim) |*item| try allocatorShim(&unit, item);
+    if (source.debug) |*described| {
+        const before = unit.recorded();
+        if (debugOf(&unit, described)) |debug| module.debug = debug else |err| try unit.keepGoing(err, "", before);
+    }
+    for (source.statics) |*item| {
+        const before = unit.recorded();
+        static(&unit, item) catch |err| try unit.keepGoing(err, source.symbols[item.symbol.index()].name, before);
+    }
+    for (source.functions) |*item| {
+        const before = unit.recorded();
+        function(&unit, item) catch |err| try unit.keepGoing(err, source.symbols[item.symbol.index()].name, before);
+    }
+    if (source.entry) |*item| {
+        const before = unit.recorded();
+        entry(&unit, item) catch |err| try unit.keepGoing(err, item.name, before);
+    }
+    for (source.allocator_shim) |*item| {
+        const before = unit.recorded();
+        allocatorShim(&unit, item) catch |err| try unit.keepGoing(err, item.name, before);
+    }
+    if (unit.refusals) |list| if (list.items.len != 0) return refuseFirst(&unit, list.items[0]);
 
     const bytes = module.write(arena) catch |err| return unit.objectFailed(err);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| {
         return codegen.fail(diagnostic, arena, "cannot write {s}: {s}", .{ path, @errorName(err) });
     };
+}
+
+/// Refuses the unit for the first of its refusals, named with its place as when only the first is looked for.
+fn refuseFirst(u: *const Unit, first: Refusal) codegen.Error {
+    var text: std.ArrayList(u8) = .empty;
+    if (first.item.len != 0) try text.print(u.arena, "`{s}`: ", .{first.item});
+    if (first.at) |at| try text.print(u.arena, "bb{d}[{d}]: ", .{ at.block, at.statement });
+    try text.appendSlice(u.arena, first.reason);
+    u.diagnostic.message = text.items;
+    return error.CodegenFailed;
 }
 
 /// The DWARF version zjit writes.
@@ -339,7 +485,8 @@ fn function(u: *Unit, item: *const schema.Function) codegen.Error!void {
     const binding = try bindingOf(u, item.linkage, symbol.name) orelse return;
     const fn_abi = &u.source.fn_abis[kind.abi.index()];
     const text = body.lower(u, item, fn_abi) catch |err| {
-        if (err == error.CodegenFailed) {
+        // A report names the function apart.
+        if (err == error.CodegenFailed and !u.reporting()) {
             u.diagnostic.message = try std.fmt.allocPrint(u.arena, "`{s}`: {s}", .{ symbol.name, u.diagnostic.message });
         }
         return err;
@@ -357,13 +504,21 @@ pub fn define(u: *Unit, text: []const u8, sym: u32, binding: object.Binding, nam
 
 fn compileFailed(u: *const Unit, err: anyerror, name: []const u8, text: []const u8) codegen.Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    // A report names the function apart, and quotes the IR as its snippet.
+    const named = if (u.reporting()) "" else try std.fmt.allocPrint(u.arena, "`{s}`: ", .{name});
     // Limits of zjit's ABI support come back from its compilers; anything else is a bug in the IR made here.
-    return switch (err) {
-        error.TooManyArgs, error.TooManyParams => u.unsupported("`{s}`: a call or a signature with more arguments than zjit takes", .{name}),
+    switch (err) {
+        error.TooManyArgs, error.TooManyParams => return u.unsupported("{s}a call or a signature with more arguments than zjit takes", .{named}),
         // A register live into a landing pad: the unwinder restores only the callee-saved ones.
-        error.PadLiveIn => u.unsupported("`{s}`: a value kept in a register across a call that unwinds into a landing pad", .{name}),
-        else => codegen.fail(u.diagnostic, u.arena, "zjit rejected the IR of `{s}` ({s}), which is a bug in zrust-codegen:\n{s}", .{ name, @errorName(err), text }),
-    };
+        error.PadLiveIn => return u.unsupported("{s}a value kept in a register across a call that unwinds into a landing pad", .{named}),
+        else => {},
+    }
+    if (u.reporting()) {
+        u.diagnostic.message = try std.fmt.allocPrint(u.arena, "zjit rejected the IR ({s}), which is a bug in zrust-codegen", .{@errorName(err)});
+        try u.record(.{ .item = name, .reason = u.diagnostic.message, .snippet = try snippetOf(u.arena, text) });
+        return error.CodegenFailed;
+    }
+    return codegen.fail(u.diagnostic, u.arena, "zjit rejected the IR of `{s}` ({s}), which is a bug in zrust-codegen:\n{s}", .{ name, @errorName(err), text });
 }
 
 /// Defines the function the system starts the program with: `int main(int argc, char **argv)`, which hands the Rust
