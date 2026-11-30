@@ -14,7 +14,7 @@ and only the compiler Cargo runs differs (`RUSTC`):
 * `zrust-cores`: the same with a code generator thread per core for every crate, as before the jobserver was asked
   (`ZRUST_CODEGEN_THREADS`);
 * `zrust-base`: another checkout of ZRust, built, named by `--base` (to compare a change with what it changes).
-* `zrust-clean`: ZRust set up for a clean build (`docs/BENCH_TOKIO.md`, "Clean-build settings"): no incremental
+* `zrust-clean`: ZRust set up for a clean build (`docs/BENCH_TOKIO.md`, "Toward 15 s"): no incremental
   compilation (`CARGO_INCREMENTAL=0`, whose cache ZRust has no use for in a build from scratch) and, on macOS,
   `SDKROOT` set once, so rustc does not run `xcrun` for every link. The benchmark is unchanged: the same command,
   the same crates, the same debug info.
