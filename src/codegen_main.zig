@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const llvm = @import("llvm_c");
 const codegen = @import("codegen.zig");
 const zrmir = @import("zrmir.zig");
+const object_cache = @import("object_cache.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>]
@@ -24,6 +25,10 @@ const usage =
     \\                                 with zjit and anything else with LLVM, and gives LLVM a module zjit refuses;
     \\                                 `zjit` makes that refusal an error
     \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
+    \\  ZRUST_OBJECT_CACHE=<dir>       keep the object files LLVM writes in <dir>, keyed by the module's bytes, and copy
+    \\                                 them from there instead of compiling a module again (off when unset)
+    \\  ZRUST_OBJECT_CACHE_MAX_MB=<n>  trim the object cache to its most recently used entries past n MiB (10240)
+    \\  ZRUST_CACHE_VERBOSE=1          print how many object files came from the object cache
     \\
 ;
 
@@ -39,6 +44,12 @@ fn verifyRequested(value: ?[]const u8) error{InvalidValue}!bool {
     if (std.mem.eql(u8, set, "1")) return true;
     return error.InvalidValue;
 }
+
+/// Prints how the object cache did: what `scripts/bench_tokio_incremental.py` counts.
+const cache_verbose_env = "ZRUST_CACHE_VERBOSE";
+
+/// The object cache of this process (`ZRUST_OBJECT_CACHE`), shared by its threads.
+var cache: ?object_cache.Cache = null;
 
 /// What `--threads` says: a count of at least one. The shim passes what rustc's jobserver let it have.
 fn threadCount(text: []const u8) error{InvalidValue}!usize {
@@ -164,6 +175,15 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     const verbose = if (init.environ_map.get("ZRUST_ZJIT_VERBOSE")) |value| std.mem.eql(u8, value, "1") else false;
+    const cache_verbose = if (init.environ_map.get(cache_verbose_env)) |value| std.mem.eql(u8, value, "1") else false;
+    if (!check) if (init.environ_map.get(object_cache.dir_env)) |cache_path| if (cache_path.len > 0) {
+        const max_bytes = object_cache.maxBytes(init.environ_map.get(object_cache.max_env)) catch {
+            std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });
+            return 2;
+        };
+        cache = object_cache.Cache.open(init.io, cache_path, try cacheSalt(init.arena.allocator(), init.io, options), max_bytes);
+    };
+    defer if (cache) |*open| open.close(init.io);
 
     if (inputs.len == 0) {
         std.debug.print("zrust-codegen: no input modules\n{s}", .{usage});
@@ -193,6 +213,11 @@ pub fn main(init: std.process.Init) !u8 {
     for (1..workers) |_| group.async(io, work, .{ init.gpa, results, io, &queue, options });
     work(init.gpa, results, io, &queue, options);
     try group.await(io);
+
+    if (cache) |*open| {
+        if (cache_verbose) std.debug.print("zrust-codegen: object cache: {d} hits, {d} misses\n", .{ open.hits.load(.monotonic), open.misses.load(.monotonic) });
+        if (open.stored.load(.monotonic) > 0) try open.trim(init.io, init.gpa);
+    }
 
     // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
     var failed = false;
@@ -277,6 +302,16 @@ fn process(
         return .{ .failed = try std.fmt.allocPrint(results, "cannot read {s}: {s}", .{ unit.in, @errorName(err) }) };
     };
 
+    // The object of a module LLVM compiled before is copied from the cache, before the module is even decoded.
+    const cache_key: ?object_cache.Key = lookup: {
+        const out_path = unit.out orelse break :lookup null;
+        const open = if (cache) |*open| open else break :lookup null;
+        if (!goesToLlvm(options, input)) break :lookup null;
+        const module_key = object_cache.key(&open.salt, input);
+        if (open.fetch(io, &module_key, out_path)) return .compiled;
+        break :lookup module_key;
+    };
+
     var diagnostic: zrmir.Diagnostic = .{};
     // Only a check proves the file canonical; a build needs the module, not that proof.
     const read = if (unit.out == null) &zrmir.check else &zrmir.load;
@@ -293,15 +328,58 @@ fn process(
             module.allocs.len,
         }),
     };
+    object_cache.unlinkOutput(io, out_path);
     const compiled = codegen.compile(arena, io, &module, out_path, options, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
+    // Only what LLVM compiled on the way `goesToLlvm` foresaw: a module zjit compiled or refused is not cached.
+    if (compiled == .llvm) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);
     return switch (compiled) {
         .llvm => .compiled,
         .zjit => .zjit,
         .fallback => |reason| .{ .fallback = try results.dupe(u8, reason) },
     };
+}
+
+/// Whether `codegen.compile` gives the module straight to LLVM, as far as can be told without decoding it. The object
+/// cache is used for those modules alone, so that what zjit compiles is decided exactly as without the cache. A module
+/// whose optimization level cannot be read is not cached.
+fn goesToLlvm(options: codegen.Options, input: []const u8) bool {
+    return switch (options.backend) {
+        .llvm => true,
+        .zjit => false,
+        .auto => options.output != .obj or
+            !std.mem.eql(u8, object_cache.peekOptLevel(input) orelse return false, "none"),
+    };
+}
+
+test goesToLlvm {
+    const unoptimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"none\"}";
+    const optimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"more\"}";
+    try std.testing.expect(goesToLlvm(.{ .backend = .llvm }, unoptimized));
+    try std.testing.expect(!goesToLlvm(.{ .backend = .zjit }, optimized));
+    try std.testing.expect(!goesToLlvm(.{ .backend = .auto }, unoptimized));
+    try std.testing.expect(goesToLlvm(.{ .backend = .auto }, optimized));
+    try std.testing.expect(goesToLlvm(.{ .backend = .auto, .output = .@"llvm-ir" }, unoptimized));
+    try std.testing.expect(!goesToLlvm(.{ .backend = .auto }, "{\"magic\":\"ZRMIR\"}"));
+}
+
+/// What every object of this process depends on besides its module: this very program, the LLVM it loaded, the code
+/// generator asked for and the kind of output.
+fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !object_cache.Digest {
+    const path = try std.process.executablePathAlloc(io, arena);
+    const program = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+    var major: c_uint = 0;
+    var minor: c_uint = 0;
+    var patch: c_uint = 0;
+    llvm.LLVMGetVersion(&major, &minor, &patch);
+    const llvm_version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ major, minor, patch });
+    return object_cache.salt(program, llvm_version, @tagName(options.backend), @tagName(options.output));
+}
+
+test {
+    _ = object_cache;
 }
 
 /// The diagnostic of a unit, copied out of the arena that dies with it.
