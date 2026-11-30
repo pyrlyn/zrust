@@ -28,7 +28,8 @@ const usage =
     \\  ZRUST_OBJECT_CACHE=<dir>       keep the object files LLVM writes in <dir>, keyed by the module's bytes, and copy
     \\                                 them from there instead of compiling a module again (off when unset)
     \\  ZRUST_OBJECT_CACHE_MAX_MB=<n>  trim the object cache to its most recently used entries past n MiB (10240)
-    \\  ZRUST_CACHE_VERBOSE=1          print how many object files came from the object cache
+    \\  ZRUST_CACHE_VERBOSE=1          print how many object files came from the object cache (any other value that
+    \\                                 is not empty too: the shim decides where the line goes)
     \\
 ;
 
@@ -175,7 +176,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     const verbose = if (init.environ_map.get("ZRUST_ZJIT_VERBOSE")) |value| std.mem.eql(u8, value, "1") else false;
-    const cache_verbose = if (init.environ_map.get(cache_verbose_env)) |value| std.mem.eql(u8, value, "1") else false;
+    // `1` or a file the shim appends the line to: either way the shim reads it from stderr.
+    const cache_verbose = if (init.environ_map.get(cache_verbose_env)) |value| value.len > 0 else false;
     if (!check) if (init.environ_map.get(object_cache.dir_env)) |cache_path| if (cache_path.len > 0) {
         const max_bytes = object_cache.maxBytes(init.environ_map.get(object_cache.max_env)) catch {
             std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });

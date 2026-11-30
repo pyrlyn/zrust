@@ -33,9 +33,12 @@ const KEEP_ENV: &str = "ZRUST_KEEP_ZRMIR";
 const ZRMIR_ONLY_ENV: &str = "ZRUST_ZRMIR_ONLY";
 /// When set, the number of threads `zrust-codegen` gets, instead of what the jobserver lets the crate have.
 const THREADS_ENV: &str = "ZRUST_CODEGEN_THREADS";
-/// When set, every compilation says how many of its codegen units came out of rustc's incremental cache, and
-/// `zrust-codegen` how many objects came out of its object cache.
+/// `1`: every compilation says on stderr how many of its codegen units came out of rustc's incremental cache, and
+/// `zrust-codegen` how many objects came out of its object cache. Any other value that is not empty is a file to append
+/// those lines to instead: Cargo replays the stderr of a crate it does not rebuild, a file only gets fresh lines.
 const CACHE_VERBOSE_ENV: &str = "ZRUST_CACHE_VERBOSE";
+/// How the line `zrust-codegen` prints for `ZRUST_CACHE_VERBOSE` starts.
+const CODEGEN_CACHE_LINE: &str = "zrust-codegen: object cache:";
 /// The key of an object file among the files of a work product, as rustc's own code generators save it.
 const OBJECT_WORK_PRODUCT: &str = "o";
 /// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
@@ -172,14 +175,12 @@ impl CodegenBackend for ZrustBackend {
             units
         });
         let units = encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")));
-        if is_set(CACHE_VERBOSE_ENV) {
-            let reused = units.iter().filter(|unit| unit.zrmir.is_none()).count();
-            eprintln!(
-                "zrust: {}: reused {reused} of {} codegen units from the incremental cache",
-                tcx.crate_name(LOCAL_CRATE),
-                codegen_units.len()
-            );
-        }
+        let reused = units.iter().filter(|unit| unit.zrmir.is_none()).count();
+        report_cache(&format!(
+            "zrust: {}: reused {reused} of {} codegen units from the incremental cache",
+            tcx.crate_name(LOCAL_CRATE),
+            codegen_units.len()
+        ));
 
         let keep = zrmir_only || is_set(KEEP_ENV);
         let Some(codegen) = std::env::var_os(CODEGEN_ENV) else {
@@ -410,6 +411,19 @@ fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
     Ok(Threads { count: 1 + tokens.len(), _tokens: tokens })
 }
 
+/// Reports a line about the caches where `ZRUST_CACHE_VERBOSE` says, if anywhere. A file that cannot be written loses
+/// the line: it is a statistic, not part of the build.
+fn report_cache(line: &str) {
+    let Some(value) = std::env::var_os(CACHE_VERBOSE_ENV).filter(|value| !value.is_empty()) else { return };
+    if value == "1" {
+        eprintln!("{line}");
+        return;
+    }
+    // One write of a whole line in append mode: the lines of crates compiled at the same time do not interleave.
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&value);
+    let _ = file.and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+}
+
 fn is_set(variable: &str) -> bool {
     std::env::var_os(variable).is_some_and(|value| !value.is_empty())
 }
@@ -426,8 +440,12 @@ fn run_codegen(codegen: &OsStr, arguments: impl FnOnce(&mut Command) -> &mut Com
     match arguments(&mut command).output() {
         Ok(output) if output.status.success() => {
             // What it reports of a unit it compiled, such as `ZRUST_ZJIT_VERBOSE` asks for, goes on to the user.
-            if !output.stderr.is_empty() {
-                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                if line.starts_with(CODEGEN_CACHE_LINE) {
+                    report_cache(line);
+                } else {
+                    eprintln!("{line}");
+                }
             }
             Ok(())
         }
