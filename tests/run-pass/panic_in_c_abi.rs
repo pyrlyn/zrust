@@ -3,6 +3,7 @@
 // expect-stdout: drop callback
 // expect-stdout: panic: panic in a function that cannot unwind
 // expect-panic: panic in a function that cannot unwind
+// zjit: strict
 
 // A panic that reaches the edge of a function with the C ABI: such a function cannot unwind, so its values are dropped
 // and the program is aborted.

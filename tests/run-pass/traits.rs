@@ -2,6 +2,7 @@
 // expect-stdout: cat says meow
 // expect-stdout: 2 legs total 8
 // expect-stdout: dropped rex
+// zjit: strict
 
 trait Animal {
     fn name(&self) -> &str;

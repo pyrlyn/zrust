@@ -2,6 +2,7 @@
 // expect-stdout: panic: second
 // expect-stdout: panic: panic in a destructor during cleanup
 // expect-panic: panic in a destructor during cleanup
+// zjit: strict
 
 // A destructor that panics while a panic unwinds: there is no going on from that, and the program is aborted.
 

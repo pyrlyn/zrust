@@ -459,21 +459,22 @@ fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []con
 
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
 fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
-    // 128-bit integers are beyond zjit's registers on either target.
-    const wide = b.path("tests/run-pass/ops.rs");
+    // zjit has no atomic instructions.
+    const atomic = b.path("tests/run-pass/statics.rs");
     const flags: []const []const u8 = &.{ "-C", "panic=abort", "-C", "default-linker-libraries" };
-    const strict = addZrustRustc(b, "refuse i128 under ZRUST_BACKEND=zjit", wide, flags);
+    const strict = addZrustRustc(b, "refuse an atomic under ZRUST_BACKEND=zjit", atomic, flags);
     strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     strict.addArg("-o");
-    _ = strict.addOutputFileArg("ops");
-    strict.expectStdErrMatch("an integer of 128 bits is not supported by zjit");
+    _ = strict.addOutputFileArg("statics");
+    strict.expectStdErrMatch("is not supported by zjit");
+    strict.expectStdErrMatch("the intrinsic `atomic_");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
-    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", wide, flags);
+    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", atomic, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
-    _ = fallback.addOutputFileArg("ops");
+    _ = fallback.addOutputFileArg("statics");
     fallback.expectStdErrMatch("LLVM, zjit refused it: ");
     fallback.expectExitCode(0);
     step.dependOn(&fallback.step);

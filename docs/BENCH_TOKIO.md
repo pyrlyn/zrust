@@ -141,3 +141,33 @@ otherwise. The same tokio test build, on the same machine on 29–30 November 20
 zjit saves about 1% of CPU time against LLVM alone, less than the runs vary: **no measurable speed-up**. With one
 unit in seven on zjit, mostly small ones, and the JSON of every unit still written and decoded, the code generator is
 not where this build spends its time. The units zjit takes are compiled without line tables.
+
+## zjit (T20)
+
+T20 lowers what zjit gained in pyrlyn/zjit#88, #89, #94 and #95: landing pads and unwind tables, results in memory
+and in two registers, indirect and virtual calls, stack arguments, 128-bit integers, line tables and thread-local
+storage ([`ZJIT.md`](ZJIT.md)). The same tokio test build, on the same machine on 30 November 2026:
+
+- One build with `ZRUST_ZJIT_VERBOSE=1`: of 11,561 codegen units zjit compiled 10,503 (90.8%, against 14.8% after
+  T18), LLVM the other 1,058. The reasons zjit gave: an intrinsic 569 (atomics 483: `atomic_xsub`, `atomic_fence`,
+  `atomic_xadd`, `atomic_load`, `atomic_or`; saturating arithmetic 43, `raw_eq` 16, `arith_offset` 15, `bswap` 6,
+  `simd_eq` 5, `ptr_mask` 1), a `cast` pass mode of mixed registers 282 (mostly `Poll<RestoreOnPending>`), a register
+  live into a landing pad 124, an LLVM intrinsic 32 (`llvm.aarch64.isb`), a SIMD or other non-scalar value passed
+  directly 26, other 25 (C-variadic functions 8, 128-bit integers where zjit has no ABI for them 7, `#[used(linker)]`
+  5, narrow stack arguments on Apple's AArch64 5). Before thread-local storage (#95) zjit compiled 10,447 units and
+  refused 62 for `thread_local_ref` and thread-local statics; none is refused for them now. All 1,607 tests of the
+  build pass.
+- Clean builds, the three variants interleaved (stock, ZRust with `ZRUST_BACKEND=llvm`, ZRust with the default),
+  three rounds, wall time and CPU time (user + system of every process, `/usr/bin/time -p`); the load average was
+  up to 37 at the end:
+
+  | variant | wall, s (runs) | wall, median | CPU, s (runs) | CPU, median |
+  | --- | --- | ---: | --- | ---: |
+  | stock rustc 1.100.0 | 23.4, 24.5, 24.7 | 24.5 | 159.4, 160.2, 159.6 | 159.6 |
+  | ZRust, LLVM only | 29.3, 30.4, 29.6 | 29.6 | 197.9, 192.7, 196.8 | 196.8 |
+  | ZRust, zjit with LLVM fallback | 23.9, 22.4, 27.6 | 23.9 | 169.4, 169.6, 168.8 | 169.4 |
+
+With nine units in ten on zjit the build takes 13.9% less CPU time and 19.3% less wall time than with LLVM alone,
+and its wall time is 2.4% below stock rustc's (CPU time 6.1% above). CPU time varies by under 1% between runs of a
+variant; wall time by up to 5 s (the third zjit run), so the wall times are less certain than the CPU times.
+

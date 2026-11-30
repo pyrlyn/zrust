@@ -37,6 +37,17 @@ pub const Unit = struct {
     constants: u32 = 0,
 
     /// Refuses what zjit does not compile. The caller falls back to LLVM, which can.
+    /// The path a `loc` names a file by: as it is where it is absolute, otherwise under the directory it was found in.
+    pub fn sourcePath(u: *const Unit, id: schema.FileId) codegen.Error![]const u8 {
+        const file = &u.source.files[id.index()];
+        const path = if (file.directory.len == 0 or std.fs.path.isAbsolute(file.name))
+            file.name
+        else
+            try std.fs.path.join(u.arena, &.{ file.directory, file.name });
+        try checkPath(u, path);
+        return path;
+    }
+
     pub fn unsupported(u: *const Unit, comptime what: []const u8, args: anytype) codegen.Error {
         return codegen.fail(u.diagnostic, u.arena, what ++ " is not supported by zjit", args);
     }
@@ -137,6 +148,31 @@ pub const Unit = struct {
         memory: *const schema.Memory,
         alignment: u64,
     ) codegen.Error!void {
+        const value = try u.contents(memory, alignment);
+        const kind: object.SectionKind = if (mutable) .data else if (value.relocs.len != 0) .relro else .rodata;
+        u.module.addData(sym, binding, kind, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
+    }
+
+    /// Defines `sym` as a thread-local variable: every thread has its own copy, which starts as `memory`.
+    pub fn threadLocal(u: *Unit, sym: u32, binding: object.Binding, memory: *const schema.Memory, alignment: u64) codegen.Error!void {
+        const value = try u.contents(memory, alignment);
+        u.module.addTls(sym, binding, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
+    }
+
+    /// zjit reaches a thread-local variable only through the dynamic models, which find it with a call: refuses a
+    /// target that asks for another way.
+    pub fn dynamicTls(u: *const Unit) codegen.Error!void {
+        switch (u.source.target.tls_model) {
+            // The general dynamic sequence finds a variable of this module too.
+            .general_dynamic, .local_dynamic => {},
+            else => |model| return u.unsupported("the thread-local storage model `{s}`", .{@tagName(model)}),
+        }
+    }
+
+    const Contents = struct { bytes: []const u8, @"align": u32, relocs: []const object.DataReloc };
+
+    /// The bytes of global memory and the pointers in them, which the linker fills in.
+    fn contents(u: *Unit, memory: *const schema.Memory, alignment: u64) codegen.Error!Contents {
         if (alignment > object.max_align) return u.unsupported("global memory aligned to {d} bytes", .{alignment});
         const size = memory.bytes.len / 2;
         const bytes = try u.arena.alloc(u8, size);
@@ -156,9 +192,8 @@ pub const Unit = struct {
                 },
             }
         }
-        const kind: object.SectionKind = if (mutable) .data else if (relocs.items.len != 0) .relro else .rodata;
         // `max_align` bounds the alignment, so it fits.
-        u.module.addData(sym, binding, kind, bytes, @intCast(@max(alignment, 1)), relocs.items) catch |err| return u.objectFailed(err);
+        return .{ .bytes = bytes, .@"align" = @intCast(@max(alignment, 1)), .relocs = relocs.items };
     }
 };
 
@@ -219,6 +254,7 @@ pub fn compile(
     for (source.functions) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
     for (source.statics) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
 
+    if (source.debug) |*described| module.debug = try debugOf(&unit, described);
     for (source.statics) |*item| try static(&unit, item);
     for (source.functions) |*item| try function(&unit, item);
     if (source.entry) |*item| try entry(&unit, item);
@@ -228,6 +264,27 @@ pub fn compile(
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| {
         return codegen.fail(diagnostic, arena, "cannot write {s}: {s}", .{ path, @errorName(err) });
     };
+}
+
+/// The DWARF version zjit writes.
+const dwarf_version = 4;
+
+/// The compile unit of the module's line tables.
+fn debugOf(u: *Unit, debug: *const schema.Debug) codegen.Error!object.Debug {
+    switch (debug.level) {
+        .line_directives_only => return u.unsupported("debug info of line directives alone", .{}),
+        // As in the LLVM lowering, there are no variables and no types yet: every level gets the lines alone.
+        .line_tables_only, .limited, .full => {},
+    }
+    if (debug.dwarf_version != dwarf_version) return u.unsupported("DWARF version {d}", .{debug.dwarf_version});
+    try checkPath(u, debug.unit_name);
+    try checkPath(u, debug.directory);
+    return .{ .name = debug.unit_name, .comp_dir = debug.directory, .language = object.dwarf.lang_rust };
+}
+
+/// zjit's `loc` names a file in quotes, up to the first space, tab or comma.
+fn checkPath(u: *const Unit, path: []const u8) codegen.Error!void {
+    if (std.mem.indexOfAny(u8, path, " \t,\"\n") != null) return u.unsupported("debug info of the file `{s}`, whose name has a space, a tab, a comma or a quote", .{path});
 }
 
 /// How a definition of this linkage is bound in the object; null for one that is not defined here at all.
@@ -254,13 +311,17 @@ fn visibility(u: *const Unit, sym: u32, binding: object.Binding, given: schema.V
 fn static(u: *Unit, item: *const schema.Static) codegen.Error!void {
     const symbol = &u.source.symbols[item.symbol.index()];
     if (symbol.kind != .static) return u.malformed("the function `{s}` is defined as a static", .{symbol.name});
-    if (symbol.kind.static.thread_local) return u.unsupported("the thread-local static `{s}`", .{symbol.name});
+    if (symbol.kind.static.thread_local) try u.dynamicTls();
     if (item.link_section) |section| return u.unsupported("the static `{s}` in the section `{s}`", .{ symbol.name, section });
     // The linker could drop it: everything zjit defines shares a section, which `used` cannot keep apart.
     if (item.used == .linker) return u.unsupported("the static `{s}` that the linker must keep", .{symbol.name});
     const binding = try bindingOf(u, item.linkage, symbol.name) orelse return;
     const sym = try u.symbolOf(item.symbol);
-    try u.data(sym, binding, item.init.mutable, &item.init.memory, item.init.@"align");
+    if (symbol.kind.static.thread_local) {
+        try u.threadLocal(sym, binding, &item.init.memory, item.init.@"align");
+    } else {
+        try u.data(sym, binding, item.init.mutable, &item.init.memory, item.init.@"align");
+    }
     try visibility(u, sym, binding, item.visibility, symbol.name);
 }
 
@@ -298,7 +359,9 @@ fn compileFailed(u: *const Unit, err: anyerror, name: []const u8, text: []const 
     if (err == error.OutOfMemory) return error.OutOfMemory;
     // Limits of zjit's ABI support come back from its compilers; anything else is a bug in the IR made here.
     return switch (err) {
-        error.TooManyArgs, error.TooManyParams => u.unsupported("`{s}`: a call or a signature with more arguments than registers", .{name}),
+        error.TooManyArgs, error.TooManyParams => u.unsupported("`{s}`: a call or a signature with more arguments than zjit takes", .{name}),
+        // A register live into a landing pad: the unwinder restores only the callee-saved ones.
+        error.PadLiveIn => u.unsupported("`{s}`: a value kept in a register across a call that unwinds into a landing pad", .{name}),
         else => codegen.fail(u.diagnostic, u.arena, "zjit rejected the IR of `{s}` ({s}), which is a bug in zrust-codegen:\n{s}", .{ name, @errorName(err), text }),
     };
 }

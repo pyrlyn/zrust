@@ -1,5 +1,6 @@
 // expect-exit: 42
 // rustc-flags: -C panic=abort -C default-linker-libraries
+// zjit: strict
 
 #![no_std]
 #![no_main]

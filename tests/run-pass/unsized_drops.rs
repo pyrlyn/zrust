@@ -7,6 +7,7 @@
 // expect-stdout: drop 4
 // expect-stdout: drop 5
 // expect-stdout: done
+// zjit: strict
 //
 // Values without a size of their own are dropped through a wide pointer: their glue takes the length next to the
 // address.
