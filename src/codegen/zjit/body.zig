@@ -2697,6 +2697,42 @@ const Body = struct {
         try b.jump(target);
     }
 
+    fn typeArg(b: *const Body, intrinsic: *const @FieldType(schema.Callee, "intrinsic"), name: []const u8) codegen.Error!schema.TypeId {
+        if (intrinsic.generic_args.len == 0 or intrinsic.generic_args[0] != .type) return b.malformed("`{s}` without the type it is about", .{name});
+        return intrinsic.generic_args[0].type.ty;
+    }
+
+    /// The size and the alignment of a value of `ty`, from what its pointer carries where the type has no size of its
+    /// own (`intrinsics.sizeAndAlign`).
+    fn sizeAndAlign(b: *Body, ty: schema.TypeId, carried: ?VReg) codegen.Error![2]VReg {
+        const layout = try b.laidOut(ty, "the size of a value");
+        const name = b.u.typeOf(ty).name;
+        if (!function.unsized(layout)) {
+            if (carried != null) return b.malformed("a wide pointer to `{s}`, which has a size", .{name});
+            return .{ try b.constant(@intCast(layout.size)), try b.constant(@intCast(layout.@"align")) };
+        }
+        switch (b.u.typeOf(ty).kind) {
+            .slice, .str => {
+                const len = carried orelse return b.malformed("a thin pointer to `{s}`", .{name});
+                const stride = switch (layout.fields) {
+                    .array => |array| array.stride,
+                    else => return b.malformed("`{s}` is not laid out as an array", .{name}),
+                };
+                return .{ try b.arithImm("mul", len, @intCast(stride)), try b.constant(@intCast(layout.@"align")) };
+            },
+            // The vtable of the type behind a trait object says both, after its drop glue.
+            .dynamic => {
+                const vtable = carried orelse return b.malformed("a thin pointer to `{s}`", .{name});
+                const size = b.vreg();
+                const alignment = b.vreg();
+                try b.emit("v{d} = load v{d} {d}", .{ size, vtable, word });
+                try b.emit("v{d} = load v{d} {d}", .{ alignment, vtable, 2 * word });
+                return .{ size, alignment };
+            },
+            else => return b.unsupported("the size of `{s}`, which ends with a value without a size of its own", .{name}),
+        }
+    }
+
     /// The number of bits set in a 64-bit register: sums of bits in ever wider fields, then of the bytes by a product.
     fn popCount(b: *Body, x: VReg) codegen.Error!VReg {
         const pairs = try b.arith("sub", x, try b.arithImm("and", try b.arithImm("shr", x, 1), pop_mask_1));
@@ -2730,14 +2766,15 @@ const Body = struct {
         intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
     ) codegen.Error!void {
         const name = intrinsic.name;
-        const Known = enum { abort_immediate, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, write_bytes };
+        const Known = enum { abort_immediate, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => 1,
+            .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
+            .ptr_offset_from, .ptr_offset_from_unsigned => 2,
             .copy, .write_bytes => 3,
         };
         if (args.len != expected) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
@@ -2745,6 +2782,31 @@ const Body = struct {
         switch (known) {
             .abort_immediate => return b.trap(),
             .catch_unwind => unreachable,
+            .size_of_val, .align_of_val => {
+                const ty = try typeArg(b, intrinsic, name);
+                const carried: ?VReg = switch (try b.read(&args[0])) {
+                    .scalar => null,
+                    .memory => |wide| switch (wide.layout.repr) {
+                        .scalar_pair => |pair| (try b.loadPair(wide.addr, pair))[1].v,
+                        else => return b.malformed("`{s}` of a value that is no pointer", .{name}),
+                    },
+                    .nothing => return b.malformed("`{s}` of a value without a size", .{name}),
+                };
+                const size, const alignment = try b.sizeAndAlign(ty, carried);
+                const kind = try b.scalarAt(destination, "a size");
+                try b.write(destination, .{ .scalar = .{ .v = if (known == .size_of_val) size else alignment, .kind = kind } });
+            },
+            // The caller promises that the bytes between the two are a whole number of values, and for the unsigned
+            // one that the first pointer is not before the second.
+            .ptr_offset_from, .ptr_offset_from_unsigned => {
+                const element = try b.sized(try typeArg(b, intrinsic, name), "the distance between two values");
+                const to = try b.scalarOf(&args[0], .pointer);
+                const from = try b.scalarOf(&args[1], .pointer);
+                const bytes = try b.arith("sub", to.v, from.v);
+                const size = try b.constant(@intCast(element.size));
+                const count = if (known == .ptr_offset_from) try b.arith("sdiv", bytes, size) else (try b.udiv(bytes, size))[0];
+                try b.write(destination, .{ .scalar = .{ .v = count, .kind = try b.scalarAt(destination, "a distance") } });
+            },
             .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
                 const operand = try b.scalarOf(&args[0], .int);
                 const info = try b.intInfo(operand.kind);
