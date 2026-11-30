@@ -3,7 +3,7 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to the merge of
-pyrlyn/zjit#86, which added object files and the IR beyond integers; no zjit code lives in this repository.
+pyrlyn/zjit#95 (thread-local storage, the last of the features T20 lowers); no zjit code lives in this repository.
 
 ## Which code generator runs
 
@@ -93,7 +93,7 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 
 ## tokio
 
-See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t20). In short: zjit compiles 90.4% of the units of tokio's test build
-(14.8% after T18), all 1,607 tests pass, and the build takes 14.2% less CPU time and 12.5% less wall time than with
+See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t20). In short: zjit compiles 90.8% of the units of tokio's test build
+(14.8% after T18), all 1,607 tests pass, and the build takes 13.9% less CPU time and 19.3% less wall time than with
 LLVM alone, below stock rustc in wall time. Most of the rest is refused for atomics, mixed-register `cast` pass
-modes and thread-locals.
+modes and registers live into landing pads.

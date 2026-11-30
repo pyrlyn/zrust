@@ -1,7 +1,7 @@
 # T20. More of the unoptimized build on zjit — done
 
-zjit compiles 90.4% of the codegen units of tokio's test build (14.8% after T18), all its tests pass, and the build
-takes 14.2% less CPU time and 12.5% less wall time than with LLVM alone. How it works and what is still refused:
+zjit compiles 90.8% of the codegen units of tokio's test build (14.8% after T18), all its tests pass, and the build
+takes 13.9% less CPU time and 19.3% less wall time than with LLVM alone. How it works and what is still refused:
 [`docs/ZJIT.md`](../../docs/ZJIT.md); the numbers: [`docs/BENCH_TOKIO.md`](../../docs/BENCH_TOKIO.md#zjit-t20).
 
 ## What was done
