@@ -207,3 +207,51 @@ the units zjit leaves to LLVM, not only the first; `scripts/zjit_coverage.py` su
   without a change to zjit, 93.9%; with atomics on top, 98.0%.
 - Every `cast` pass mode a signature refuses (the snippet names its unit) is an integer of 3, 5 or 6 bytes with no
   prefix and no offset: none mixes integer and float registers.
+
+## Toward 15 s (zjit-build-15s)
+
+The same command as above (`cargo test -p tokio --features full --lib --tests --no-run`, tokio 0dfdc6ac, a fresh
+target directory each run), on the same Apple Silicon machine, ZRust at origin/main `e6a0bf1` against this branch. Wall
+and CPU (user + sys of every process of the build) are medians of three runs; the load average of that machine
+varied from 10 to 35 during the runs (Spotlight and other agents), so the three runs of every variant were
+interleaved round by round. Sources: 11.94 MB.
+
+| Variant | Wall, s (runs) | CPU, s | Target, MB | × sources |
+| --- | --- | ---: | ---: | ---: |
+| main | 20.8 (19.5, 20.8, 24.1) | 172.7 | 1925 | 161× |
+| branch, clean-build settings (`zrust-clean`) | 15.9 (14.8, 15.9, 17.8) | 129.7 | 1144 | 96× |
+| + debug-speed (`zrust-debug-speed`) | 17.4 (14.6, 17.6, 17.4) | 127.6 | 662 | 55× |
+| + `std` linked dynamically (`zrust-dynamic`) | 16.4 (13.1, 16.4, 19.0) | 127.6 | 578 | 48× |
+| clean-build settings, warm object cache | 16.2 (16.2, 16.1, 16.2) | 128.3 | 1144 | 96× |
+
+Each change on its own, in an earlier series against main (median of three, same command):
+
+| Change | Wall, s | CPU, s | Target, MB |
+| --- | ---: | ---: | ---: |
+| main | 23.4 | 176.4 | 1926 |
+| `CARGO_INCREMENTAL=0` | 20.0 | 160.8 | 1142 |
+| `SDKROOT` set | 21.4 | 177.6 | 1925 |
+| `-Z threads=8` | 21.2 | 191.3 | 1926 |
+| `-C debuginfo=0` | 23.5 | 184.6 | 1440 |
+| `-C debuginfo=0 -C link-arg=-Wl,-S,-x` | 24.6 | 185.2 | 1331 |
+| `-C prefer-dynamic` | 23.8 | 185.0 | 1819 |
+| binary ZRMIR over a pipe | 16.8 | 148.6 | 1915 |
+| binary ZRMIR over a pipe, `CARGO_INCREMENTAL=0` | 15.1 | 146.5 | 1136 |
+
+zjit's share of the units of the build (`ZRUST_ZJIT_VERBOSE=2`, `scripts/zjit_coverage.py`): 50.4% on main, 90.6% on
+the branch (atomics, odd-sized integers, over-aligned locals, saturating arithmetic, `raw_eq`, `arith_offset`). What is
+left: `llvm.aarch64.isb` (29 units), arguments passed directly that are not scalars (29), C-variadic calls (12),
+128-bit integers (8), SIMD (6), narrow integers on the stack (5), statics the linker must keep (5).
+
+Reading the numbers:
+
+- No incremental compilation is the largest single setting: a clean build has no use for its cache, which writes
+  about 780 MB. `SDKROOT` saves rustc's `xcrun` per link, within the noise here. `-Z threads=8` costs CPU on this
+  build (the crates already fill the cores) and is not kept.
+- Without debug info, macOS keeps no object files for the debugger (rustc leaves them next to the executables when
+  debug info lives in them), which is most of the 480 MB `zrust-debug-speed` saves. Unwind tables stay: tests catch
+  panics (`#[should_panic]`, `catch_unwind`).
+- The object cache saves CPU (about 10 s) but not wall time: code generation is no longer on the critical path; the
+  frontend of tokio and the links of the 144 test executables are.
+- The 144 test executables are 388 MB of the 578: each holds its own copy of tokio and its dependencies. Sharing them
+  needs tokio built as a dylib, which needs tokio's manifest changed; not done.
