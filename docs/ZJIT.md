@@ -40,7 +40,7 @@ map onto global, local, weak and hidden symbols.
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Thread-local statics and `thread_local_ref` (zjit's objects have no TLS sections or TLS relocations), atomics and
-  fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them in zjit),
+  fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
   inline assembly and LLVM intrinsics.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
