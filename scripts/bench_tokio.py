@@ -25,7 +25,16 @@ and only the compiler Cargo runs differs (`RUSTC`):
 * `zrust-dynamic`: `zrust-debug-speed` with the test executables linked to `libstd` dynamically (`-C prefer-dynamic`):
   one copy of `std` instead of one per executable. Running them needs `std`'s dylib on the library path.
 
-The last three change what is built (the debug info, the frontend, the linking), so they are not the clean benchmark;
+* `zrust-prebuilt`: `zrust-clean` with the dependencies prebuilt: Cargo's build directory (`CARGO_BUILD_BUILD_DIR`,
+  where the intermediate artifacts go) is shared by every run of the variant, under `--out`, while the target
+  directory is new each time. The first run fills it, untimed; before every timed run `cargo clean -p tokio` takes
+  tokio out of it, so tokio, its tests and what depends on it are built again, and the crates from crates.io are not.
+* `zrust-harness`: `zrust-clean` with tokio's tests built as a few crates (`scripts/single_harness.py`, written to
+  `--out`): the integration tests as modules of 8 test crates instead of one crate per file, and tokio's unit tests
+  as one more test crate of the same package, all in one Cargo. A test file is no longer a process of its own when
+  the tests run, so this is opt-in.
+
+The last five change what is built (the debug info, the frontend, the linking), so they are not the clean benchmark;
 they are measured on their own.
 
 The profile is Cargo's default `dev` one (incremental on, full debug info) unless a variant says otherwise. The
@@ -122,7 +131,26 @@ VARIANTS["zrust-dynamic"] = {
     "sdkroot": True,
     "env": {**CLEAN_ENV, "RUSTFLAGS": DEBUG_SPEED_RUSTFLAGS + " -C prefer-dynamic"},
 }
+VARIANTS["zrust-prebuilt"] = {
+    "label": "ZRust, clean-build settings, dependencies prebuilt",
+    "toolchain": NIGHTLY_TOOLCHAIN,
+    "zrust": True,
+    "sdkroot": True,
+    "prebuilt": True,
+    "env": dict(CLEAN_ENV),
+}
+VARIANTS["zrust-harness"] = {
+    "label": "ZRust, clean-build settings, one test harness",
+    "toolchain": NIGHTLY_TOOLCHAIN,
+    "zrust": True,
+    "sdkroot": True,
+    "harness": True,
+    "env": dict(CLEAN_ENV),
+}
 DEFAULT_VARIANTS = ["stock", "nightly", "nightly-lines", "zrust"]
+# What the harness variant builds, in the package `scripts/single_harness.py` writes: every test crate of it.
+HARNESS_ARGS = ["test", "--tests", "--no-run"]
+HARNESS_SCRIPT = REPO / "scripts" / "single_harness.py"
 
 
 def sdkroot() -> str | None:
@@ -204,6 +232,26 @@ def children_cpu_s() -> float:
     return usage.ru_utime + usage.ru_stime
 
 
+def build_commands(variant: dict, tokio: Path, out: Path) -> list[tuple[list[str], Path]]:
+    """The Cargo commands of a build of the variant, and the directories they run in."""
+    if variant.get("harness"):
+        return [(cargo_command() + HARNESS_ARGS, out / "harness")]
+    return [(cargo_command() + BUILD_ARGS, tokio)]
+
+
+def prepare_prebuilt(variant: dict, rustc: str, tokio: Path, out: Path, name: str, cap_bytes: int) -> None:
+    """Fills the shared build directory of `zrust-prebuilt` once, then takes tokio out of it before every run."""
+    build_dir = out / f"build-dir-{name}"
+    variant["env"]["CARGO_BUILD_BUILD_DIR"] = str(build_dir)
+    if not build_dir.exists():
+        log(f"prebuild {name}: the dependencies, untimed")
+        warm = out / f"target-{name}-prebuild"
+        build(variant, rustc, tokio, warm, out, cap_bytes, out / f"build-{name}-prebuild.log")
+        shutil.rmtree(warm, ignore_errors=True)
+    env = dict(os.environ, **variant["env"], RUSTC=rustc)
+    subprocess.run(cargo_command() + ["clean", "-p", "tokio"], cwd=tokio, env=env, capture_output=True, check=True)
+
+
 def build(variant: dict, rustc: str, tokio: Path, target: Path, out: Path, cap_bytes: int, log_path: Path) -> tuple[float, float, int, int, str]:
     env = dict(os.environ)
     env.update(variant["env"])
@@ -218,20 +266,28 @@ def build(variant: dict, rustc: str, tokio: Path, target: Path, out: Path, cap_b
         # Every process of the build is a descendant Cargo waits for, so its CPU time ends up in Cargo's.
         cpu_start = children_cpu_s()
         start = time.monotonic()
-        process = subprocess.Popen(cargo_command() + BUILD_ARGS, cwd=tokio, env=env, stdout=output, stderr=subprocess.STDOUT)
-        sampler = Sampler(target, out, cap_bytes, process)
-        sampler.start()
-        try:
-            rc = process.wait(timeout=BUILD_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            rc = process.wait()
-            sampler.aborted = sampler.aborted or "build timed out"
+        rc = 0
+        peak = 0
+        aborted = ""
+        for command, cwd in build_commands(variant, tokio, out):
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT)
+            sampler = Sampler(target, out, cap_bytes, process)
+            sampler.start()
+            try:
+                rc = process.wait(timeout=BUILD_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                rc = process.wait()
+                sampler.aborted = sampler.aborted or "build timed out"
+            sampler.stopping.set()
+            sampler.join()
+            peak = max(peak, sampler.peak)
+            aborted = aborted or sampler.aborted
+            if rc != 0:
+                break
         elapsed = time.monotonic() - start
         cpu = children_cpu_s() - cpu_start
-        sampler.stopping.set()
-        sampler.join()
-    return elapsed, cpu, rc, sampler.peak, sampler.aborted
+    return elapsed, cpu, rc, peak, aborted
 
 
 def resolve_file(path: Path) -> Path | None:
@@ -343,6 +399,8 @@ def main() -> int:
         for name, variant in VARIANTS.items()
         if name in args.variants
     }
+    if any(VARIANTS[name].get("harness") for name in args.variants):
+        subprocess.run([sys.executable, str(HARNESS_SCRIPT), "--tokio", str(tokio), "--out", str(out / "harness")], check=True)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tokio, text=True, capture_output=True).stdout.strip()
     log(f"tokio {head}, variants {args.variants}, runs {args.runs}")
 
@@ -357,6 +415,8 @@ def main() -> int:
             # Only this script's own target directory, so every build starts clean.
             shutil.rmtree(target, ignore_errors=True)
             build_log = out / f"build-{name}-{run}.log"
+            if variant.get("prebuilt"):
+                prepare_prebuilt(variant, rustcs[name], tokio, out, name, args.cap_bytes)
             log(f"build {name} run {run}")
             elapsed, cpu, rc, peak, aborted = build(variant, rustcs[name], tokio, target, out, args.cap_bytes, build_log)
             final = du_bytes(target)
