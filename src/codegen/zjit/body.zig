@@ -917,7 +917,10 @@ const Body = struct {
                 else => operated: {
                     const left = try b.read(&op.left);
                     if (try b.wideIn(left)) |x| return b.wideBinary(op.op, x, try b.read(&op.right), into);
-                    if (left == .memory) return b.unsupported("the operator `{s}` on wide pointers", .{@tagName(op.op)});
+                    if (left == .memory) {
+                        if (op.op != .eq and op.op != .ne) return b.unsupported("the operator `{s}` on wide pointers", .{@tagName(op.op)});
+                        break :operated .{ .v = try b.widePointersEqual(op.op, left, try b.read(&op.right)), .kind = boolean };
+                    }
                     break :operated try b.binary(op.op, try b.scalarIn(left, null), try b.scalarOf(&op.right, null), into);
                 },
             },
@@ -1268,6 +1271,25 @@ const Body = struct {
 
     /// A boolean from a comparison of two 128-bit integers: the high halves decide unless they are equal, then the
     /// low halves, unsigned.
+    /// Two wide pointers are equal where both their addresses and what they carry are.
+    fn widePointersEqual(b: *Body, op: schema.BinOp, left: Read, right: Read) codegen.Error!VReg {
+        const x = try b.pointerPair(left);
+        const y = try b.pointerPair(right);
+        const differ = try b.arith("or", try b.arith("xor", x[0].v, y[0].v), try b.arith("xor", x[1].v, y[1].v));
+        return b.compare(if (op == .eq) "eq" else "ne", differ, try b.constant(0));
+    }
+
+    fn pointerPair(b: *Body, operand: Read) codegen.Error![2]Value {
+        const wide = switch (operand) {
+            .memory => |wide| wide,
+            else => return b.malformed("a wide pointer compared with a thin one", .{}),
+        };
+        return switch (wide.layout.repr) {
+            .scalar_pair => |pair| b.loadPair(wide.addr, pair),
+            else => b.malformed("a wide pointer that is not a pair of scalars", .{}),
+        };
+    }
+
     fn wideCompare(b: *Body, op: schema.BinOp, x: Wide, y: Wide) codegen.Error!VReg {
         if (op == .eq or op == .ne) {
             const differ = try b.arith("or", try b.arith("xor", x.halves[0], y.halves[0]), try b.arith("xor", x.halves[1], y.halves[1]));
