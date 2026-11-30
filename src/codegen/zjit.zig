@@ -148,6 +148,31 @@ pub const Unit = struct {
         memory: *const schema.Memory,
         alignment: u64,
     ) codegen.Error!void {
+        const value = try u.contents(memory, alignment);
+        const kind: object.SectionKind = if (mutable) .data else if (value.relocs.len != 0) .relro else .rodata;
+        u.module.addData(sym, binding, kind, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
+    }
+
+    /// Defines `sym` as a thread-local variable: every thread has its own copy, which starts as `memory`.
+    pub fn threadLocal(u: *Unit, sym: u32, binding: object.Binding, memory: *const schema.Memory, alignment: u64) codegen.Error!void {
+        const value = try u.contents(memory, alignment);
+        u.module.addTls(sym, binding, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
+    }
+
+    /// zjit reaches a thread-local variable only through the dynamic models, which find it with a call: refuses a
+    /// target that asks for another way.
+    pub fn dynamicTls(u: *const Unit) codegen.Error!void {
+        switch (u.source.target.tls_model) {
+            // The general dynamic sequence finds a variable of this module too.
+            .general_dynamic, .local_dynamic => {},
+            else => |model| return u.unsupported("the thread-local storage model `{s}`", .{@tagName(model)}),
+        }
+    }
+
+    const Contents = struct { bytes: []const u8, @"align": u32, relocs: []const object.DataReloc };
+
+    /// The bytes of global memory and the pointers in them, which the linker fills in.
+    fn contents(u: *Unit, memory: *const schema.Memory, alignment: u64) codegen.Error!Contents {
         if (alignment > object.max_align) return u.unsupported("global memory aligned to {d} bytes", .{alignment});
         const size = memory.bytes.len / 2;
         const bytes = try u.arena.alloc(u8, size);
@@ -167,9 +192,8 @@ pub const Unit = struct {
                 },
             }
         }
-        const kind: object.SectionKind = if (mutable) .data else if (relocs.items.len != 0) .relro else .rodata;
         // `max_align` bounds the alignment, so it fits.
-        u.module.addData(sym, binding, kind, bytes, @intCast(@max(alignment, 1)), relocs.items) catch |err| return u.objectFailed(err);
+        return .{ .bytes = bytes, .@"align" = @intCast(@max(alignment, 1)), .relocs = relocs.items };
     }
 };
 
@@ -287,13 +311,17 @@ fn visibility(u: *const Unit, sym: u32, binding: object.Binding, given: schema.V
 fn static(u: *Unit, item: *const schema.Static) codegen.Error!void {
     const symbol = &u.source.symbols[item.symbol.index()];
     if (symbol.kind != .static) return u.malformed("the function `{s}` is defined as a static", .{symbol.name});
-    if (symbol.kind.static.thread_local) return u.unsupported("the thread-local static `{s}`", .{symbol.name});
+    if (symbol.kind.static.thread_local) try u.dynamicTls();
     if (item.link_section) |section| return u.unsupported("the static `{s}` in the section `{s}`", .{ symbol.name, section });
     // The linker could drop it: everything zjit defines shares a section, which `used` cannot keep apart.
     if (item.used == .linker) return u.unsupported("the static `{s}` that the linker must keep", .{symbol.name});
     const binding = try bindingOf(u, item.linkage, symbol.name) orelse return;
     const sym = try u.symbolOf(item.symbol);
-    try u.data(sym, binding, item.init.mutable, &item.init.memory, item.init.@"align");
+    if (symbol.kind.static.thread_local) {
+        try u.threadLocal(sym, binding, &item.init.memory, item.init.@"align");
+    } else {
+        try u.data(sym, binding, item.init.mutable, &item.init.memory, item.init.@"align");
+    }
     try visibility(u, sym, binding, item.visibility, symbol.name);
 }
 

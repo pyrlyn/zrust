@@ -979,6 +979,7 @@ const Body = struct {
             },
             .cast => |*cast| return b.lowerCast(into, cast),
             .discriminant => |*source| try b.discriminantOf(try b.placeOf(source), try b.scalarAt(into, "a discriminant")),
+            .thread_local_ref => |ref| .{ .v = try b.threadLocal(ref.symbol), .kind = try b.scalarAt(into, "the address of a static") },
             else => |*other| return b.unsupported("the rvalue `{s}`", .{@tagName(other.*)}),
         };
         try b.write(into, .{ .scalar = value });
@@ -1709,6 +1710,18 @@ const Body = struct {
         }
         try b.emit("v{d} = addr{s} @{s} 0", .{ v, how, name });
         return b.arithImm("add", v, offset);
+    }
+
+    /// The address of the calling thread's copy of a thread-local static, asked for where it is used.
+    fn threadLocal(b: *Body, id: schema.SymbolId) codegen.Error!VReg {
+        const symbol = &b.u.source.symbols[id.index()];
+        if (symbol.kind != .static or !symbol.kind.static.thread_local) {
+            return b.malformed("the address of `{s}`, which is not a thread-local static, is asked for per thread", .{symbol.name});
+        }
+        try b.u.dynamicTls();
+        const v = b.vreg();
+        try b.emit("v{d} = tlsaddr @{s}", .{ v, b.u.module.symbols.items[try b.u.symbolOf(id)].name });
+        return v;
     }
 
     fn allocPointer(b: *Body, id: schema.AllocId, offset: u64) codegen.Error!VReg {

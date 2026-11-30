@@ -459,19 +459,19 @@ fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []con
 
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
 fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
-    // zjit's objects have no thread-local storage.
-    const thread_local = b.path("tests/run-pass/statics.rs");
+    // zjit has no atomic instructions.
+    const atomic = b.path("tests/run-pass/statics.rs");
     const flags: []const []const u8 = &.{ "-C", "panic=abort", "-C", "default-linker-libraries" };
-    const strict = addZrustRustc(b, "refuse a thread-local static under ZRUST_BACKEND=zjit", thread_local, flags);
+    const strict = addZrustRustc(b, "refuse an atomic under ZRUST_BACKEND=zjit", atomic, flags);
     strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     strict.addArg("-o");
     _ = strict.addOutputFileArg("statics");
     strict.expectStdErrMatch("is not supported by zjit");
-    strict.expectStdErrMatch("the thread-local static `");
+    strict.expectStdErrMatch("the intrinsic `atomic_");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
-    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", thread_local, flags);
+    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", atomic, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
     _ = fallback.addOutputFileArg("statics");
