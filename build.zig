@@ -111,12 +111,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "pass one thread to the code generator for -j1",
         .rustc_args = &.{ "-Zunstable-options", "-j1" },
-        .expect = "--threads 1 --in ",
+        .expect = "--threads 1 --stdin --in ",
     }));
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "pass ZRUST_CODEGEN_THREADS to the code generator",
         .threads = "3",
-        .expect = "--threads 3 --in ",
+        .expect = "--threads 3 --stdin --in ",
     }));
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "refuse a ZRUST_CODEGEN_THREADS that is not a count",
@@ -489,7 +489,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     report.expectStdErrMatch("refused 1/");
     report.expectStdErrMatch("the intrinsic `atomic_load` is not supported by zjit");
     report.expectStdErrMatch("the intrinsic `saturating_add` is not supported by zjit");
-    report.expectStdErrMatch("4many8reversed`: passing `[u8; 3]` in registers of mixed kinds");
+    report.expectStdErrMatch("the intrinsic `arith_offset` is not supported by zjit");
     report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
@@ -507,6 +507,27 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     coverage.expectStdOutMatch("the intrinsic `atomic_*`");
     coverage.expectExitCode(0);
     step.dependOn(&coverage.step);
+
+    // Values of 3, 5 and 6 bytes between a unit zjit compiles and one LLVM compiles, both ways.
+    const mixed_name = "odd_sizes_mixed";
+    const mixed = addZrustRustc(b, "pass odd-sized values between zjit and LLVM", b.path("tests/zjit-refusals/odd_sizes_mixed.rs"), &.{ "-C", "codegen-units=16" });
+    mixed.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "2");
+    mixed.addArg("-o");
+    const mixed_exe = mixed.addOutputFileArg(mixed_name);
+    mixed.expectExitCode(0);
+    const mixed_log = mixed.captureStdErr(.{});
+    // `llvm_side` is refused for its cast and nothing else; `zjit_side` is not refused at all.
+    const units = std.Build.Step.Run.create(b, "check that zjit compiles zjit_side and LLVM llvm_side");
+    units.addArgs(&.{ "sh", "-c",
+        \\grep -q 'llvm_side.*the cast `float_to_int` to a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
+    , "sh" });
+    units.addFileArg(mixed_log);
+    units.expectExitCode(0);
+    step.dependOn(&units.step);
+    const mixed_run = std.Build.Step.Run.create(b, "run odd_sizes_mixed");
+    mixed_run.addFileArg(mixed_exe);
+    mixed_run.expectStdOutEqual("[2, 3, 1] [1, 2, 3, 4, 5, 6]\n");
+    step.dependOn(&mixed_run.step);
 
     const optimized = addZrustRustc(b, "refuse -O under ZRUST_BACKEND=zjit", b.path("tests/run-pass/exit42.rs"), &.{ "-O", "-C", "panic=abort" });
     optimized.setEnvironmentVariable("ZRUST_BACKEND", "zjit");

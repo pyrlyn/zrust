@@ -86,7 +86,8 @@ const Passed = union(enum) {
     ignore,
     direct: schema.Scalar,
     pair: Pair,
-    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of.
+    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
+    /// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
     cast: struct { unit: u64, count: u64 },
     /// In memory, by a pointer aligned to this.
     indirect: u64,
@@ -105,6 +106,8 @@ const gp_arg_regs_x86_64 = 6;
 /// The shift amounts of a 128-bit integer are taken modulo its width.
 const wide_shift_mask = wide_bits - 1;
 /// The masks and the multiplier of a population count (Hacker's Delight 5-2).
+/// The bits of a C `int` in a 64-bit register.
+const c_int_mask: i64 = 0xffff_ffff;
 const pop_mask_1: i64 = 0x5555_5555_5555_5555;
 const pop_mask_2: i64 = 0x3333_3333_3333_3333;
 const pop_mask_4: i64 = 0x0f0f_0f0f_0f0f_0f0f;
@@ -582,8 +585,19 @@ const Body = struct {
             .cast => |cast| {
                 const unit = cast.rest.unit;
                 const simple = cast.pad_i32_count == 0 and cast.rest_offset == null and cast.prefix.len == 0 and
-                    unit.kind == .integer and unit.size >= 1 and unit.size <= word and std.math.isPowerOfTwo(unit.size);
+                    unit.kind == .integer and unit.size >= 1 and unit.size <= word;
                 if (!simple) return b.unsupported("passing `{s}` in registers of mixed kinds", .{name});
+                if (!std.math.isPowerOfTwo(unit.size)) {
+                    // An integer of 3, 5, 6 or 7 bytes (LLVM's `i24`, `i40`, ...), which is how the Rust ABI passes a
+                    // small aggregate of that size, has a register of the next size up to itself: its caller leaves
+                    // the bits past it undefined and its callee ignores them. `toCast` zeroes them and `fromCast`
+                    // stores only the value. Several such units would lie `unit.size` bytes apart in memory, not a
+                    // register apart; no ABI zrust targets makes them.
+                    if (cast.rest.total != unit.size) {
+                        return b.unsupported("passing `{s}` in several registers of {d} bytes", .{ name, unit.size });
+                    }
+                    return .{ .cast = .{ .unit = std.math.ceilPowerOfTwoAssert(u64, unit.size), .count = 1 } };
+                }
                 const count = std.math.divCeil(u64, cast.rest.total, unit.size) catch unreachable;
                 return .{ .cast = .{ .unit = unit.size, .count = count } };
             },
@@ -2983,7 +2997,7 @@ const Body = struct {
         intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
     ) codegen.Error!void {
         const name = intrinsic.name;
-        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -2991,7 +3005,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
-            .ptr_offset_from, .ptr_offset_from_unsigned => 2,
+            .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -3014,6 +3028,17 @@ const Body = struct {
                 const count = try b.scalarOf(&args[2], .int);
                 const order = try b.callC("memcmp", &.{ left.v, right.v, count.v }, .i64);
                 try b.write(destination, .{ .scalar = .{ .v = order, .kind = try b.scalarAt(destination, "an order") } });
+            },
+            // Whether the bytes of two values of a type without padding are the same: `memcmp` of its size is 0.
+            .raw_eq => {
+                const ty = try b.sized(try typeArg(b, intrinsic, name), "a comparison of bytes");
+                const left = try b.scalarOf(&args[0], .pointer);
+                const right = try b.scalarOf(&args[1], .pointer);
+                const order = try b.callC("memcmp", &.{ left.v, right.v, try b.constant(@intCast(ty.size)) }, .i64);
+                // `memcmp` returns a C `int`: the bits above it are not part of the result.
+                const low = try b.arithImm("and", order, c_int_mask);
+                const same = try b.compare("eq", low, try b.constant(0));
+                try b.write(destination, .{ .scalar = .{ .v = same, .kind = try b.scalarAt(destination, "a comparison") } });
             },
             .size_of_val, .align_of_val => {
                 const ty = try typeArg(b, intrinsic, name);
