@@ -298,7 +298,9 @@ fn compileFailed(u: *const Unit, err: anyerror, name: []const u8, text: []const 
     if (err == error.OutOfMemory) return error.OutOfMemory;
     // Limits of zjit's ABI support come back from its compilers; anything else is a bug in the IR made here.
     return switch (err) {
-        error.TooManyArgs, error.TooManyParams => u.unsupported("`{s}`: a call or a signature with more arguments than registers", .{name}),
+        error.TooManyArgs, error.TooManyParams => u.unsupported("`{s}`: a call or a signature with more arguments than zjit takes", .{name}),
+        // A register live into a landing pad: the unwinder restores only the callee-saved ones.
+        error.PadLiveIn => u.unsupported("`{s}`: a value kept in a register across a call that unwinds into a landing pad", .{name}),
         else => codegen.fail(u.diagnostic, u.arena, "zjit rejected the IR of `{s}` ({s}), which is a bug in zrust-codegen:\n{s}", .{ name, @errorName(err), text }),
     };
 }
