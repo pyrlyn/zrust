@@ -1,9 +1,9 @@
 use std::any::Any;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
 use rustc_codegen_ssa::back::link::link_binary;
@@ -22,7 +22,7 @@ use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{encode, zrmir};
+use crate::{binary, encode, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -88,32 +88,24 @@ impl CodegenBackend for ZrustBackend {
         let outputs = tcx.output_filenames(());
         let cpu = self.target_cpu(tcx.sess);
 
-        // One `run` for the whole crate: rustc_public's handles are only valid inside it.
-        let encoded = rustc_public::rustc_internal::run(tcx, || {
-            let mut cache = encode::CrateCache::default();
-            let mut units = Vec::with_capacity(codegen_units.len() + 1);
-            let mut add = |name: String, kind: ModuleKind, module: zrmir::Module| {
-                let zrmir = outputs.temp_path_ext_for_cgu("zrmir", &name);
-                if let Err(error) = write_module(&zrmir, &module) {
-                    tcx.dcx().fatal(format!("zrust: cannot write {}: {error}", zrmir.display()));
-                }
-                let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
-                units.push(Unit { name, kind, zrmir, object });
-            };
-            for cgu in codegen_units {
-                add(cgu.name().to_string(), ModuleKind::Regular, encode::encode_cgu(tcx, cgu, cpu.clone(), &mut cache));
-            }
-            // rustc decides whether this crate is the one to route the allocator's calls, and names the module as its
-            // own code generators do.
-            if let Some(kind) = allocator_kind_for_codegen(tcx) {
-                let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"));
-                let methods = allocator_shim_contents(tcx, kind);
-                let module = encode::encode_allocator(tcx, name.to_string(), cpu.clone(), &methods, &mut cache);
-                add(name.to_string(), ModuleKind::Allocator, module);
-            }
-            units
+        // Every unit is named before any is encoded, so that `zrust-codegen` can compile the first while the shim
+        // encodes the next. rustc decides whether this crate is the one to route the allocator's calls, and names the
+        // module as its own code generators do.
+        let allocator = allocator_kind_for_codegen(tcx).map(|kind| {
+            let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"));
+            (name.to_string(), kind)
         });
-        let units = encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")));
+        let unit = |name: String, kind: ModuleKind| Unit {
+            zrmir: outputs.temp_path_ext_for_cgu("zrmir", &name),
+            object: outputs.temp_path_for_cgu(OutputType::Object, &name),
+            name,
+            kind,
+        };
+        let mut units: Vec<Unit> =
+            codegen_units.iter().map(|cgu| unit(cgu.name().to_string(), ModuleKind::Regular)).collect();
+        if let Some((name, _)) = &allocator {
+            units.push(unit(name.clone(), ModuleKind::Allocator));
+        }
 
         let zrmir_only = is_set(ZRMIR_ONLY_ENV);
         let keep = zrmir_only || is_set(KEEP_ENV);
@@ -126,26 +118,56 @@ impl CodegenBackend for ZrustBackend {
         let threads = codegen_threads(tcx.sess, units.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
         let count = threads.count.to_string();
         let zrmirs = units.iter().map(|unit| &unit.zrmir);
-        let failure = if zrmir_only {
-            run_codegen(&codegen, |command| command.arg("--threads").arg(&count).arg("--check").arg("--in").args(zrmirs))
+        let objects = units.iter().map(|unit| &unit.object);
+        // One `run` for the whole crate: rustc_public's handles are only valid inside it.
+        let encode_all = |each: &mut dyn FnMut(usize, zrmir::Module)| {
+            let encoded = rustc_public::rustc_internal::run(tcx, || {
+                let mut cache = encode::CrateCache::default();
+                for (index, cgu) in codegen_units.iter().enumerate() {
+                    each(index, encode::encode_cgu(tcx, cgu, cpu.clone(), &mut cache));
+                }
+                if let Some((name, kind)) = &allocator {
+                    let methods = allocator_shim_contents(tcx, *kind);
+                    each(codegen_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut cache));
+                }
+            });
+            encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
+        };
+
+        let failure = if keep {
+            // A dump: a JSON file per unit, for people and `zrust-codegen --check` to read.
+            encode_all(&mut |index, module| {
+                let zrmir = &units[index].zrmir;
+                if let Err(error) = write_module(zrmir, &module) {
+                    tcx.dcx().fatal(format!("zrust: cannot write {}: {error}", zrmir.display()));
+                }
+            });
+            if zrmir_only {
+                run_codegen(&codegen, |command| command.arg("--threads").arg(&count).arg("--check").arg("--in").args(zrmirs))
+                    .err()
+                    .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
+            } else {
+                run_codegen(&codegen, |command| {
+                    command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects)
+                })
                 .err()
-                .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
+                .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
+            }
         } else {
-            let objects = units.iter().map(|unit| &unit.object);
-            run_codegen(&codegen, |command| {
-                command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects)
+            // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
+            // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
+            stream_codegen(&codegen, &count, zrmirs, objects, |send| {
+                encode_all(&mut |_, module| {
+                    let bytes = binary::to_vec(&module)
+                        .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: cannot encode ZRMIR: {error}")));
+                    send(&bytes);
+                })
             })
             .err()
             .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
         };
         drop(threads);
 
-        if !keep {
-            for unit in &units {
-                // A leftover file is harmless, and a failure to remove it is not worth a diagnostic.
-                let _ = std::fs::remove_file(&unit.zrmir);
-            }
-        }
         if let Some(failure) = failure {
             let mut error = tcx.dcx().struct_fatal(failure);
             if !keep {
@@ -274,6 +296,82 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
     let mut file = BufWriter::new(File::create(path)?);
     serde_json::to_writer(&mut file, module)?;
     file.flush()
+}
+
+/// Runs `zrust-codegen --stdin` and hands it each module `encode` sends, as soon as it is sent: its length (8 bytes,
+/// little-endian), then the module. On failure, returns what it has to say, as `run_codegen` does. A process that
+/// stops reading (it crashed) breaks the pipe: the rest is not sent, and its standard error says why.
+fn stream_codegen<'a>(
+    codegen: &OsStr,
+    threads: &str,
+    zrmirs: impl Iterator<Item = &'a PathBuf>,
+    objects: impl Iterator<Item = &'a PathBuf>,
+    encode: impl FnOnce(&mut dyn FnMut(&[u8])),
+) -> Result<(), String> {
+    let mut command = Command::new(codegen);
+    command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
+    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
+    // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write
+    // error here, and its exit status and standard error the diagnostic.
+    let _pipe = IgnoreSigpipe::new();
+    let mut stderr = child.stderr.take().expect("a piped standard error");
+    // Drained all along: a process that fills the pipe would otherwise stop, and with it the reading of its input.
+    let reports = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        text
+    });
+    {
+        let mut stdin = BufWriter::new(child.stdin.take().expect("a piped standard input"));
+        let mut broken = false;
+        encode(&mut |module: &[u8]| {
+            if broken {
+                return;
+            }
+            let len = (module.len() as u64).to_le_bytes();
+            broken = stdin.write_all(&len).and_then(|()| stdin.write_all(module)).is_err();
+        });
+        // A failure here is the process gone, which its status says.
+        let _ = stdin.flush();
+    }
+    let status = child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
+    let reports = reports.join().unwrap_or_default();
+    if status.success() {
+        if !reports.is_empty() {
+            eprint!("{}", String::from_utf8_lossy(&reports));
+        }
+        Ok(())
+    } else {
+        Err(format!(" ({status}):\n{}", String::from_utf8_lossy(&reports).trim_end()))
+    }
+}
+
+/// SIGPIPE ignored for as long as it lives, then what it was before.
+struct IgnoreSigpipe {
+    previous: usize,
+}
+
+/// The number of SIGPIPE, the same on every Unix zrust targets, and `SIG_IGN`.
+const SIGPIPE: i32 = 13;
+const SIG_IGN: usize = 1;
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+impl IgnoreSigpipe {
+    fn new() -> Self {
+        // SAFETY: `signal` with `SIG_IGN` installs no code; the previous disposition comes back on drop.
+        IgnoreSigpipe { previous: unsafe { signal(SIGPIPE, SIG_IGN) } }
+    }
+}
+
+impl Drop for IgnoreSigpipe {
+    fn drop(&mut self) {
+        // SAFETY: as in `new`; `previous` is what `signal` returned.
+        unsafe { signal(SIGPIPE, self.previous) };
+    }
 }
 
 /// Runs `zrust-codegen`. On failure, returns what it has to say, ready to follow the caller's own sentence.

@@ -199,3 +199,48 @@ test "the version of a file that is not canonical is still named" {
     try expectRejected("\"version\":9", "\"version\": 1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\":\"ZRMIR\",", "{ \"magic\":\"ELF\",", "not a ZRMIR module: the magic is \"ELF\"");
 }
+
+test "the binary form gives back the module the JSON has" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diagnostic: zrmir.Diagnostic = .{};
+    const module = try zrmir.check(arena, minimal, &diagnostic);
+    const bin = try zrmir.binary.encode(arena, &module);
+    try testing.expect(zrmir.binary.isBinary(bin));
+    const decoded = zrmir.check(arena, bin, &diagnostic) catch |err| {
+        std.debug.print("{s}\n", .{diagnostic.message});
+        return err;
+    };
+    // Written as JSON again, the module read from its binary form is the input byte for byte.
+    try testing.expectEqualStrings(minimal, try zrmir.codec.encode(arena, &decoded));
+}
+
+test "a malformed binary module is an error with its place" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diagnostic: zrmir.Diagnostic = .{};
+    const module = try zrmir.check(arena, minimal, &diagnostic);
+    const bin = try zrmir.binary.encode(arena, &module);
+
+    try testing.expectError(error.Malformed, zrmir.load(arena, bin[0 .. bin.len - 1], &diagnostic));
+    try testing.expect(std.mem.find(u8, diagnostic.message, "ends in the middle of a value") != null);
+
+    const longer = try std.mem.concat(arena, u8, &.{ bin, "x" });
+    try testing.expectError(error.Malformed, zrmir.load(arena, longer, &diagnostic));
+    try testing.expect(std.mem.find(u8, diagnostic.message, "1 bytes after the module") != null);
+
+    // `return` renamed to a tag nobody knows: the same length, so nothing else moves.
+    const renamed = try std.mem.replaceOwned(u8, arena, bin, "return", "yields");
+    try testing.expectError(error.Malformed, zrmir.load(arena, renamed, &diagnostic));
+    try testing.expect(std.mem.find(u8, diagnostic.message, "unknown tag `yields`") != null);
+
+    // The version is the byte after the magic string `ZRMIR`.
+    const versioned = try arena.dupe(u8, bin);
+    versioned[zrmir.binary.magic.len + 1 + zrmir.schema.magic.len] = 1;
+    try testing.expectError(error.Malformed, zrmir.load(arena, versioned, &diagnostic));
+    try testing.expect(std.mem.find(u8, diagnostic.message, "ZRMIR version 1 is not supported") != null);
+}

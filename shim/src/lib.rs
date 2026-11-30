@@ -27,6 +27,7 @@ extern crate serde_json;
 extern crate smallvec;
 
 mod backend;
+mod binary;
 mod encode;
 mod zrmir;
 

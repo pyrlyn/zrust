@@ -6,7 +6,7 @@ const zrmir = @import("zrmir.zig");
 const zjit = @import("codegen/zjit.zig");
 
 const usage =
-    \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>]
+    \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>] [--stdin]
     \\       zrust-codegen --check --in <file.zrmir>...
     \\       zrust-codegen --version
     \\
@@ -15,6 +15,10 @@ const usage =
     \\  --emit     what to write: object files (the default) or the LLVM IR as text
     \\  --check    decode and validate the modules, generate nothing
     \\  --threads  how many modules to deal with at a time, this thread included (the default: one per core)
+    \\  --stdin    read the modules from the standard input instead of the --in files, which then only name them:
+    \\             each is its length in bytes (8, little-endian) followed by the module, in the order of --in.
+    \\             A module is compiled as soon as it has arrived; nothing is read from or written to disk but the
+    \\             --out files. The shim hands a build over this way, in the binary form of ZRMIR.
     \\
     \\The modules are dealt with in parallel. The target, the CPU and the optimization level are the ones each
     \\module names.
@@ -71,6 +75,8 @@ const Unit = struct {
     in: []const u8,
     /// Null when the module is only checked.
     out: ?[]const u8,
+    /// The module itself under `--stdin`, owned by the general-purpose allocator; null to read the file `in`.
+    data: ?[]u8 = null,
     result: Result = .compiled,
 
     const Result = union(enum) {
@@ -145,6 +151,7 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
 
     var check = false;
+    var from_stdin = false;
     var inputs: []const []const u8 = &.{};
     var outputs: []const []const u8 = &.{};
     var options: codegen.Options = .{};
@@ -171,6 +178,8 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         } else if (std.mem.eql(u8, arg, "--check")) {
             check = true;
+        } else if (std.mem.eql(u8, arg, "--stdin")) {
+            from_stdin = true;
         } else if (std.mem.eql(u8, arg, "--in")) {
             inputs = files(args, &at);
         } else if (std.mem.eql(u8, arg, "--out")) {
@@ -231,11 +240,18 @@ pub fn main(init: std.process.Init) !u8 {
     var limited: ?std.Io.Threaded = if (threads) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
     defer if (limited) |*pool| pool.deinit();
     const io = if (limited) |*pool| pool.io() else init.io;
-    var queue: Queue = .{ .units = units, .order = try largestFirst(results, io, units) };
-    var group: std.Io.Group = .init;
-    for (1..workers) |_| group.async(io, work, .{ init.gpa, results, io, &queue, options });
-    work(init.gpa, results, io, &queue, options);
-    try group.await(io);
+    if (from_stdin) {
+        if (try stream(init.gpa, results, io, units, workers, options)) |reason| {
+            std.debug.print("zrust-codegen: {s}\n", .{reason});
+            return 1;
+        }
+    } else {
+        var queue: Queue = .{ .units = units, .order = try largestFirst(results, io, units) };
+        var group: std.Io.Group = .init;
+        for (1..workers) |_| group.async(io, work, .{ init.gpa, results, io, &queue, options });
+        work(init.gpa, results, io, &queue, options);
+        try group.await(io);
+    }
 
     // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
     var failed = false;
@@ -285,6 +301,64 @@ fn work(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, queue: *
     }
 }
 
+/// Under `--stdin`: this thread reads the modules as they come and `workers` threads compile each as soon as it has
+/// arrived, so the code generator works while the shim is still encoding the rest of the crate. Returns why the input
+/// was cut short, if it was; the units read until then are compiled and reported anyway.
+fn stream(
+    gpa: std.mem.Allocator,
+    results: std.mem.Allocator,
+    io: std.Io,
+    units: []Unit,
+    workers: usize,
+    options: codegen.Options,
+) !?[]const u8 {
+    const ready_buffer = try results.alloc(usize, units.len);
+    var ready: std.Io.Queue(usize) = .init(ready_buffer);
+    var group: std.Io.Group = .init;
+    // Concurrent, not async: a worker blocks on the queue, and one run in place of this thread would wait for input
+    // this thread never gets to read.
+    for (0..workers) |_| try group.concurrent(io, streamWork, .{ gpa, results, io, &ready, units, options });
+
+    var buffer: [stdin_buffer_len]u8 = undefined;
+    var stdin = std.Io.File.stdin().readerStreaming(io, &buffer);
+    const reader = &stdin.interface;
+    var failure: ?[]const u8 = null;
+    for (units, 0..) |*unit, index| {
+        const len = reader.takeInt(u64, .little) catch |err| {
+            failure = try std.fmt.allocPrint(results, "the standard input ends before module {d} of {d} ({s}): {s}", .{ index + 1, units.len, unit.in, @errorName(err) });
+            break;
+        };
+        unit.data = reader.readAllocAll(gpa, @intCast(len)) catch |err| {
+            failure = try std.fmt.allocPrint(results, "the standard input ends in module {d} of {d} ({s}): {s}", .{ index + 1, units.len, unit.in, @errorName(err) });
+            break;
+        };
+        ready.putOneUncancelable(io, index) catch unreachable;
+    }
+    ready.close(io);
+    try group.await(io);
+    return failure;
+}
+
+/// How much of the standard input is read at a time.
+const stdin_buffer_len = 1 << 16;
+
+fn streamWork(
+    gpa: std.mem.Allocator,
+    results: std.mem.Allocator,
+    io: std.Io,
+    ready: *std.Io.Queue(usize),
+    units: []Unit,
+    options: codegen.Options,
+) void {
+    while (true) {
+        const index = ready.getOneUncancelable(io) catch return;
+        const unit = &units[index];
+        run(gpa, results, io, unit, options);
+        if (unit.data) |data| gpa.free(data);
+        unit.data = null;
+    }
+}
+
 /// The units by the size of their modules, the largest first: a large module started last would leave the other
 /// threads idle while it finishes. A file that cannot be read counts as empty; reading it reports why.
 fn largestFirst(allocator: std.mem.Allocator, io: std.Io, units: []const Unit) error{OutOfMemory}![]const usize {
@@ -320,7 +394,7 @@ fn process(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const input = std.Io.Dir.cwd().readFileAlloc(io, unit.in, arena, .unlimited) catch |err| {
+    const input = if (unit.data) |data| data else std.Io.Dir.cwd().readFileAlloc(io, unit.in, arena, .unlimited) catch |err| {
         return .{ .failed = try std.fmt.allocPrint(results, "cannot read {s}: {s}", .{ unit.in, @errorName(err) }) };
     };
 
