@@ -2729,8 +2729,57 @@ const Body = struct {
                 try b.emit("v{d} = load v{d} {d}", .{ alignment, vtable, 2 * word });
                 return .{ size, alignment };
             },
-            else => return b.unsupported("the size of `{s}`, which ends with a value without a size of its own", .{name}),
+            // A struct or a tuple that ends with such a value, as rustc computes it (`size_and_align_of_dst`): the
+            // last field starts after the others, the value is aligned to the larger of the two alignments, and its
+            // size is rounded up to that.
+            .adt, .tuple => {
+                const last, const pack = switch (b.u.typeOf(ty).kind) {
+                    .adt => |adt| struct_tail: {
+                        if (adt.kind != .@"struct" or adt.variants.len != 1 or adt.variants[0].fields.len == 0) {
+                            return b.malformed("`{s}` is unsized and no struct with a last field", .{name});
+                        }
+                        break :struct_tail .{ adt.variants[0].fields[adt.variants[0].fields.len - 1].ty, adt.pack };
+                    },
+                    .tuple => |tuple| tuple_tail: {
+                        if (tuple.fields.len == 0) return b.malformed("`{s}` is unsized and has no fields", .{name});
+                        break :tuple_tail .{ tuple.fields[tuple.fields.len - 1], null };
+                    },
+                    else => unreachable,
+                };
+                const offsets = switch (layout.fields) {
+                    .arbitrary => |fields| fields.offsets,
+                    else => return b.malformed("`{s}` is not laid out as a struct", .{name}),
+                };
+                if (offsets.len == 0) return b.malformed("`{s}` is laid out without fields", .{name});
+                const tail_size, var tail_align = try b.sizeAndAlign(last, carried);
+                if (pack) |packed_to| tail_align = try b.pick("ult", tail_align, try b.constant(@intCast(packed_to)));
+                const full_align = try b.pick("ugt", try b.constant(@intCast(layout.@"align")), tail_align);
+                const unrounded = try b.arithImm("add", tail_size, @intCast(offsets[offsets.len - 1]));
+                // Rounded up to a multiple of the alignment, a power of two.
+                const raised = try b.arith("add", unrounded, try b.arithImm("sub", full_align, 1));
+                const mask = try b.arith("sub", try b.constant(0), full_align);
+                return .{ try b.arith("and", raised, mask), full_align };
+            },
+            // An `extern type`, whose size is for foreign code to know. rustc has the program panic.
+            else => return b.unsupported("the size of a value of `{s}`", .{name}),
         }
+    }
+
+    /// `x` where `x <cond> y` holds, otherwise `y`: with `ult` the smaller and with `ugt` the larger of the two.
+    fn pick(b: *Body, comptime cond: []const u8, x: VReg, y: VReg) codegen.Error!VReg {
+        const result = b.vreg();
+        const first = b.label();
+        const second = b.label();
+        const join = b.label();
+        try b.emit("cbr " ++ cond ++ " v{d} v{d} z{d} z{d}", .{ x, y, first, second });
+        try b.bind(first);
+        try b.emit("v{d} = copy v{d}", .{ result, x });
+        try b.emit("br z{d}", .{join});
+        try b.bind(second);
+        try b.emit("v{d} = copy v{d}", .{ result, y });
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return result;
     }
 
     /// The number of bits set in a 64-bit register: sums of bits in ever wider fields, then of the bytes by a product.
@@ -2766,7 +2815,7 @@ const Body = struct {
         intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
     ) codegen.Error!void {
         const name = intrinsic.name;
-        const Known = enum { abort_immediate, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -2775,13 +2824,29 @@ const Body = struct {
             .catch_unwind => unreachable,
             .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
             .ptr_offset_from, .ptr_offset_from_unsigned => 2,
-            .copy, .write_bytes => 3,
+            .copy, .write_bytes, .compare_bytes => 3,
+            .assert_inhabited => 0,
         };
         if (args.len != expected) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
         const destination = try b.placeOf(&call.destination);
         switch (known) {
             .abort_immediate => return b.trap(),
             .catch_unwind => unreachable,
+            .assert_inhabited => {
+                const ty = try typeArg(b, intrinsic, name);
+                // rustc has the call panic with the name of the type, through a function no MIR names.
+                if ((try b.laidOut(ty, "a value")).uninhabited) {
+                    return b.unsupported("`assert_inhabited` of `{s}`, a type without values", .{b.u.typeOf(ty).name});
+                }
+            },
+            // The order is that of `memcmp`, whose C `int` the store to the destination keeps.
+            .compare_bytes => {
+                const left = try b.scalarOf(&args[0], .pointer);
+                const right = try b.scalarOf(&args[1], .pointer);
+                const count = try b.scalarOf(&args[2], .int);
+                const order = try b.callC("memcmp", &.{ left.v, right.v, count.v }, .i64);
+                try b.write(destination, .{ .scalar = .{ .v = order, .kind = try b.scalarAt(destination, "an order") } });
+            },
             .size_of_val, .align_of_val => {
                 const ty = try typeArg(b, intrinsic, name);
                 const carried: ?VReg = switch (try b.read(&args[0])) {
