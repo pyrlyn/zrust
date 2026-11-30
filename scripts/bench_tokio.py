@@ -33,8 +33,11 @@ and only the compiler Cargo runs differs (`RUSTC`):
   `--out`): the integration tests as modules of 8 test crates instead of one crate per file, and tokio's unit tests
   as one more test crate of the same package, all in one Cargo. A test file is no longer a process of its own when
   the tests run, so this is opt-in.
+* `zrust-jit`: `zrust-clean` in JIT mode (`docs/ZJIT.md`, "JIT mode"): the test executables are not linked;
+  `zrust-jit-ld` keeps their objects and writes launchers that load them into memory with LLVM's ORC JIT when they run.
+  Opt-in, as debuggers and some process semantics differ.
 
-The last five change what is built (the debug info, the frontend, the linking), so they are not the clean benchmark;
+The last six change what is built (the debug info, the frontend, the linking), so they are not the clean benchmark;
 they are measured on their own.
 
 The profile is Cargo's default `dev` one (incremental on, full debug info) unless a variant says otherwise. The
@@ -147,7 +150,21 @@ VARIANTS["zrust-harness"] = {
     "harness": True,
     "env": dict(CLEAN_ENV),
 }
+VARIANTS["zrust-jit"] = {
+    "label": "ZRust, clean-build settings, JIT mode (no linking)",
+    "toolchain": NIGHTLY_TOOLCHAIN,
+    "zrust": True,
+    "sdkroot": True,
+    "jit": True,
+    "env": dict(CLEAN_ENV),
+}
 DEFAULT_VARIANTS = ["stock", "nightly", "nightly-lines", "zrust"]
+# What JIT mode (docs/ZJIT.md, "JIT mode") gives the target's crates: thread-locals through `__emutls_get_address`,
+# which the runner provides; `std` as its dylib, which the runner loads; no debug info, which no debugger would find
+# in JIT-loaded code; and `zrust-jit-ld` as the linker, which writes launchers. `--target` keeps build scripts and
+# proc macros, which rustc and Cargo run themselves, out of it.
+JIT_RUSTFLAGS = "-Z tls-model=emulated -C prefer-dynamic -C debuginfo=0"
+JIT_LINKER = REPO / "zig-out" / "bin" / "zrust-jit-ld"
 # What the harness variant builds, in the package `scripts/single_harness.py` writes: every test crate of it.
 HARNESS_ARGS = ["test", "--tests", "--no-run"]
 HARNESS_SCRIPT = REPO / "scripts" / "single_harness.py"
@@ -236,7 +253,15 @@ def build_commands(variant: dict, tokio: Path, out: Path) -> list[tuple[list[str
     """The Cargo commands of a build of the variant, and the directories they run in."""
     if variant.get("harness"):
         return [(cargo_command() + HARNESS_ARGS, out / "harness")]
+    if variant.get("jit"):
+        return [(cargo_command() + BUILD_ARGS + ["--target", host_triple()], tokio)]
     return [(cargo_command() + BUILD_ARGS, tokio)]
+
+
+def host_triple() -> str:
+    """The host's target triple, which JIT mode names so that only the target's crates get its flags."""
+    output = subprocess.run(["rustc", "-vV"], text=True, capture_output=True, check=True).stdout
+    return next(line.split(": ", 1)[1] for line in output.splitlines() if line.startswith("host: "))
 
 
 def prepare_prebuilt(variant: dict, rustc: str, tokio: Path, out: Path, name: str, cap_bytes: int) -> None:
@@ -261,6 +286,8 @@ def build(variant: dict, rustc: str, tokio: Path, target: Path, out: Path, cap_b
             env["SDKROOT"] = found
     env["CARGO_TARGET_DIR"] = str(target)
     env["RUSTC"] = rustc
+    if variant.get("jit"):
+        env["RUSTFLAGS"] = f"{JIT_RUSTFLAGS} -C linker={JIT_LINKER}"
     env.pop("RUSTC_WRAPPER", None)
     with log_path.open("w") as output:
         # Every process of the build is a descendant Cargo waits for, so its CPU time ends up in Cargo's.

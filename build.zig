@@ -70,6 +70,25 @@ pub fn build(b: *std.Build) void {
     codegen.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
     b.installArtifact(codegen);
 
+    // The runner of the opt-in JIT mode, and under its other name the linker that writes launchers for it (docs/ZJIT.md).
+    const jit = b.addExecutable(.{
+        .name = "zrust-jit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/jit_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    jit.root_module.addImport("llvm_c", llvm_c.createModule());
+    jit.root_module.addLibraryPath(.{ .cwd_relative = llvm.lib_dir });
+    jit.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
+    jit.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
+    b.installArtifact(jit);
+    b.getInstallStep().dependOn(&b.addInstallArtifact(jit, .{
+        .dest_sub_path = b.fmt("zrust-jit-ld{s}", .{target.result.exeFileExt()}),
+    }).step);
+
     const shim = installShim(b);
 
     const test_step = b.step("test", "Run the tests");
@@ -84,6 +103,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(zrmir_tests).step);
+
+    // The frontend cache's hashing and dependency graph (docs/FRONTEND_CACHE.md, step 1).
+    const frontend_cache_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/frontend_cache.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
     // The code generator's own unit tests, linked against LLVM like the program.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
@@ -131,6 +160,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addIncrementalReuseTest(b));
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addZjitObjectCacheTest(b));
+    // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
     test_step.dependOn(addIncrementalHelpersTest(b));
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
@@ -438,6 +469,31 @@ fn addZjitObjectCacheTest(b: *std.Build) *std.Build.Step {
     const run = std.Build.Step.Run.create(b, "run atomics.rs linked from cached zjit objects");
     run.addFileArg(exe);
     run.expectStdOutMatch(atomics_last_line);
+    return &run.step;
+}
+
+/// A program built in JIT mode, into several codegen units, and run through the launcher `zrust-jit-ld` wrote.
+fn addJitModeTest(b: *std.Build) *std.Build.Step {
+    const compile = addZrustRustc(b, "zrust jit_mode.rs in JIT mode", b.path("tests/jit/jit_mode.rs"), &.{
+        "--edition=2021", "-Ztls-model=emulated", "-Cprefer-dynamic", "-Ccodegen-units=8",
+    });
+    compile.addPrefixedFileArg("-Clinker=", b.graph.path(.install_bin, "zrust-jit-ld"));
+    compile.addArg("-o");
+    const launcher = compile.addOutputFileArg("jit_mode");
+    compile.expectExitCode(0);
+
+    const run = std.Build.Step.Run.create(b, "run jit_mode.rs through zrust-jit");
+    run.addFileArg(launcher);
+    run.addArgs(&.{ "one", "two" });
+    run.expectStdOutEqual(
+        \\args ["one", "two"]
+        \\tls 42 1
+        \\std tls 1
+        \\cleanup caught true
+        \\drop caught true
+        \\run again with ["x"]
+        \\
+    );
     return &run.step;
 }
 

@@ -128,6 +128,70 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   address is rounded up where it is used: kept in a register, it would be live into the function's landing pads,
   which zjit refuses (the unwinder restores only the frame).
 
+## JIT mode (opt-in)
+
+A test build spends a large part of its time linking: one executable per test file, each with its own copy of the
+crate and its dependencies. JIT mode skips the link. It is off unless asked for, and the ordinary object-file path,
+`cargo test` included, is unchanged by it.
+
+How to turn it on (what `scripts/bench_tokio.py zrust-jit` does):
+
+    RUSTC=zig-out/bin/zrust-rustc CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="-Z tls-model=emulated -C prefer-dynamic -C debuginfo=0 -C linker=$PWD/zig-out/bin/zrust-jit-ld" \
+    cargo test --target aarch64-apple-darwin ...
+
+`--target` keeps the flags away from build scripts and proc macros, which Cargo and rustc run themselves as normal
+programs.
+
+How it works:
+
+- **Compilation** is the same, except for thread-locals. A JIT without a platform runtime cannot place Mach-O
+  thread-local variables (`__thread_vars`), so `-Z tls-model=emulated` gives each one LLVM's emulated form. The control
+  variable is `__emutls_v.<name>` = `{size, align, index, template}`, the read-only template is `__emutls_t.<name>`,
+  and an access calls `__emutls_get_address(&control)` (`src/codegen/globals.zig`). zjit refuses the emulated model,
+  so a unit that touches a thread-local goes to LLVM.
+- **The "link"**: `zrust-jit-ld` is the same binary as `zrust-jit` under another name. rustc runs it as the linker.
+  It links nothing. It merges the program's own objects into one with `ld -r`, keeps it next to the output in
+  `<exe>.jit/`, records the archives (rlibs) and dynamic libraries (`std`'s, `-l`, `-framework`) in
+  `<exe>.jit/manifest`, and writes in place of the executable a two-line shell launcher:
+  `exec zrust-jit <manifest> "$@"`.
+- **Running**: `zrust-jit` loads the dynamic libraries (`dlopen`, global) and creates an LLVM ORC LLJIT. It resolves
+  undefined symbols from the process, reads the archives lazily (only the members a symbol is looked up in) and adds
+  the program's object. Then it looks up `main` and calls it with the program's arguments. It defines
+  `__emutls_get_address` itself: per-thread tables, a copy allocated on first use from the template. A thread-local
+  of `std` that the program names (a generic of `std` instantiated in it) is a native one in `std`'s dylib; its
+  control variable is made on demand and points at the TLV descriptor, which the runtime calls. Before calling
+  `main` it points the C runtime's `argc`/`argv` (`_NSGetArgc`/`_NSGetArgv`) at the program's own, so
+  `std::env::args` sees the program's arguments. It sets `ZRUST_JIT_MANIFEST`, so a program that runs itself again
+  through `std::env::current_exe` (which names `zrust-jit`) is run again, not mistaken for a manifest.
+
+What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode adds the
+merged object of each test program (`ld -r`, a few MB) and a manifest, and drops the linked executable. The machine
+code of a run is relocated and mapped only in the runner's memory: no executable file of it ever exists.
+
+Limitations:
+
+- **Apple Silicon macOS only so far.** The runner builds for x86-64 and Linux too, but there it neither fixes
+  `std::env::args` (glibc's `std` reads `argv` at load time) nor has the TLV bridge.
+- **Debuggers** do not see the code. There is no executable or dSYM to read, LLDB is not told about JIT-ed code
+  (no GDB JIT interface registration), and debug info is off. Backtraces show raw addresses for JIT-ed frames.
+- **Process semantics**: `std::env::current_exe` is `zrust-jit`. Programs that re-run themselves work through
+  `ZRUST_JIT_MANIFEST`, but tools that inspect the executable file (codesign, `otool`, `dladdr` of the program's own
+  code) find the launcher or nothing. Static constructors (`__mod_init_func`) of the program's objects are not run,
+  because LLJIT without the ORC runtime has no platform support. Rust does not emit them; the `ctor` crate would.
+  Each thread's emulated thread-locals are never freed: their destructors run at thread exit in an order the runner
+  does not control.
+- **Unwinding**: zjit writes compact unwind info on Mach-O (no DWARF CFI). LLVM 22's JITLink registers it per object,
+  and a panic that crosses zjit frames of several objects can fail ("failed to initiate panic, error 5"). Merging
+  the program's objects with `ld -r` keeps most panics within one object. A panic that crosses zjit code of several
+  CGUs of a dependency (the rlib members stay separate) can still abort the test executable. On tokio, 4 of 190 test
+  executables hit this (`net_bind_resource`, `process_issue_2174`, `process_stdin_shutdown`, `task_blocking`). Merging the rlibs too (`ld -r -all_load`) drops the DWARF
+  FDEs of LLVM's members, which JITLink then refuses, so it is not done. The real fix is DWARF CFI from zjit on Mach-O.
+- **`cargo test` integration**: Cargo runs the launchers like executables (`cargo test`, `--no-run` printing their
+  paths, filters, `--exact`, `--test-threads`). Every run pays the JIT link (tens to hundreds of ms per test
+  executable) instead of the build paying the linker once. Moving `target/` breaks the launchers, because the
+  manifest holds absolute paths.
+
 ## Tests
 
 - Run-pass programs with the header `// zjit: strict` (37 of the 45, every one zjit compiles alone) are built
