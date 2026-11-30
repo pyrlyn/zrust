@@ -8,6 +8,7 @@
 // expect-stdout: outer
 // expect-stdout: square 4
 // rustc-flags: -g
+// zjit: strict
 
 // Line tables: a backtrace finds the line of every call it passes through in the debug info, also of a call that
 // is inlined, which has no frame of its own.

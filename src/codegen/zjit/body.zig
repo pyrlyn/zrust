@@ -744,9 +744,9 @@ const Body = struct {
         try b.lowerPads();
     }
 
-    /// Says which line of the source the instructions that follow come from, where the module has debug info. zjit's
-    /// line tables have lines without columns, and no frames for inlined calls: code that MIR inlined is where the
-    /// outermost call that brought it in is, the line of the frame it runs in.
+    /// Says which line and column of the source the instructions that follow come from, where the module has debug
+    /// info. zjit's line tables have no frames for inlined calls: code that MIR inlined is where the outermost call
+    /// that brought it in is, the place of the frame it runs in.
     fn locate(b: *Body, written: schema.SpanId, scope: ?schema.ScopeId) codegen.Error!void {
         if (b.u.source.debug == null) return;
         var id = written;
@@ -759,7 +759,7 @@ const Body = struct {
         // Line 0 is no line of any file.
         if (span.start_line == 0) return;
         b.last_span = id;
-        try b.emit("loc \"{s}\" {d}", .{ try b.u.sourcePath(span.file), span.start_line });
+        try b.emit("loc \"{s}\" {d} {d}", .{ try b.u.sourcePath(span.file), span.start_line, span.start_col });
     }
 
     /// The memory of an argument, with the value the caller passed in it.
@@ -2634,6 +2634,9 @@ const Body = struct {
         try b.stackFits(args.tys.items, args.narrow.items);
 
         options.pad = try b.padFor(fn_abi, call.unwind);
+        // The call is on the line that names the callee, which need not be the line a chain of method calls begins
+        // on. What was built for the arguments is the work of the expression as a whole.
+        try b.locate(call.fn_span, b.mir.blocks[b.at.?.block].terminator.scope);
         const result = try b.emitCall(target, args.regs.items, options);
         const next = call.target orelse return b.deadEnd();
         switch (returned) {
