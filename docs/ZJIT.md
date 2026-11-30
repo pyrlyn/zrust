@@ -39,8 +39,7 @@ map onto global, local, weak and hidden symbols.
 
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
-- Thread-local statics and `thread_local_ref` (zjit's objects have no TLS sections or TLS relocations), atomics and
-  fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
+- Atomics and fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
   inline assembly and LLVM intrinsics.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
@@ -51,11 +50,13 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   argument 8 bytes). A 128-bit integer that would go on the stack.
 - Casts between floats and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
+- Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
+  emulated): zjit reaches a thread-local only with the call of the dynamic models.
 - Link sections, `#[used(linker)]`, protected visibility, extern-weak linkage, `-C debuginfo` with line directives only
   and DWARF versions other than 4.
 
 What zjit compiles since T20, with the features of pyrlyn/zjit#88 (indirect calls, pair and in-memory results,
-stack arguments), #89 (unwind tables) and #94 (line tables):
+stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local storage):
 
 - **Unwinding.** Every call that may unwind has a landing pad: `cleanup` blocks run and `resume` goes on with
   `_Unwind_Resume`, a `terminate` edge ends in the panic it names, and `catch_unwind` catches with
@@ -73,17 +74,21 @@ stack arguments), #89 (unwind tables) and #94 (line tables):
   `.debug_line` with a compile unit and a subprogram per function. A call is on the line of its callee (as in the LLVM
   lowering); code that MIR inlined has no frame of its own and is on the line of the call that brought it in. There are
   no variables and no types, as with LLVM. Backtraces and debuggers see the same file, line and column as with LLVM.
+- **Thread-local statics.** A thread-local static is a TLS variable with its initial value (`.tdata` on ELF, a TLV
+  descriptor and `__thread_data` on Mach-O), pointers in that value included. `thread_local_ref` is zjit's `tlsaddr`,
+  asked for where it is used: a call of the TLV thunk on Mach-O, `__tls_get_addr` on ELF x86-64, a TLS descriptor on
+  ELF AArch64. A thread-local static of another crate is reached the same way.
 
 ## Tests
 
-- Run-pass programs with the header `// zjit: strict` (36 of the 44, every one zjit compiles alone) are built
+- Run-pass programs with the header `// zjit: strict` (37 of the 45, every one zjit compiles alone) are built
   unoptimized with `ZRUST_BACKEND=zjit`, so zjit alone compiles them, then linked, run and compared with stock rustc.
   Among them: `panics`, `panic_in_cleanup`, `panic_in_c_abi`, `panic_abort` (unwinding), `ops` and `casts` (i128),
-  `traits`, `closures` and `unsized_drops` (vtables), `line_tables` (DWARF, compared line and column). Every other
+  `traits`, `closures` and `unsized_drops` (vtables), `line_tables` (DWARF, compared line and column), `thread_locals`. Every other
   run-pass program is built unoptimized in `auto` mode, its units split between zjit and LLVM.
 - The object of each strict program is read in full by LLVM 22's `llvm-readobj` (headers, sections, symbols,
   relocations) and `llvm-objdump` (disassembly with relocations): Mach-O arm64 on macOS, ELF x86-64 on Linux.
-- Refusals: `ZRUST_BACKEND=zjit` on a program with a thread-local static names the reason, `auto` falls back on the
+- Refusals: `ZRUST_BACKEND=zjit` on a program with an atomic names the reason, `auto` falls back on the
   same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
 
 ## tokio
