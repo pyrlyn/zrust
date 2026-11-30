@@ -39,35 +39,56 @@ map onto global, local, weak and hidden symbols.
 
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
-- **Unwinding.** zjit writes no unwind tables, so a call, a drop or an assertion whose callee may unwind is refused
-  unless unwinding cannot reach this function. With `-C panic=abort` panics abort and this goes away; with the default
-  `panic=unwind` (Cargo's tests always) every unit that calls code which may panic is refused.
-- Calls through a function pointer or a vtable (zjit has no indirect call), drops through a vtable.
-- Returning a pair of scalars (two registers), returning a value in memory on AArch64 (the pointer goes in `x8`,
-  outside zjit's argument registers), and `cast` pass modes of mixed register kinds.
-- More arguments than there are registers (zjit passes nothing on the stack), C-variadic functions, calling
+- Thread-local statics and `thread_local_ref` (zjit's objects have no TLS sections or TLS relocations), atomics and
+  fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them in zjit),
+  inline assembly and LLVM intrinsics.
+- Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `caller_location`, `catch_unwind`,
+  `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
+  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
+- `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
-- 128-bit integers, `f16` and `f128`, thread-local statics, link sections, `#[used(linker)]`, protected visibility,
-  extern-weak linkage, inline assembly, LLVM intrinsics, and intrinsics without a body other than `abort`,
-  `black_box`, `caller_location`, `copy` and `write_bytes` (one with a body in `core` is called).
-- **Debug info.** zjit writes no DWARF. A unit is compiled without line tables even under `-g`; backtraces and
-  debuggers see symbols only.
+- On Apple's AArch64, an integer narrower than 64 bits passed on the stack (Apple packs those; zjit gives every stack
+  argument 8 bytes). A 128-bit integer that would go on the stack.
+- Casts between floats and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
+- A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
+- Link sections, `#[used(linker)]`, protected visibility, extern-weak linkage, `-C debuginfo` with line directives only
+  and DWARF versions other than 4.
+
+What zjit compiles since T20, with the features of pyrlyn/zjit#88 (indirect calls, pair and in-memory results,
+stack arguments), #89 (unwind tables) and #94 (line tables):
+
+- **Unwinding.** Every call that may unwind has a landing pad: `cleanup` blocks run and `resume` goes on with
+  `_Unwind_Resume`, a `terminate` edge ends in the panic it names, and `catch_unwind` catches with
+  `rust_eh_personality`. zjit writes `.eh_frame` with LSDAs on ELF and compact unwind on Mach-O.
+- **Results in memory** (`sret`: `x8` on AArch64, the first argument on x86-64) and **pairs of scalars** in two
+  registers, either way, also of mixed kinds (an integer and a float).
+- **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
+- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters.
+- **128-bit integers**: two halves in memory, add and subtract with the carry, compare, shift, multiply and divide
+  through compiler-rt (`__multi3`, `__udivti3`, ...), checked operations, casts to and from 64-bit integers, `switch`
+  on them, passed in two registers (an even pair on AArch64).
+- Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
+  wide pointers.
+- **Line tables.** Under `-g` every statement and call says its file, line and column (`loc`), and zjit writes DWARF 4
+  `.debug_line` with a compile unit and a subprogram per function. A call is on the line of its callee (as in the LLVM
+  lowering); code that MIR inlined has no frame of its own and is on the line of the call that brought it in. There are
+  no variables and no types, as with LLVM. Backtraces and debuggers see the same file, line and column as with LLVM.
 
 ## Tests
 
-- Run-pass programs with the header `// zjit: strict` (`exit42`, `fib`, `bounds`, `locals`, `loops`, `overflow`,
-  `puts`, `references` and `floats`, the float one) are built unoptimized with `ZRUST_BACKEND=zjit`, so zjit alone
-  compiles them, then linked, run and compared with stock rustc. Every other run-pass program is built unoptimized in
-  `auto` mode, its units split between zjit and LLVM.
+- Run-pass programs with the header `// zjit: strict` (36 of the 44, every one zjit compiles alone) are built
+  unoptimized with `ZRUST_BACKEND=zjit`, so zjit alone compiles them, then linked, run and compared with stock rustc.
+  Among them: `panics`, `panic_in_cleanup`, `panic_in_c_abi`, `panic_abort` (unwinding), `ops` and `casts` (i128),
+  `traits`, `closures` and `unsized_drops` (vtables), `line_tables` (DWARF, compared line and column). Every other
+  run-pass program is built unoptimized in `auto` mode, its units split between zjit and LLVM.
 - The object of each strict program is read in full by LLVM 22's `llvm-readobj` (headers, sections, symbols,
   relocations) and `llvm-objdump` (disassembly with relocations): Mach-O arm64 on macOS, ELF x86-64 on Linux.
-- Refusals: `ZRUST_BACKEND=zjit` on a program with `i128` names the reason, `auto` falls back on the same program,
-  `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
-- By hand: the strict programs also build for `x86_64-apple-darwin` and run under Rosetta, and their ELF x86-64 objects
-  (`--target x86_64-unknown-linux-gnu`) read cleanly.
+- Refusals: `ZRUST_BACKEND=zjit` on a program with a thread-local static names the reason, `auto` falls back on the
+  same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
 
 ## tokio
 
-See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t18). In short: the test build succeeds and all its tests pass with zjit
-on by default, but zjit takes only about one unit in seven, almost all others refused for unwinding, pair returns and
-AArch64 in-memory returns, and the build is no faster than with LLVM alone (within 1% of CPU time).
+See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t20). In short: zjit compiles 90.4% of the units of tokio's test build
+(14.8% after T18), all 1,607 tests pass, and the build takes 14.2% less CPU time and 12.5% less wall time than with
+LLVM alone, below stock rustc in wall time. Most of the rest is refused for atomics, mixed-register `cast` pass
+modes and thread-locals.

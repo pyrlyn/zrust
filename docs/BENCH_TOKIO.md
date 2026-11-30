@@ -141,3 +141,30 @@ otherwise. The same tokio test build, on the same machine on 29–30 November 20
 zjit saves about 1% of CPU time against LLVM alone, less than the runs vary: **no measurable speed-up**. With one
 unit in seven on zjit, mostly small ones, and the JSON of every unit still written and decoded, the code generator is
 not where this build spends its time. The units zjit takes are compiled without line tables.
+
+## zjit (T20)
+
+T20 lowers what zjit gained in pyrlyn/zjit#88, #89 and #94: landing pads and unwind tables, results in memory and in
+two registers, indirect and virtual calls, stack arguments, 128-bit integers and line tables
+([`ZJIT.md`](ZJIT.md)). The same tokio test build, on the same machine on 30 November 2026:
+
+- One build with `ZRUST_ZJIT_VERBOSE=1`: of 11,561 codegen units zjit compiled 10,447 (90.4%, against 14.8% after
+  T18), LLVM the other 1,114. The reasons zjit gave: an intrinsic 565 (atomics 477: `atomic_xsub`, `atomic_fence`,
+  `atomic_xadd`, `atomic_load`, `atomic_or`; saturating arithmetic 41, `raw_eq` 16, `arith_offset` 14, `bswap` 6),
+  a `cast` pass mode of mixed registers 282 (mostly `Poll<RestoreOnPending>`), a register live into a landing pad
+  124, `thread_local_ref` 40, an LLVM intrinsic 32 (`llvm.aarch64.isb`), a SIMD or other non-scalar value passed
+  directly 24, a thread-local static 22, other 25. All 1,607 tests of that build pass.
+- Clean builds, the three variants interleaved (stock, ZRust with `ZRUST_BACKEND=llvm`, ZRust with the default),
+  three rounds, wall time and CPU time (user + system of every process, `/usr/bin/time -p`); the load average was
+  up to 45 at the end:
+
+  | variant | wall, s (runs) | wall, median | CPU, s (runs) | CPU, median |
+  | --- | --- | ---: | --- | ---: |
+  | stock rustc 1.100.0 | 25.7, 26.2, 25.9 | 25.9 | 165.1, 162.3, 164.0 | 164.0 |
+  | ZRust, LLVM only | 27.4, 28.1, 28.2 | 28.1 | 201.9, 199.4, 201.1 | 201.1 |
+  | ZRust, zjit with LLVM fallback | 24.7, 24.5, 24.1 | 24.5 | 173.1, 172.4, 172.6 | 172.6 |
+
+With nine units in ten on zjit the build takes 14.2% less CPU time and 12.5% less wall time than with LLVM alone,
+and its wall time is 5.2% below stock rustc's (CPU time 5.3% above). The runs of each variant are within 1 s of
+each other.
+
