@@ -292,3 +292,65 @@ Design: [`FRONTEND_CACHE.md`](FRONTEND_CACHE.md). The cache is zrust's own crate
 zrust and the keys of its dependencies) has been built before is restored without running rustc. Step 1 is done:
 fingerprints and the dependency graph with SCC keys and dirty sets (`src/frontend_cache.zig`, 8 tests in
 `zig build test`). Next: the inputs of a rustc invocation (dep-info, flags), then whole-crate hits.
+
+### Steps 9-11: target size and build settings (planned)
+
+These steps come from general knowledge of where a Cargo target directory grows, and from the tokio measurements
+above. They will be refined with the target-growth analysis of the zbmk project (zbmk's `docs/TARGET_SIZE.md`),
+which is still running. None of them changes zrust's code generator. They are settings and tooling that zrust
+recommends, measures with `scripts/bench_tokio.py` (3 interleaved runs, load noted) and, where it can, applies
+for the user.
+
+#### Step 9: Cargo profile settings that shrink the target
+
+Measure each setting on its own and in combination, for the dev, test and release profiles:
+
+- `strip = "debuginfo"` / `"symbols"` and `debug = 0` or `"line-tables-only"`. On macOS, debug info also keeps the
+  object files next to the executables: about 480 MB of tokio's 1144 MB (`zrust-debug-speed`).
+- `codegen-units`: fewer units mean fewer, larger objects and less duplicated generic code, but less parallelism.
+  With zjit, units are cheap to compile, so the wall-time cost is lower than with LLVM. That is the trade-off to
+  measure.
+- `lto = "thin"` / `"fat"` / `"off"`: smaller final executables in release, more link time. zrust runs LTO through
+  LLVM, so zjit units do not take part. Measure whether a release profile with LTO is still faster than stock.
+- `panic = "abort"`: no unwind tables and no landing pads, so smaller objects and faster code generation (zjit
+  refuses fewer units: registers live into landing pads are one of its refusals). **Constraint:** the test harness
+  needs unwinding. `#[should_panic]` and `catch_unwind` do not work under `panic = "abort"`, and Cargo ignores the
+  setting for the `test` and `bench` profiles. So this is for `release`/`dev` binaries only, never for test builds.
+- `incremental = false` for clean and CI builds (already `zrust-clean`; saves about 780 MB on tokio).
+
+Benefit for zrust: a documented, measured profile for a fast, small dev build, plus the release profile zrust
+recommends, with each setting's effect on wall time, CPU and target size.
+
+#### Step 10: `.cargo/config.toml` for zbmk-like projects (small Rust CLIs)
+
+A small CLI has few dependencies and one or two binaries. Its build is dominated by dependencies the first time and
+by the link afterwards. A recommended `.cargo/config.toml`, measured on zbmk once its analysis is in:
+
+- `[build] rustc = "zrust-rustc"` (or `RUSTC`), and `build-dir` (`CARGO_BUILD_BUILD_DIR`) shared across checkouts
+  and worktrees, so dependencies are built once per machine (step 6).
+- `[profile.dev] debug = "line-tables-only"`, `incremental = false` for one-off builds, and `split-debuginfo =
+  "unpacked"` on macOS (no `dsymutil`).
+- `[profile.dev.package."*"] opt-level = 1` (or `debug = false`) for dependencies: smaller and faster when the CLI
+  is run during development, at a one-time cost.
+- `[profile.release] strip = true, lto = "thin", codegen-units = 1, panic = "abort"` for the shipped binary (no
+  tests run against it).
+- `[env] SDKROOT` on macOS, so rustc does not run `xcrun` for every link.
+
+Benefit for zrust: a ready-made config that makes zrust the default for such projects, with measured gains for a
+small CLI, which has a different profile from tokio's 190 test crates.
+
+#### Step 11: caching, and leaving out targets and features that are not needed
+
+- **Build only what is used:** `cargo test --lib --tests` without examples and benches; `--no-default-features` plus
+  only the needed features (tokio `full` pulls in every feature of its dependencies); `cargo hack`-style feature
+  pruning reports for the user's own crates. Every feature left out is code that is neither compiled nor stored.
+- **Exclude what never runs:** test targets with `test = false`/`doctest = false` where a crate has no tests;
+  doctests built in one process (`-Zdoctest-...`/merged doctests, edition 2024).
+- **Caching:** the shared build directory (step 6), the frontend cache (step 8) and `ZRUST_OBJECT_CACHE`, with a
+  size limit and cleanup policy. Each artifact is stored once and hard-linked or cloned into target directories, so
+  it is not copied into every one (`docs/FRONTEND_CACHE.md` §4-5).
+- **Cleaning:** a `zrust cache stats/clean` command, and guidance on `cargo sweep`-like trimming of stale artifacts
+  in long-lived target directories, the main source of target growth over time.
+
+Benefit for zrust: less to build and less to store on every build, and a target directory that does not grow
+without bound across branches and toolchain updates.
