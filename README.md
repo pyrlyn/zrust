@@ -39,7 +39,8 @@ ZRUST_BACKEND=llvm zig-out/bin/zrust build hello.rs     # code generator: auto (
 ```
 
 Unoptimized codegen units are compiled by [zjit](docs/ZJIT.md) where it can compile them, and by LLVM otherwise; `-O`
-builds use LLVM. `ZRUST_ZJIT_VERBOSE=1` reports which code generator took each unit.
+builds use LLVM. `ZRUST_ZJIT_VERBOSE=1` reports which code generator took each unit, `ZRUST_ZJIT_VERBOSE=2` also every
+refusal of a unit left to LLVM, and `scripts/zjit_coverage.py` sums those reports up.
 
 The driver starts the pinned nightly's rustc by the path `rustup which` gave when it was built, and replaces itself with it (`rustup run` if that file is gone). `zig-out/bin/zrust-rustc` is the same program as `zrust rustc`, for Cargo's `RUSTC`.
 

@@ -558,6 +558,35 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     fallback.expectExitCode(0);
     step.dependOn(&fallback.step);
 
+    // `ZRUST_ZJIT_VERBOSE=2` goes on past the first refusal: every one, with its function, block and statement,
+    // source position and ZRMIR. The coverage script reads that and counts the reasons of the unit.
+    const report = addZrustRustc(b, "report every refusal under ZRUST_ZJIT_VERBOSE=2", b.path("tests/zjit-refusals/many.rs"), &.{});
+    report.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "2");
+    report.addArg("-o");
+    _ = report.addOutputFileArg("many");
+    report.expectStdErrMatch("LLVM, zjit refused it: ");
+    report.expectStdErrMatch("refused 1/");
+    report.expectStdErrMatch("the intrinsic `atomic_load` is not supported by zjit");
+    report.expectStdErrMatch("the intrinsic `saturating_add` is not supported by zjit");
+    report.expectStdErrMatch("4many8reversed`: passing `[u8; 3]` in registers of mixed kinds");
+    report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
+    report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
+    report.expectStdErrMatch("    zrmir: {\"assign\":");
+    // Once blamed on the ZRMIR ("a value that is not a scalar where one belongs").
+    report.expectStdErrMatch("the intrinsic `ctpop` of a 128-bit integer is not supported by zjit");
+    report.expectExitCode(0);
+    const log = report.captureStdErr(.{});
+    const coverage = b.addSystemCommand(&.{"python3"});
+    coverage.setName("count the refusals with scripts/zjit_coverage.py");
+    coverage.addFileArg(b.path("scripts/zjit_coverage.py"));
+    coverage.setStdIn(.{ .lazy_path = log });
+    coverage.expectStdOutMatch("zjit share: 50.0%");
+    coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
+    coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
+    coverage.expectStdOutMatch("the intrinsic `atomic_*`");
+    coverage.expectExitCode(0);
+    step.dependOn(&coverage.step);
+
     const optimized = addZrustRustc(b, "refuse -O under ZRUST_BACKEND=zjit", b.path("tests/run-pass/exit42.rs"), &.{ "-O", "-C", "panic=abort" });
     optimized.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     optimized.addArg("-o");

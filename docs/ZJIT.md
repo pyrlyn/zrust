@@ -24,6 +24,39 @@ and LLVM compiles that unit from scratch. The units of one crate may thus come f
 follow the same ABI and link together. `ZRUST_ZJIT_VERBOSE=1` prints, for each unit, `zjit` or
 `LLVM, zjit refused it: <reason>` on the standard error.
 
+## Every refusal of a unit
+
+The first refusal hides the others: a unit refused for an atomic may also hold a pass mode zjit refuses, so the first
+reasons alone do not say how many units a feature of zjit would move. `ZRUST_ZJIT_VERBOSE=2` makes the lowering go on
+past a refusal (`auto` mode; the unit still goes to LLVM, and nothing else changes) and lists, under the usual line,
+every refusal of the unit: the function or static, the block and the statement, the source position of the statement
+and the ZRMIR it is about, as JSON cut at 160 bytes (`snippet_max` in `src/codegen/zjit.zig`). A refusal outside any
+statement (a function's signature, a static, the debug info of the unit) has no block; one of a signature quotes the
+pass mode it refused. After a refused statement the lowering goes on with the next one; locals live in frame slots, so
+a statement does not depend on the code of the one before, and the later refusals are what the lowering would meet with
+the earlier ones fixed.
+
+```
+zrust-codegen: <unit>: LLVM, zjit refused it: `<function>`: bb4[0]: the intrinsic `atomic_load` is not supported by zjit
+zrust-codegen: <unit>: refused 1/3 in `<function>` bb4[0] at <file>:4321:23: the intrinsic `atomic_load` is not supported by zjit
+zrust-codegen: <unit>:     zrmir: {"call":{"func":{"constant":{"ty":80,"value":{"zero_sized":{}}}},"callee":{"intrinsic":{"name":"atomic_load",...
+zrust-codegen: <unit>: refused 2/3 in `<function>`: passing `[u8; 3]` in registers of mixed kinds is not supported by zjit
+zrust-codegen: <unit>:     zrmir: {"cast":{"pad_i32_count":0,"prefix":[],"rest_offset":null,"rest":{"unit":{"kind":"integer","size":3},...
+zrust-codegen: <unit>: refused 3/3 in the unit: debug info of line directives alone is not supported by zjit
+```
+
+[`scripts/zjit_coverage.py`](../scripts/zjit_coverage.py) reads such output on standard input (a Cargo log, or the
+standard error of a `zrust` build) and prints the units on zjit and on LLVM and zjit's share, the first refusals by reason, and from level 2:
+every refusal by reason, the units that have each reason, how many units have one, two or more distinct reasons, and
+the units each reason alone keeps on LLVM, which fixing it would move to zjit. A reason is the refusal with its names
+(types, symbols, files) replaced by `_`; kinds (an intrinsic, a cast, an operator) stay, and the atomic and SIMD
+intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share.
+
+```sh
+ZRUST_ZJIT_VERBOSE=2 cargo test -p tokio --features full --lib --tests --no-run 2> build.log
+scripts/zjit_coverage.py < build.log
+```
+
 ## How a body is lowered
 
 As in `function.zig`, but on zjit's IR: every local lives in a frame slot, every use loads it into a virtual register
@@ -90,10 +123,15 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   relocations) and `llvm-objdump` (disassembly with relocations): Mach-O arm64 on macOS, ELF x86-64 on Linux.
 - Refusals: `ZRUST_BACKEND=zjit` on a program with an atomic names the reason, `auto` falls back on the
   same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
+- The report of every refusal: `tests/zjit-refusals/many.rs` has refusals in several functions and two in one body;
+  built with `ZRUST_ZJIT_VERBOSE=2`, each is listed with its place and ZRMIR, and `scripts/zjit_coverage.py` finds the
+  five reasons of its unit.
 
 ## tokio
 
 See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t20). In short: zjit compiles 90.8% of the units of tokio's test build
 (14.8% after T18), all 1,607 tests pass, and the build takes 13.9% less CPU time and 19.3% less wall time than with
 LLVM alone, below stock rustc in wall time. Most of the rest is refused for atomics, mixed-register `cast` pass
-modes and registers live into landing pads.
+modes and registers live into landing pads. Counting every refusal (T21, [`BENCH_TOKIO.md`](BENCH_TOKIO.md#every-zjit-refusal-t21)):
+7,601 in the 1,058 units left to LLVM, 926 of which have a single reason; atomics alone keep 449 of them there, the
+`cast` pass modes (all of them integers of 3, 5 or 6 bytes) 270, registers live into landing pads 90.

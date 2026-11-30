@@ -23,6 +23,8 @@ pub const Options = struct {
     verify: bool = false,
     /// Which code generator compiles it (`ZRUST_BACKEND`).
     backend: Backend = .auto,
+    /// Whether a module zjit refuses has every refusal listed, rather than the first (`ZRUST_ZJIT_VERBOSE=2`).
+    report: bool = false,
 };
 
 /// Records why a module cannot be compiled, in the diagnostic the caller prints.
@@ -49,8 +51,16 @@ pub const Backend = enum {
 pub const Compiled = union(enum) {
     llvm,
     zjit,
-    /// LLVM, after zjit refused the module for this reason.
-    fallback: []const u8,
+    /// LLVM, after zjit refused the module.
+    fallback: Fallback,
+};
+
+/// Why zjit refused a module that LLVM then compiled.
+pub const Fallback = struct {
+    /// The first refusal, with its place.
+    reason: []const u8,
+    /// Every refusal, when `Options.report` asks for them; empty otherwise.
+    refusals: []const zjit.Refusal = &.{},
 };
 
 /// Compiles `source` into the file at `path`. Modules may be compiled from several threads at once, each with its own
@@ -68,11 +78,12 @@ pub fn compile(
         .llvm => {},
         .zjit => {
             if (!unoptimized_object) return fail(diagnostic, arena, "zjit writes only unoptimized object files (opt-level 0, --emit=obj)", .{});
-            try zjit.compile(arena, io, source, path, diagnostic);
+            try zjit.compile(arena, io, source, path, diagnostic, null);
             return .zjit;
         },
         .auto => if (unoptimized_object) {
-            if (zjit.compile(arena, io, source, path, diagnostic)) |_| {
+            var refusals: std.ArrayList(zjit.Refusal) = .empty;
+            if (zjit.compile(arena, io, source, path, diagnostic, if (options.report) &refusals else null)) |_| {
                 return .zjit;
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -80,7 +91,7 @@ pub fn compile(
                     const reason = diagnostic.message;
                     diagnostic.* = .{};
                     try compileLlvm(arena, source, path, options, diagnostic);
-                    return .{ .fallback = reason };
+                    return .{ .fallback = .{ .reason = reason, .refusals = refusals.items } };
                 },
             }
         },
