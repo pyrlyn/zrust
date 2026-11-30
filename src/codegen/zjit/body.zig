@@ -152,7 +152,13 @@ const Body = struct {
     /// A landing pad: what a callee throws lands there, and goes on to a cleanup block or ends the program.
     const Pad = struct {
         label: u32,
-        action: union(enum) { cleanup: schema.BlockId, terminate: schema.SymbolId },
+        action: union(enum) {
+            cleanup: schema.BlockId,
+            terminate: schema.SymbolId,
+            /// `catch_unwind`: the catch function is called with the data pointer and what was caught, the result
+            /// slot set to 1, and the code goes on at the label `done`.
+            caught: struct { data: Addr, catch_fn: Addr, result: Addr, done: u32 },
+        },
     };
 
     fn unsupported(b: *const Body, comptime what: []const u8, args: anytype) codegen.Error {
@@ -448,6 +454,14 @@ const Body = struct {
                     try b.emit("v{d} = landingpad", .{caught});
                     try b.storeScalar(.{ .v = caught, .kind = usize_kind }, try b.caughtSlot(), usize_kind);
                     try b.jump(target);
+                },
+                .caught => |caught_by| {
+                    try b.emit("v{d} = landingpad.catch", .{caught});
+                    const data = try b.loadScalar(caught_by.data, usize_kind);
+                    const catch_fn = try b.loadScalar(caught_by.catch_fn, usize_kind);
+                    _ = try b.emitCall(.{ .address = catch_fn.v }, &.{ data.v, caught }, .{});
+                    try b.storeScalar(.{ .v = try b.constant(1), .kind = usize_kind }, caught_by.result, usize_kind);
+                    try b.emit("br z{d}", .{caught_by.done});
                 },
                 // Whatever is thrown, the program ends in the panic function rustc has for that.
                 .terminate => |panic| {
@@ -2642,6 +2656,41 @@ const Body = struct {
         return place;
     }
 
+    /// `catch_unwind(try_fn, data, catch_fn)`: calls `try_fn(data)` and returns 0, or, when it unwinds, calls
+    /// `catch_fn(data, exception)` and returns 1 (`intrinsics.rustTry`, here in the calling function). What the landing
+    /// pad needs is in slots, and the destination is reached only after the paths join: no register is live into it.
+    fn catchUnwind(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
+        if (call.args.len != 3) return b.malformed("`catch_unwind` is passed {d} values", .{call.args.len});
+        const try_fn = try b.scalarOf(&call.args[0], .pointer);
+        const data = try b.scalarOf(&call.args[1], .pointer);
+        const catch_fn = try b.scalarOf(&call.args[2], .pointer);
+        const result = try b.slot(word, word);
+        const done = b.label();
+        const zero = try b.constant(0);
+        try b.storeScalar(.{ .v = zero, .kind = usize_kind }, result, usize_kind);
+        var pad: ?u32 = null;
+        // Nothing unwinds in a program that aborts, so there is nothing to catch.
+        if (b.u.source.panic_strategy == .unwind) {
+            const personality = b.u.source.eh_personality;
+            if (personality == null) return b.unsupported("unwinding on a target without landing pads", .{});
+            const data_slot = try b.slot(word, word);
+            const catch_slot = try b.slot(word, word);
+            try b.storeScalar(data, data_slot, usize_kind);
+            try b.storeScalar(catch_fn, catch_slot, usize_kind);
+            const label_of: u32 = @intCast(b.pads.items.len);
+            try b.pads.append(b.u.arena, .{ .label = label_of, .action = .{ .caught = .{ .data = data_slot, .catch_fn = catch_slot, .result = result, .done = done } } });
+            pad = label_of;
+        }
+        _ = try b.emitCall(.{ .address = try_fn.v }, &.{data.v}, .{ .pad = pad });
+        try b.emit("br z{d}", .{done});
+        try b.bind(done);
+        const destination = try b.placeOf(&call.destination);
+        const kind = try b.scalarAt(destination, "the result of `catch_unwind`");
+        try b.write(destination, .{ .scalar = try b.loadScalar(result, kind) });
+        const target = call.target orelse return b.deadEnd();
+        try b.jump(target);
+    }
+
     /// The few intrinsics without a body that zjit builds itself; the rest are refused.
     fn lowerIntrinsic(
         b: *Body,
@@ -2649,11 +2698,13 @@ const Body = struct {
         intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
     ) codegen.Error!void {
         const name = intrinsic.name;
-        const Known = enum { abort_immediate, black_box, caller_location, copy, write_bytes };
+        const Known = enum { abort_immediate, black_box, caller_location, catch_unwind, copy, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
+        if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
+            .catch_unwind => unreachable,
             .black_box => 1,
             .copy, .write_bytes => 3,
         };
@@ -2661,6 +2712,7 @@ const Body = struct {
         const destination = try b.placeOf(&call.destination);
         switch (known) {
             .abort_immediate => return b.trap(),
+            .catch_unwind => unreachable,
             // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
             .black_box => try b.write(destination, try b.read(&args[0])),
             .caller_location => {
