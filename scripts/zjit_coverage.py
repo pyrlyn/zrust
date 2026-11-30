@@ -16,8 +16,10 @@ intrinsics in `FAMILIES` are folded into one reason each unless `--no-families` 
 
 Usage:
     ZRUST_ZJIT_VERBOSE=2 cargo build ... 2> build.log
-    scripts/zjit_coverage.py build.log [more.log ...] [--top 20] [--json] [--min-coverage 90]
-    scripts/zjit_coverage.py build.log --fixed 'registers of mixed kinds' --fixed 'atomic_'
+    scripts/zjit_coverage.py [--top 20] [--json] [--min-coverage 90] < build.log
+    scripts/zjit_coverage.py --fixed 'registers of mixed kinds' --fixed 'atomic_' < build.log
+
+The log comes on standard input; several logs go in with `cat a.log b.log | scripts/zjit_coverage.py`.
 
 `--fixed <text>` (repeatable, level 2) counts as zjit's every unit whose reasons all contain one of the texts: the
 share zjit would have with those reasons fixed together.
@@ -32,6 +34,7 @@ import collections
 import json
 import re
 import sys
+import typing
 
 PREFIX = r"^zrust-codegen: (?P<unit>.+?): "
 UNIT_ZJIT = re.compile(PREFIX + r"zjit$")
@@ -75,27 +78,25 @@ def reason_of(text: str, families: bool) -> str:
     return NAME.sub(name, text)
 
 
-def read(paths: list[str], families: bool) -> dict:
+def read(lines: typing.Iterable[str], families: bool) -> dict:
     zjit_units: set[str] = set()
     first: dict[str, str] = {}
     refusals: dict[str, list[dict]] = collections.defaultdict(list)
-    for path in paths:
-        with sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace") as lines:
-            for line in lines:
-                line = line.rstrip("\n")
-                if match := UNIT_ZJIT.match(line):
-                    zjit_units.add(match["unit"])
-                elif match := UNIT_LLVM.match(line):
-                    first[match["unit"]] = reason_of(match["reason"], families)
-                elif match := REFUSAL.match(line):
-                    refusals[match["unit"]].append(
-                        {
-                            "item": match["item"] or "",
-                            "at": match["at"],
-                            "span": match["span"],
-                            "reason": reason_of(match["reason"], families),
-                        }
-                    )
+    for line in lines:
+        line = line.rstrip("\n")
+        if match := UNIT_ZJIT.match(line):
+            zjit_units.add(match["unit"])
+        elif match := UNIT_LLVM.match(line):
+            first[match["unit"]] = reason_of(match["reason"], families)
+        elif match := REFUSAL.match(line):
+            refusals[match["unit"]].append(
+                {
+                    "item": match["item"] or "",
+                    "at": match["at"],
+                    "span": match["span"],
+                    "reason": reason_of(match["reason"], families),
+                }
+            )
     return {"zjit": zjit_units, "first": first, "refusals": refusals}
 
 
@@ -179,7 +180,6 @@ def report(summary: dict) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("logs", nargs="+", help="logs with zrust-codegen's verbose output; - reads standard input")
     parser.add_argument("--top", type=int, default=DEFAULT_TOP, help="how many reasons to list")
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     parser.add_argument("--no-families", action="store_true", help="keep every atomic and SIMD intrinsic apart")
@@ -187,7 +187,7 @@ def main() -> int:
     parser.add_argument("--fixed", action="append", default=[], help="count the units refused only for reasons with this text as zjit's")
     args = parser.parse_args()
 
-    summary = summarize(read(args.logs, not args.no_families), args.top, args.fixed)
+    summary = summarize(read(sys.stdin, not args.no_families), args.top, args.fixed)
     if args.fixed and "refusals" in summary:
         summary["fixed"] = args.fixed
     print(json.dumps(summary, indent=2) if args.json else report(summary))

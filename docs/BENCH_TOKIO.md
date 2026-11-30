@@ -175,7 +175,7 @@ variant; wall time by up to 5 s (the third zjit run), so the wall times are less
 
 With `ZRUST_ZJIT_VERBOSE=2` (T21, [`ZJIT.md`](ZJIT.md#every-refusal-of-a-unit)) the same build lists every refusal of
 the units zjit leaves to LLVM, not only the first; `scripts/zjit_coverage.py` sums them up. One build on 30 November
-2026, same tokio commit and machine, read by `scripts/zjit_coverage.py build.log`:
+2026, same tokio commit and machine, read by `scripts/zjit_coverage.py < build.log`:
 
 - 11,561 units, 10,503 on zjit (90.8%) and 1,058 on LLVM, as after T20: the report changes nothing it reports on.
 - 7,601 refusals in those 1,058 units. 926 units have one reason, 103 two, 18 three, 10 four, 1 five.

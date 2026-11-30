@@ -500,7 +500,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     const coverage = b.addSystemCommand(&.{"python3"});
     coverage.setName("count the refusals with scripts/zjit_coverage.py");
     coverage.addFileArg(b.path("scripts/zjit_coverage.py"));
-    coverage.addFileArg(log);
+    coverage.setStdIn(.{ .lazy_path = log });
     coverage.expectStdOutMatch("zjit share: 50.0%");
     coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
     coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");

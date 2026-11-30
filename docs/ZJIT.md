@@ -45,8 +45,8 @@ zrust-codegen: <unit>:     zrmir: {"cast":{"pad_i32_count":0,"prefix":[],"rest_o
 zrust-codegen: <unit>: refused 3/3 in the unit: debug info of line directives alone is not supported by zjit
 ```
 
-[`scripts/zjit_coverage.py`](../scripts/zjit_coverage.py) reads such output (a Cargo log, or the standard error of a
-`zrust` build) and prints the units on zjit and on LLVM and zjit's share, the first refusals by reason, and from level 2:
+[`scripts/zjit_coverage.py`](../scripts/zjit_coverage.py) reads such output on standard input (a Cargo log, or the
+standard error of a `zrust` build) and prints the units on zjit and on LLVM and zjit's share, the first refusals by reason, and from level 2:
 every refusal by reason, the units that have each reason, how many units have one, two or more distinct reasons, and
 the units each reason alone keeps on LLVM, which fixing it would move to zjit. A reason is the refusal with its names
 (types, symbols, files) replaced by `_`; kinds (an intrinsic, a cast, an operator) stay, and the atomic and SIMD
@@ -54,7 +54,7 @@ intrinsics are one reason each. `--json` prints the same as JSON, and `--min-cov
 
 ```sh
 ZRUST_ZJIT_VERBOSE=2 cargo test -p tokio --features full --lib --tests --no-run 2> build.log
-scripts/zjit_coverage.py build.log
+scripts/zjit_coverage.py < build.log
 ```
 
 ## How a body is lowered
