@@ -30,6 +30,8 @@ const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
 const KEEP_ENV: &str = "ZRUST_KEEP_ZRMIR";
 /// When set, the ZRMIR files are all the compilation produces: no code is generated and nothing is linked.
 const ZRMIR_ONLY_ENV: &str = "ZRUST_ZRMIR_ONLY";
+/// The codegen unit of the atomic helpers `zrust-codegen --helpers` writes (`src/codegen/atomics.zig`).
+const HELPERS_UNIT: &str = "zrust_atomics";
 /// When set, the number of threads `zrust-codegen` gets, instead of what the jobserver lets the crate have.
 const THREADS_ENV: &str = "ZRUST_CODEGEN_THREADS";
 
@@ -119,6 +121,10 @@ impl CodegenBackend for ZrustBackend {
         let count = threads.count.to_string();
         let zrmirs = units.iter().map(|unit| &unit.zrmir);
         let objects = units.iter().map(|unit| &unit.object);
+        // The helpers the atomics of what zjit compiles call, if any unit has one: one more object of the crate.
+        let helpers = outputs.temp_path_for_cgu(OutputType::Object, HELPERS_UNIT);
+        // A file left by an earlier build of the crate would otherwise be taken for one of this build.
+        let _ = std::fs::remove_file(&helpers);
         // One `run` for the whole crate: rustc_public's handles are only valid inside it.
         let encode_all = |each: &mut dyn FnMut(usize, zrmir::Module)| {
             let encoded = rustc_public::rustc_internal::run(tcx, || {
@@ -148,7 +154,7 @@ impl CodegenBackend for ZrustBackend {
                     .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
             } else {
                 run_codegen(&codegen, |command| {
-                    command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects)
+                    command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects).arg("--helpers").arg(&helpers)
                 })
                 .err()
                 .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
@@ -156,7 +162,7 @@ impl CodegenBackend for ZrustBackend {
         } else {
             // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
             // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
-            stream_codegen(&codegen, &count, zrmirs, objects, |send| {
+            stream_codegen(&codegen, &count, &helpers, zrmirs, objects, |send| {
                 encode_all(&mut |_, module| {
                     let bytes = binary::to_vec(&module)
                         .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: cannot encode ZRMIR: {error}")));
@@ -202,6 +208,18 @@ impl CodegenBackend for ZrustBackend {
                 ModuleKind::Regular => compiled.modules.push(module),
                 ModuleKind::Allocator => compiled.allocator_module = Some(module),
             }
+        }
+        if helpers.exists() {
+            compiled.modules.push(CompiledModule {
+                name: HELPERS_UNIT.to_owned(),
+                kind: ModuleKind::Regular,
+                object: Some(helpers),
+                global_asm_object: None,
+                dwarf_object: None,
+                bytecode: None,
+                assembly: None,
+                llvm_ir: None,
+            });
         }
         Box::new(compiled)
     }
@@ -304,12 +322,14 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
 fn stream_codegen<'a>(
     codegen: &OsStr,
     threads: &str,
+    helpers: &Path,
     zrmirs: impl Iterator<Item = &'a PathBuf>,
     objects: impl Iterator<Item = &'a PathBuf>,
     encode: impl FnOnce(&mut dyn FnMut(&[u8])),
 ) -> Result<(), String> {
     let mut command = Command::new(codegen);
     command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
+    command.arg("--helpers").arg(helpers);
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
     // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write

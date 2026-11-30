@@ -4,6 +4,7 @@ const llvm = @import("llvm_c");
 const codegen = @import("codegen.zig");
 const zrmir = @import("zrmir.zig");
 const zjit = @import("codegen/zjit.zig");
+const atomics = @import("codegen/atomics.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>] [--stdin]
@@ -14,6 +15,8 @@ const usage =
     \\  --out      where to write the results: one file for each module, in the same order
     \\  --emit     what to write: object files (the default) or the LLVM IR as text
     \\  --check    decode and validate the modules, generate nothing
+    \\  --helpers  where to write the helper functions the atomics of what zjit compiles call, as one more object
+    \\             file of the crate; nothing is written when no module needs one. Without it zjit refuses atomics.
     \\  --threads  how many modules to deal with at a time, this thread included (the default: one per core)
     \\  --stdin    read the modules from the standard input instead of the --in files, which then only name them:
     \\             each is its length in bytes (8, little-endian) followed by the module, in the order of --in.
@@ -130,6 +133,7 @@ test Verbosity {
 test {
     // The tests of the zjit lowering's own helpers.
     _ = zjit;
+    _ = atomics;
 }
 
 /// The module this thread is compiling, for a panic to name: a crash takes every module of the process with it, and
@@ -152,6 +156,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var check = false;
     var from_stdin = false;
+    var helpers: ?[]const u8 = null;
     var inputs: []const []const u8 = &.{};
     var outputs: []const []const u8 = &.{};
     var options: codegen.Options = .{};
@@ -178,6 +183,14 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         } else if (std.mem.eql(u8, arg, "--check")) {
             check = true;
+        } else if (std.mem.eql(u8, arg, "--helpers")) {
+            at += 1;
+            if (at >= args.len) {
+                std.debug.print("zrust-codegen: --helpers takes a file\n{s}", .{usage});
+                return 2;
+            }
+            helpers = args[at];
+            atomics.enabled = true;
         } else if (std.mem.eql(u8, arg, "--stdin")) {
             from_stdin = true;
         } else if (std.mem.eql(u8, arg, "--in")) {
@@ -253,8 +266,19 @@ pub fn main(init: std.process.Init) !u8 {
         try group.await(io);
     }
 
-    // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
     var failed = false;
+    if (helpers) |path| if (!atomics.registry.empty()) {
+        var diagnostic: zrmir.Diagnostic = .{};
+        atomics.registry.write(results, path, &diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.CodegenFailed => {
+                std.debug.print("zrust-codegen: {s}: {s}\n", .{ path, diagnostic.message });
+                failed = true;
+            },
+        };
+    };
+
+    // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
     for (units) |*unit| switch (unit.result) {
         .compiled => {},
         .zjit => if (verbose) std.debug.print("zrust-codegen: {s}: zjit\n", .{unit.in}),

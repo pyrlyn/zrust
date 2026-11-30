@@ -459,22 +459,22 @@ fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []con
 
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
 fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
-    // zjit has no atomic instructions.
-    const atomic = b.path("tests/run-pass/statics.rs");
-    const flags: []const []const u8 = &.{ "-C", "panic=abort", "-C", "default-linker-libraries" };
-    const strict = addZrustRustc(b, "refuse an atomic under ZRUST_BACKEND=zjit", atomic, flags);
+    // zjit has no casts between floats and 128-bit integers.
+    const refused = b.path("tests/zjit-refusals/wide_cast.rs");
+    const flags: []const []const u8 = &.{};
+    const strict = addZrustRustc(b, "refuse a float-to-i128 cast under ZRUST_BACKEND=zjit", refused, flags);
     strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     strict.addArg("-o");
-    _ = strict.addOutputFileArg("statics");
+    _ = strict.addOutputFileArg("wide_cast");
     strict.expectStdErrMatch("is not supported by zjit");
-    strict.expectStdErrMatch("the intrinsic `atomic_");
+    strict.expectStdErrMatch("the cast `float_to_int` to a 128-bit integer");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
-    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", atomic, flags);
+    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
-    _ = fallback.addOutputFileArg("statics");
+    _ = fallback.addOutputFileArg("wide_cast");
     fallback.expectStdErrMatch("LLVM, zjit refused it: ");
     fallback.expectExitCode(0);
     step.dependOn(&fallback.step);
@@ -487,9 +487,9 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     _ = report.addOutputFileArg("many");
     report.expectStdErrMatch("LLVM, zjit refused it: ");
     report.expectStdErrMatch("refused 1/");
-    report.expectStdErrMatch("the intrinsic `atomic_load` is not supported by zjit");
+    report.expectStdErrMatch("a C-variadic function is not supported by zjit");
     report.expectStdErrMatch("the intrinsic `saturating_add` is not supported by zjit");
-    report.expectStdErrMatch("the intrinsic `arith_offset` is not supported by zjit");
+    report.expectStdErrMatch("SECTIONED` in the section `");
     report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
@@ -504,7 +504,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     coverage.expectStdOutMatch("zjit share: 50.0%");
     coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
     coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
-    coverage.expectStdOutMatch("the intrinsic `atomic_*`");
+    coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);
     step.dependOn(&coverage.step);
 

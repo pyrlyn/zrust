@@ -1,32 +1,38 @@
 // A program with something zjit refuses in several functions, and two such things in one, for the report of every
 // refusal (`ZRUST_ZJIT_VERBOSE=2`, docs/ZJIT.md). LLVM compiles the unit, so the program still runs.
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(1);
-
-/// An atomic read: the intrinsic `atomic_load`.
-#[inline(never)]
-fn atomic_read() -> usize {
-    COUNTER.load(Ordering::Acquire)
+unsafe extern "C" {
+    fn abs(x: i32) -> i32;
+    fn snprintf(buffer: *mut u8, size: usize, format: *const u8, ...) -> i32;
 }
 
-/// A pointer moved with wrapping arithmetic: the intrinsic `arith_offset`, in `core`'s `wrapping_offset`.
+/// A call of a C-variadic function. `abs` keeps the unit's C calls company.
 #[inline(never)]
-fn moved(bytes: &[u8; 3], by: isize) -> u8 {
-    unsafe { *bytes.as_ptr().wrapping_offset(by) }
+fn printed(x: i32) -> i32 {
+    let mut buffer = [0u8; 8];
+    unsafe { snprintf(buffer.as_mut_ptr(), buffer.len(), b"%d\0".as_ptr(), abs(x)) }
+}
+
+/// A static in a section of its own, which zjit does not place.
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__zrust")]
+#[cfg_attr(not(target_os = "macos"), link_section = ".data.zrust")]
+static SECTIONED: u32 = 5;
+
+
+/// Two refusals in one body: floats cast to 128-bit integers, signed and unsigned.
+/// (The line and the columns of this function's body are part of what the test expects.)
+#[inline(never)]
+fn two_refusals(x: f64, y: f64) -> (i128, u128) {
+    // The casts are the first two statements of the body, on line 29.
+    //
+    (x as i128, y as u128)
 }
 
 /// The intrinsic `saturating_add`, in `core`'s `u8::saturating_add`.
 #[inline(never)]
 fn saturated(a: u8, b: u8) -> u8 {
     a.saturating_add(b)
-}
-
-/// Two refusals in one body: floats cast to 128-bit integers, signed and unsigned.
-#[inline(never)]
-fn two_refusals(x: f64, y: f64) -> (i128, u128) {
-    (x as i128, y as u128)
 }
 
 /// The bits of a 128-bit integer counted: the intrinsic `ctpop`, which zjit builds for 64 bits at most.
@@ -39,5 +45,5 @@ fn main() {
     let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
     let sum = saturated(black_box(200), black_box(100));
     let bits = ones(black_box(u128::MAX - 1));
-    println!("{} {} {} {} {} {}", atomic_read(), moved(&black_box([1, 2, 3]), black_box(2)), sum, signed, unsigned, bits);
+    println!("{} {} {} {} {} {}", printed(black_box(-12)), black_box(SECTIONED), sum, signed, unsigned, bits);
 }

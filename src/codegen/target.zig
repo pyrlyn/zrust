@@ -11,7 +11,16 @@ pub fn createMachine(
     source: *const zrmir.schema.Module,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!llvm.LLVMTargetMachineRef {
-    const target = &source.target;
+    return createMachineFor(arena, &source.target, source.opt_level, diagnostic);
+}
+
+/// The machine for `target` at `opt_level`, without the rest of a module.
+pub fn createMachineFor(
+    arena: std.mem.Allocator,
+    target: *const zrmir.schema.Target,
+    opt_level: zrmir.schema.OptLevel,
+    diagnostic: *zrmir.Diagnostic,
+) codegen.Error!llvm.LLVMTargetMachineRef {
     if (archOf(target.llvm_target) == null) {
         const name = archName(target.llvm_target);
         return codegen.fail(diagnostic, arena, "the architecture `{s}` is not supported yet", .{name});
@@ -26,7 +35,7 @@ pub fn createMachine(
     }
 
     // The same mapping rustc's own LLVM backend uses, so both compile a crate for the same machine.
-    const level: llvm.LLVMCodeGenOptLevel = switch (source.opt_level) {
+    const level: llvm.LLVMCodeGenOptLevel = switch (opt_level) {
         .none => llvm.LLVMCodeGenLevelNone,
         .less => llvm.LLVMCodeGenLevelLess,
         .more, .size, .size_min => llvm.LLVMCodeGenLevelDefault,
