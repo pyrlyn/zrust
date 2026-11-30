@@ -573,13 +573,7 @@ const Body = struct {
         b.ret = try b.classify(&b.fn_abi.ret);
         switch (b.ret) {
             // `sret`: x8 on AArch64, the first argument register on x86-64.
-            .indirect => {
-                const p = try b.param(.i64);
-                b.ret_pointer_slot = try b.slot(word, word);
-                try b.out.appendSlice(u.arena, "entry:\n");
-                const base, const disp = try b.based(b.ret_pointer_slot.?);
-                try b.emit("store v{d} {d} v{d}", .{ base, disp, p });
-            },
+            .indirect => b.ret_pointer = try b.param(.i64),
             .pair => |pair| {
                 b.ret_ty = try b.tyOf(pair.a);
                 b.ret_ty2 = try b.tyOf(pair.b);
@@ -612,7 +606,13 @@ const Body = struct {
         }
         try b.stackFits(b.params.items, b.params_narrow.items);
 
-        if (b.ret_pointer_slot == null) try b.out.appendSlice(u.arena, "entry:\n");
+        try b.out.appendSlice(u.arena, "entry:\n");
+        // After the parameters, which are the first registers.
+        if (b.ret_pointer) |p| {
+            b.ret_pointer_slot = try b.slot(word, word);
+            const base, const disp = try b.based(b.ret_pointer_slot.?);
+            try b.emit("store v{d} {d} v{d}", .{ base, disp, p });
+        }
         const locals = try u.arena.alloc(Place, mir.locals.len);
         // The result returned in memory is where the pointer in `ret_pointer_slot` points; each block loads it.
         locals[0] = if (b.ret_pointer_slot != null) .{
