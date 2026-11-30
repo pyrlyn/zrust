@@ -101,6 +101,12 @@ const half_bytes = 8;
 const gp_arg_regs_x86_64 = 6;
 /// The shift amounts of a 128-bit integer are taken modulo its width.
 const wide_shift_mask = wide_bits - 1;
+/// The masks and the multiplier of a population count (Hacker's Delight 5-2).
+const pop_mask_1: i64 = 0x5555_5555_5555_5555;
+const pop_mask_2: i64 = 0x3333_3333_3333_3333;
+const pop_mask_4: i64 = 0x0f0f_0f0f_0f0f_0f0f;
+const pop_bytes_sum: i64 = 0x0101_0101_0101_0101;
+const pop_sum_shift = 56;
 /// The bit a 64-bit register is shifted right by to spread its sign over all of it.
 const sign_shift = 63;
 const usize_kind: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = 64, .signed = false } }, .valid_range = null };
@@ -2691,6 +2697,32 @@ const Body = struct {
         try b.jump(target);
     }
 
+    /// The number of bits set in a 64-bit register: sums of bits in ever wider fields, then of the bytes by a product.
+    fn popCount(b: *Body, x: VReg) codegen.Error!VReg {
+        const pairs = try b.arith("sub", x, try b.arithImm("and", try b.arithImm("shr", x, 1), pop_mask_1));
+        const quads = try b.arith("add", try b.arithImm("and", pairs, pop_mask_2), try b.arithImm("and", try b.arithImm("shr", pairs, 2), pop_mask_2));
+        const bytes = try b.arithImm("and", try b.arith("add", quads, try b.arithImm("shr", quads, 4)), pop_mask_4);
+        return b.arithImm("shr", try b.arithImm("mul", bytes, pop_bytes_sum), pop_sum_shift);
+    }
+
+    /// The smaller of a count and `limit`.
+    fn atMost(b: *Body, v: VReg, limit: u32) codegen.Error!VReg {
+        const result = b.vreg();
+        const big = b.label();
+        const small = b.label();
+        const join = b.label();
+        const max = try b.constant(limit);
+        try b.emit("cbr ugt v{d} v{d} z{d} z{d}", .{ v, max, big, small });
+        try b.bind(big);
+        try b.emit("v{d} = copy v{d}", .{ result, max });
+        try b.emit("br z{d}", .{join});
+        try b.bind(small);
+        try b.emit("v{d} = copy v{d}", .{ result, v });
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return result;
+    }
+
     /// The few intrinsics without a body that zjit builds itself; the rest are refused.
     fn lowerIntrinsic(
         b: *Body,
@@ -2698,14 +2730,14 @@ const Body = struct {
         intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
     ) codegen.Error!void {
         const name = intrinsic.name;
-        const Known = enum { abort_immediate, black_box, caller_location, catch_unwind, copy, write_bytes };
+        const Known = enum { abort_immediate, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box => 1,
+            .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => 1,
             .copy, .write_bytes => 3,
         };
         if (args.len != expected) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
@@ -2713,6 +2745,25 @@ const Body = struct {
         switch (known) {
             .abort_immediate => return b.trap(),
             .catch_unwind => unreachable,
+            .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
+                const operand = try b.scalarOf(&args[0], .int);
+                const info = try b.intInfo(operand.kind);
+                // The bits of the type alone: a signed value was loaded extended.
+                const x = if (info.bits < 64) try b.arithImm("and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;
+                const counted = switch (known) {
+                    .ctpop => try b.popCount(x),
+                    // The trailing zeros are the ones of `!x & (x - 1)`; of 0 that is all 64, the width of the type.
+                    .cttz, .cttz_nonzero => try b.atMost(try b.popCount(try b.arith("and", try b.arithImm("xor", x, -1), try b.arithImm("sub", x, 1))), info.bits),
+                    // The bits from the highest one set down, counted, taken from the width of the type.
+                    else => leading: {
+                        var smeared = x;
+                        var shift: i64 = 1;
+                        while (shift < 64) : (shift *= 2) smeared = try b.arith("or", smeared, try b.arithImm("shr", smeared, shift));
+                        break :leading try b.arith("sub", try b.constant(info.bits), try b.popCount(smeared));
+                    },
+                };
+                try b.write(destination, .{ .scalar = .{ .v = counted, .kind = try b.scalarAt(destination, "a bit count") } });
+            },
             // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
             .black_box => try b.write(destination, try b.read(&args[0])),
             .caller_location => {
