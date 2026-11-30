@@ -29,10 +29,10 @@ fn two_refusals(x: f64, y: f64) -> (i128, u128) {
     (x as i128, y as u128)
 }
 
-/// The intrinsic `saturating_add`, in `core`'s `u8::saturating_add`.
+/// The intrinsic `bswap`, in `core`'s `u32::swap_bytes`.
 #[inline(never)]
-fn saturated(a: u8, b: u8) -> u8 {
-    a.saturating_add(b)
+fn swapped(a: u32) -> u32 {
+    a.swap_bytes()
 }
 
 /// The bits of a 128-bit integer counted: the intrinsic `ctpop`, which zjit builds for 64 bits at most.
@@ -43,7 +43,7 @@ fn ones(x: u128) -> u32 {
 
 fn main() {
     let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
-    let sum = saturated(black_box(200), black_box(100));
+    let sum = swapped(black_box(0x0102_0304));
     let bits = ones(black_box(u128::MAX - 1));
     println!("{} {} {} {} {} {}", printed(black_box(-12)), black_box(SECTIONED), sum, signed, unsigned, bits);
 }

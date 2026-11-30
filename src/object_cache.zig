@@ -1,0 +1,302 @@
+//! A cache of the object files LLVM writes, keyed by what they are made from: the bytes of a ZRMIR module and
+//! everything outside of it that decides the object (this program, the LLVM it loads, the code generator and the kind
+//! of output asked for). A module that comes again, in another compilation, another target directory or another
+//! checkout, is copied out of the cache instead of being compiled. `docs/ZRMIR.md` §8 describes it.
+//!
+//! The cache is off unless `ZRUST_OBJECT_CACHE` names its directory. Any number of `zrust-codegen` processes may use
+//! one directory at a time: an entry is written under a temporary name and renamed into place, so a reader sees a whole
+//! object file or none. A failure of the cache is never a failure of the build: an entry that cannot be read is a miss,
+//! and one that cannot be written is left out.
+
+const std = @import("std");
+
+/// The directory of the cache. Unset or empty leaves the cache off.
+pub const dir_env = "ZRUST_OBJECT_CACHE";
+/// The most the cache may hold, in MiB, before its least recently used entries are removed.
+pub const max_env = "ZRUST_OBJECT_CACHE_MAX_MB";
+
+const bytes_per_mib = 1024 * 1024;
+/// What `ZRUST_OBJECT_CACHE_MAX_MB` defaults to: 10 GiB, a few clean builds of a large workspace in debug.
+pub const default_max_mib = 10 * 1024;
+/// Once past its limit, the cache is trimmed to this share of it, so that the next few compilations do not have to
+/// trim it again.
+const trim_to_percent = 80;
+/// Changes whenever the way keys are made or entries are laid out changes, so that an old cache is simply missed.
+const layout_version = "zrust-object-cache-1";
+/// How far into a module the `opt_level` field is looked for (`peekOptLevel`). It follows the target, which is a few
+/// hundred bytes long; a module where it is further away is treated as one whose level is unknown.
+const peek_window = 4096;
+/// Entries are spread over directories named by the first hex digits of their key, so that none grows too large.
+const fanout_digits = 2;
+const entry_extension = ".o";
+
+const Hash = std.crypto.hash.Blake3;
+pub const Digest = [Hash.digest_length]u8;
+/// The name of an entry: its key in lowercase hex.
+pub const Key = [Hash.digest_length * 2]u8;
+
+/// What every key of one `zrust-codegen` process has in common: anything besides the module that decides the object.
+pub fn salt(program: []const u8, llvm_version: []const u8, backend: []const u8, output: []const u8) Digest {
+    var hash = Hash.init(.{});
+    for ([_][]const u8{ layout_version, program, llvm_version, backend, output }) |part| {
+        // Each part is preceded by its length, so that no two different lists of parts hash the same bytes.
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, part.len, .little);
+        hash.update(&length);
+        hash.update(part);
+    }
+    var digest: Digest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+/// The key of the object file compiled from `module` by the process `salt` describes.
+pub fn key(process_salt: *const Digest, module: []const u8) Key {
+    var hash = Hash.init(.{});
+    hash.update(process_salt);
+    hash.update(module);
+    var digest: Digest = undefined;
+    hash.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// The value of the module's `opt_level` field, read from the text without decoding it. Null when it is not within
+/// the first `peek_window` bytes, as in a module that is not in canonical form.
+pub fn peekOptLevel(module: []const u8) ?[]const u8 {
+    const field = "\"opt_level\":\"";
+    const window = module[0..@min(module.len, peek_window)];
+    const start = (std.mem.indexOf(u8, window, field) orelse return null) + field.len;
+    const length = std.mem.indexOfScalar(u8, window[start..], '"') orelse return null;
+    return window[start..][0..length];
+}
+
+/// How large the cache may grow: `ZRUST_OBJECT_CACHE_MAX_MB`, a positive number of MiB, or the default.
+pub fn maxBytes(value: ?[]const u8) error{InvalidValue}!u64 {
+    const text = value orelse return default_max_mib * bytes_per_mib;
+    if (text.len == 0) return default_max_mib * bytes_per_mib;
+    const mib = std.fmt.parseInt(u64, text, 10) catch return error.InvalidValue;
+    if (mib == 0) return error.InvalidValue;
+    return std.math.mul(u64, mib, bytes_per_mib) catch error.InvalidValue;
+}
+
+/// Removes the file at `path` if there is one, before an object is written there. The file may be a hard link of an
+/// object rustc keeps in its incremental directory (it links them there and back), and writing into it would change
+/// that object as well.
+pub fn unlinkOutput(io: std.Io, path: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+}
+
+pub const Cache = struct {
+    dir: std.Io.Dir,
+    salt: Digest,
+    max_bytes: u64,
+    hits: std.atomic.Value(usize) = .init(0),
+    misses: std.atomic.Value(usize) = .init(0),
+    stored: std.atomic.Value(usize) = .init(0),
+
+    /// Opens the cache at `path`, creating the directory if need be. Null when it can be neither opened nor created:
+    /// the build goes on without it.
+    pub fn open(io: std.Io, path: []const u8, process_salt: Digest, max_bytes: u64) ?Cache {
+        const dir = std.Io.Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } }) catch return null;
+        return .{ .dir = dir, .salt = process_salt, .max_bytes = max_bytes };
+    }
+
+    pub fn close(cache: *Cache, io: std.Io) void {
+        cache.dir.close(io);
+    }
+
+    /// Copies the entry of `module_key` to `out_path`. False, a miss, when there is none or it cannot be copied.
+    pub fn fetch(cache: *Cache, io: std.Io, module_key: *const Key, out_path: []const u8) bool {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, module_key);
+        unlinkOutput(io, out_path);
+        cache.dir.copyFile(name, std.Io.Dir.cwd(), out_path, io, .{}) catch {
+            _ = cache.misses.fetchAdd(1, .monotonic);
+            return false;
+        };
+        // The time of the last use, which trimming goes by. Losing it only makes the entry look older.
+        cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        _ = cache.hits.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    /// Copies the object file at `out_path`, just compiled, into the cache as the entry of `module_key`.
+    pub fn store(cache: *Cache, io: std.Io, module_key: *const Key, out_path: []const u8) void {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, module_key);
+        std.Io.Dir.cwd().copyFile(out_path, cache.dir, name, io, .{ .make_path = true }) catch return;
+        _ = cache.stored.fetchAdd(1, .monotonic);
+    }
+
+    /// Removes the least recently used entries while the cache holds more than `max_bytes`, down to `trim_to_percent`
+    /// of it. Entries another process removes or adds meanwhile are simply missed or kept.
+    pub fn trim(cache: *Cache, io: std.Io, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const Entry = struct { name: []const u8, size: u64, used: i96 };
+        var entries: std.ArrayList(Entry) = .empty;
+        var total: u64 = 0;
+        var walker = try cache.dir.walk(arena);
+        defer walker.deinit();
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, entry_extension)) continue;
+            const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
+            try entries.append(arena, .{ .name = try arena.dupe(u8, entry.path), .size = stat.size, .used = stat.mtime.nanoseconds });
+            total += stat.size;
+        }
+        if (total <= cache.max_bytes) return;
+
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn older(_: void, a: Entry, b: Entry) bool {
+                return a.used < b.used;
+            }
+        }.older);
+        const goal = cache.max_bytes / 100 * trim_to_percent;
+        for (entries.items) |entry| {
+            if (total <= goal) break;
+            cache.dir.deleteFile(io, entry.name) catch continue;
+            total -= entry.size;
+        }
+    }
+};
+
+const entry_name_len = fanout_digits + 1 + @typeInfo(Key).array.len + entry_extension.len;
+
+/// `ab/abcdef….o` for the key `abcdef…`.
+fn entryName(buffer: *[entry_name_len]u8, module_key: *const Key) []const u8 {
+    return std.fmt.bufPrint(buffer, "{s}{s}{s}{s}", .{
+        module_key[0..fanout_digits],
+        std.fs.path.sep_str,
+        module_key,
+        entry_extension,
+    }) catch unreachable;
+}
+
+const testing = std.testing;
+
+test "a key depends on the module and on everything in the salt, and on nothing else" {
+    const base = salt("program", "22.1.8", "llvm", "obj");
+    const module = "{\"magic\":\"ZRMIR\",\"version\":9}";
+    // The same inputs make the same key, in this process and in any other: the key is a pure function of them.
+    try testing.expectEqualStrings(&key(&base, module), &key(&salt("program", "22.1.8", "llvm", "obj"), module));
+    // A file name: lowercase hex digits only.
+    for (key(&base, module)) |digit| try testing.expect(std.ascii.isDigit(digit) or (digit >= 'a' and digit <= 'f'));
+    const others = [_]Digest{
+        salt("program2", "22.1.8", "llvm", "obj"),
+        salt("program", "22.1.9", "llvm", "obj"),
+        salt("program", "22.1.8", "auto", "obj"),
+        salt("program", "22.1.8", "llvm", "llvm-ir"),
+        // The parts are delimited: moving a byte from one to the next is another salt.
+        salt("progra", "m22.1.8", "llvm", "obj"),
+    };
+    for (others) |other| try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&other, module)));
+    try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&base, module ++ " ")));
+}
+
+test peekOptLevel {
+    try testing.expectEqualStrings("none", peekOptLevel("{\"magic\":\"ZRMIR\",\"target\":{},\"opt_level\":\"none\",\"x\":1}").?);
+    try testing.expectEqualStrings("aggressive", peekOptLevel("{\"opt_level\":\"aggressive\"}").?);
+    try testing.expectEqual(null, peekOptLevel("{\"magic\":\"ZRMIR\"}"));
+    try testing.expectEqual(null, peekOptLevel("{\"opt_level\":\"none"));
+    const padding: [peek_window]u8 = @splat('x');
+    const far = "{\"pad\":\"" ++ padding ++ "\",\"opt_level\":\"none\"}";
+    try testing.expectEqual(null, peekOptLevel(far));
+}
+
+test maxBytes {
+    try testing.expectEqual(default_max_mib * bytes_per_mib, try maxBytes(null));
+    try testing.expectEqual(default_max_mib * bytes_per_mib, try maxBytes(""));
+    try testing.expectEqual(5 * bytes_per_mib, try maxBytes("5"));
+    try testing.expectError(error.InvalidValue, maxBytes("0"));
+    try testing.expectError(error.InvalidValue, maxBytes("-1"));
+    try testing.expectError(error.InvalidValue, maxBytes("lots"));
+    try testing.expectError(error.InvalidValue, maxBytes("99999999999999999999"));
+}
+
+test "a stored object is fetched again, and a missing one is a miss" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const cache_path = try std.fs.path.join(testing.allocator, &.{ root, "cache" });
+    defer testing.allocator.free(cache_path);
+    const built = try std.fs.path.join(testing.allocator, &.{ root, "built.o" });
+    defer testing.allocator.free(built);
+    const fetched = try std.fs.path.join(testing.allocator, &.{ root, "fetched.o" });
+    defer testing.allocator.free(fetched);
+
+    var cache = Cache.open(io, cache_path, salt("p", "l", "llvm", "obj"), bytes_per_mib).?;
+    defer cache.close(io);
+    const module_key = key(&cache.salt, "module");
+    try testing.expect(!cache.fetch(io, &module_key, fetched));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = "object bytes" });
+    cache.store(io, &module_key, built);
+    try testing.expect(cache.fetch(io, &module_key, fetched));
+    const bytes = try tmp.dir.readFileAlloc(io, "fetched.o", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("object bytes", bytes);
+    try testing.expectEqual(1, cache.hits.load(.monotonic));
+    try testing.expectEqual(1, cache.misses.load(.monotonic));
+    try testing.expectEqual(1, cache.stored.load(.monotonic));
+}
+
+test "trimming removes the least recently used entries first" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const cache_path = try std.fs.path.join(testing.allocator, &.{ root, "cache" });
+    defer testing.allocator.free(cache_path);
+    const built = try std.fs.path.join(testing.allocator, &.{ root, "built.o" });
+    defer testing.allocator.free(built);
+
+    const entry_size = 1000;
+    // Room for two entries and a half: the third one stored pushes the cache past its limit.
+    var cache = Cache.open(io, cache_path, salt("p", "l", "llvm", "obj"), entry_size * 5 / 2).?;
+    defer cache.close(io);
+    const zeros: [entry_size]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = &zeros });
+    const keys = [_]Key{ key(&cache.salt, "a"), key(&cache.salt, "b"), key(&cache.salt, "c") };
+    for (&keys, 0..) |*module_key, age| {
+        cache.store(io, module_key, built);
+        // Oldest first, a second apart, whatever the resolution of the file system's clock.
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const seconds: i96 = @intCast(keys.len - age);
+        try cache.dir.setTimestamps(io, entryName(&name_buffer, module_key), .{
+            .access_timestamp = .now,
+            .modify_timestamp = .{ .new = .{ .nanoseconds = (std.Io.Timestamp.now(io, .real).nanoseconds - seconds * std.time.ns_per_s) } },
+        });
+    }
+    try cache.trim(io, testing.allocator);
+    // The goal is 80% of 2,500 bytes, 2,000: removing the oldest entry is enough, and the two newer ones stay.
+    const fetched = try std.fs.path.join(testing.allocator, &.{ root, "fetched.o" });
+    defer testing.allocator.free(fetched);
+    try testing.expect(!cache.fetch(io, &keys[0], fetched));
+    try testing.expect(cache.fetch(io, &keys[1], fetched));
+    try testing.expect(cache.fetch(io, &keys[2], fetched));
+}
+
+test "an object written over a hard link leaves the other name alone" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const out = try std.fs.path.join(testing.allocator, &.{ root, "unit.o" });
+    defer testing.allocator.free(out);
+
+    // As rustc leaves it: the incremental directory's copy of an object and the output path are one file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "saved.o", .data = "previous object" });
+    try tmp.dir.hardLink("saved.o", tmp.dir, "unit.o", io, .{});
+    unlinkOutput(io, out);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out, .data = "new object" });
+
+    const saved = try tmp.dir.readFileAlloc(io, "saved.o", testing.allocator, .unlimited);
+    defer testing.allocator.free(saved);
+    try testing.expectEqualStrings("previous object", saved);
+}

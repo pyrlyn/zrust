@@ -41,7 +41,13 @@ const Addr = struct {
     base: Base,
     disp: i64 = 0,
 
-    const Base = union(enum) { slot: u32, vreg: VReg };
+    const Base = union(enum) {
+        slot: u32,
+        /// A slot of more than `slot_align_max` bytes of alignment, whose address is rounded up where it is used:
+        /// kept in a register, the address would be live into the landing pads of the function.
+        aligned: struct { slot: u32, @"align": u64 },
+        vreg: VReg,
+    };
 
     fn offset(a: Addr, by: u64) Addr {
         return .{ .base = a.base, .disp = a.disp +% @as(i64, @bitCast(by)) };
@@ -320,9 +326,14 @@ const Body = struct {
         }
         // Room to round the address up to the alignment.
         try b.slots.append(b.u.arena, .{ .size = size + al - slot_align_max, .@"align" = slot_align_max });
+        return .{ .base = .{ .aligned = .{ .slot = index, .@"align" = al } } };
+    }
+
+    /// The address of an over-aligned slot (`Addr.Base.aligned`): the slot's, rounded up to the alignment.
+    fn alignedSlotAddress(b: *Body, index: u32, alignment: u64) codegen.Error!VReg {
         const start = try b.slotAddress(index);
-        const rounded = try b.arithImm("add", start, @intCast(al - 1));
-        return .{ .base = .{ .vreg = try b.arithImm("and", rounded, -@as(i64, @intCast(al))) } };
+        const rounded = try b.arithImm("add", start, @intCast(alignment - 1));
+        return b.arithImm("and", rounded, -@as(i64, @intCast(alignment)));
     }
 
     fn slotAddress(b: *Body, index: u32) codegen.Error!VReg {
@@ -335,6 +346,7 @@ const Body = struct {
     fn based(b: *Body, a: Addr) codegen.Error!struct { VReg, i32 } {
         const base = switch (a.base) {
             .slot => |index| try b.slotAddress(index),
+            .aligned => |aligned| try b.alignedSlotAddress(aligned.slot, aligned.@"align"),
             .vreg => |v| v,
         };
         if (std.math.cast(i32, a.disp)) |disp| return .{ base, disp };
@@ -1255,6 +1267,42 @@ const Body = struct {
             else => try b.mulOverflow(left.v, right.v, r, info.signed),
         };
         return .{ .{ .v = r, .kind = left.kind }, .{ .v = overflowed, .kind = boolean } };
+    }
+
+    /// `left op right` clamped to the bounds of the type: the bound the exact result went past when it overflowed.
+    fn saturating(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!Value {
+        const info = try b.intInfo(left.kind);
+        const wrapped, const overflowed = try b.checkedOp(op, left, right);
+        const result = b.vreg();
+        try b.emit("v{d} = copy v{d}", .{ result, wrapped.v });
+        const zero = try b.constant(0);
+        const clamp = b.label();
+        const join = b.label();
+        try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ overflowed.v, zero, clamp, join });
+        try b.bind(clamp);
+        const max: i64 = if (info.bits >= 64)
+            (if (info.signed) std.math.maxInt(i64) else -1)
+        else if (info.signed)
+            (@as(i64, 1) << @intCast(info.bits - 1)) - 1
+        else
+            (@as(i64, 1) << @intCast(info.bits)) - 1;
+        if (info.signed) {
+            // Past the top when adding a positive number or subtracting a negative one, past the bottom otherwise.
+            const min = -max - 1;
+            const negative = b.label();
+            const positive = b.label();
+            try b.emit("cbr lt v{d} v{d} z{d} z{d}", .{ right.v, zero, negative, positive });
+            try b.bind(positive);
+            try b.emit("v{d} = const {d}", .{ result, if (op == .add) max else min });
+            try b.emit("br z{d}", .{join});
+            try b.bind(negative);
+            try b.emit("v{d} = const {d}", .{ result, if (op == .add) min else max });
+        } else {
+            try b.emit("v{d} = const {d}", .{ result, if (op == .add) max else 0 });
+        }
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return .{ .v = result, .kind = left.kind };
     }
 
     /// Whether `r`, the wrapped product of `x` and `y`, is not the exact one: it is not when dividing it by `x`
@@ -3085,7 +3133,7 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -3093,7 +3141,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
-            .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset => 2,
+            .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -3125,6 +3173,12 @@ const Body = struct {
                 const bytes = try b.arithImm("mul", count.v, @intCast(element.size));
                 const moved = try b.arith("add", from.v, bytes);
                 try b.write(destination, .{ .scalar = .{ .v = moved, .kind = try b.scalarAt(destination, "a pointer") } });
+            },
+            .saturating_add, .saturating_sub => {
+                const left = try b.scalarOf(&args[0], .int);
+                const right = try b.scalarOf(&args[1], .int);
+                const saturated = try b.saturating(if (known == .saturating_add) .add else .sub, left, right);
+                try b.write(destination, .{ .scalar = saturated });
             },
             // Whether the bytes of two values of a type without padding are the same: `memcmp` of its size is 0.
             .raw_eq => {

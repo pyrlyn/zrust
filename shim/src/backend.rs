@@ -5,16 +5,17 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use rustc_codegen_ssa::assert_module_sources::CguReuse;
 use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
 use rustc_codegen_ssa::back::link::link_binary;
-use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents};
+use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents, determine_cgu_reuse};
 use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_data_structures::jobserver::{self, Acquired};
 use rustc_metadata::EncodedMetadata;
-use rustc_middle::dep_graph::WorkProductMap;
-use rustc_middle::mono::{CodegenUnitNameBuilder, MonoItemPartitions};
+use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
+use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputFilenames;
 use rustc_session::output::OutputType;
@@ -34,6 +35,20 @@ const ZRMIR_ONLY_ENV: &str = "ZRUST_ZRMIR_ONLY";
 const HELPERS_UNIT: &str = "zrust_atomics";
 /// When set, the number of threads `zrust-codegen` gets, instead of what the jobserver lets the crate have.
 const THREADS_ENV: &str = "ZRUST_CODEGEN_THREADS";
+/// `1`: every compilation says on stderr how many of its codegen units came out of rustc's incremental cache, and
+/// `zrust-codegen` how many objects came out of its object cache. Any other value that is not empty is a file to append
+/// those lines to instead: Cargo replays the stderr of a crate it does not rebuild, a file only gets fresh lines.
+const CACHE_VERBOSE_ENV: &str = "ZRUST_CACHE_VERBOSE";
+/// How the line `zrust-codegen` prints for `ZRUST_CACHE_VERBOSE` starts.
+const CODEGEN_CACHE_LINE: &str = "zrust-codegen: object cache:";
+/// The key of an object file among the files of a work product, as rustc's own code generators save it.
+const OBJECT_WORK_PRODUCT: &str = "o";
+/// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
+const BACKEND_ENV: &str = "ZRUST_BACKEND";
+/// The file in an incremental session directory that says which ZRust made its work products.
+const IDENTITY_FILE: &str = "zrust-backend-identity";
+/// How rustc is told which code generator to load; the `zrust` driver passes the shim's path with it.
+const CODEGEN_BACKEND_FLAG: &str = "-Zcodegen-backend=";
 
 pub struct ZrustBackend;
 
@@ -89,27 +104,71 @@ impl CodegenBackend for ZrustBackend {
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
         let outputs = tcx.output_filenames(());
         let cpu = self.target_cpu(tcx.sess);
+        let zrmir_only = is_set(ZRMIR_ONLY_ENV);
+        let identity = tcx.dep_graph.is_fully_enabled().then(backend_identity);
+        // Under `-C incremental` rustc can tell which units nothing they are made of has changed in since the last
+        // compilation: their object files are taken from its incremental directory, and neither encoded nor compiled.
+        // rustc does not know what ZRust made those objects with, so they are only taken from a session that recorded
+        // the same ZRust and code generator as this one. A ZRMIR dump wants every unit, so it asks for none.
+        let same_backend = identity.as_deref().is_some_and(|identity| previous_identity(tcx).as_deref() == Some(identity));
+        let reuse: Vec<CguReuse> = if zrmir_only || !same_backend {
+            vec![CguReuse::No; codegen_units.len()]
+        } else {
+            codegen_units.iter().map(|cgu| determine_cgu_reuse(tcx, cgu)).collect()
+        };
+        // The dependency graph only sees the queries a unit's own encoding runs: what one unit put in a cache shared
+        // with the next would be a dependency of the second that rustc never hears of, and an edit of it would leave
+        // the second unit's stale object in use. Incremental compilations therefore give every unit a cache of its own.
+        let tracked = tcx.dep_graph.is_fully_enabled();
 
-        // Every unit is named before any is encoded, so that `zrust-codegen` can compile the first while the shim
-        // encodes the next. rustc decides whether this crate is the one to route the allocator's calls, and names the
-        // module as its own code generators do.
+        // rustc decides whether this crate is the one to route the allocator's calls, and names the module as its
+        // own code generators do.
         let allocator = allocator_kind_for_codegen(tcx).map(|kind| {
             let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"));
             (name.to_string(), kind)
         });
-        let unit = |name: String, kind: ModuleKind| Unit {
-            zrmir: outputs.temp_path_ext_for_cgu("zrmir", &name),
+        let unit = |name: String, kind: ModuleKind, fresh: bool| Unit {
+            zrmir: fresh.then(|| outputs.temp_path_ext_for_cgu("zrmir", &name)),
             object: outputs.temp_path_for_cgu(OutputType::Object, &name),
             name,
             kind,
         };
-        let mut units: Vec<Unit> =
-            codegen_units.iter().map(|cgu| unit(cgu.name().to_string(), ModuleKind::Regular)).collect();
-        if let Some((name, _)) = &allocator {
-            units.push(unit(name.clone(), ModuleKind::Allocator));
+        // Every unit is named, and every unchanged one reused, before any is encoded, so that `zrust-codegen` can
+        // compile the first unit to encode while the shim encodes the next.
+        let mut units: Vec<Unit> = Vec::with_capacity(codegen_units.len() + 1);
+        // The units to encode, by their index in `codegen_units`, in the order they are encoded.
+        let mut fresh_units: Vec<(usize, Tracking)> = Vec::with_capacity(codegen_units.len());
+        for (index, (cgu, reuse)) in codegen_units.iter().zip(&reuse).enumerate() {
+            let name = cgu.name().to_string();
+            let tracking = match reuse {
+                CguReuse::No => Some(Tracking::Task),
+                CguReuse::PostLto => match reuse_object(tcx, cgu, &outputs.temp_path_for_cgu(OutputType::Object, &name)) {
+                    Ok(()) => None,
+                    // The unit is already marked unchanged, so it is encoded again outside of any task.
+                    Err(error) => {
+                        tcx.dcx().warn(format!("zrust: cannot reuse the object of `{name}`, compiling it again: {error}"));
+                        Some(Tracking::Ignored)
+                    }
+                },
+                // Only with LTO, which reuses the module before it is optimized: ZRust keeps no bitcode, so the unit
+                // is compiled again; it is marked unchanged already, so outside of any task.
+                CguReuse::PreLto => Some(Tracking::Ignored),
+            };
+            if let Some(tracking) = tracking {
+                fresh_units.push((index, tracking));
+            }
+            units.push(unit(name, ModuleKind::Regular, tracking.is_some()));
         }
+        if let Some((name, _)) = &allocator {
+            units.push(unit(name.clone(), ModuleKind::Allocator, true));
+        }
+        let reused = codegen_units.len() - fresh_units.len();
+        report_cache(&format!(
+            "zrust: {}: reused {reused} of {} codegen units from the incremental cache",
+            tcx.crate_name(LOCAL_CRATE),
+            codegen_units.len()
+        ));
 
-        let zrmir_only = is_set(ZRMIR_ONLY_ENV);
         let keep = zrmir_only || is_set(KEEP_ENV);
         let Some(codegen) = std::env::var_os(CODEGEN_ENV) else {
             tcx.dcx().fatal(format!("zrust: {CODEGEN_ENV} is not set; run rustc through the `zrust` driver"))
@@ -117,33 +176,69 @@ impl CodegenBackend for ZrustBackend {
 
         // One process for the whole crate: it compiles the modules in parallel and reports on each of them, on as
         // many threads as the jobserver has tokens for. The tokens go back when `threads` is dropped, after it exits.
-        let threads = codegen_threads(tcx.sess, units.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
+        // The units taken from the incremental cache have their object already.
+        let fresh: Vec<&Unit> = units.iter().filter(|unit| unit.zrmir.is_some()).collect();
+        let threads = codegen_threads(tcx.sess, fresh.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
         let count = threads.count.to_string();
-        let zrmirs = units.iter().map(|unit| &unit.zrmir);
-        let objects = units.iter().map(|unit| &unit.object);
+        let zrmirs = fresh.iter().filter_map(|unit| unit.zrmir.as_ref());
+        let objects = fresh.iter().map(|unit| &unit.object);
         // The helpers the atomics of what zjit compiles call, if any unit has one: one more object of the crate.
         let helpers = outputs.temp_path_for_cgu(OutputType::Object, HELPERS_UNIT);
         // A file left by an earlier build of the crate would otherwise be taken for one of this build.
         let _ = std::fs::remove_file(&helpers);
+        // The units taken from the incremental cache may call helpers that no unit compiled now needs: those of the
+        // previous session are kept, in `zrust-codegen` or, with nothing to compile, as they are.
+        let previous_helpers = if reused > 0 { previous_helpers(tcx) } else { None };
         // One `run` for the whole crate: rustc_public's handles are only valid inside it.
         let encode_all = |each: &mut dyn FnMut(usize, zrmir::Module)| {
             let encoded = rustc_public::rustc_internal::run(tcx, || {
-                let mut cache = encode::CrateCache::default();
-                for (index, cgu) in codegen_units.iter().enumerate() {
-                    each(index, encode::encode_cgu(tcx, cgu, cpu.clone(), &mut cache));
+                let mut shared = encode::CrateCache::default();
+                for (position, &(index, tracking)) in fresh_units.iter().enumerate() {
+                    let cgu = &codegen_units[index];
+                    let mut own = encode::CrateCache::default();
+                    let cache = if tracked { &mut own } else { &mut shared };
+                    let module = match tracking {
+                        // As rustc's own code generators do: the unit is read through the query inside the task, so
+                        // that a change of what it contains is a change of the task's inputs.
+                        Tracking::Task => {
+                            tcx.dep_graph
+                                .with_task(
+                                    cgu.codegen_dep_node(tcx),
+                                    tcx,
+                                    || encode::encode_cgu(tcx, tcx.codegen_unit(cgu.name()), cpu.clone(), cache),
+                                    None,
+                                )
+                                .0
+                        }
+                        Tracking::Ignored => tcx.dep_graph.with_ignore(|| encode::encode_cgu(tcx, cgu, cpu.clone(), cache)),
+                    };
+                    each(position, module);
                 }
                 if let Some((name, kind)) = &allocator {
                     let methods = allocator_shim_contents(tcx, *kind);
-                    each(codegen_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut cache));
+                    each(fresh_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
                 }
             });
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
+        let helper_args = |command: &mut Command| {
+            command.arg("--helpers").arg(&helpers);
+            if let Some(previous) = &previous_helpers {
+                command.arg("--helpers-from").arg(previous);
+            }
+        };
 
-        let failure = if keep {
+        let failure = if fresh.is_empty() {
+            if let Some(previous) = &previous_helpers {
+                if let Err(error) = rustc_fs_util::link_or_copy(previous, &helpers) {
+                    tcx.dcx().fatal(format!("zrust: cannot reuse {}: {error}", previous.display()));
+                }
+            }
+            None
+        } else if keep {
             // A dump: a JSON file per unit, for people and `zrust-codegen --check` to read.
-            encode_all(&mut |index, module| {
-                let zrmir = &units[index].zrmir;
+            encode_all(&mut |position, module| {
+                let zrmir = fresh[position].zrmir.as_ref().expect("a unit to compile has a ZRMIR path");
                 if let Err(error) = write_module(zrmir, &module) {
                     tcx.dcx().fatal(format!("zrust: cannot write {}: {error}", zrmir.display()));
                 }
@@ -154,7 +249,9 @@ impl CodegenBackend for ZrustBackend {
                     .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
             } else {
                 run_codegen(&codegen, |command| {
-                    command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects).arg("--helpers").arg(&helpers)
+                    command.arg("--threads").arg(&count).arg("--in").args(zrmirs).arg("--out").args(objects);
+                    helper_args(command);
+                    command
                 })
                 .err()
                 .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
@@ -162,7 +259,7 @@ impl CodegenBackend for ZrustBackend {
         } else {
             // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
             // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
-            stream_codegen(&codegen, &count, &helpers, zrmirs, objects, |send| {
+            stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
                 encode_all(&mut |_, module| {
                     let bytes = binary::to_vec(&module)
                         .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: cannot encode ZRMIR: {error}")));
@@ -185,11 +282,11 @@ impl CodegenBackend for ZrustBackend {
         if zrmir_only {
             // Dumping ZRMIR was the point of this run, so it succeeds, but says that it produced nothing else.
             let mut warning = tcx.dcx().struct_warn("zrust: only ZRMIR was asked for, nothing is compiled or linked");
-            for unit in &units {
-                warning.note(format!("wrote {}", unit.zrmir.display()));
+            for zrmir in units.iter().filter_map(|unit| unit.zrmir.as_ref()) {
+                warning.note(format!("wrote {}", zrmir.display()));
             }
             warning.emit();
-            return Box::new(CompiledModules { modules: Vec::new(), allocator_module: None });
+            return Box::new(Compiled { modules: CompiledModules { modules: Vec::new(), allocator_module: None }, identity: None });
         }
 
         let mut compiled = CompiledModules { modules: Vec::with_capacity(units.len()), allocator_module: None };
@@ -221,19 +318,20 @@ impl CodegenBackend for ZrustBackend {
                 llvm_ir: None,
             });
         }
-        Box::new(compiled)
+        Box::new(Compiled { modules: compiled, identity })
     }
 
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
-        _sess: &Session,
-        _incr_comp_session: Option<&IncrCompSession>,
+        sess: &Session,
+        incr_comp_session: Option<&IncrCompSession>,
         _outputs: &OutputFilenames,
         _crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        let compiled = ongoing_codegen.downcast::<CompiledModules>().expect("the value `codegen_crate` returned");
-        (*compiled, WorkProductMap::default())
+        let Compiled { modules, identity } = *ongoing_codegen.downcast::<Compiled>().expect("the value `codegen_crate` returned");
+        let work_products = save_work_products(sess, incr_comp_session, &modules, identity.as_deref());
+        (modules, work_products)
     }
 
     fn link(
@@ -252,12 +350,103 @@ impl CodegenBackend for ZrustBackend {
     }
 }
 
+/// What `codegen_crate` hands to `join_codegen`. Not a bare `CompiledModules`: rustc takes that for the result of a
+/// build that only checks the crate, and goes on without calling `join_codegen`, so no work product would ever be saved.
+struct Compiled {
+    modules: CompiledModules,
+    /// What made the objects, to record with them (`backend_identity`); `None` outside of incremental compilation.
+    identity: Option<String>,
+}
+
+/// What decides the object files besides the units themselves, and which rustc's incremental mode cannot see: the
+/// bytes of the shim and of `zrust-codegen`, and the code generator asked for. A rebuilt ZRust or another
+/// `ZRUST_BACKEND` makes the work products of earlier sessions unusable. A file that cannot be read counts as empty.
+fn backend_identity() -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let shim = std::env::args().find_map(|arg| arg.strip_prefix(CODEGEN_BACKEND_FLAG).map(PathBuf::from));
+    let codegen = std::env::var_os(CODEGEN_ENV).map(PathBuf::from);
+    let mut hasher = DefaultHasher::new();
+    for path in [shim, codegen] {
+        path.and_then(|path| std::fs::read(path).ok()).unwrap_or_default().hash(&mut hasher);
+    }
+    std::env::var(BACKEND_ENV).unwrap_or_default().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The identity the previous incremental session recorded, if there is one.
+fn previous_identity(tcx: TyCtxt<'_>) -> Option<String> {
+    let directory = tcx.incr_comp_session?.old_session_directory.as_deref()?;
+    std::fs::read_to_string(directory.join(IDENTITY_FILE)).ok()
+}
+
+/// How a unit that is compiled is encoded.
+#[derive(Clone, Copy)]
+enum Tracking {
+    /// In the unit's dependency-graph task, which records what it reads.
+    Task,
+    /// Outside of any task: the unit is already marked unchanged.
+    Ignored,
+}
+
+/// The object of the atomic helpers the previous incremental session kept, if it kept one.
+fn previous_helpers(tcx: TyCtxt<'_>) -> Option<PathBuf> {
+    let work_product = tcx.dep_graph.previous_work_product(&WorkProductId::from_cgu_name(HELPERS_UNIT))?;
+    let saved = work_product.saved_files.get(OBJECT_WORK_PRODUCT)?;
+    let old_directory = tcx.incr_comp_session?.old_session_directory.as_deref()?;
+    Some(old_directory.join(saved)).filter(|path| path.exists())
+}
+
 /// One codegen unit on its way through `zrust-codegen`.
 struct Unit {
     name: String,
     kind: ModuleKind,
-    zrmir: PathBuf,
+    /// `None` for a unit whose object rustc's incremental cache had: it is not compiled.
+    zrmir: Option<PathBuf>,
     object: PathBuf,
+}
+
+/// Puts the object file of the unchanged unit `cgu` where this compilation would have written it, from the incremental
+/// directory of the previous compilation.
+fn reuse_object(tcx: TyCtxt<'_>, cgu: &CodegenUnit<'_>, object: &Path) -> Result<(), String> {
+    let work_product = cgu.previous_work_product(tcx);
+    let saved = work_product.saved_files.get(OBJECT_WORK_PRODUCT).ok_or("its work product has no object file")?;
+    let old_directory = tcx
+        .incr_comp_session
+        .and_then(|session| session.old_session_directory.as_deref())
+        .ok_or("there is no previous incremental session")?;
+    let source = old_directory.join(saved);
+    rustc_fs_util::link_or_copy(&source, object).map(|_| ()).map_err(|error| format!("{}: {error}", source.display()))
+}
+
+/// Hands rustc the object file of every regular unit, compiled or reused, to keep in the incremental directory for the
+/// next compilation, as rustc's own code generators do. The allocator module is made again every time.
+fn save_work_products(
+    sess: &Session,
+    incr_comp_session: Option<&IncrCompSession>,
+    compiled: &CompiledModules,
+    identity: Option<&str>,
+) -> WorkProductMap {
+    let mut work_products = WorkProductMap::default();
+    let (Some(session), Some(identity)) = (incr_comp_session, identity) else { return work_products };
+    if sess.opts.incremental.is_none() || sess.opts.unstable_opts.disable_incr_comp_backend_caching {
+        return work_products;
+    }
+    // Without the record the next session reuses nothing, which is slower but never wrong.
+    if let Err(error) = std::fs::write(session.new_session_directory.join(IDENTITY_FILE), identity) {
+        sess.dcx().warn(format!("zrust: cannot record the code generator in the incremental directory: {error}"));
+        return work_products;
+    }
+    for module in compiled.modules.iter().filter(|module| module.kind == ModuleKind::Regular) {
+        let Some(object) = &module.object else { continue };
+        let (id, product) = rustc_incremental::copy_cgu_workproduct_to_incr_comp_cache_dir(
+            sess,
+            session,
+            &module.name,
+            &[(OBJECT_WORK_PRODUCT, object.as_path())],
+        );
+        work_products.insert(id, product);
+    }
+    work_products
 }
 
 /// The threads `zrust-codegen` may run, and the jobserver tokens that pay for all of them but the first.
@@ -306,6 +495,19 @@ fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
     Ok(Threads { count: 1 + tokens.len(), _tokens: tokens })
 }
 
+/// Reports a line about the caches where `ZRUST_CACHE_VERBOSE` says, if anywhere. A file that cannot be written loses
+/// the line: it is a statistic, not part of the build.
+fn report_cache(line: &str) {
+    let Some(value) = std::env::var_os(CACHE_VERBOSE_ENV).filter(|value| !value.is_empty()) else { return };
+    if value == "1" {
+        eprintln!("{line}");
+        return;
+    }
+    // One write of a whole line in append mode: the lines of crates compiled at the same time do not interleave.
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&value);
+    let _ = file.and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+}
+
 fn is_set(variable: &str) -> bool {
     std::env::var_os(variable).is_some_and(|value| !value.is_empty())
 }
@@ -322,14 +524,14 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
 fn stream_codegen<'a>(
     codegen: &OsStr,
     threads: &str,
-    helpers: &Path,
+    helper_args: impl FnOnce(&mut Command),
     zrmirs: impl Iterator<Item = &'a PathBuf>,
     objects: impl Iterator<Item = &'a PathBuf>,
     encode: impl FnOnce(&mut dyn FnMut(&[u8])),
 ) -> Result<(), String> {
     let mut command = Command::new(codegen);
     command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
-    command.arg("--helpers").arg(helpers);
+    helper_args(&mut command);
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
     // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write
@@ -400,8 +602,12 @@ fn run_codegen(codegen: &OsStr, arguments: impl FnOnce(&mut Command) -> &mut Com
     match arguments(&mut command).output() {
         Ok(output) if output.status.success() => {
             // What it reports of a unit it compiled, such as `ZRUST_ZJIT_VERBOSE` asks for, goes on to the user.
-            if !output.stderr.is_empty() {
-                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                if line.starts_with(CODEGEN_CACHE_LINE) {
+                    report_cache(line);
+                } else {
+                    eprintln!("{line}");
+                }
             }
             Ok(())
         }

@@ -29,6 +29,6 @@ The shim has no `[dependencies]`: every crate it uses ships with the pinned nigh
 
 | Package | Where | Source | Why here |
 | --- | --- | --- | --- |
-| `rustc_driver`, `rustc_codegen_ssa`, `rustc_middle`, `rustc_session`, `rustc_target`, `rustc_metadata`, `rustc_span`, `rustc_attr_ir`, `smallvec` | global | https://github.com/rust-lang/rust/tree/master/compiler | The `CodegenBackend` interface and the queries behind it |
+| `rustc_driver`, `rustc_codegen_ssa`, `rustc_incremental`, `rustc_fs_util`, `rustc_middle`, `rustc_session`, `rustc_target`, `rustc_metadata`, `rustc_span`, `rustc_attr_ir`, `smallvec` | global | https://github.com/rust-lang/rust/tree/master/compiler | The `CodegenBackend` interface and the queries behind it |
 | `rustc_public`, `rustc_public_bridge` | global | https://github.com/rust-lang/rust/tree/master/compiler/rustc_public | Reading monomorphic MIR, types, layouts and ABIs |
 | `serde`, `serde_json` | global | https://github.com/serde-rs/serde, https://github.com/serde-rs/json | Writing ZRMIR as JSON; the copies `rustc_public` is built with |

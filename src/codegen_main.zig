@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const llvm = @import("llvm_c");
 const codegen = @import("codegen.zig");
 const zrmir = @import("zrmir.zig");
+const object_cache = @import("object_cache.zig");
 const zjit = @import("codegen/zjit.zig");
 const atomics = @import("codegen/atomics.zig");
 
@@ -17,6 +18,8 @@ const usage =
     \\  --check    decode and validate the modules, generate nothing
     \\  --helpers  where to write the helper functions the atomics of what zjit compiles call, as one more object
     \\             file of the crate; nothing is written when no module needs one. Without it zjit refuses atomics.
+    \\  --helpers-from  an earlier helpers object whose helpers the new one keeps: the shim passes the one of the
+    \\             previous incremental session when it reuses units, whose objects may call them
     \\  --threads  how many modules to deal with at a time, this thread included (the default: one per core)
     \\  --stdin    read the modules from the standard input instead of the --in files, which then only name them:
     \\             each is its length in bytes (8, little-endian) followed by the module, in the order of --in.
@@ -33,6 +36,13 @@ const usage =
     \\                                 `zjit` makes that refusal an error
     \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
     \\  ZRUST_ZJIT_VERBOSE=2           also list every refusal of a module zjit refused, with its place and ZRMIR
+    \\  ZRUST_OBJECT_CACHE=<dir>       keep the object files written in <dir>, keyed by the module's bytes, and copy
+    \\                                 them from there instead of compiling a module again (off when unset): what
+    \\                                 zjit writes and what LLVM writes alike, except under ZRUST_ZJIT_VERBOSE,
+    \\                                 which only caches what goes straight to LLVM, so as to report on the rest
+    \\  ZRUST_OBJECT_CACHE_MAX_MB=<n>  trim the object cache to its most recently used entries past n MiB (10240)
+    \\  ZRUST_CACHE_VERBOSE=1          print how many object files came from the object cache (any other value that
+    \\                                 is not empty too: the shim decides where the line goes)
     \\
 ;
 
@@ -48,6 +58,15 @@ fn verifyRequested(value: ?[]const u8) error{InvalidValue}!bool {
     if (std.mem.eql(u8, set, "1")) return true;
     return error.InvalidValue;
 }
+
+/// Prints how the object cache did: what `scripts/bench_tokio_incremental.py` counts.
+const cache_verbose_env = "ZRUST_CACHE_VERBOSE";
+
+/// The object cache of this process (`ZRUST_OBJECT_CACHE`), shared by its threads.
+var cache: ?object_cache.Cache = null;
+/// Whether the cache keeps every object, or only those of modules that go straight to LLVM (`goesToLlvm`): what zjit
+/// would report of a module (`ZRUST_ZJIT_VERBOSE`) is not in its object.
+var cache_everything = true;
 
 /// What `--threads` says: a count of at least one. The shim passes what rustc's jobserver let it have.
 fn threadCount(text: []const u8) error{InvalidValue}!usize {
@@ -157,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
     var check = false;
     var from_stdin = false;
     var helpers: ?[]const u8 = null;
+    var helpers_from: ?[]const u8 = null;
     var inputs: []const []const u8 = &.{};
     var outputs: []const []const u8 = &.{};
     var options: codegen.Options = .{};
@@ -191,6 +211,13 @@ pub fn main(init: std.process.Init) !u8 {
             }
             helpers = args[at];
             atomics.enabled = true;
+        } else if (std.mem.eql(u8, arg, "--helpers-from")) {
+            at += 1;
+            if (at >= args.len) {
+                std.debug.print("zrust-codegen: --helpers-from takes a file\n{s}", .{usage});
+                return 2;
+            }
+            helpers_from = args[at];
         } else if (std.mem.eql(u8, arg, "--stdin")) {
             from_stdin = true;
         } else if (std.mem.eql(u8, arg, "--in")) {
@@ -228,7 +255,18 @@ pub fn main(init: std.process.Init) !u8 {
     };
     const verbosity: Verbosity = .of(init.environ_map.get("ZRUST_ZJIT_VERBOSE"));
     const verbose = verbosity != .quiet;
+    cache_everything = !verbose;
     options.report = verbosity == .refusals;
+    // `1` or a file the shim appends the line to: either way the shim reads it from stderr.
+    const cache_verbose = if (init.environ_map.get(cache_verbose_env)) |value| value.len > 0 else false;
+    if (!check) if (init.environ_map.get(object_cache.dir_env)) |cache_path| if (cache_path.len > 0) {
+        const max_bytes = object_cache.maxBytes(init.environ_map.get(object_cache.max_env)) catch {
+            std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });
+            return 2;
+        };
+        cache = object_cache.Cache.open(init.io, cache_path, try cacheSalt(init.arena.allocator(), init.io, options), max_bytes);
+    };
+    defer if (cache) |*open| open.close(init.io);
 
     if (inputs.len == 0) {
         std.debug.print("zrust-codegen: no input modules\n{s}", .{usage});
@@ -267,7 +305,21 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     var failed = false;
-    if (helpers) |path| if (!atomics.registry.empty()) {
+    if (helpers) |path| if (helpers_from) |previous| {
+        _ = atomics.registry.addFromObject(results, previous) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Unreadable => {
+                std.debug.print("zrust-codegen: cannot read the helpers in {s}\n", .{previous});
+                return 1;
+            },
+        };
+        // No module decoded now told what the helpers are for, so none needs a helper the earlier object lacks.
+        if (!atomics.registry.hasTarget()) std.Io.Dir.cwd().copyFile(previous, std.Io.Dir.cwd(), path, io, .{}) catch |err| {
+            std.debug.print("zrust-codegen: cannot copy {s} to {s}: {s}\n", .{ previous, path, @errorName(err) });
+            return 1;
+        };
+    };
+    if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
         var diagnostic: zrmir.Diagnostic = .{};
         atomics.registry.write(results, path, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -277,6 +329,11 @@ pub fn main(init: std.process.Init) !u8 {
             },
         };
     };
+
+    if (cache) |*open| {
+        if (cache_verbose) std.debug.print("zrust-codegen: object cache: {d} hits, {d} misses\n", .{ open.hits.load(.monotonic), open.misses.load(.monotonic) });
+        if (open.stored.load(.monotonic) > 0) try open.trim(init.io, init.gpa);
+    }
 
     // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
     for (units) |*unit| switch (unit.result) {
@@ -422,6 +479,19 @@ fn process(
         return .{ .failed = try std.fmt.allocPrint(results, "cannot read {s}: {s}", .{ unit.in, @errorName(err) }) };
     };
 
+    // The object of a module LLVM compiled before is copied from the cache, before the module is even decoded.
+    const cache_key: ?object_cache.Key = lookup: {
+        const out_path = unit.out orelse break :lookup null;
+        const open = if (cache) |*open| open else break :lookup null;
+        if (!cache_everything and !goesToLlvm(options, input)) break :lookup null;
+        const module_key = object_cache.key(&open.salt, input);
+        if (open.fetch(io, &module_key, out_path)) {
+            try fetchedHelpers(arena, input, out_path);
+            return .compiled;
+        }
+        break :lookup module_key;
+    };
+
     var diagnostic: zrmir.Diagnostic = .{};
     // Only a check proves the file canonical; a build needs the module, not that proof.
     const read = if (unit.out == null) &zrmir.check else &zrmir.load;
@@ -429,6 +499,8 @@ fn process(
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
+    // The helpers are compiled for the crate's target, which a module whose object comes from the cache does not decode.
+    if (atomics.enabled and !atomics.registry.hasTarget()) try atomics.registry.noteTarget(&module);
     const out_path = unit.out orelse return .{
         .checked = try std.fmt.allocPrint(results, "ok {s}: {d} functions, {d} statics, {d} types, {d} allocs", .{
             unit.in,
@@ -438,10 +510,14 @@ fn process(
             module.allocs.len,
         }),
     };
+    object_cache.unlinkOutput(io, out_path);
     const compiled = codegen.compile(arena, io, &module, out_path, options, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
+    // Under ZRUST_ZJIT_VERBOSE, only what LLVM compiled on the way `goesToLlvm` foresaw: a module zjit compiled or
+    // refused would not be reported on when it comes from the cache.
+    if (compiled == .llvm or cache_everything) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);
     return switch (compiled) {
         .llvm => .compiled,
         .zjit => .zjit,
@@ -450,6 +526,64 @@ fn process(
             .details = try zjit.describeRefusals(results, fallback.refusals),
         } },
     };
+}
+
+/// What an object from the cache means for the helpers of the crate (`--helpers`): those it calls are written as if
+/// its module had been compiled now, for the target its module names.
+fn fetchedHelpers(arena: std.mem.Allocator, input: []const u8, out_path: []const u8) error{OutOfMemory}!void {
+    if (!atomics.enabled) return;
+    const found = atomics.registry.addFromObject(arena, out_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // An object the cache gave must be one this program wrote; the linker will say what is wrong with it.
+        error.Unreadable => return,
+    };
+    if (found == 0 or atomics.registry.hasTarget()) return;
+    var diagnostic: zrmir.Diagnostic = .{};
+    const module = zrmir.load(arena, input, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Malformed => return,
+    };
+    try atomics.registry.noteTarget(&module);
+}
+
+/// Whether `codegen.compile` gives the module straight to LLVM, as far as can be told without decoding it. The object
+/// cache is used for those modules alone, so that what zjit compiles is decided exactly as without the cache. A module
+/// whose optimization level cannot be read is not cached.
+fn goesToLlvm(options: codegen.Options, input: []const u8) bool {
+    return switch (options.backend) {
+        .llvm => true,
+        .zjit => false,
+        .auto => options.output != .obj or
+            !std.mem.eql(u8, object_cache.peekOptLevel(input) orelse return false, "none"),
+    };
+}
+
+test goesToLlvm {
+    const unoptimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"none\"}";
+    const optimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"more\"}";
+    try std.testing.expect(goesToLlvm(.{ .backend = .llvm }, unoptimized));
+    try std.testing.expect(!goesToLlvm(.{ .backend = .zjit }, optimized));
+    try std.testing.expect(!goesToLlvm(.{ .backend = .auto }, unoptimized));
+    try std.testing.expect(goesToLlvm(.{ .backend = .auto }, optimized));
+    try std.testing.expect(goesToLlvm(.{ .backend = .auto, .output = .@"llvm-ir" }, unoptimized));
+    try std.testing.expect(!goesToLlvm(.{ .backend = .auto }, "{\"magic\":\"ZRMIR\"}"));
+}
+
+/// What every object of this process depends on besides its module: this very program, the LLVM it loaded, the code
+/// generator asked for and the kind of output.
+fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !object_cache.Digest {
+    const path = try std.process.executablePathAlloc(io, arena);
+    const program = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+    var major: c_uint = 0;
+    var minor: c_uint = 0;
+    var patch: c_uint = 0;
+    llvm.LLVMGetVersion(&major, &minor, &patch);
+    const llvm_version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ major, minor, patch });
+    return object_cache.salt(program, llvm_version, @tagName(options.backend), @tagName(options.output));
+}
+
+test {
+    _ = object_cache;
 }
 
 /// The diagnostic of a unit, copied out of the arena that dies with it.

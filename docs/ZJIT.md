@@ -112,6 +112,22 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   asked for where it is used: a call of the TLV thunk on Mach-O, `__tls_get_addr` on ELF x86-64, a TLS descriptor on
   ELF AArch64. A thread-local static of another crate is reached the same way.
 
+- **Atomics.** zjit has no atomic instructions: an atomic intrinsic becomes a call of a helper that does that one
+  access, named for what it does (`__zrust_atomic_xadd_32_acquire`, `__zrust_atomic_cxchg_64_acq_rel_acquire`, ...).
+  `zrust-codegen --helpers <file>` writes the helpers the units of the crate called with LLVM into one more object of
+  the crate (`src/codegen/atomics.zig`), `linkonce_odr` and hidden, so that the crates of a program may each have the
+  same one. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
+  returns what was in memory and the caller compares it with what it expected (a weak one is the strong one).
+  Loads, stores, exchanges, the arithmetic and bitwise read-modify-writes, `max`/`min` in both signednesses, both
+  compare-exchanges and both fences are covered, for 8-, 16-, 32- and 64-bit accesses, volatile loads and stores
+  included; 128-bit atomics stay refused. Without `--helpers` atomics are refused as before.
+- **Odd-sized integers** (3, 5, 6 and 7 bytes, as a single scalar unit of a pass mode) are passed in the next
+  power-of-two register; `raw_eq` is `memcmp`; `arith_offset`, `saturating_add` and `saturating_sub` are lowered
+  inline.
+- **Over-aligned locals** (more than 16 bytes of alignment, as tokio's cache-padded types) get a larger slot whose
+  address is rounded up where it is used: kept in a register, it would be live into the function's landing pads,
+  which zjit refuses (the unwinder restores only the frame).
+
 ## Tests
 
 - Run-pass programs with the header `// zjit: strict` (37 of the 45, every one zjit compiles alone) are built
