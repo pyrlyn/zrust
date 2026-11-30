@@ -132,4 +132,6 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 See [`BENCH_TOKIO.md`](BENCH_TOKIO.md#zjit-t20). In short: zjit compiles 90.8% of the units of tokio's test build
 (14.8% after T18), all 1,607 tests pass, and the build takes 13.9% less CPU time and 19.3% less wall time than with
 LLVM alone, below stock rustc in wall time. Most of the rest is refused for atomics, mixed-register `cast` pass
-modes and registers live into landing pads.
+modes and registers live into landing pads. Counting every refusal (T21, [`BENCH_TOKIO.md`](BENCH_TOKIO.md#every-zjit-refusal-t21)):
+7,601 in the 1,058 units left to LLVM, 926 of which have a single reason; atomics alone keep 449 of them there, the
+`cast` pass modes (all of them integers of 3, 5 or 6 bytes) 270, registers live into landing pads 90.
