@@ -255,3 +255,40 @@ Reading the numbers:
   frontend of tokio and the links of the 144 test executables are.
 - The 144 test executables are 388 MB of the 578: each holds its own copy of tokio and its dependencies. Sharing them
   needs tokio built as a dylib, which needs tokio's manifest changed; not done.
+
+### Steps 6 and 7: shared artifacts and the opt-in modes
+
+Same command and machine, ZRust at `a092214`, three runs of each variant interleaved round by round
+(`scripts/bench_tokio.py --runs 3 zrust-clean zrust-prebuilt zrust-harness zrust-jit`). Load average 13 to 18 during
+the runs. Wall and CPU are medians.
+
+| Variant | Kind | Wall, s (runs) | CPU, s | Target, MB |
+| --- | --- | --- | ---: | ---: |
+| main (from the table above) | cold | 20.8 | 172.7 | 1925 |
+| `zrust-clean` | cold, the clean benchmark | 16.3 (17.2, 15.0, 16.3) | 130.3 | 1144 |
+| warm object cache (from the table above) | warm | 16.2 | 128.3 | 1144 |
+| `zrust-prebuilt`: dependencies in a shared build directory (step 6) | warm deps | 12.1 (12.1, 13.4, 11.8) | 101.2 | 0 (+ shared build dir) |
+| `zrust-jit`: JIT mode, no linking (step 7) | opt-in | 12.7 (12.7, 12.3, 13.1) | 95.4 | 349 |
+| `zrust-harness`: 8 test crates instead of 189 (step 7) | opt-in | 10.1 (13.1, 10.1, 10.1) | 72.4 | 591 |
+
+- **Prebuilt dependencies** (`CARGO_BUILD_BUILD_DIR` shared by every run, `cargo clean -p tokio` before each): tokio,
+  its 189 test crates and the links are built again; the crates from crates.io are not. The target directory itself
+  stays empty under `--no-run`, because the intermediate artifacts all live in the build directory (1,091 MB here,
+  shared). This is the shared artifact cache across target directories that Cargo offers today. The frontend cache
+  ([`FRONTEND_CACHE.md`](FRONTEND_CACHE.md)) is the zrust-level version of it.
+- **JIT mode** ([`ZJIT.md`](ZJIT.md#jit-mode-opt-in)): no test executable is linked. 186 of the 190 test executables
+  pass, with 1,584 tests. The 4 others (`net_bind_resource`, `process_issue_2174`, `process_stdin_shutdown`,
+  `task_blocking`) abort on a panic that crosses zjit frames of several objects of tokio; see the limitation there.
+  Every run of a test pays the JIT link, which this table does not count. The target directory is 349 MB, because
+  the launchers replace 144 linked executables.
+- **Single harness** (`scripts/single_harness.py`): the integration tests become modules of 8 test crates, built
+  in one Cargo together with tokio's unit tests. In one process the tests share panic hooks, the working directory
+  and global metrics, so a few tests that assume a process of their own fail. That is why it is opt-in.
+
+### Step 8: the frontend cache (planned, step 1 done)
+
+Design: [`FRONTEND_CACHE.md`](FRONTEND_CACHE.md). The cache is zrust's own crate-level cache, one level above
+`-C incremental` and `ZRUST_OBJECT_CACHE`. A crate invocation whose key (sources, flags, environment, toolchain,
+zrust and the keys of its dependencies) has been built before is restored without running rustc. Step 1 is done:
+fingerprints and the dependency graph with SCC keys and dirty sets (`src/frontend_cache.zig`, 8 tests in
+`zig build test`). Next: the inputs of a rustc invocation (dep-info, flags), then whole-crate hits.
