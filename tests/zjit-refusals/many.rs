@@ -29,8 +29,15 @@ fn two_refusals(x: f64, y: f64) -> (i128, u128) {
     (x as i128, y as u128)
 }
 
+/// The bits of a 128-bit integer counted: the intrinsic `ctpop`, which zjit builds for 64 bits at most.
+#[inline(never)]
+fn ones(x: u128) -> u32 {
+    x.count_ones()
+}
+
 fn main() {
     let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
     let sum = saturated(black_box(200), black_box(100));
-    println!("{} {:?} {} {} {}", atomic_read(), reversed(black_box([1, 2, 3])), sum, signed, unsigned);
+    let bits = ones(black_box(u128::MAX - 1));
+    println!("{} {:?} {} {} {} {}", atomic_read(), reversed(black_box([1, 2, 3])), sum, signed, unsigned, bits);
 }

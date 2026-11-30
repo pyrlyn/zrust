@@ -125,7 +125,7 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
 - The report of every refusal: `tests/zjit-refusals/many.rs` has refusals in several functions and two in one body;
   built with `ZRUST_ZJIT_VERBOSE=2`, each is listed with its place and ZRMIR, and `scripts/zjit_coverage.py` finds the
-  four reasons of its unit.
+  five reasons of its unit.
 
 ## tokio
 

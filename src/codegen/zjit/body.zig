@@ -3041,7 +3041,11 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = count, .kind = try b.scalarAt(destination, "a distance") } });
             },
             .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
-                const operand = try b.scalarOf(&args[0], .int);
+                // A 128-bit integer is two halves in memory, which these are not built for: a refusal, where reading it
+                // as a scalar would blame the ZRMIR.
+                const value = try b.read(&args[0]);
+                if (value == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const operand = try b.scalarIn(value, .int);
                 const info = try b.intInfo(operand.kind);
                 // The bits of the type alone: a signed value was loaded extended.
                 const x = if (info.bits < 64) try b.arithImm("and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;
