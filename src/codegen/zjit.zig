@@ -37,6 +37,17 @@ pub const Unit = struct {
     constants: u32 = 0,
 
     /// Refuses what zjit does not compile. The caller falls back to LLVM, which can.
+    /// The path a `loc` names a file by: as it is where it is absolute, otherwise under the directory it was found in.
+    pub fn sourcePath(u: *const Unit, id: schema.FileId) codegen.Error![]const u8 {
+        const file = &u.source.files[id.index()];
+        const path = if (file.directory.len == 0 or std.fs.path.isAbsolute(file.name))
+            file.name
+        else
+            try std.fs.path.join(u.arena, &.{ file.directory, file.name });
+        try checkPath(u, path);
+        return path;
+    }
+
     pub fn unsupported(u: *const Unit, comptime what: []const u8, args: anytype) codegen.Error {
         return codegen.fail(u.diagnostic, u.arena, what ++ " is not supported by zjit", args);
     }
@@ -219,6 +230,7 @@ pub fn compile(
     for (source.functions) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
     for (source.statics) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
 
+    if (source.debug) |*described| module.debug = try debugOf(&unit, described);
     for (source.statics) |*item| try static(&unit, item);
     for (source.functions) |*item| try function(&unit, item);
     if (source.entry) |*item| try entry(&unit, item);
@@ -228,6 +240,27 @@ pub fn compile(
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| {
         return codegen.fail(diagnostic, arena, "cannot write {s}: {s}", .{ path, @errorName(err) });
     };
+}
+
+/// The DWARF version zjit writes.
+const dwarf_version = 4;
+
+/// The compile unit of the module's line tables.
+fn debugOf(u: *Unit, debug: *const schema.Debug) codegen.Error!object.Debug {
+    switch (debug.level) {
+        .line_directives_only => return u.unsupported("debug info of line directives alone", .{}),
+        // As in the LLVM lowering, there are no variables and no types yet: every level gets the lines alone.
+        .line_tables_only, .limited, .full => {},
+    }
+    if (debug.dwarf_version != dwarf_version) return u.unsupported("DWARF version {d}", .{debug.dwarf_version});
+    try checkPath(u, debug.unit_name);
+    try checkPath(u, debug.directory);
+    return .{ .name = debug.unit_name, .comp_dir = debug.directory, .language = object.dwarf.lang_rust };
+}
+
+/// zjit's `loc` names a file in quotes, up to the first space, tab or comma.
+fn checkPath(u: *const Unit, path: []const u8) codegen.Error!void {
+    if (std.mem.indexOfAny(u8, path, " \t,\"\n") != null) return u.unsupported("debug info of the file `{s}`, whose name has a space, a tab, a comma or a quote", .{path});
 }
 
 /// How a definition of this linkage is bound in the object; null for one that is not defined here at all.

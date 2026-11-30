@@ -155,6 +155,8 @@ const Body = struct {
     /// Where the location of the caller is kept, in a function that is given it.
     location_slot: ?Addr = null,
     at: ?struct { block: usize, statement: usize } = null,
+    /// The span the last `loc` named, so that a line is said once for the instructions it has in a row.
+    last_span: ?schema.SpanId = null,
 
     const SlotDecl = struct { size: u64, @"align": u64 };
 
@@ -727,15 +729,37 @@ const Body = struct {
                 b.ret_pointer = p;
                 b.locals[0].addr = .{ .base = .{ .vreg = p } };
             }
+            // Every block starts without a line: the one before it in the text need not be the one that runs before.
+            b.last_span = null;
             for (block.statements, 0..) |*statement, statement_index| {
                 b.at = .{ .block = index, .statement = statement_index };
+                try b.locate(statement.span, statement.scope);
                 try b.lowerStatement(statement);
             }
             b.at = .{ .block = index, .statement = block.statements.len };
+            try b.locate(block.terminator.span, block.terminator.scope);
             try b.lowerTerminator(&block.terminator);
         }
         b.at = null;
         try b.lowerPads();
+    }
+
+    /// Says which line of the source the instructions that follow come from, where the module has debug info. zjit's
+    /// line tables have lines without columns, and no frames for inlined calls: code that MIR inlined is where the
+    /// outermost call that brought it in is, the line of the frame it runs in.
+    fn locate(b: *Body, written: schema.SpanId, scope: ?schema.ScopeId) codegen.Error!void {
+        if (b.u.source.debug == null) return;
+        var id = written;
+        var at = scope;
+        while (at) |current| : (at = b.mir.scopes[current.index()].parent) {
+            if (b.mir.scopes[current.index()].inlined) |inlined| id = inlined.call_site;
+        }
+        if (b.last_span) |last| if (last == id) return;
+        const span = &b.u.source.spans[id.index()];
+        // Line 0 is no line of any file.
+        if (span.start_line == 0) return;
+        b.last_span = id;
+        try b.emit("loc \"{s}\" {d}", .{ try b.u.sourcePath(span.file), span.start_line });
     }
 
     /// The memory of an argument, with the value the caller passed in it.
