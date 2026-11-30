@@ -87,11 +87,22 @@ const Passed = union(enum) {
     cast: struct { unit: u64, count: u64 },
     /// In memory, by a pointer aligned to this.
     indirect: u64,
+    /// A 128-bit integer: in two integer registers, low half first (on AArch64 an even-numbered pair).
+    wide,
 
     const Pair = @FieldType(schema.ValueRepr, "scalar_pair");
 };
 
 const boolean: schema.Scalar = .{ .primitive = .bool, .valid_range = null };
+/// The bits of a 128-bit integer, which zjit keeps as two 64-bit halves in memory, low half first.
+const wide_bits = 128;
+const half_bytes = 8;
+/// Integer argument registers of System V x86-64.
+const gp_arg_regs_x86_64 = 6;
+/// The shift amounts of a 128-bit integer are taken modulo its width.
+const wide_shift_mask = wide_bits - 1;
+/// The bit a 64-bit register is shifted right by to spread its sign over all of it.
+const sign_shift = 63;
 const usize_kind: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = 64, .signed = false } }, .valid_range = null };
 
 pub fn lower(u: *Unit, item: *const schema.Function, fn_abi: *const schema.FnAbi) codegen.Error![]const u8 {
@@ -478,7 +489,7 @@ const Body = struct {
         switch (arg.mode) {
             .ignore => return .ignore,
             .direct => return switch (layout.repr) {
-                .scalar => |repr| .{ .direct = repr.scalar },
+                .scalar => |repr| if (isWide(repr.scalar)) .wide else .{ .direct = repr.scalar },
                 else => b.unsupported("passing `{s}`, which is not a scalar, directly", .{name}),
             },
             .pair => return switch (layout.repr) {
@@ -526,6 +537,28 @@ const Body = struct {
             gp += 1;
             if (gp > gp_arg_regs_aarch64 and n) return b.unsupported("passing an integer narrower than 64 bits on the stack (Apple's AArch64 packs it)", .{});
         };
+    }
+
+    /// Whether a scalar is a 128-bit integer, which lives in memory as two halves.
+    fn isWide(kind: schema.Scalar) bool {
+        return kind.primitive == .int and kind.primitive.int.bits == wide_bits;
+    }
+
+    /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it: AAPCS64
+    /// passes it in an even-numbered pair. One that does not fit the registers would go on the stack, aligned as zjit
+    /// does not align arguments, and is refused.
+    fn wideNeedsPadding(b: *const Body, gp: usize) codegen.Error!bool {
+        const aarch64 = b.u.module.target.arch == .aarch64;
+        const pad = aarch64 and gp % 2 == 1;
+        const regs: usize = if (aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
+        if (gp + @intFromBool(pad) + 2 > regs) return b.unsupported("passing a 128-bit integer on the stack", .{});
+        return pad;
+    }
+
+    fn gpCount(tys: []const Ty) usize {
+        var n: usize = 0;
+        for (tys) |t| n += @intFromBool(t == .i64);
+        return n;
     }
 
     /// Whether a scalar is an integer narrower than a register.
@@ -584,6 +617,7 @@ const Body = struct {
                 else => return b.malformed("a value returned in {d} registers", .{cast.count}),
             },
             .direct => |kind| b.ret_ty = try b.tyOf(kind),
+            .wide => b.ret_ty2 = .i64,
             .ignore => {},
         }
         const Incoming = struct { arg: *const schema.ArgAbi, passed: Passed, first: VReg };
@@ -602,6 +636,16 @@ const Body = struct {
                     _ = try b.paramOf(.i64, cast.unit < word);
                 },
                 .indirect => _ = try b.param(.i64),
+                .wide => {
+                    // The result pointer of AArch64 is in x8, outside the argument registers.
+                    const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
+                    if (try b.wideNeedsPadding(gpCount(b.params.items) - @intFromBool(sret_apart))) {
+                        _ = try b.param(.i64);
+                        in.first = b.next;
+                    }
+                    _ = try b.param(.i64);
+                    _ = try b.param(.i64);
+                },
             }
         }
         try b.stackFits(b.params.items, b.params_narrow.items);
@@ -679,6 +723,7 @@ const Body = struct {
         switch (passed) {
             .ignore => {},
             .direct => |kind| try b.storeScalar(.{ .v = first, .kind = kind }, place.addr, kind),
+            .wide => try b.storeHalves(place.addr, .{ first, first + 1 }),
             .pair => |pair| try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = first + 1, .kind = pair.b }),
             .cast => |cast| try b.fromCast(first, cast.unit, cast.count, place.addr, layout.size),
             // The caller made this memory for the call. It is copied into a slot all the same: the register would
@@ -840,9 +885,18 @@ const Body = struct {
                     const base = try b.scalarIn(p.read, .pointer);
                     break :moved .{ .v = try b.arith("add", base.v, bytes), .kind = base.kind };
                 },
-                .cmp => try b.threeWay(try b.scalarOf(&op.left, null), try b.scalarOf(&op.right, null), try b.scalarAt(into, "an ordering")),
+                .cmp => ordered: {
+                    const left = try b.read(&op.left);
+                    const right = try b.read(&op.right);
+                    if (try b.wideIn(left)) |x| {
+                        const y = try b.wideIn(right) orelse return b.malformed("a 128-bit integer compared with another type", .{});
+                        break :ordered try b.wideThreeWay(x, y, try b.scalarAt(into, "an ordering"));
+                    }
+                    break :ordered try b.threeWay(try b.scalarIn(left, null), try b.scalarIn(right, null), try b.scalarAt(into, "an ordering"));
+                },
                 else => operated: {
                     const left = try b.read(&op.left);
+                    if (try b.wideIn(left)) |x| return b.wideBinary(op.op, x, try b.read(&op.right), into);
                     if (left == .memory) return b.unsupported("the operator `{s}` on wide pointers", .{@tagName(op.op)});
                     break :operated try b.binary(op.op, try b.scalarIn(left, null), try b.scalarOf(&op.right, null), into);
                 },
@@ -852,12 +906,26 @@ const Body = struct {
                     .scalar_pair => |pair| pair,
                     else => return b.malformed("a checked operator assigns to a place that is not a pair of scalars", .{}),
                 };
+                if (isWide(pair.a)) {
+                    const left = try b.wideOperand(&op.left) orelse return b.malformed("a checked 128-bit operator on another type", .{});
+                    const right = try b.wideOperand(&op.right) orelse return b.malformed("a checked 128-bit operator on another type", .{});
+                    const overflowed = try b.wideChecked(op.op, left, right, into.addr);
+                    return b.storeScalar(.{ .v = overflowed, .kind = boolean }, into.addr.offset(pair.b_offset), pair.b);
+                }
                 const result, const overflowed = try b.checkedOp(op.op, try b.scalarOf(&op.left, .int), try b.scalarOf(&op.right, .int));
                 return b.storePair(into.addr, pair, result, overflowed);
             },
             .unary_op => |*op| switch (op.op) {
                 .ptr_metadata => return b.lowerMetadata(into, &op.operand),
-                else => try b.unary(op.op, try b.scalarOf(&op.operand, null)),
+                else => unary: {
+                    const read_operand = try b.read(&op.operand);
+                    const operand = try b.wideIn(read_operand) orelse break :unary try b.unary(op.op, try b.scalarIn(read_operand, null));
+                    const lo, const hi = operand.halves;
+                    const minus_one = try b.constant(-1);
+                    if (op.op == .not) return b.storeHalves(into.addr, .{ try b.arith("xor", lo, minus_one), try b.arith("xor", hi, minus_one) });
+                    const zero = try b.constant(0);
+                    return b.storeHalves(into.addr, try b.wideSub(.{ zero, zero }, operand.halves));
+                },
             },
             .cast => |*cast| return b.lowerCast(into, cast),
             .discriminant => |*source| try b.discriminantOf(try b.placeOf(source), try b.scalarAt(into, "a discriminant")),
@@ -1118,6 +1186,224 @@ const Body = struct {
         return .{ .v = v, .kind = operand.kind };
     }
 
+    // ---- 128-bit integers -----------------------------------------------------------------------------------------
+    //
+    // zjit's registers are 64 bits wide: a 128-bit integer is two halves in memory, low half first, loaded into two
+    // registers for each operation. What needs more than 64-bit instructions calls compiler-rt, which every Rust
+    // program links (`compiler_builtins`); it takes and returns the value in a register pair as the C ABI does.
+
+    const Wide = struct { halves: [2]VReg, signed: bool };
+
+    /// The halves of an operand that is a 128-bit integer, null for any other operand.
+    fn wideOperand(b: *Body, operand: *const schema.Operand) codegen.Error!?Wide {
+        return b.wideIn(try b.read(operand));
+    }
+
+    /// The halves of a value that is a 128-bit integer (which is read as memory), null for any other value.
+    fn wideIn(b: *Body, value: Read) codegen.Error!?Wide {
+        const place = switch (value) {
+            .memory => |place| place,
+            else => return null,
+        };
+        const kind = switch (place.layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => return null,
+        };
+        if (!isWide(kind)) return null;
+        return .{ .halves = try b.halves(place.addr), .signed = kind.primitive.int.signed };
+    }
+
+    fn halves(b: *Body, from: Addr) codegen.Error![2]VReg {
+        const base, const disp = try b.based(from);
+        const lo = b.vreg();
+        const hi = b.vreg();
+        try b.emit("v{d} = load v{d} {d}", .{ lo, base, disp });
+        try b.emit("v{d} = load v{d} {d}", .{ hi, base, disp + half_bytes });
+        return .{ lo, hi };
+    }
+
+    fn storeHalves(b: *Body, into: Addr, value: [2]VReg) codegen.Error!void {
+        const base, const disp = try b.based(into);
+        try b.emit("store v{d} {d} v{d}", .{ base, disp, value[0] });
+        try b.emit("store v{d} {d} v{d}", .{ base, disp + half_bytes, value[1] });
+    }
+
+    fn wideAdd(b: *Body, x: [2]VReg, y: [2]VReg) codegen.Error![2]VReg {
+        const lo = try b.arith("add", x[0], y[0]);
+        const carry = try b.compare("ult", lo, x[0]);
+        return .{ lo, try b.arith("add", try b.arith("add", x[1], y[1]), carry) };
+    }
+
+    fn wideSub(b: *Body, x: [2]VReg, y: [2]VReg) codegen.Error![2]VReg {
+        const borrow = try b.compare("ult", x[0], y[0]);
+        const lo = try b.arith("sub", x[0], y[0]);
+        return .{ lo, try b.arith("sub", try b.arith("sub", x[1], y[1]), borrow) };
+    }
+
+    /// Calls a compiler-rt function of two 128-bit integers (or one and a shift amount) that returns one.
+    fn wideCall(b: *Body, name: []const u8, args: []const VReg) codegen.Error![2]VReg {
+        _ = try b.u.named(name);
+        return b.emitCall(.{ .name = name }, args, .{ .ret2 = .i64 });
+    }
+
+    /// A boolean from a comparison of two 128-bit integers: the high halves decide unless they are equal, then the
+    /// low halves, unsigned.
+    fn wideCompare(b: *Body, op: schema.BinOp, x: Wide, y: Wide) codegen.Error!VReg {
+        if (op == .eq or op == .ne) {
+            const differ = try b.arith("or", try b.arith("xor", x.halves[0], y.halves[0]), try b.arith("xor", x.halves[1], y.halves[1]));
+            return b.compare(if (op == .eq) "eq" else "ne", differ, try b.constant(0));
+        }
+        const strict: schema.BinOp = switch (op) {
+            .lt, .le => .lt,
+            .gt, .ge => .gt,
+            else => return b.malformed("the operator `{s}` as a comparison", .{@tagName(op)}),
+        };
+        const result = b.vreg();
+        const high_equal = b.label();
+        const high_differ = b.label();
+        const join = b.label();
+        try b.emit("cbr eq v{d} v{d} z{d} z{d}", .{ x.halves[1], y.halves[1], high_equal, high_differ });
+        try b.bind(high_differ);
+        const by_high = try b.compare(condOf(strict, x.signed).?, x.halves[1], y.halves[1]);
+        try b.emit("v{d} = copy v{d}", .{ result, by_high });
+        try b.emit("br z{d}", .{join});
+        try b.bind(high_equal);
+        const by_low = try b.compare(condOf(op, false).?, x.halves[0], y.halves[0]);
+        try b.emit("v{d} = copy v{d}", .{ result, by_low });
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return result;
+    }
+
+    fn wideThreeWay(b: *Body, x: Wide, y: Wide, to: schema.Scalar) codegen.Error!Value {
+        // -1, 0 or 1: (x > y) - (x < y).
+        const greater = try b.wideCompare(.gt, x, y);
+        const less = try b.wideCompare(.lt, x, y);
+        return .{ .v = try b.arith("sub", greater, less), .kind = to };
+    }
+
+    fn wideBinary(b: *Body, op: schema.BinOp, x: Wide, right: Read, into: Place) codegen.Error!void {
+        if (condOf(op, x.signed) != null) {
+            const y = try b.wideFrom(right, x.signed);
+            return b.write(into, .{ .scalar = .{ .v = try b.wideCompare(op, x, y), .kind = boolean } });
+        }
+        const lo, const hi = x.halves;
+        const result: [2]VReg = switch (op) {
+            .shl, .shl_unchecked, .shr, .shr_unchecked => shifted: {
+                // The amount is taken modulo the width, as rustc's backends do; it may be of any integer type.
+                const amount = (try b.wideFrom(right, false)).halves[0];
+                const masked = try b.arithImm("and", amount, wide_shift_mask);
+                const name: []const u8 = switch (op) {
+                    .shl, .shl_unchecked => "__ashlti3",
+                    else => if (x.signed) "__ashrti3" else "__lshrti3",
+                };
+                break :shifted try b.wideCall(name, &.{ lo, hi, masked });
+            },
+            else => arith: {
+                const y = (try b.wideFrom(right, x.signed)).halves;
+                break :arith switch (op) {
+                    .add, .add_unchecked => try b.wideAdd(x.halves, y),
+                    .sub, .sub_unchecked => try b.wideSub(x.halves, y),
+                    .bit_and => .{ try b.arith("and", lo, y[0]), try b.arith("and", hi, y[1]) },
+                    .bit_or => .{ try b.arith("or", lo, y[0]), try b.arith("or", hi, y[1]) },
+                    .bit_xor => .{ try b.arith("xor", lo, y[0]), try b.arith("xor", hi, y[1]) },
+                    .mul, .mul_unchecked => try b.wideCall("__multi3", &.{ lo, hi, y[0], y[1] }),
+                    // MIR has checked the divisor and the overflow.
+                    .div => try b.wideCall(if (x.signed) "__divti3" else "__udivti3", &.{ lo, hi, y[0], y[1] }),
+                    .rem => try b.wideCall(if (x.signed) "__modti3" else "__umodti3", &.{ lo, hi, y[0], y[1] }),
+                    else => return b.unsupported("the operator `{s}` on 128-bit integers", .{@tagName(op)}),
+                };
+            },
+        };
+        try b.storeHalves(into.addr, result);
+    }
+
+    /// The halves of a value that is a 128-bit integer or a narrower one, extended as its type is signed or not.
+    fn wideFrom(b: *Body, value: Read, signed: bool) codegen.Error!Wide {
+        switch (value) {
+            .memory => |place| return .{ .halves = try b.halves(place.addr), .signed = signed },
+            .scalar => |scalar| {
+                if (isFloat(scalar.kind)) return b.malformed("a float where an integer belongs", .{});
+                const is_signed = scalar.kind.primitive == .int and scalar.kind.primitive.int.signed;
+                const hi = if (is_signed) try b.arithImm("sar", scalar.v, sign_shift) else try b.constant(0);
+                return .{ .halves = .{ scalar.v, hi }, .signed = signed };
+            },
+            .nothing => return b.malformed("a value without a size where an integer belongs", .{}),
+        }
+    }
+
+    /// Stores the wrapped result of a checked operator at `into` and returns whether it overflowed.
+    fn wideChecked(b: *Body, op: schema.BinOp, x: Wide, y: Wide, into: Addr) codegen.Error!VReg {
+        const zero = try b.constant(0);
+        switch (op) {
+            .add, .sub => {
+                const r = if (op == .add) try b.wideAdd(x.halves, y.halves) else try b.wideSub(x.halves, y.halves);
+                try b.storeHalves(into, r);
+                const result: Wide = .{ .halves = r, .signed = x.signed };
+                if (!x.signed) return b.wideCompare(.lt, if (op == .add) result else x, if (op == .add) x else y);
+                // Signed: the sign of the result is wrong, which the high halves tell.
+                const a = try b.arith("xor", x.halves[1], r[1]);
+                const c = if (op == .add) try b.arith("xor", y.halves[1], r[1]) else try b.arith("xor", x.halves[1], y.halves[1]);
+                return b.compare("lt", try b.arith("and", a, c), zero);
+            },
+            .mul => {
+                if (x.signed) {
+                    // compiler-rt's checked product: the overflow flag is an `int` it writes through a pointer.
+                    const flag = try b.slot(word, word);
+                    try b.storeScalar(.{ .v = zero, .kind = usize_kind }, flag, usize_kind);
+                    const r = try b.wideCall("__muloti4", &.{ x.halves[0], x.halves[1], y.halves[0], y.halves[1], try b.pointer(flag) });
+                    try b.storeHalves(into, r);
+                    const base, const disp = try b.based(flag);
+                    const overflowed = b.vreg();
+                    try b.emit("v{d} = load.s32 v{d} {d}", .{ overflowed, base, disp });
+                    return b.compare("ne", overflowed, zero);
+                }
+                // Unsigned: the wrapped product is exact when dividing it by a nonzero `x` gives `y` back.
+                const r = try b.wideCall("__multi3", &.{ x.halves[0], x.halves[1], y.halves[0], y.halves[1] });
+                try b.storeHalves(into, r);
+                const result = b.vreg();
+                const nonzero = b.label();
+                const exact = b.label();
+                const join = b.label();
+                const x_bits = try b.arith("or", x.halves[0], x.halves[1]);
+                try b.emit("cbr eq v{d} v{d} z{d} z{d}", .{ x_bits, zero, exact, nonzero });
+                try b.bind(nonzero);
+                const back = try b.wideCall("__udivti3", &.{ r[0], r[1], x.halves[0], x.halves[1] });
+                const differs = try b.wideCompare(.ne, .{ .halves = back, .signed = false }, y);
+                try b.emit("v{d} = copy v{d}", .{ result, differs });
+                try b.emit("br z{d}", .{join});
+                try b.bind(exact);
+                try b.emit("v{d} = const 0", .{result});
+                try b.emit("br z{d}", .{join});
+                try b.bind(join);
+                return result;
+            },
+            else => return b.unsupported("the checked operator `{s}` on 128-bit integers", .{@tagName(op)}),
+        }
+    }
+
+    fn castFromWide(b: *Body, into: Place, kind: schema.CastKind, wide: Wide, to: schema.Scalar) codegen.Error!void {
+        const lo, const hi = wide.halves;
+        switch (kind) {
+            // The store takes the width of the result: the low half, truncated.
+            .int_to_int => {
+                if (isFloat(to)) return b.malformed("the cast `int_to_int` to a float", .{});
+                if (isWide(to)) return b.storeHalves(into.addr, wide.halves);
+                return b.write(into, .{ .scalar = .{ .v = lo, .kind = to } });
+            },
+            .int_to_float => {
+                const t = try b.tyOf(to);
+                const name: []const u8 = switch (t) {
+                    .f32 => if (wide.signed) "__floattisf" else "__floatuntisf",
+                    .f64 => if (wide.signed) "__floattidf" else "__floatuntidf",
+                    .i64 => return b.malformed("the cast `int_to_float` to an integer", .{}),
+                };
+                return b.write(into, .{ .scalar = .{ .v = try b.callC(name, &.{ lo, hi }, t), .kind = to } });
+            },
+            else => return b.unsupported("the cast `{s}` of a 128-bit integer", .{@tagName(kind)}),
+        }
+    }
+
     // ---- Casts ----------------------------------------------------------------------------------------------------
 
     fn lowerCast(b: *Body, into: Place, cast: *const @FieldType(schema.Rvalue, "cast")) codegen.Error!void {
@@ -1154,7 +1440,18 @@ const Body = struct {
             else => {},
         }
         const to = scalar orelse return b.unsupported("the cast `{s}` to a value that is not a scalar", .{@tagName(cast.kind)});
-        const from = try b.scalarOf(&cast.operand, null);
+        const operand = try b.read(&cast.operand);
+        if (try b.wideIn(operand)) |wide| return b.castFromWide(into, cast.kind, wide, to);
+        if (isWide(to)) {
+            if (cast.kind != .int_to_int) return b.unsupported("the cast `{s}` to a 128-bit integer", .{@tagName(cast.kind)});
+            const from = try b.scalarIn(operand, null);
+            if (isFloat(from.kind)) return b.malformed("the cast `int_to_int` of a float", .{});
+            // The load extended the operand as its type is signed or not; the high half continues it.
+            const signed = from.kind.primitive == .int and from.kind.primitive.int.signed;
+            const hi = if (signed) try b.arithImm("sar", from.v, sign_shift) else try b.constant(0);
+            return b.storeHalves(into.addr, .{ from.v, hi });
+        }
+        const from = try b.scalarIn(operand, null);
         const v: VReg = switch (cast.kind) {
             .int_to_float => try b.intToFloat(from, to),
             .float_to_int => try b.floatToInt(from, to),
@@ -1371,7 +1668,11 @@ const Body = struct {
                     return b.malformed("a constant of {d} bytes for a type of {d}", .{ memory.bytes.len / 2, layout.size });
                 }
                 const value: Read = switch (layout.repr) {
-                    .scalar => |repr| .{ .scalar = try b.scalarConstant(memory, repr.scalar) },
+                    .scalar => |repr| if (!isWide(repr.scalar)) .{ .scalar = try b.scalarConstant(memory, repr.scalar) } else in_memory: {
+                        const sym = try b.u.constant(memory, layout.@"align");
+                        const v = try b.symbolAddress(sym, 0, true);
+                        break :in_memory .{ .memory = .{ .addr = .{ .base = .{ .vreg = v } }, .ty = c.ty, .layout = layout } };
+                    },
                     else => in_memory: {
                         const sym = try b.u.constant(memory, layout.@"align");
                         const v = try b.symbolAddress(sym, 0, true);
@@ -1445,7 +1746,7 @@ const Body = struct {
         if (function.unsized(place.layout)) return b.unsupported("a value of the unsized type `{s}`", .{b.u.typeOf(place.ty).name});
         if (place.layout.size == 0) return .nothing;
         return switch (place.layout.repr) {
-            .scalar => |repr| .{ .scalar = try b.loadScalar(place.addr, repr.scalar) },
+            .scalar => |repr| if (isWide(repr.scalar)) .{ .memory = place } else .{ .scalar = try b.loadScalar(place.addr, repr.scalar) },
             else => .{ .memory = place },
         };
     }
@@ -1903,7 +2204,22 @@ const Body = struct {
             .goto => |goto| try b.jump(goto.target),
             .switch_int => |*switch_int| {
                 if (function.decided(b.u.source, &b.mir.blocks[b.at.?.block])) |only| return b.jump(only);
-                const discr = try b.scalarOf(&switch_int.discr, null);
+                const discr_read = try b.read(&switch_int.discr);
+                if (try b.wideIn(discr_read)) |wide| {
+                    const lo, const hi = wide.halves;
+                    for (switch_int.branches) |branch| {
+                        const low_matches = b.label();
+                        const next = b.label();
+                        const want_lo = try b.constant(@bitCast(@as(u64, @truncate(branch.value))));
+                        try b.emit("cbr eq v{d} v{d} z{d} z{d}", .{ lo, want_lo, low_matches, next });
+                        try b.bind(low_matches);
+                        const want_hi = try b.constant(@bitCast(@as(u64, @truncate(branch.value >> 64))));
+                        try b.emit("cbr eq v{d} v{d} b{d} z{d}", .{ hi, want_hi, branch.target.index(), next });
+                        try b.bind(next);
+                    }
+                    return b.jump(switch_int.otherwise);
+                }
+                const discr = try b.scalarIn(discr_read, null);
                 switch (discr.kind.primitive) {
                     .bool, .int => {},
                     else => return b.malformed("a switch on a value that is neither an integer nor a boolean", .{}),
@@ -1960,6 +2276,10 @@ const Body = struct {
                 const first, const second = try b.loadPair(result.addr, pair);
                 try b.emit("ret2 v{d} v{d}", .{ first.v, second.v });
             },
+            .wide => {
+                const lo, const hi = try b.halves(result.addr);
+                try b.emit("ret2 v{d} v{d}", .{ lo, hi });
+            },
         }
     }
 
@@ -2000,7 +2320,7 @@ const Body = struct {
             .ignore => 0,
             .direct => |kind| if (isFloat(kind)) return b.malformed("a function the compiler calls takes a float", .{}) else 1,
             .pair => |pair| if (isFloat(pair.a) or isFloat(pair.b)) return b.malformed("a function the compiler calls takes a float", .{}) else 2,
-            .cast, .indirect => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
+            .cast, .indirect, .wide => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return b.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
         const pad = try b.padFor(fn_abi, unwind);
@@ -2085,6 +2405,8 @@ const Body = struct {
         tys: std.ArrayList(Ty) = .empty,
         /// Whether each is an integer narrower than a register (`stackFits`).
         narrow: std.ArrayList(bool) = .empty,
+        /// Integer argument registers taken before the first of `regs`: the result pointer on x86-64.
+        gp_before: usize = 0,
 
         fn add(a: *Args, arena: std.mem.Allocator, v: VReg, t: Ty) codegen.Error!void {
             return a.addOf(arena, v, t, false);
@@ -2133,9 +2455,11 @@ const Body = struct {
         switch (returned) {
             .ignore => {},
             .direct => |kind| options.ret = try b.tyOf(kind),
+            .wide => options.ret2 = .i64,
             .indirect => {
                 const memory = if (call.target != null) destination.addr else try b.slot(destination.layout.size, destination.layout.@"align");
                 options.sret = try b.pointer(memory);
+                if (u.module.target.arch == .x86_64) args.gp_before = 1;
             },
             .pair => |pair| {
                 options.ret = try b.tyOf(pair.a);
@@ -2210,6 +2534,7 @@ const Body = struct {
             .direct => |kind| try b.write(destination, .{ .scalar = .{ .v = result[0], .kind = kind } }),
             .pair => |pair| try b.storePair(destination.addr, pair, .{ .v = result[0], .kind = pair.a }, .{ .v = result[1], .kind = pair.b }),
             .cast => |cast| try b.fromCast(result[0], cast.unit, cast.count, destination.addr, destination.layout.size),
+            .wide => try b.storeHalves(destination.addr, result),
             .indirect => {},
         }
         try b.jump(next);
@@ -2276,6 +2601,13 @@ const Body = struct {
             .cast => |cast| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
                 for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, cast.unit < word);
+            },
+            .wide => {
+                const place = try b.inMemory(passing.value, arg, layout.@"align");
+                if (try b.wideNeedsPadding(args.gp_before + gpCount(args.tys.items))) try args.add(arena, try b.constant(0), .i64);
+                const lo, const hi = try b.halves(place.addr);
+                try args.add(arena, lo, .i64);
+                try args.add(arena, hi, .i64);
             },
             .indirect => |alignment| {
                 const required = @max(alignment, layout.@"align");
