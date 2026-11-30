@@ -10,5 +10,4 @@ Approved work that is not in `plan/` yet. Phases and their exit criteria are def
   unoptimized codegen unit, and the shim spends three times longer writing it than rustc's front end spends on the
   crate (the numbers are in `plan/README.md`).
 - **More of the unoptimized build on zjit** (T18 and T20, `docs/ZJIT.md`): 90% of tokio's units are on zjit. What
-  keeps the rest on LLVM needs zjit itself first: atomic instructions, thread-local storage (TLS sections and access
-  sequences), integer-and-float register pairs in `cast` pass modes, and SIMD vectors.
+  keeps the rest on LLVM needs zjit itself first: atomic instructions, integer-and-float register pairs in `cast` pass modes, and SIMD vectors.
