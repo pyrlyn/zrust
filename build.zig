@@ -128,6 +128,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
+    test_step.dependOn(addIncrementalReuseTest(b));
+    test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
 }
@@ -322,6 +324,83 @@ fn addUnverifiedBuildTest(b: *std.Build) *std.Build.Step {
     const exe = zrust.addOutputFileArg("hello");
     zrust.expectExitCode(0);
     const run = std.Build.Step.Run.create(b, "run hello.rs built without IR verification");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// Says how many units rustc's incremental cache and the object cache provided (`ZRUST_CACHE_VERBOSE`).
+const cache_verbose_env = "ZRUST_CACHE_VERBOSE";
+
+/// A second compilation of an unchanged crate under `-C incremental` takes every codegen unit's object from the
+/// incremental directory, as rustc's own code generators do, and the program it links still works. `hello.rs` is
+/// split into six units in an incremental compilation.
+fn addIncrementalReuseTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/hello.rs");
+    const first = addZrustRustc(b, "zrust hello.rs under -C incremental", source, &.{});
+    first.setEnvironmentVariable(cache_verbose_env, "1");
+    const incremental = first.addPrefixedOutputDirectoryArg("-Cincremental=", "incremental");
+    first.addArg("-o");
+    _ = first.addOutputFileArg("hello");
+    // A rerun of the test finds the directory of the last one, so only the second compilation's reuse is certain.
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust hello.rs again under -C incremental, reusing every unit", source, &.{});
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addPrefixedDirectoryArg("-Cincremental=", incremental);
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("hello");
+    second.expectStdErrMatch("zrust: hello: reused 6 of 6 codegen units from the incremental cache");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run hello.rs linked from reused objects");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+
+    // rustc cannot see the code generator, so objects made by another one are not reused.
+    const other = addZrustRustc(b, "zrust hello.rs under -C incremental with another ZRUST_BACKEND, reusing nothing", source, &.{});
+    other.setEnvironmentVariable(cache_verbose_env, "1");
+    other.setEnvironmentVariable("ZRUST_BACKEND", "llvm");
+    other.addPrefixedDirectoryArg("-Cincremental=", incremental);
+    other.addArg("-o");
+    _ = other.addOutputFileArg("hello");
+    other.expectStdErrMatch("zrust: hello: reused 0 of 6 codegen units from the incremental cache");
+    other.expectExitCode(0);
+    other.step.dependOn(&run.step);
+    return &other.step;
+}
+
+/// The object cache of the test below, relative to the repository the compilations run in. It outlives the test, so
+/// only the second compilation's hits are certain; a new `zrust-codegen` makes new keys, and the size limit keeps the
+/// directory small.
+const object_cache_test_dir = ".zig-cache/zrust-object-cache-test";
+const object_cache_test_max_mib = "1";
+
+/// A second compilation of the same crate with `ZRUST_OBJECT_CACHE` copies both of its objects (its one unit and the
+/// allocator module) out of the cache instead of running LLVM, and the program it links still works.
+fn addObjectCacheTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/hello.rs");
+    const first = addZrustRustc(b, "zrust hello.rs with an empty ZRUST_OBJECT_CACHE", source, &.{});
+    first.setEnvironmentVariable("ZRUST_BACKEND", "llvm");
+    first.setEnvironmentVariable("ZRUST_OBJECT_CACHE", object_cache_test_dir);
+    first.setEnvironmentVariable("ZRUST_OBJECT_CACHE_MAX_MB", object_cache_test_max_mib);
+    first.addArg("-o");
+    _ = first.addOutputFileArg("hello");
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust hello.rs again, every object from ZRUST_OBJECT_CACHE", source, &.{});
+    second.setEnvironmentVariable("ZRUST_BACKEND", "llvm");
+    second.setEnvironmentVariable("ZRUST_OBJECT_CACHE", object_cache_test_dir);
+    second.setEnvironmentVariable("ZRUST_OBJECT_CACHE_MAX_MB", object_cache_test_max_mib);
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("hello");
+    second.expectStdErrMatch("zrust-codegen: object cache: 2 hits, 0 misses");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run hello.rs linked from cached objects");
     run.addFileArg(exe);
     run.expectStdOutEqual("hello\n");
     return &run.step;
