@@ -171,3 +171,39 @@ With nine units in ten on zjit the build takes 13.9% less CPU time and 19.3% les
 and its wall time is 2.4% below stock rustc's (CPU time 6.1% above). CPU time varies by under 1% between runs of a
 variant; wall time by up to 5 s (the third zjit run), so the wall times are less certain than the CPU times.
 
+## Every zjit refusal (T21)
+
+With `ZRUST_ZJIT_VERBOSE=2` (T21, [`ZJIT.md`](ZJIT.md#every-refusal-of-a-unit)) the same build lists every refusal of
+the units zjit leaves to LLVM, not only the first; `scripts/zjit_coverage.py` sums them up. One build on 30 November
+2026, same tokio commit and machine, read by `scripts/zjit_coverage.py build.log`:
+
+- 11,561 units, 10,503 on zjit (90.8%) and 1,058 on LLVM, as after T20: the report changes nothing it reports on.
+- 7,601 refusals in those 1,058 units. 926 units have one reason, 103 two, 18 three, 10 four, 1 five.
+- By reason (atomic and SIMD intrinsics one reason each): the units that have it, its refusals, the units it alone
+  keeps on LLVM, and zjit's share with it fixed:
+
+  | reason | units | refusals | alone | share if fixed |
+  | --- | ---: | ---: | ---: | ---: |
+  | atomic intrinsics | 511 | 4,550 | 449 | 94.7% |
+  | `cast` pass mode (3-, 5- and 6-byte integers, reported as "registers of mixed kinds") | 336 | 724 | 270 | 93.2% |
+  | a register live into a landing pad | 125 | 1,015 | 90 | 91.6% |
+  | a SIMD value passed directly | 40 | 533 | 6 | 90.9% |
+  | `saturating_sub` | 39 | 48 | 16 | 91.0% |
+  | `llvm.aarch64.isb` | 37 | 37 | 30 | 91.1% |
+  | `arith_offset` | 26 | 58 | 6 | 90.9% |
+  | `saturating_add` | 25 | 121 | 15 | 91.0% |
+  | SIMD intrinsics | 22 | 292 | 0 | 90.8% |
+  | C-variadic calls | 19 | 96 | 6 | 90.9% |
+  | `raw_eq` | 18 | 36 | 16 | 91.0% |
+  | a 128-bit integer zjit has no lowering for | 12 | 35 | 5 | 90.9% |
+  | `bswap` | 8 | 36 | 6 | 90.9% |
+  | a narrow integer on the stack (Apple's AArch64) | 5 | 11 | 5 | 90.9% |
+  | `#[used(linker)]` static | 5 | 5 | 5 | 90.9% |
+  | `ptr_mask` | 2 | 2 | 1 | 90.9% |
+  | `ctpop` of a 128-bit integer | 1 | 2 | 0 | 90.8% |
+
+- Reasons fixed together (`--fixed`): the `cast` pass modes alone 93.2%; with the intrinsics zrust can build from
+  what zjit has (saturating arithmetic, `raw_eq`, `arith_offset`, `bswap`, `ptr_mask`) and the 128-bit integers, all
+  without a change to zjit, 93.9%; with atomics on top, 98.0%.
+- Every `cast` pass mode a signature refuses (the snippet names its unit) is an integer of 3, 5 or 6 bytes with no
+  prefix and no offset: none mixes integer and float registers.

@@ -17,6 +17,10 @@ intrinsics in `FAMILIES` are folded into one reason each unless `--no-families` 
 Usage:
     ZRUST_ZJIT_VERBOSE=2 cargo build ... 2> build.log
     scripts/zjit_coverage.py build.log [more.log ...] [--top 20] [--json] [--min-coverage 90]
+    scripts/zjit_coverage.py build.log --fixed 'registers of mixed kinds' --fixed 'atomic_'
+
+`--fixed <text>` (repeatable, level 2) counts as zjit's every unit whose reasons all contain one of the texts: the
+share zjit would have with those reasons fixed together.
 
 Exit code 1 when `--min-coverage` is given and the share of zjit is below it, or when the log has no unit at all.
 """
@@ -95,7 +99,7 @@ def read(paths: list[str], families: bool) -> dict:
     return {"zjit": zjit_units, "first": first, "refusals": refusals}
 
 
-def summarize(log: dict, top: int) -> dict:
+def summarize(log: dict, top: int, fixed: list[str]) -> dict:
     zjit_count = len(log["zjit"])
     llvm_count = len(log["first"])
     total = zjit_count + llvm_count
@@ -125,6 +129,11 @@ def summarize(log: dict, top: int) -> dict:
             "reported_units": len(refusals),
             "refusals": sum(every.values()),
             "units_by_reason_count": sorted(by_count.items()),
+            "freed_by_fixed": sum(
+                all(any(text in item["reason"] for text in fixed) for item in items) for items in refusals.values()
+            )
+            if fixed
+            else 0,
             "reasons": [
                 {
                     "reason": reason,
@@ -148,6 +157,10 @@ def report(summary: dict) -> str:
         "first refusal of each unit:",
     ]
     out += [f"  {count:7d}  {reason}" for reason, count in summary["first_reasons"]]
+    if summary.get("fixed"):
+        freed = summary["freed_by_fixed"]
+        share = PERCENT * (summary["zjit"] + freed) / summary["units"] if summary["units"] else 0.0
+        out += ["", f"with {', '.join(summary['fixed'])} fixed: {freed} more units on zjit, zjit share {share:.1f}%"]
     if "refusals" in summary:
         out += [
             "",
@@ -171,9 +184,12 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     parser.add_argument("--no-families", action="store_true", help="keep every atomic and SIMD intrinsic apart")
     parser.add_argument("--min-coverage", type=float, help="fail when zjit's share, in percent, is below this")
+    parser.add_argument("--fixed", action="append", default=[], help="count the units refused only for reasons with this text as zjit's")
     args = parser.parse_args()
 
-    summary = summarize(read(args.logs, not args.no_families), args.top)
+    summary = summarize(read(args.logs, not args.no_families), args.top, args.fixed)
+    if args.fixed and "refusals" in summary:
+        summary["fixed"] = args.fixed
     print(json.dumps(summary, indent=2) if args.json else report(summary))
     if summary["units"] == 0:
         print("zjit_coverage: no unit in the log; was ZRUST_ZJIT_VERBOSE set?", file=sys.stderr)
