@@ -3,6 +3,7 @@
 // expect-stdout: panic: failed
 // expect-panic: failed
 // rustc-flags: -C panic=abort
+// zjit: strict
 
 // A program that asks for panics to abort, linked with a standard library that unwinds: `catch_unwind` runs what it is
 // given, and a panic ends the program before anything is dropped or caught.

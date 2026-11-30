@@ -3,6 +3,7 @@
 // expect-stdout: none
 // expect-stdout: some 7
 // expect-stdout: less
+// zjit: strict
 
 use std::cmp::Ordering;
 

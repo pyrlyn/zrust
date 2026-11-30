@@ -3,6 +3,7 @@
 // expect-stdout: hello, world
 // expect-stdout: 3 words
 // expect-stdout: caught
+// zjit: strict
 
 use std::collections::BTreeMap;
 

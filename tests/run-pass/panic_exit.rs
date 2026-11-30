@@ -3,6 +3,7 @@
 // expect-stdout: drop fail
 // expect-stdout: drop main
 // expect-exit: 101
+// zjit: strict
 
 // A panic nothing catches unwinds out of `main`: the values on the way are dropped, and the program fails with the exit
 // code the runtime has for that.
