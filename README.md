@@ -33,6 +33,7 @@ zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
 RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
 scripts/bench_tokio.py --tokio <tokio> --out <dir>      # clean-build benchmark against stock rustc
+scripts/bench_tokio_incremental.py --tokio <tokio> --out <dir>   # incremental rebuilds against stock rustc
 zig build test                                          # everything below
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
 ZRUST_BACKEND=llvm zig-out/bin/zrust build hello.rs     # code generator: auto (default), llvm or zjit (docs/ZJIT.md)
@@ -44,7 +45,9 @@ refusal of a unit left to LLVM, and `scripts/zjit_coverage.py` sums those report
 
 The driver starts the pinned nightly's rustc by the path `rustup which` gave when it was built, and replaces itself with it (`rustup run` if that file is gone). `zig-out/bin/zrust-rustc` is the same program as `zrust rustc`, for Cargo's `RUSTC`.
 
-Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free; `ZRUST_RUSTC=<path>` runs that rustc instead of the pinned nightly's (it must be that nightly's: the shim loads into no other). [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
+Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free; `ZRUST_RUSTC=<path>` runs that rustc instead of the pinned nightly's (it must be that nightly's: the shim loads into no other); `ZRUST_OBJECT_CACHE=<dir>` keeps the object files LLVM writes in `<dir>`, keyed by a hash of the unit's ZRMIR, and reuses them instead of compiling an unchanged unit again (bounded by `ZRUST_OBJECT_CACHE_MAX_MB`, 10 GiB by default); `ZRUST_CACHE_VERBOSE=1` reports how many units came from rustc's incremental cache and from the object cache. [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
+
+Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again ([`docs/BENCH_TOKIO.md`](docs/BENCH_TOKIO.md#incremental-rebuilds) measures it).
 
 ## Tests
 

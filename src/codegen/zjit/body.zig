@@ -15,6 +15,7 @@ const schema = @import("../../zrmir/schema.zig");
 const function = @import("../function.zig");
 const consts = @import("../consts.zig");
 const zjit = @import("../zjit.zig");
+const atomics = @import("../atomics.zig");
 
 const Unit = zjit.Unit;
 const VReg = u32;
@@ -40,7 +41,13 @@ const Addr = struct {
     base: Base,
     disp: i64 = 0,
 
-    const Base = union(enum) { slot: u32, vreg: VReg };
+    const Base = union(enum) {
+        slot: u32,
+        /// A slot of more than `slot_align_max` bytes of alignment, whose address is rounded up where it is used:
+        /// kept in a register, the address would be live into the landing pads of the function.
+        aligned: struct { slot: u32, @"align": u64 },
+        vreg: VReg,
+    };
 
     fn offset(a: Addr, by: u64) Addr {
         return .{ .base = a.base, .disp = a.disp +% @as(i64, @bitCast(by)) };
@@ -86,11 +93,13 @@ const Passed = union(enum) {
     ignore,
     direct: schema.Scalar,
     pair: Pair,
-    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of.
+    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
+    /// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
     cast: struct { unit: u64, count: u64 },
     /// In memory, by a pointer aligned to this.
     indirect: u64,
-    /// A 128-bit integer: in two integer registers, low half first (on AArch64 an even-numbered pair).
+    /// A 128-bit integer: in two integer registers, low half first (on AArch64 other than Apple's an even-numbered
+    /// pair).
     wide,
 
     const Pair = @FieldType(schema.ValueRepr, "scalar_pair");
@@ -105,6 +114,13 @@ const gp_arg_regs_x86_64 = 6;
 /// The shift amounts of a 128-bit integer are taken modulo its width.
 const wide_shift_mask = wide_bits - 1;
 /// The masks and the multiplier of a population count (Hacker's Delight 5-2).
+/// What names an atomic intrinsic.
+const atomic_prefix = "atomic_";
+/// The generic argument of an atomic load or store that says whether it is volatile, after the type and the ordering.
+const volatile_arg = 2;
+const bits_per_byte = 8;
+/// The bits of a C `int` in a 64-bit register.
+const c_int_mask: i64 = 0xffff_ffff;
 const pop_mask_1: i64 = 0x5555_5555_5555_5555;
 const pop_mask_2: i64 = 0x3333_3333_3333_3333;
 const pop_mask_4: i64 = 0x0f0f_0f0f_0f0f_0f0f;
@@ -311,9 +327,14 @@ const Body = struct {
         }
         // Room to round the address up to the alignment.
         try b.slots.append(b.u.arena, .{ .size = size + al - slot_align_max, .@"align" = slot_align_max });
+        return .{ .base = .{ .aligned = .{ .slot = index, .@"align" = al } } };
+    }
+
+    /// The address of an over-aligned slot (`Addr.Base.aligned`): the slot's, rounded up to the alignment.
+    fn alignedSlotAddress(b: *Body, index: u32, alignment: u64) codegen.Error!VReg {
         const start = try b.slotAddress(index);
-        const rounded = try b.arithImm("add", start, @intCast(al - 1));
-        return .{ .base = .{ .vreg = try b.arithImm("and", rounded, -@as(i64, @intCast(al))) } };
+        const rounded = try b.arithImm("add", start, @intCast(alignment - 1));
+        return b.arithImm("and", rounded, -@as(i64, @intCast(alignment)));
     }
 
     fn slotAddress(b: *Body, index: u32) codegen.Error!VReg {
@@ -326,6 +347,7 @@ const Body = struct {
     fn based(b: *Body, a: Addr) codegen.Error!struct { VReg, i32 } {
         const base = switch (a.base) {
             .slot => |index| try b.slotAddress(index),
+            .aligned => |aligned| try b.alignedSlotAddress(aligned.slot, aligned.@"align"),
             .vreg => |v| v,
         };
         if (std.math.cast(i32, a.disp)) |disp| return .{ base, disp };
@@ -582,8 +604,19 @@ const Body = struct {
             .cast => |cast| {
                 const unit = cast.rest.unit;
                 const simple = cast.pad_i32_count == 0 and cast.rest_offset == null and cast.prefix.len == 0 and
-                    unit.kind == .integer and unit.size >= 1 and unit.size <= word and std.math.isPowerOfTwo(unit.size);
+                    unit.kind == .integer and unit.size >= 1 and unit.size <= word;
                 if (!simple) return b.unsupported("passing `{s}` in registers of mixed kinds", .{name});
+                if (!std.math.isPowerOfTwo(unit.size)) {
+                    // An integer of 3, 5, 6 or 7 bytes (LLVM's `i24`, `i40`, ...), which is how the Rust ABI passes a
+                    // small aggregate of that size, has a register of the next size up to itself: its caller leaves
+                    // the bits past it undefined and its callee ignores them. `toCast` zeroes them and `fromCast`
+                    // stores only the value. Several such units would lie `unit.size` bytes apart in memory, not a
+                    // register apart; no ABI zrust targets makes them.
+                    if (cast.rest.total != unit.size) {
+                        return b.unsupported("passing `{s}` in several registers of {d} bytes", .{ name, unit.size });
+                    }
+                    return .{ .cast = .{ .unit = std.math.ceilPowerOfTwoAssert(u64, unit.size), .count = 1 } };
+                }
                 const count = std.math.divCeil(u64, cast.rest.total, unit.size) catch unreachable;
                 return .{ .cast = .{ .unit = unit.size, .count = count } };
             },
@@ -628,11 +661,13 @@ const Body = struct {
     }
 
     /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it: AAPCS64
-    /// passes it in an even-numbered pair. One that does not fit the registers would go on the stack, aligned as zjit
-    /// does not align arguments, and is refused.
+    /// passes it in an even-numbered pair, but Apple's AArch64 does not, and takes the next two registers whatever
+    /// their numbers. One that does not fit the registers would go on the stack, aligned as zjit does not align
+    /// arguments, and is refused.
     fn wideNeedsPadding(b: *const Body, gp: usize) codegen.Error!bool {
-        const aarch64 = b.u.module.target.arch == .aarch64;
-        const pad = aarch64 and gp % 2 == 1;
+        const target = b.u.module.target;
+        const aarch64 = target.arch == .aarch64;
+        const pad = aarch64 and target.format != .macho and gp % 2 == 1;
         const regs: usize = if (aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
         if (gp + @intFromBool(pad) + 2 > regs) return b.unsupported("passing a 128-bit integer on the stack", .{});
         return pad;
@@ -1235,6 +1270,42 @@ const Body = struct {
             else => try b.mulOverflow(left.v, right.v, r, info.signed),
         };
         return .{ .{ .v = r, .kind = left.kind }, .{ .v = overflowed, .kind = boolean } };
+    }
+
+    /// `left op right` clamped to the bounds of the type: the bound the exact result went past when it overflowed.
+    fn saturating(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!Value {
+        const info = try b.intInfo(left.kind);
+        const wrapped, const overflowed = try b.checkedOp(op, left, right);
+        const result = b.vreg();
+        try b.emit("v{d} = copy v{d}", .{ result, wrapped.v });
+        const zero = try b.constant(0);
+        const clamp = b.label();
+        const join = b.label();
+        try b.emit("cbr ne v{d} v{d} z{d} z{d}", .{ overflowed.v, zero, clamp, join });
+        try b.bind(clamp);
+        const max: i64 = if (info.bits >= 64)
+            (if (info.signed) std.math.maxInt(i64) else -1)
+        else if (info.signed)
+            (@as(i64, 1) << @intCast(info.bits - 1)) - 1
+        else
+            (@as(i64, 1) << @intCast(info.bits)) - 1;
+        if (info.signed) {
+            // Past the top when adding a positive number or subtracting a negative one, past the bottom otherwise.
+            const min = -max - 1;
+            const negative = b.label();
+            const positive = b.label();
+            try b.emit("cbr lt v{d} v{d} z{d} z{d}", .{ right.v, zero, negative, positive });
+            try b.bind(positive);
+            try b.emit("v{d} = const {d}", .{ result, if (op == .add) max else min });
+            try b.emit("br z{d}", .{join});
+            try b.bind(negative);
+            try b.emit("v{d} = const {d}", .{ result, if (op == .add) min else max });
+        } else {
+            try b.emit("v{d} = const {d}", .{ result, if (op == .add) max else 0 });
+        }
+        try b.emit("br z{d}", .{join});
+        try b.bind(join);
+        return .{ .v = result, .kind = left.kind };
     }
 
     /// Whether `r`, the wrapped product of `x` and `y`, is not the exact one: it is not when dividing it by `x`
@@ -2976,6 +3047,85 @@ const Body = struct {
         return result;
     }
 
+    /// The constant an intrinsic is instantiated with for one of its generic parameters: a `bool`, or an enum without
+    /// fields (`intrinsics.Site.constArg`).
+    fn constArg(b: *const Body, intrinsic: *const @FieldType(schema.Callee, "intrinsic"), index: usize) codegen.Error!u128 {
+        if (index < intrinsic.generic_args.len) switch (intrinsic.generic_args[index]) {
+            .@"const" => |*written| if (function.bitsOf(b.u.source, written)) |bits| return bits,
+            else => {},
+        };
+        return b.malformed("generic argument {d} of `{s}` is not a constant written out", .{ index, intrinsic.name });
+    }
+
+    fn orderingArg(b: *const Body, intrinsic: *const @FieldType(schema.Callee, "intrinsic"), index: usize) codegen.Error!atomics.Ordering {
+        const value = try b.constArg(intrinsic, index);
+        return std.enums.fromInt(atomics.Ordering, value) orelse b.malformed("`{s}` with the atomic ordering {d}", .{ intrinsic.name, value });
+    }
+
+    /// An atomic intrinsic: a call of the helper that does the access (`atomics.zig`), which `zrust-codegen` writes
+    /// for the crate with LLVM.
+    fn lowerAtomic(
+        b: *Body,
+        call: *const @FieldType(schema.TerminatorKind, "call"),
+        intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
+        op: atomics.Op,
+    ) codegen.Error!void {
+        const name = intrinsic.name;
+        if (!atomics.enabled) return b.unsupported("the intrinsic `{s}`", .{name});
+        const args = call.args;
+        if (args.len != op.operands()) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
+        var helper: atomics.Helper = .{ .op = op, .ordering = try b.orderingArg(intrinsic, op.orderingArg()) };
+        var operands: [3]VReg = undefined;
+        var kind: ?schema.Scalar = null;
+        if (op.operands() != 0) {
+            const ty = try typeArg(b, intrinsic, name);
+            const layout = try b.sized(ty, "an atomic access");
+            kind = switch (layout.repr) {
+                .scalar => |repr| switch (repr.scalar.primitive) {
+                    .int, .pointer => repr.scalar,
+                    else => null,
+                },
+                else => null,
+            } orelse return b.malformed("`{s}` of `{s}`, which is neither an integer nor a pointer", .{ name, b.u.typeOf(ty).name });
+            const bits: u16 = @intCast(layout.size * bits_per_byte);
+            if (std.mem.findScalar(u16, &atomics.widths, bits) == null) return b.unsupported("the intrinsic `{s}` of {d} bits", .{ name, bits });
+            helper.bits = bits;
+            operands[0] = (try b.scalarOf(&args[0], .pointer)).v;
+            for (args[1..], operands[1..args.len]) |*arg, *v| v.* = (try b.scalarOf(arg, null)).v;
+        }
+        switch (op) {
+            .load, .store => if (intrinsic.generic_args.len > volatile_arg) {
+                helper.@"volatile" = try b.constArg(intrinsic, volatile_arg) != 0;
+            },
+            .cxchg, .cxchgweak => helper.failure = try b.orderingArg(intrinsic, op.orderingArg() + 1),
+            else => {},
+        }
+        var buffer: [atomics.name_max]u8 = undefined;
+        const symbol = helper.name(&buffer);
+        atomics.registry.add(helper);
+        try atomics.registry.noteTarget(b.u.source);
+        const result = try b.callC(symbol, operands[0..args.len], .i64);
+        const destination = try b.placeOf(&call.destination);
+        switch (op) {
+            .store, .fence, .singlethreadfence => {},
+            .cxchg, .cxchgweak => {
+                // What was there, and whether it was what was expected: the tuple `(T, bool)`, compared in the bits of
+                // the type (the helper gives them zero-extended, the expected value is extended as its type is).
+                const pair = switch (destination.layout.repr) {
+                    .scalar_pair => |pair| pair,
+                    else => return b.malformed("`{s}` gives something that is not a pair of scalars", .{name}),
+                };
+                const mask: i64 = if (helper.bits == 64) -1 else @bitCast((@as(u64, 1) << @intCast(helper.bits)) - 1);
+                const expected = try b.arithImm("and", operands[1], mask);
+                const same = try b.compare("eq", result, expected);
+                try b.storePair(destination.addr, pair, .{ .v = result, .kind = kind.? }, .{ .v = same, .kind = pair.b });
+            },
+            else => try b.write(destination, .{ .scalar = .{ .v = result, .kind = try b.scalarAt(destination, "the result of an atomic access") } }),
+        }
+        const target = call.target orelse return b.deadEnd();
+        try b.jump(target);
+    }
+
     /// The few intrinsics without a body that zjit builds itself; the rest are refused.
     fn lowerIntrinsic(
         b: *Body,
@@ -2983,7 +3133,10 @@ const Body = struct {
         intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
     ) codegen.Error!void {
         const name = intrinsic.name;
-        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        if (std.mem.startsWith(u8, name, atomic_prefix)) {
+            if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
+        }
+        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -2991,7 +3144,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
-            .ptr_offset_from, .ptr_offset_from_unsigned => 2,
+            .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -3014,6 +3167,32 @@ const Body = struct {
                 const count = try b.scalarOf(&args[2], .int);
                 const order = try b.callC("memcmp", &.{ left.v, right.v, count.v }, .i64);
                 try b.write(destination, .{ .scalar = .{ .v = order, .kind = try b.scalarAt(destination, "an order") } });
+            },
+            // A pointer moved by a number of values, wrapping around the address space: no promise to stay in bounds.
+            .arith_offset => {
+                const element = try b.sized(try typeArg(b, intrinsic, name), "a pointer moved by values");
+                const from = try b.scalarOf(&args[0], .pointer);
+                const count = try b.scalarOf(&args[1], .int);
+                const bytes = try b.arithImm("mul", count.v, @intCast(element.size));
+                const moved = try b.arith("add", from.v, bytes);
+                try b.write(destination, .{ .scalar = .{ .v = moved, .kind = try b.scalarAt(destination, "a pointer") } });
+            },
+            .saturating_add, .saturating_sub => {
+                const left = try b.scalarOf(&args[0], .int);
+                const right = try b.scalarOf(&args[1], .int);
+                const saturated = try b.saturating(if (known == .saturating_add) .add else .sub, left, right);
+                try b.write(destination, .{ .scalar = saturated });
+            },
+            // Whether the bytes of two values of a type without padding are the same: `memcmp` of its size is 0.
+            .raw_eq => {
+                const ty = try b.sized(try typeArg(b, intrinsic, name), "a comparison of bytes");
+                const left = try b.scalarOf(&args[0], .pointer);
+                const right = try b.scalarOf(&args[1], .pointer);
+                const order = try b.callC("memcmp", &.{ left.v, right.v, try b.constant(@intCast(ty.size)) }, .i64);
+                // `memcmp` returns a C `int`: the bits above it are not part of the result.
+                const low = try b.arithImm("and", order, c_int_mask);
+                const same = try b.compare("eq", low, try b.constant(0));
+                try b.write(destination, .{ .scalar = .{ .v = same, .kind = try b.scalarAt(destination, "a comparison") } });
             },
             .size_of_val, .align_of_val => {
                 const ty = try typeArg(b, intrinsic, name);
