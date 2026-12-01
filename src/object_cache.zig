@@ -249,6 +249,9 @@ test "a stored object is fetched again, and a missing one is a miss" {
 }
 
 test "trimming removes the least recently used entries first" {
+    // The test sets last-use times with setTimestamps. Zig 0.17.1's std panics on that on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
