@@ -44,22 +44,7 @@ run = "zig test src/object_cache.zig"
 
 [tasks.ci-windows]
 description = "Honest Windows CI subset: pinned tools, plus unit tests that do not need LLVM"
-shell = "bash"
-run = """
-set -euo pipefail
-test "$(zig version)" = "0.17.1"
-active="$(rustup show active-toolchain)"
-case "$active" in
-  *nightly-2026-11-24*) ;;
-  *)
-    echo "expected toolchain nightly-2026-11-24, got: ${active}" >&2
-    exit 1
-    ;;
-esac
-zig test src/zrmir.zig
-zig test src/frontend_cache.zig
-zig test src/object_cache.zig
-"""
+run = "bash scripts/ci-windows.sh"
 
 [tasks.bench-tokio]
 description = "Clean-build tokio benchmark against stock rustc"

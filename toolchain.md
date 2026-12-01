@@ -26,7 +26,7 @@
 | `mise run test` | `zig build test` |
 | `mise run smoke` | version checks of `zrust` and `zrust-codegen`, and a listing of `zig-out/lib` |
 | `mise run ci` | `build`, then `test`, then `smoke` (Linux and macOS CI) |
-| `mise run ci-windows` | checks the Zig and rustc pins, then the unit tests that do not need LLVM |
+| `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |
 | `mise run test-frontend-cache` | `zig test src/frontend_cache.zig` |
 | `mise run test-object-cache` | `zig test src/object_cache.zig` |
