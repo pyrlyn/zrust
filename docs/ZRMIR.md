@@ -21,7 +21,8 @@ A file is self-contained: its tables are not shared with the other units of the 
 
 ### 1.1 Encoding
 
-Version 8 is JSON (UTF-8). A binary encoding may replace it later under a new version number.
+The module has two encodings of the same data: JSON (UTF-8), which this document describes field by field, and a
+binary form (§1.3) that a build hands from the shim to `zrust-codegen` over a pipe. Files are always JSON.
 
 A file is in **canonical form**:
 
@@ -49,6 +50,25 @@ Canonical form makes a module a pure function of its content: decoding a file an
 A table may refer to itself: a type can name a type with a higher id, and a struct that holds a pointer to itself names its own id.
 
 There is no "unknown" or "other" value anywhere. What the shim cannot express stops the compilation with an error (§9) instead of being dropped, and a reader rejects every tag, field or enum value it does not know.
+
+### 1.3 Binary form
+
+A build does not write ZRMIR files. The shim encodes every unit in the binary form and streams it to one
+`zrust-codegen --stdin` process per crate, which starts compiling a unit as soon as it has arrived, while the shim
+encodes the next (§8, §9). The binary form is the JSON tree written without names (`shim/src/binary.rs`,
+`src/zrmir/binary.zig`):
+
+- the 8 bytes `ZRMIRBIN`, then the module;
+- a struct is its fields in the order of §2–§7, with no names and nothing between them;
+- `bool` and `u8` are one byte (a `bool` is 0 or 1); every other unsigned integer is LEB128, every signed one zigzag
+  then LEB128; a float is its IEEE bits, little-endian;
+- a string or byte string is its length (LEB128) and its bytes; a sequence its length and its items; an optional value
+  0 (absent) or 1 and the value;
+- an enum is the name of its variant as a string, then the variant's payload as a struct.
+
+The `version` field is checked as in JSON. The decoder is as strict as the JSON one: a truncated module, a number that
+does not fit its field, an unknown variant, a `bool` or an option tag that is neither 0 nor 1, and bytes after the
+module are errors. `zrust-codegen --check` accepts both forms; it checks a binary module by encoding it again.
 
 ## 2. Module
 
@@ -641,13 +661,15 @@ A module with `debug` gets the debug info LLVM writes DWARF line tables from, ag
 
 ### 8.1 The object cache
 
-`ZRUST_OBJECT_CACHE=<dir>` keeps the object files LLVM writes in `<dir>`, and a module compiled before is copied from there instead of being compiled again, before it is even decoded. The cache is off when the variable is unset or empty, and it is never used with `--check`.
+`ZRUST_OBJECT_CACHE=<dir>` keeps the object files `zrust-codegen` writes in `<dir>`, and a module compiled before is copied from there instead of being compiled again, before it is even decoded. The cache is off when the variable is unset or empty, and it is never used with `--check`.
 
 - **Key.** BLAKE3 of the module's bytes, salted with what else decides the object: the bytes of the running `zrust-codegen` executable (so any rebuild of ZRust starts a new set of keys), the version of the LLVM library it loaded, `ZRUST_BACKEND` and `--emit`. The target, the CPU, the optimization level and the rest of what the module says are in its bytes. Two compilations of the same unchanged code therefore share an entry only if the shim writes byte-identical ZRMIR for it, which it does for an unchanged crate (it holds no addresses, timestamps or counters that vary between runs); the source paths in the module mean that another checkout of the same code makes other keys, as its debug info names other files.
-- **What is cached.** Only modules `codegen.compile` gives straight to LLVM: every module under `ZRUST_BACKEND=llvm`, and under the default `auto` a module whose `opt_level` is not `none` or that is written as LLVM IR. The optimization level is read from the start of the file without decoding it; a module where it cannot be found there is not cached. What zjit compiles, and what it refuses and LLVM then compiles, is dispatched exactly as without the cache. Nothing is cached under `ZRUST_BACKEND=zjit`.
+- **What is cached.** Every object, whichever code generator wrote it: what zjit compiles is as much a function of the module and of this `zrust-codegen` as what LLVM does. The atomic helpers an object from the cache calls (`docs/ZJIT.md`, "Atomics") are read from its symbol table and written with the crate's helpers as if the module had been compiled. Under `ZRUST_ZJIT_VERBOSE` only the modules `codegen.compile` gives straight to LLVM are cached (every module under `ZRUST_BACKEND=llvm`; under `auto` a JSON module whose `opt_level` is not `none`, read from the start of the file, or one written as LLVM IR), since what zjit would report of the others is not in their objects.
 - **Layout.** `<dir>/<first two hex digits>/<64 hex digits>.o`. An entry is written under a temporary name and renamed into place, so any number of `zrust-codegen` processes may share the directory; a reader sees a whole object file or none. An entry that cannot be read is a miss, and one that cannot be written is skipped: the cache never fails a build.
 - **Size.** `ZRUST_OBJECT_CACHE_MAX_MB=<n>` (default 10240, so 10 GiB) bounds it. A process that stored anything walks the directory afterwards and, when it holds more than the limit, removes the least recently used entries (by modification time, which a hit refreshes) until 80% of the limit is left. A value that is not a positive number of MiB is refused with exit code `2`. Removing the directory at any time is safe.
 - **`ZRUST_CACHE_VERBOSE`** set and not empty prints `zrust-codegen: object cache: <h> hits, <m> misses` once per process; the shim passes the line on to stderr or to a file (§9).
+
+`--helpers <file>` names where to write the atomic helpers of the crate, `--helpers-from <file>` an earlier helpers object whose helpers the new one keeps: the shim passes the previous incremental session's when it reuses units, whose objects may call helpers that no unit compiled now needs.
 
 Before writing any object file, `zrust-codegen` removes the file at the output path. rustc hard-links the objects of an incremental compilation into its incremental directory and back (§9), and writing into such a file in place would also change the copy rustc keeps.
 

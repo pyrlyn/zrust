@@ -17,6 +17,7 @@ const Lowering = module.Lowering;
 pub fn declare(l: *const Lowering, item: *const schema.Static) codegen.Error!llvm.LLVMValueRef {
     const name = try nameOf(l, item.symbol);
     if (llvm.LLVMGetNamedGlobal(l.module, name) != null) return l.malformed("the static `{s}` is defined twice", .{name});
+    if (isEmulated(l, item.symbol)) return declareEmulated(l, item);
 
     const value = llvm.LLVMAddGlobal(l.module, try consts.shape(l, &item.init.memory), name);
     module.define(value, item.linkage, item.visibility);
@@ -30,7 +31,80 @@ pub fn declare(l: *const Lowering, item: *const schema.Static) codegen.Error!llv
 }
 
 pub fn initialize(l: *const Lowering, item: *const schema.Static) codegen.Error!void {
-    llvm.LLVMSetInitializer(try staticOf(l, item.symbol), try consts.initializer(l, &item.init.memory));
+    const global = if (isEmulated(l, item.symbol))
+        llvm.LLVMGetNamedGlobal(l.module, try emulatedName(l, template_prefix, item.symbol)) orelse
+            return l.malformed("the template of a thread-local static is missing", .{})
+    else
+        try staticOf(l, item.symbol);
+    llvm.LLVMSetInitializer(global, try consts.initializer(l, &item.init.memory));
+}
+
+// ---- Emulated thread-local storage ----------------------------------------------------------------------------------
+//
+// With `-Z tls-model=emulated` (zrust's JIT mode, docs/ZJIT.md) a thread-local static is not a thread-local global,
+// which a JIT without a platform runtime cannot place, but what LLVM's own emulation makes of one, so that objects of
+// both agree: a control variable `__emutls_v.<name>` with the static's linkage, `{ size, align, index, template }`,
+// and a read-only template `__emutls_t.<name>` with the initial bytes. A thread's copy is
+// `__emutls_get_address(&control)`, which the runtime (`zrust-jit`) provides and allocates on first use.
+
+/// The prefix of the control variable of an emulated thread-local static, as LLVM names it.
+const control_prefix = "__emutls_v.";
+/// The prefix of the template of an emulated thread-local static, as LLVM names it.
+const template_prefix = "__emutls_t.";
+/// The runtime function that finds the calling thread's copy of an emulated thread-local static.
+const emutls_get_address = "__emutls_get_address";
+
+fn isEmulated(l: *const Lowering, id: schema.SymbolId) bool {
+    const symbol = &l.source.symbols[id.index()];
+    return l.source.target.tls_model == .emulated and symbol.kind == .static and symbol.kind.static.thread_local;
+}
+
+fn emulatedName(l: *const Lowering, comptime prefix: []const u8, id: schema.SymbolId) codegen.Error![:0]const u8 {
+    const symbol = &l.source.symbols[id.index()];
+    return std.fmt.allocPrintSentinel(l.arena, prefix ++ "{s}", .{symbol.name}, 0) catch return error.OutOfMemory;
+}
+
+fn declareEmulated(l: *const Lowering, item: *const schema.Static) codegen.Error!llvm.LLVMValueRef {
+    const pointer = llvm.LLVMPointerTypeInContext(l.context, 0);
+    const word = types.pointerSized(l);
+    const template = llvm.LLVMAddGlobal(l.module, try consts.shape(l, &item.init.memory), try emulatedName(l, template_prefix, item.symbol));
+    llvm.LLVMSetLinkage(template, llvm.LLVMPrivateLinkage);
+    llvm.LLVMSetAlignment(template, @intCast(item.init.@"align"));
+    llvm.LLVMSetGlobalConstant(template, 1);
+
+    var fields = [_]llvm.LLVMTypeRef{ word, word, pointer, pointer };
+    const control_type = llvm.LLVMStructTypeInContext(l.context, &fields, fields.len, 0);
+    const control = llvm.LLVMAddGlobal(l.module, control_type, try emulatedName(l, control_prefix, item.symbol));
+    module.define(control, item.linkage, item.visibility);
+    llvm.LLVMSetAlignment(control, @intCast(l.source.target.pointer_width / 8));
+    var values = [_]llvm.LLVMValueRef{
+        llvm.LLVMConstInt(word, item.init.memory.bytes.len, 0),
+        llvm.LLVMConstInt(word, item.init.@"align", 0),
+        llvm.LLVMConstNull(pointer),
+        template,
+    };
+    llvm.LLVMSetInitializer(control, llvm.LLVMConstStructInContext(l.context, &values, values.len, 0));
+    try attributes.ofDefinition(l, control, item.link_section);
+    return control;
+}
+
+/// The control variable of an emulated thread-local static, declared on first use when the unit does not define it.
+fn controlOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVMValueRef {
+    const name = try emulatedName(l, control_prefix, id);
+    if (llvm.LLVMGetNamedGlobal(l.module, name)) |known| return known;
+    const value = llvm.LLVMAddGlobal(l.module, types.bytes(l, 0), name);
+    attributes.assumeLocal(l, value, .declaration);
+    return value;
+}
+
+fn emulatedAddress(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVMValueRef {
+    const pointer = llvm.LLVMPointerTypeInContext(l.context, 0);
+    var params = [_]llvm.LLVMTypeRef{pointer};
+    const fn_type = llvm.LLVMFunctionType(pointer, &params, params.len, 0);
+    const callee = llvm.LLVMGetNamedFunction(l.module, emutls_get_address) orelse
+        llvm.LLVMAddFunction(l.module, emutls_get_address, fn_type);
+    var args = [_]llvm.LLVMValueRef{try controlOf(l, id)};
+    return llvm.LLVMBuildCall2(l.builder, fn_type, callee, &args, args.len, "");
 }
 
 /// The global of a static, declared on first use when the unit does not define it.
@@ -49,8 +123,9 @@ pub fn staticOf(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVM
 /// the address in every thread.
 pub fn threadLocal(l: *const Lowering, id: schema.SymbolId) codegen.Error!llvm.LLVMValueRef {
     const symbol = &l.source.symbols[id.index()];
-    const global = try staticOf(l, id);
     if (!symbol.kind.static.thread_local) return l.malformed("the static `{s}` is not thread-local", .{symbol.name});
+    if (isEmulated(l, id)) return emulatedAddress(l, id);
+    const global = try staticOf(l, id);
     return l.callIntrinsic("llvm.threadlocal.address", &.{llvm.LLVMTypeOf(global)}, &.{global});
 }
 
@@ -63,8 +138,8 @@ fn perThread(l: *const Lowering, value: llvm.LLVMValueRef, id: schema.SymbolId) 
         .local_dynamic => llvm.LLVMLocalDynamicTLSModel,
         .initial_exec => llvm.LLVMInitialExecTLSModel,
         .local_exec => llvm.LLVMLocalExecTLSModel,
-        // An option of the target machine that LLVM's C API does not have.
-        .emulated => return l.unsupported("emulated thread-local storage", .{}),
+        // `declare` and `threadLocal` make no thread-local global for these.
+        .emulated => return l.malformed("an emulated thread-local static has a thread-local global", .{}),
     });
 }
 

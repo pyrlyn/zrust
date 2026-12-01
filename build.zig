@@ -70,6 +70,25 @@ pub fn build(b: *std.Build) void {
     codegen.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
     b.installArtifact(codegen);
 
+    // The runner of the opt-in JIT mode, and under its other name the linker that writes launchers for it (docs/ZJIT.md).
+    const jit = b.addExecutable(.{
+        .name = "zrust-jit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/jit_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    jit.root_module.addImport("llvm_c", llvm_c.createModule());
+    jit.root_module.addLibraryPath(.{ .cwd_relative = llvm.lib_dir });
+    jit.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
+    jit.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
+    b.installArtifact(jit);
+    b.getInstallStep().dependOn(&b.addInstallArtifact(jit, .{
+        .dest_sub_path = b.fmt("zrust-jit-ld{s}", .{target.result.exeFileExt()}),
+    }).step);
+
     const shim = installShim(b);
 
     const test_step = b.step("test", "Run the tests");
@@ -84,6 +103,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(zrmir_tests).step);
+
+    // The frontend cache's hashing and dependency graph (docs/FRONTEND_CACHE.md, step 1).
+    const frontend_cache_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/frontend_cache.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
     // The code generator's own unit tests, linked against LLVM like the program.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
@@ -111,12 +140,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "pass one thread to the code generator for -j1",
         .rustc_args = &.{ "-Zunstable-options", "-j1" },
-        .expect = "--threads 1 --in ",
+        .expect = "--threads 1 --stdin --in ",
     }));
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "pass ZRUST_CODEGEN_THREADS to the code generator",
         .threads = "3",
-        .expect = "--threads 3 --in ",
+        .expect = "--threads 3 --stdin --in ",
     }));
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "refuse a ZRUST_CODEGEN_THREADS that is not a count",
@@ -130,6 +159,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addUnverifiedBuildTest(b));
     test_step.dependOn(addIncrementalReuseTest(b));
     test_step.dependOn(addObjectCacheTest(b));
+    test_step.dependOn(addZjitObjectCacheTest(b));
+    // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
+    test_step.dependOn(addIncrementalHelpersTest(b));
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
 }
@@ -338,7 +371,6 @@ const cache_verbose_env = "ZRUST_CACHE_VERBOSE";
 fn addIncrementalReuseTest(b: *std.Build) *std.Build.Step {
     const source = b.path("tests/run-pass/hello.rs");
     const first = addZrustRustc(b, "zrust hello.rs under -C incremental", source, &.{});
-    first.setEnvironmentVariable(cache_verbose_env, "1");
     const incremental = first.addPrefixedOutputDirectoryArg("-Cincremental=", "incremental");
     first.addArg("-o");
     _ = first.addOutputFileArg("hello");
@@ -403,6 +435,92 @@ fn addObjectCacheTest(b: *std.Build) *std.Build.Step {
     const run = std.Build.Step.Run.create(b, "run hello.rs linked from cached objects");
     run.addFileArg(exe);
     run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// The object cache of the zjit test below, apart from the LLVM one so that neither trims the other's entries.
+const zjit_object_cache_test_dir = ".zig-cache/zrust-object-cache-zjit-test";
+/// What `tests/run-pass/atomics.rs` prints last, after its threads.
+const atomics_last_line = "threads 80000\n";
+
+/// What zjit writes is cached too, atomics included: a second compilation of `atomics.rs` takes both objects from
+/// the cache, and the helpers its atomics call are still written (`fetchedHelpers`), or the program would not link.
+fn addZjitObjectCacheTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/atomics.rs");
+    const first = addZrustRustc(b, "zrust atomics.rs with zjit and an empty ZRUST_OBJECT_CACHE", source, &.{});
+    first.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    first.setEnvironmentVariable("ZRUST_OBJECT_CACHE", zjit_object_cache_test_dir);
+    first.setEnvironmentVariable("ZRUST_OBJECT_CACHE_MAX_MB", object_cache_test_max_mib);
+    first.addArg("-o");
+    _ = first.addOutputFileArg("atomics");
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust atomics.rs with zjit again, every object from ZRUST_OBJECT_CACHE", source, &.{});
+    second.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    second.setEnvironmentVariable("ZRUST_OBJECT_CACHE", zjit_object_cache_test_dir);
+    second.setEnvironmentVariable("ZRUST_OBJECT_CACHE_MAX_MB", object_cache_test_max_mib);
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("atomics");
+    second.expectStdErrMatch("zrust-codegen: object cache: 2 hits, 0 misses");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run atomics.rs linked from cached zjit objects");
+    run.addFileArg(exe);
+    run.expectStdOutMatch(atomics_last_line);
+    return &run.step;
+}
+
+/// A program built in JIT mode, into several codegen units, and run through the launcher `zrust-jit-ld` wrote.
+fn addJitModeTest(b: *std.Build) *std.Build.Step {
+    const compile = addZrustRustc(b, "zrust jit_mode.rs in JIT mode", b.path("tests/jit/jit_mode.rs"), &.{
+        "--edition=2021", "-Ztls-model=emulated", "-Cprefer-dynamic", "-Ccodegen-units=8",
+    });
+    compile.addPrefixedFileArg("-Clinker=", b.graph.path(.install_bin, "zrust-jit-ld"));
+    compile.addArg("-o");
+    const launcher = compile.addOutputFileArg("jit_mode");
+    compile.expectExitCode(0);
+
+    const run = std.Build.Step.Run.create(b, "run jit_mode.rs through zrust-jit");
+    run.addFileArg(launcher);
+    run.addArgs(&.{ "one", "two" });
+    run.expectStdOutEqual(
+        \\args ["one", "two"]
+        \\tls 42 1
+        \\std tls 1
+        \\cleanup caught true
+        \\drop caught true
+        \\run again with ["x"]
+        \\
+    );
+    return &run.step;
+}
+
+/// Units reused under `-C incremental` call the atomic helpers of the previous session: a second compilation of
+/// `atomics.rs` compiles only its allocator module, keeps the helpers (`--helpers-from`), and links.
+fn addIncrementalHelpersTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/atomics.rs");
+    const first = addZrustRustc(b, "zrust atomics.rs under -C incremental", source, &.{});
+    first.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    const incremental = first.addPrefixedOutputDirectoryArg("-Cincremental=", "incremental");
+    first.addArg("-o");
+    _ = first.addOutputFileArg("atomics");
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust atomics.rs again under -C incremental, reusing every unit", source, &.{});
+    second.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addPrefixedDirectoryArg("-Cincremental=", incremental);
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("atomics");
+    second.expectStdErrMatch("zrust: atomics: reused ");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run atomics.rs linked from reused objects and kept helpers");
+    run.addFileArg(exe);
+    run.expectStdOutMatch(atomics_last_line);
     return &run.step;
 }
 
@@ -538,22 +656,22 @@ fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []con
 
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
 fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
-    // zjit has no atomic instructions.
-    const atomic = b.path("tests/run-pass/statics.rs");
-    const flags: []const []const u8 = &.{ "-C", "panic=abort", "-C", "default-linker-libraries" };
-    const strict = addZrustRustc(b, "refuse an atomic under ZRUST_BACKEND=zjit", atomic, flags);
+    // zjit has no casts between floats and 128-bit integers.
+    const refused = b.path("tests/zjit-refusals/wide_cast.rs");
+    const flags: []const []const u8 = &.{};
+    const strict = addZrustRustc(b, "refuse a float-to-i128 cast under ZRUST_BACKEND=zjit", refused, flags);
     strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     strict.addArg("-o");
-    _ = strict.addOutputFileArg("statics");
+    _ = strict.addOutputFileArg("wide_cast");
     strict.expectStdErrMatch("is not supported by zjit");
-    strict.expectStdErrMatch("the intrinsic `atomic_");
+    strict.expectStdErrMatch("the cast `float_to_int` to a 128-bit integer");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
-    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", atomic, flags);
+    const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
-    _ = fallback.addOutputFileArg("statics");
+    _ = fallback.addOutputFileArg("wide_cast");
     fallback.expectStdErrMatch("LLVM, zjit refused it: ");
     fallback.expectExitCode(0);
     step.dependOn(&fallback.step);
@@ -566,9 +684,9 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     _ = report.addOutputFileArg("many");
     report.expectStdErrMatch("LLVM, zjit refused it: ");
     report.expectStdErrMatch("refused 1/");
-    report.expectStdErrMatch("the intrinsic `atomic_load` is not supported by zjit");
-    report.expectStdErrMatch("the intrinsic `saturating_add` is not supported by zjit");
-    report.expectStdErrMatch("4many8reversed`: passing `[u8; 3]` in registers of mixed kinds");
+    report.expectStdErrMatch("a C-variadic function is not supported by zjit");
+    report.expectStdErrMatch("the intrinsic `bswap` is not supported by zjit");
+    report.expectStdErrMatch("SECTIONED` in the section `");
     report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
@@ -583,9 +701,30 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     coverage.expectStdOutMatch("zjit share: 50.0%");
     coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
     coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
-    coverage.expectStdOutMatch("the intrinsic `atomic_*`");
+    coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);
     step.dependOn(&coverage.step);
+
+    // Values of 3, 5 and 6 bytes between a unit zjit compiles and one LLVM compiles, both ways.
+    const mixed_name = "odd_sizes_mixed";
+    const mixed = addZrustRustc(b, "pass odd-sized values between zjit and LLVM", b.path("tests/zjit-refusals/odd_sizes_mixed.rs"), &.{ "-C", "codegen-units=16" });
+    mixed.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "2");
+    mixed.addArg("-o");
+    const mixed_exe = mixed.addOutputFileArg(mixed_name);
+    mixed.expectExitCode(0);
+    const mixed_log = mixed.captureStdErr(.{});
+    // `llvm_side` is refused for its cast and nothing else; `zjit_side` is not refused at all.
+    const units = std.Build.Step.Run.create(b, "check that zjit compiles zjit_side and LLVM llvm_side");
+    units.addArgs(&.{ "sh", "-c",
+        \\grep -q 'llvm_side.*the cast `float_to_int` to a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
+    , "sh" });
+    units.addFileArg(mixed_log);
+    units.expectExitCode(0);
+    step.dependOn(&units.step);
+    const mixed_run = std.Build.Step.Run.create(b, "run odd_sizes_mixed");
+    mixed_run.addFileArg(mixed_exe);
+    mixed_run.expectStdOutEqual("[2, 3, 1] [1, 2, 3, 4, 5, 6]\n");
+    step.dependOn(&mixed_run.step);
 
     const optimized = addZrustRustc(b, "refuse -O under ZRUST_BACKEND=zjit", b.path("tests/run-pass/exit42.rs"), &.{ "-O", "-C", "panic=abort" });
     optimized.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
@@ -668,6 +807,8 @@ fn addCodegenThreadsTest(b: *std.Build, shim: Shim, case: CodegenThreads) *std.B
     rustc.addArgs(case.rustc_args);
     rustc.setEnvironmentVariable("ZRUST_CODEGEN", b.root.joinString(b.allocator, "tests/support/codegen-args.sh") catch @panic("OOM"));
     rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
+    // A kept dump goes to files, not through `--stdin`, which the expectations name.
+    rustc.removeEnvironmentVariable("ZRUST_KEEP_ZRMIR");
     if (case.threads) |threads| rustc.setEnvironmentVariable(threads_env, threads) else rustc.removeEnvironmentVariable(threads_env);
     rustc.expectStdErrMatch(case.expect);
     rustc.expectExitCode(1);
