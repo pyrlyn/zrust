@@ -289,6 +289,9 @@ test "trimming removes the least recently used entries first" {
 }
 
 test "an object written over a hard link leaves the other name alone" {
+    // Zig 0.17.1's std returns OperationUnsupported for hard links on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
