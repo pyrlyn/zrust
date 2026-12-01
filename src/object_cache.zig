@@ -8,6 +8,7 @@
 //! object file or none. A failure of the cache is never a failure of the build: an entry that cannot be read is a miss,
 //! and one that cannot be written is left out.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 /// The directory of the cache. Unset or empty leaves the cache off.
@@ -115,7 +116,10 @@ pub const Cache = struct {
             return false;
         };
         // The time of the last use, which trimming goes by. Losing it only makes the entry look older.
-        cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        // Zig 0.17.1's std panics on Windows here (`dirSetTimestamps` is still a TODO), so the touch is skipped there.
+        if (comptime builtin.os.tag != .windows) {
+            cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        }
         _ = cache.hits.fetchAdd(1, .monotonic);
         return true;
     }
@@ -245,6 +249,9 @@ test "a stored object is fetched again, and a missing one is a miss" {
 }
 
 test "trimming removes the least recently used entries first" {
+    // The test sets last-use times with setTimestamps. Zig 0.17.1's std panics on that on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -282,6 +289,9 @@ test "trimming removes the least recently used entries first" {
 }
 
 test "an object written over a hard link leaves the other name alone" {
+    // Zig 0.17.1's std returns OperationUnsupported for hard links on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -5,23 +5,63 @@
 | Program | How to install | Why here | Source |
 | --- | --- | --- | --- |
 | zig 0.17.1 | mise (`mise.toml`) | Builds the driver and the backend; runs the build | https://github.com/ziglang/zig |
-| LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`) | Code generation in `zrust-codegen`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
-| rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | rustup (`rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup | https://github.com/rust-lang/rust |
-| rustup | https://rustup.rs | Installs the pinned nightly; `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
+| LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`), Linux and macOS only | Code generation in `zrust-codegen`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
+| rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | mise (`rust` in `mise.toml`; the same pin is in `rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup, which mise's rust backend uses | https://github.com/rust-lang/rust |
+| rustup | installed by mise's rust backend when missing | `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
+| python3 | host `PATH` (the benchmark scripts need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness` and `zjit-coverage` | https://github.com/python/cpython |
 
 ## mise
+
+`mise install` at the repository root installs the tools in `mise.toml`. `mise run <task>` and `mise exec -- <command>` put those tools on `PATH`. `conda:llvmdev` is limited to `os = ["linux", "macos"]`: conda-forge's Windows package has no `llvm-config` and no `libLLVM-22` shared library, and `build.zig` links that dylib through `llvm-config`.
 
 | Package | Where | Source | Why here |
 | --- | --- | --- | --- |
 | `zig` | local | https://github.com/ziglang/zig | Compiler and build system |
-| `conda:llvmdev` | local | https://github.com/conda-forge/llvmdev-feedstock | LLVM 22 headers, `llvm-config` and shared library |
+| `conda:llvmdev` | local (Linux, macOS) | https://github.com/conda-forge/llvmdev-feedstock | LLVM 22 headers, `llvm-config` and shared library |
+| `rust` | local | https://github.com/rust-lang/rust | Pinned nightly, including `rustc-dev`, via rustup |
+
+| Task | What it runs |
+| --- | --- |
+| `mise run build` | `zig build` |
+| `mise run test` | `zig build test` |
+| `mise run smoke` | version checks of `zrust` and `zrust-codegen`, and a listing of `zig-out/lib` |
+| `mise run ci` | `build`, then `test`, then `smoke` (Linux and macOS CI) |
+| `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
+| `mise run test-zrmir` | `zig test src/zrmir.zig` |
+| `mise run test-frontend-cache` | `zig test src/frontend_cache.zig` |
+| `mise run test-object-cache` | `zig test src/object_cache.zig` |
+| `mise run bench-tokio` | `python3 scripts/bench_tokio.py` |
+| `mise run bench-tokio-incremental` | `python3 scripts/bench_tokio_incremental.py` |
+| `mise run single-harness` | `python3 scripts/single_harness.py` |
+| `mise run zjit-coverage` | `python3 scripts/zjit_coverage.py` |
 
 ## GitHub Actions
 
+The CI workflow is `.github/workflows/ci.yml`. After checkout, the first tool step is `jdx/mise-action`, which runs `mise install`. Every later step is `mise run`. There is no SonarCloud job, and no release workflow.
+
 | Package | Where | Source | Why here |
 | --- | --- | --- | --- |
-| `actions/checkout` | local | https://github.com/actions/checkout | Check out the repository in CI |
-| `jdx/mise-action` | local | https://github.com/jdx/mise-action | Install the `mise.toml` tools in CI |
+| `actions/checkout` | local | https://github.com/actions/checkout | Check out the repository in CI (not a toolchain install; mise cannot replace it) |
+| `jdx/mise-action` | local | https://github.com/jdx/mise-action | Install mise itself and the `mise.toml` tools. mise cannot install the action that bootstraps it |
+
+Jobs, all without `continue-on-error`:
+
+| Job name | Runner | When it runs | Commands |
+| --- | --- | --- | --- |
+| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run build`, `mise run test`, `mise run smoke` |
+| `build (macos-latest)` | `macos-latest` | after Linux is green, in parallel with Windows | same as Linux |
+| `build (windows-latest)` | `windows-latest` | after Linux is green, in parallel with macOS | `mise run ci-windows` |
+
+### What a full Windows build would need
+
+`zig build` is not run on Windows. These are the blockers, not skipped checks:
+
+- `build.zig` calls `llvm-config` and links `libLLVM-22`. conda-forge `llvmdev` on Windows ships neither `llvm-config` nor that dylib (LLVM does not build `LLVM_BUILD_LLVM_DYLIB` there). A port would have to drive LLVM from CMake metadata and link a different library, then locate the DLL at run time without rpath.
+- Several tests invoke POSIX shell (`tests/support/codegen-args.sh`, and `build.zig` steps that call `grep` or `/bin/sh` to run `llvm-readobj`).
+- Unwinding on MSVC is refused: the code generator has no landing pads on that target.
+- Zig 0.17.1's standard library panics on `dirSetTimestamps` on Windows, so the object cache does not update the last-use time of an entry on that OS (a miss only makes the entry look older), and the LRU-trimming and hard-link unit tests are skipped there (Zig 0.17.1 has no `dirSetTimestamps` or `dirHardLink` on Windows).
+
+The Windows job therefore runs an honest subset: it installs Zig and the pinned nightly through mise, checks those pins, and runs the ZRMIR, frontend-cache and object-cache unit tests, which do not link LLVM.
 
 ## Rust sysroot (`rustc-dev` component)
 

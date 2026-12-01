@@ -1,4 +1,66 @@
+# Zig, LLVM and the pinned Rust nightly used by the driver and the shim.
+# The nightly is installed through rustup (mise's rust backend): rustc-dev is
+# only distributed that way. rust-toolchain.toml keeps the same pin so rustup
+# and cargo pick it when walking up from a crate.
+
 [tools]
 zig = "0.17.1"
 # Headers, llvm-config and libLLVM-22. The major version must match the LLVM Zig itself is built against.
-"conda:llvmdev" = "22.1.8"
+# conda-forge does not ship llvm-config or a libLLVM-22 dylib on Windows, and build.zig links that dylib.
+"conda:llvmdev" = { version = "22.1.8", os = ["linux", "macos"] }
+rust = { version = "nightly-2026-11-24", profile = "minimal", components = ["rust-src", "rustc-dev", "llvm-tools"] }
+
+[tasks.build]
+description = "Build the driver, the code generator and the shim"
+run = "zig build"
+
+[tasks.test]
+description = "Run the full test suite"
+run = "zig build test"
+
+[tasks.smoke]
+description = "Check the built binaries and the shim library"
+run = """
+zig-out/bin/zrust --version
+zig-out/bin/zrust-codegen --version
+ls -l zig-out/lib
+"""
+
+[tasks.ci]
+description = "Build, test and smoke-check, as CI does on Linux and macOS"
+depends = ["build", "test", "smoke"]
+
+[tasks.test-zrmir]
+description = "ZRMIR unit tests (no LLVM)"
+run = "zig test src/zrmir.zig"
+
+[tasks.test-frontend-cache]
+description = "Frontend-cache unit tests (no LLVM)"
+run = "zig test src/frontend_cache.zig"
+
+[tasks.test-object-cache]
+description = "Object-cache unit tests (no LLVM)"
+run = "zig test src/object_cache.zig"
+
+[tasks.ci-windows]
+description = "Honest Windows CI subset: pinned tools, plus unit tests that do not need LLVM"
+run = "bash scripts/ci-windows.sh"
+
+[tasks.bench-tokio]
+description = "Clean-build tokio benchmark against stock rustc"
+usage = "mise run bench-tokio -- --tokio <clone> --out <dir>"
+run = "python3 scripts/bench_tokio.py"
+
+[tasks.bench-tokio-incremental]
+description = "Incremental-rebuild tokio benchmark against stock rustc"
+usage = "mise run bench-tokio-incremental -- --tokio <clone> --out <dir>"
+run = "python3 scripts/bench_tokio_incremental.py"
+
+[tasks.single-harness]
+description = "Generate the opt-in single-harness tokio benchmark crate"
+usage = "mise run single-harness -- --tokio <clone> --out <dir>"
+run = "python3 scripts/single_harness.py"
+
+[tasks.zjit-coverage]
+description = "Summarize a ZRUST_ZJIT_VERBOSE build log"
+run = "python3 scripts/zjit_coverage.py"
