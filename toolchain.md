@@ -59,6 +59,7 @@ Jobs, all without `continue-on-error`:
 - `build.zig` calls `llvm-config` and links `libLLVM-22`. conda-forge `llvmdev` on Windows ships neither `llvm-config` nor that dylib (LLVM does not build `LLVM_BUILD_LLVM_DYLIB` there). A port would have to drive LLVM from CMake metadata and link a different library, then locate the DLL at run time without rpath.
 - Several tests invoke POSIX shell (`tests/support/codegen-args.sh`, and `build.zig` steps that call `grep` or `/bin/sh` to run `llvm-readobj`).
 - Unwinding on MSVC is refused: the code generator has no landing pads on that target.
+- Zig 0.17.1's standard library panics on `dirSetTimestamps` on Windows, so the object cache does not update the last-use time of an entry on that OS (a miss only makes the entry look older).
 
 The Windows job therefore runs an honest subset: it installs Zig and the pinned nightly through mise, checks those pins, and runs the ZRMIR, frontend-cache and object-cache unit tests, which do not link LLVM.
 
