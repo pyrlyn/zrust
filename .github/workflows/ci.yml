@@ -12,32 +12,47 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Linux is the gate: macOS and Windows start only after it is green, and then run in parallel.
+# Job names stay `build (<runner>)` so existing required checks keep matching.
 jobs:
-  build:
-    name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS arm64 and Linux x86_64.
-        os: [macos-latest, ubuntu-latest]
+  build-linux:
+    name: build (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps: &unix-build-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install tools (mise.toml)
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+
+      - name: Build
+        run: mise run build
+
+      - name: Test
+        run: mise run test
+
+      - name: Smoke test
+        run: mise run smoke
+
+  build-macos:
+    name: build (macos-latest)
+    runs-on: macos-latest
+    needs: [build-linux]
+    steps: *unix-build-steps
+
+  build-windows:
+    name: build (windows-latest)
+    runs-on: windows-latest
+    needs: [build-linux]
+    # Git Bash: the Windows subset task is a bash script. A full `zig build` is not supported yet
+    # (no llvm-config or libLLVM-22 dylib on this OS; see toolchain.md).
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Zig and LLVM (mise.toml)
+      - name: Install tools (mise.toml)
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
 
-      - name: Install the pinned Rust nightly (rust-toolchain.toml)
-        run: rustup toolchain install
-
-      - name: Build
-        run: zig build
-
-      - name: Test
-        run: zig build test
-
-      - name: Smoke test
-        run: |
-          zig-out/bin/zrust --version
-          zig-out/bin/zrust-codegen --version
-          ls -l zig-out/lib
+      - name: Windows subset
+        run: mise run ci-windows

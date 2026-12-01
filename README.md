@@ -2,7 +2,7 @@
 
 **ZRust** is an experimental Rust compiler written in **Zig** with an **LLVM** backend.
 
-- **Status:** phase A7, fourth part — rustc runs with ZRust as its code generator: every codegen unit is written out as [ZRMIR](docs/ZRMIR.md), the Zig side turns it into an object file through LLVM, and rustc links the result. Programs that use `std` build and run, with `Box`, `Vec`, `String`, maps, iterators, formatting, atomics and thread-locals: ZRust defines the C `main` that starts the Rust runtime and the functions the allocator is called through, and links against the prebuilt `std`. It covers programs that compute with scalars, structs, tuples, unions, enums, arrays, slices, `str` and trait objects: arithmetic, casts, branches, loops, `match`, calls in the Rust and the C ABI, recursion, function pointers, methods called through a vtable, closures and everything else called through the `rust-call` ABI, references and raw pointers, statics, thread-local ones too, constants that hold pointers, values with destructors, and the intrinsics those programs reach. A failed assertion such as an integer overflow calls the panic function stock rustc calls, with the same message and location. A panic unwinds as in a build of stock rustc: destructors run on its way, `catch_unwind` stops it, and one that may not go on (out of a destructor that runs because of a panic, or out of a function with the C ABI) aborts the program; `-C panic=abort` works as well. Functions, arguments, calls and statics carry the attributes rustc's LLVM backend gives them (`nounwind`, `uwtable`, frame pointers, `noundef`, `noalias`, `dereferenceable`, the inlining hints, link sections, target features), so `-O` has the same facts to go by. Under `-g` and `-C debuginfo` a program carries DWARF line tables: a backtrace, a debugger and a profiler find the file and the line of its code, through inlined calls too; variables and types are not described yet. Everything else (the intrinsics no test program reaches; unwinding on the targets that have no landing pads, MSVC and wasm) is refused with an error that names the construct. This README contains the full plan; the same text lives in [`docs/PLAN.md`](docs/PLAN.md). Tasks are tracked in [`plan/`](plan/README.md).
+- **Status:** rustc runs with ZRust as its code generator: every codegen unit is written out as [ZRMIR](docs/ZRMIR.md), the Zig side turns it into an object file through LLVM, and rustc links the result. Programs that use `std` build and run, with `Box`, `Vec`, `String`, maps, iterators, formatting, atomics and thread-locals: ZRust defines the C `main` that starts the Rust runtime and the functions the allocator is called through, and links against the prebuilt `std`. It covers programs that compute with scalars, structs, tuples, unions, enums, arrays, slices, `str` and trait objects: arithmetic, casts, branches, loops, `match`, calls in the Rust and the C ABI, recursion, function pointers, methods called through a vtable, closures and everything else called through the `rust-call` ABI, references and raw pointers, statics, thread-local ones too, constants that hold pointers, values with destructors, and the intrinsics those programs reach. A failed assertion such as an integer overflow calls the panic function stock rustc calls, with the same message and location. A panic unwinds as in a build of stock rustc: destructors run on its way, `catch_unwind` stops it, and one that may not go on (out of a destructor that runs because of a panic, or out of a function with the C ABI) aborts the program; `-C panic=abort` works as well. Functions, arguments, calls and statics carry the attributes rustc's LLVM backend gives them (`nounwind`, `uwtable`, frame pointers, `noundef`, `noalias`, `dereferenceable`, the inlining hints, link sections, target features), so `-O` has the same facts to go by. Under `-g` and `-C debuginfo` a program carries DWARF line tables: a backtrace, a debugger and a profiler find the file and the line of its code, through inlined calls too; variables and types are not described yet. Unoptimized codegen units are compiled by [zjit](docs/ZJIT.md) where it can compile them, and by LLVM otherwise. Incremental compilation reuses rustc work products for unchanged units, and `ZRUST_OBJECT_CACHE` keeps a content-addressed cache of the object files LLVM writes. Everything else (the intrinsics no test program reaches; unwinding on the targets that have no landing pads, MSVC and wasm) is refused with an error that names the construct. The rustc UI subset that remains of phase A7, and the rest of phase A8, are in [`roadmap.md`](roadmap.md). This README contains the full plan; the same text lives in [`docs/PLAN.md`](docs/PLAN.md). Tasks are tracked in [`plan/`](plan/README.md).
 - **Recommended path:** reuse the existing `rustc` frontend through `rustc_private` / `rustc_public` and write the backend (MIR → LLVM IR → object) and the driver in Zig. Step-by-step instructions for an implementing agent: [`docs/AGENT_PROMPT.md`](docs/AGENT_PROMPT.md).
 - **Alternative path:** a from-scratch frontend in Zig, sharing the same backend.
 
@@ -12,14 +12,17 @@ License: not chosen yet.
 
 ## Building
 
-Needs [mise](https://mise.jdx.dev/) and [rustup](https://rustup.rs/). Supported hosts: macOS arm64 and Linux x86_64.
+Needs [mise](https://mise.jdx.dev/). `mise install` installs Zig 0.17.1, LLVM 22 and the pinned Rust nightly from [`mise.toml`](mise.toml). The nightly is installed through rustup (mise's rust backend), because the `rustc-dev` component is only distributed that way; [`rust-toolchain.toml`](rust-toolchain.toml) keeps the same pin. Supported hosts for a full build: macOS arm64 and Linux x86_64. Windows is in CI for the tool install and for the unit tests that do not need LLVM; a full compiler build is not supported there yet ([`toolchain.md`](toolchain.md)).
 
 ```sh
-mise install    # Zig 0.17.1 and LLVM 22 (mise.toml)
-zig build       # rustup installs the pinned nightly (rust-toolchain.toml) on first use
+mise install       # Zig 0.17.1, LLVM 22 and the pinned nightly (mise.toml)
+mise run build     # zig build
+mise run test      # zig build test
 ```
 
-This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen` and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools and versions are listed in [`toolchain.md`](toolchain.md).
+`mise exec -- zig build` is the same build with the same tools on `PATH`. This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen` and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools, versions and `mise run` tasks are listed in [`toolchain.md`](toolchain.md).
+
+CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, and only if it is green do the macOS and Windows jobs start, in parallel. Linux and macOS run `mise run build`, `mise run test` and `mise run smoke`. Windows runs `mise run ci-windows`.
 
 ## Usage
 
@@ -32,16 +35,17 @@ zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZR
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
 RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
-scripts/bench_tokio.py --tokio <tokio> --out <dir>      # clean-build benchmark against stock rustc
-scripts/bench_tokio_incremental.py --tokio <tokio> --out <dir>   # incremental rebuilds against stock rustc
-zig build test                                          # everything below
+mise run bench-tokio -- --tokio <tokio> --out <dir>     # clean-build benchmark against stock rustc
+mise run bench-tokio-incremental -- --tokio <tokio> --out <dir>  # incremental rebuilds against stock rustc
+mise run test                                           # everything below (`zig build test`)
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
 ZRUST_BACKEND=llvm zig-out/bin/zrust build hello.rs     # code generator: auto (default), llvm or zjit (docs/ZJIT.md)
+mise run zjit-coverage < build.log                      # summarize a ZRUST_ZJIT_VERBOSE log
 ```
 
 Unoptimized codegen units are compiled by [zjit](docs/ZJIT.md) where it can compile them, and by LLVM otherwise; `-O`
 builds use LLVM. `ZRUST_ZJIT_VERBOSE=1` reports which code generator took each unit, `ZRUST_ZJIT_VERBOSE=2` also every
-refusal of a unit left to LLVM, and `scripts/zjit_coverage.py` sums those reports up.
+refusal of a unit left to LLVM, and `mise run zjit-coverage` (`scripts/zjit_coverage.py`) sums those reports up.
 
 The driver starts the pinned nightly's rustc by the path `rustup which` gave when it was built, and replaces itself with it (`rustup run` if that file is gone). `zig-out/bin/zrust-rustc` is the same program as `zrust rustc`, for Cargo's `RUSTC`.
 
@@ -51,7 +55,7 @@ Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profi
 
 ## Tests
 
-`zig build test` runs the unit tests, dumps the ZRMIR of every program in `tests/run-pass/` and of the shim crate, and runs `test-run-pass`. Each program in `tests/run-pass/` says in its first comment lines what it must do:
+`mise run test` (`zig build test`) runs the unit tests, dumps the ZRMIR of every program in `tests/run-pass/` and of the shim crate, and runs `test-run-pass`. Each program in `tests/run-pass/` says in its first comment lines what it must do:
 
 | Directive | Meaning |
 | --- | --- |
