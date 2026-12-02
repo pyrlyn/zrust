@@ -375,5 +375,10 @@ Where the time went on `rt_common` (one thread, busy samples). Before these chan
 zjit's text IR (`core.ir.parse`, in zjit) was 41%, writing that text (`Body.lowerBody`) 13%, and zjit's compiler
 (`Module.addFunc`) 18%. LLVM, for the units zjit refuses, was 13%, and decoding ZRMIR 5%. Peak RSS went to
 per-function garbage that the unit's arena kept, which is fixed by the per-item arena in [`ZJIT.md`](ZJIT.md#memory-and-time-of-a-unit).
-The parser is sped up in zjit itself (pyrlyn/zjit#96), and zrust gets that when it moves its zjit dependency to a
-release that has it.
+Since then a body is no longer written as text and parsed: `zjit/body.zig` builds zjit's IR through its builder
+([`ZJIT.md`](ZJIT.md#how-a-body-is-lowered)). On the binary units of `rt_common` at one thread, that took the code
+generator from 1.62 s to 0.94 s of CPU time, at the same peak RSS (195 MB), and from 15.97 s to 11.64 s over every
+code generator run of the tokio test build. Where the time goes now (busy samples of three runs): zjit 55%, of which
+its compiler 28%, the lowering 19% and writing the object 4%; LLVM, for the six units of seventeen that zjit refuses,
+34%; decoding and validating ZRMIR 9%. zjit's parser (sped up in pyrlyn/zjit#96) now reads only the two shims of a
+crate, so that change no longer matters to a build.
