@@ -170,6 +170,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
     test_step.dependOn(addIncrementalReuseTest(b));
+    test_step.dependOn(addIncrementalEditTest(b));
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
@@ -413,6 +414,33 @@ fn addIncrementalReuseTest(b: *std.Build) *std.Build.Step {
     other.expectExitCode(0);
     other.step.dependOn(&run.step);
     return &other.step;
+}
+
+/// An edit that changes how the crate is split into codegen units (here, a function gains a call, so its unit gains
+/// a copy of the callee) still leaves the units it does not touch to be taken from the incremental directory, and the
+/// program linked from old and new objects is the edited one. `incremental_edit.rs` is split into sixteen units, three
+/// of which the edit changes.
+fn addIncrementalEditTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/incremental_edit.rs");
+    const first = addZrustRustc(b, "zrust incremental_edit.rs under -C incremental", source, &.{});
+    const incremental = first.addPrefixedOutputDirectoryArg("-Cincremental=", "incremental");
+    first.addArg("-o");
+    _ = first.addOutputFileArg("incremental_edit");
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust incremental_edit.rs edited under -C incremental, reusing the untouched units", source, &.{ "--cfg", "edited" });
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addPrefixedDirectoryArg("-Cincremental=", incremental);
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("incremental_edit");
+    second.expectStdErrMatch("zrust: incremental_edit: reused 13 of 16 codegen units from the incremental cache");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run the edited incremental_edit.rs linked from old and new objects");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("15\n");
+    return &run.step;
 }
 
 /// The object cache of the test below, relative to the repository the compilations run in. It outlives the test, so
