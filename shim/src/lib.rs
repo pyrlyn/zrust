@@ -30,6 +30,7 @@ extern crate smallvec;
 
 mod backend;
 mod binary;
+mod deferred_names;
 mod encode;
 mod zrmir;
 
