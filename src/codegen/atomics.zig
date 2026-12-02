@@ -3,18 +3,16 @@
 //! helpers a crate used with LLVM into one more object file of the crate (`--helpers`). A helper is `linkonce_odr`
 //! and hidden: the crates of a program may each have one of the same name, and the linker keeps one.
 //!
+//! This file is what both halves of the code generator know of the helpers: which there are, how they are named and
+//! which of them the units of this process call. `atomics_llvm.zig`, in the library that holds LLVM, writes them.
+//!
 //! Every helper takes and returns 64-bit integers, whatever the width of the access, and truncates or zero-extends
 //! inside: the caller never depends on how the platform passes narrower integers. A compare-exchange returns what was
 //! in memory, and the caller compares it with what it expected; the weak form is the strong one, which a weak
 //! compare-exchange is allowed to be (it may fail spuriously, it need not).
 
 const std = @import("std");
-const llvm = @import("llvm_c");
 
-const codegen = @import("../codegen.zig");
-const target = @import("target.zig");
-const emit = @import("emit.zig");
-const attributes = @import("attributes.zig");
 const zrmir = @import("../zrmir.zig");
 const schema = zrmir.schema;
 
@@ -70,16 +68,6 @@ pub const Ordering = enum(u8) {
     acquire = 2,
     acq_rel = 3,
     seq_cst = 4,
-
-    fn llvmOrdering(o: Ordering) llvm.LLVMAtomicOrdering {
-        return switch (o) {
-            .relaxed => llvm.LLVMAtomicOrderingMonotonic,
-            .release => llvm.LLVMAtomicOrderingRelease,
-            .acquire => llvm.LLVMAtomicOrderingAcquire,
-            .acq_rel => llvm.LLVMAtomicOrderingAcquireRelease,
-            .seq_cst => llvm.LLVMAtomicOrderingSequentiallyConsistent,
-        };
-    }
 };
 
 /// The widths of an access zjit makes a helper for; 128-bit atomics stay refused.
@@ -90,6 +78,18 @@ const op_count = @typeInfo(Op).@"enum".field_names.len;
 const width_count = widths.len;
 /// A compare-exchange has an ordering for failure too; every other op the slot of the first.
 const helper_count = op_count * width_count * ordering_count * ordering_count * 2;
+
+pub const word_bits = 64;
+/// How many words hold a bit for every helper.
+pub const helper_words = std.math.divCeil(usize, helper_count, word_bits) catch unreachable;
+/// A set of helpers: a bit for each, by its index.
+pub const Used = [helper_words]u64;
+
+/// Adds `h` to `used`.
+pub fn mark(used: *Used, h: Helper) void {
+    const i = h.index();
+    used[i / word_bits] |= @as(u64, 1) << @intCast(i % word_bits);
+}
 
 pub const Helper = struct {
     op: Op,
@@ -110,7 +110,7 @@ pub const Helper = struct {
         return i * 2 + @intFromBool(h.@"volatile");
     }
 
-    fn fromIndex(at: usize) Helper {
+    pub fn fromIndex(at: usize) Helper {
         var i = at;
         const is_volatile = i % 2 == 1;
         i /= 2;
@@ -188,8 +188,6 @@ pub const Registry = struct {
     target_state: std.atomic.Value(u8) = .init(target_unset),
     target: schema.Target = undefined,
 
-    const word_bits = 64;
-    const helper_words = std.math.divCeil(usize, helper_count, word_bits) catch unreachable;
     const target_unset = 0;
     const target_writing = 1;
     const target_set = 2;
@@ -215,32 +213,17 @@ pub const Registry = struct {
         r.target_state.store(target_set, .release);
     }
 
-    /// Adds every helper the object file at `path` names, defines or calls, and tells how many it names: the helpers
-    /// of an object that is not compiled now, taken from the object cache or an earlier build.
-    pub fn addFromObject(r: *Registry, arena: std.mem.Allocator, path: []const u8) error{ OutOfMemory, Unreadable }!usize {
-        const path_z = try arena.dupeSentinel(u8, path, 0);
-        var buffer: llvm.LLVMMemoryBufferRef = null;
-        var message: [*c]u8 = null;
-        if (llvm.LLVMCreateMemoryBufferWithContentsOfFile(path_z, &buffer, &message) != 0) {
-            llvm.LLVMDisposeMessage(message);
-            return error.Unreadable;
-        }
-        defer llvm.LLVMDisposeMemoryBuffer(buffer);
-        const binary = llvm.LLVMCreateBinary(buffer, null, &message) orelse {
-            llvm.LLVMDisposeMessage(message);
-            return error.Unreadable;
-        };
-        defer llvm.LLVMDisposeBinary(binary);
-        const symbols = llvm.LLVMObjectFileCopySymbolIterator(binary) orelse return error.Unreadable;
-        defer llvm.LLVMDisposeSymbolIterator(symbols);
-        var count: usize = 0;
-        while (llvm.LLVMObjectFileIsSymbolIteratorAtEnd(binary, symbols) == 0) : (llvm.LLVMMoveToNextSymbol(symbols)) {
-            const symbol = std.mem.span(llvm.LLVMGetSymbolName(symbols) orelse continue);
-            const helper = parseName(symbol) orelse continue;
-            r.add(helper);
-            count += 1;
-        }
-        return count;
+    /// Adds every helper of `used`: those of an object that is not compiled now, taken from the object cache or an
+    /// earlier build.
+    pub fn merge(r: *Registry, used: *const Used) void {
+        for (&r.used, used) |*word, more| _ = word.fetchOr(more, .monotonic);
+    }
+
+    /// The helpers used so far. Only after every unit is done does it hold them all.
+    pub fn snapshot(r: *const Registry) Used {
+        var used: Used = undefined;
+        for (&used, &r.used) |*word, *shared| word.* = shared.load(.monotonic);
+        return used;
     }
 
     pub fn hasTarget(r: *const Registry) bool {
@@ -251,120 +234,7 @@ pub const Registry = struct {
         for (&r.used) |*word| if (word.load(.monotonic) != 0) return false;
         return true;
     }
-
-    /// Writes every helper used to an object file at `path`, in the order of their index (so the same set always
-    /// makes the same file). Only after every unit is done.
-    pub fn write(r: *Registry, arena: std.mem.Allocator, path: []const u8, diagnostic: *zrmir.Diagnostic) codegen.Error!void {
-        if (r.target_state.load(.acquire) != target_set) return codegen.fail(diagnostic, arena, "atomic helpers without a target", .{});
-        const machine = try target.createMachineFor(arena, &r.target, .none, diagnostic);
-        defer llvm.LLVMDisposeTargetMachine(machine);
-        const context = llvm.LLVMContextCreate();
-        defer llvm.LLVMContextDispose(context);
-        const module = llvm.LLVMModuleCreateWithNameInContext("zrust_atomics", context);
-        llvm.LLVMSetTarget(module, try arena.dupeSentinel(u8, r.target.llvm_target, 0));
-        const layout = llvm.LLVMCreateTargetDataLayout(machine);
-        defer llvm.LLVMDisposeTargetData(layout);
-        llvm.LLVMSetModuleDataLayout(module, layout);
-        const builder = llvm.LLVMCreateBuilderInContext(context);
-        defer llvm.LLVMDisposeBuilder(builder);
-
-        for (&r.used, 0..) |*word, w| {
-            var bits = word.load(.monotonic);
-            while (bits != 0) : (bits &= bits - 1) {
-                const helper = Helper.fromIndex(w * word_bits + @ctz(bits));
-                try define(arena, context, module, builder, helper);
-            }
-        }
-        try emit.verify(arena, module, diagnostic);
-        try emit.write(arena, module, machine, path, .obj, diagnostic);
-    }
 };
-
-fn define(
-    arena: std.mem.Allocator,
-    context: llvm.LLVMContextRef,
-    module: llvm.LLVMModuleRef,
-    b: llvm.LLVMBuilderRef,
-    h: Helper,
-) error{OutOfMemory}!void {
-    const i64_ty = llvm.LLVMInt64TypeInContext(context);
-    const ptr_ty = llvm.LLVMPointerTypeInContext(context, 0);
-    const void_ty = llvm.LLVMVoidTypeInContext(context);
-    var params_buffer: [3]llvm.LLVMTypeRef = .{ ptr_ty, i64_ty, i64_ty };
-    const param_count: c_uint = @intCast(h.op.operands());
-    const ret_ty = switch (h.op) {
-        .store, .fence, .singlethreadfence => void_ty,
-        else => i64_ty,
-    };
-    const fn_ty = llvm.LLVMFunctionType(ret_ty, &params_buffer, param_count, 0);
-    var name_buffer: [name_max]u8 = undefined;
-    const name = try arena.dupeSentinel(u8, h.name(&name_buffer), 0);
-    const f = llvm.LLVMAddFunction(module, name, fn_ty);
-    llvm.LLVMSetLinkage(f, llvm.LLVMLinkOnceODRLinkage);
-    llvm.LLVMSetVisibility(f, llvm.LLVMHiddenVisibility);
-    llvm.LLVMSetUnnamedAddress(f, llvm.LLVMGlobalUnnamedAddr);
-    const nounwind = llvm.LLVMCreateEnumAttribute(context, llvm.LLVMGetEnumAttributeKindForName("nounwind", "nounwind".len), 0);
-    attributes.add(.{ .function = f }, attributes.function_index, nounwind);
-    llvm.LLVMPositionBuilderAtEnd(b, llvm.LLVMAppendBasicBlockInContext(context, f, "entry"));
-
-    const ordering = h.ordering.llvmOrdering();
-    switch (h.op) {
-        .fence, .singlethreadfence => {
-            _ = llvm.LLVMBuildFence(b, ordering, @intFromBool(h.op == .singlethreadfence), "");
-            _ = llvm.LLVMBuildRetVoid(b);
-            return;
-        },
-        else => {},
-    }
-    const int_ty = llvm.LLVMIntTypeInContext(context, h.bits);
-    const bytes: c_uint = h.bits / 8;
-    const at = llvm.LLVMGetParam(f, 0);
-    const result = switch (h.op) {
-        .load => loaded: {
-            const value = llvm.LLVMBuildLoad2(b, int_ty, at, "");
-            llvm.LLVMSetOrdering(value, ordering);
-            llvm.LLVMSetVolatile(value, @intFromBool(h.@"volatile"));
-            llvm.LLVMSetAlignment(value, bytes);
-            break :loaded value;
-        },
-        .store => {
-            const value = llvm.LLVMBuildTrunc(b, llvm.LLVMGetParam(f, 1), int_ty, "");
-            const store = llvm.LLVMBuildStore(b, value, at);
-            llvm.LLVMSetOrdering(store, ordering);
-            llvm.LLVMSetVolatile(store, @intFromBool(h.@"volatile"));
-            llvm.LLVMSetAlignment(store, bytes);
-            _ = llvm.LLVMBuildRetVoid(b);
-            return;
-        },
-        .cxchg, .cxchgweak => exchanged: {
-            const expected = llvm.LLVMBuildTrunc(b, llvm.LLVMGetParam(f, 1), int_ty, "");
-            const new = llvm.LLVMBuildTrunc(b, llvm.LLVMGetParam(f, 2), int_ty, "");
-            const both = llvm.LLVMBuildAtomicCmpXchg(b, at, expected, new, ordering, h.failure.llvmOrdering(), 0);
-            break :exchanged llvm.LLVMBuildExtractValue(b, both, 0, "");
-        },
-        else => updated: {
-            const op: llvm.LLVMAtomicRMWBinOp = switch (h.op) {
-                .xchg => llvm.LLVMAtomicRMWBinOpXchg,
-                .xadd => llvm.LLVMAtomicRMWBinOpAdd,
-                .xsub => llvm.LLVMAtomicRMWBinOpSub,
-                .@"and" => llvm.LLVMAtomicRMWBinOpAnd,
-                .nand => llvm.LLVMAtomicRMWBinOpNand,
-                .@"or" => llvm.LLVMAtomicRMWBinOpOr,
-                .xor => llvm.LLVMAtomicRMWBinOpXor,
-                .max => llvm.LLVMAtomicRMWBinOpMax,
-                .min => llvm.LLVMAtomicRMWBinOpMin,
-                .umax => llvm.LLVMAtomicRMWBinOpUMax,
-                .umin => llvm.LLVMAtomicRMWBinOpUMin,
-                else => unreachable,
-            };
-            const operand = llvm.LLVMBuildTrunc(b, llvm.LLVMGetParam(f, 1), int_ty, "");
-            break :updated llvm.LLVMBuildAtomicRMW(b, op, at, operand, ordering, 0);
-        },
-    };
-    // A 64-bit access needs no extension; LLVM folds the `zext` of an `i64` to itself away.
-    const extended = if (h.bits == 64) result else llvm.LLVMBuildZExt(b, result, i64_ty, "");
-    _ = llvm.LLVMBuildRet(b, extended);
-}
 
 /// Whether atomics become helper calls: `zrust-codegen --helpers` was told where to write the helpers. Otherwise zjit
 /// refuses them, as it did before it had helpers.

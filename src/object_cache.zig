@@ -1,6 +1,6 @@
 //! A cache of the object files LLVM writes, keyed by what they are made from: the bytes of a ZRMIR module and
-//! everything outside of it that decides the object (this program, the LLVM it loads, the code generator and the kind
-//! of output asked for). A module that comes again, in another compilation, another target directory or another
+//! everything outside of it that decides the object (this program and its LLVM half, the LLVM that half loads, the
+//! code generator and the kind of output asked for). A module that comes again, in another compilation, another target directory or another
 //! checkout, is copied out of the cache instead of being compiled. `docs/ZRMIR.md` §8 describes it.
 //!
 //! The cache is off unless `ZRUST_OBJECT_CACHE` names its directory. Any number of `zrust-codegen` processes may use
@@ -44,9 +44,16 @@ pub const Digest = [Hash.digest_length]u8;
 pub const Key = [Hash.digest_length * 2]u8;
 
 /// What every key of one `zrust-codegen` process has in common: anything besides the module that decides the object.
-pub fn salt(program: []const u8, llvm_version: []const u8, backend: []const u8, output: []const u8) Digest {
+/// `program` and `library` are the bytes of `zrust-codegen` and of the library with its LLVM half.
+pub fn salt(
+    program: []const u8,
+    library: []const u8,
+    llvm_version: []const u8,
+    backend: []const u8,
+    output: []const u8,
+) Digest {
     var hash = Hash.init(.{});
-    for ([_][]const u8{ layout_version, program, llvm_version, backend, output }) |part| {
+    for ([_][]const u8{ layout_version, program, library, llvm_version, backend, output }) |part| {
         // Each part is preceded by its length, so that no two different lists of parts hash the same bytes.
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, part.len, .little);
@@ -249,19 +256,20 @@ fn entryName(buffer: *[entry_name_len]u8, module_key: *const Key) []const u8 {
 const testing = std.testing;
 
 test "a key depends on the module and on everything in the salt, and on nothing else" {
-    const base = salt("program", "22.1.8", "llvm", "obj");
+    const base = salt("program", "library", "22.1.8", "llvm", "obj");
     const module = "{\"magic\":\"ZRMIR\",\"version\":10}";
     // The same inputs make the same key, in this process and in any other: the key is a pure function of them.
-    try testing.expectEqualStrings(&key(&base, module), &key(&salt("program", "22.1.8", "llvm", "obj"), module));
+    try testing.expectEqualStrings(&key(&base, module), &key(&salt("program", "library", "22.1.8", "llvm", "obj"), module));
     // A file name: lowercase hex digits only.
     for (key(&base, module)) |digit| try testing.expect(std.ascii.isDigit(digit) or (digit >= 'a' and digit <= 'f'));
     const others = [_]Digest{
-        salt("program2", "22.1.8", "llvm", "obj"),
-        salt("program", "22.1.9", "llvm", "obj"),
-        salt("program", "22.1.8", "auto", "obj"),
-        salt("program", "22.1.8", "llvm", "llvm-ir"),
+        salt("program2", "library", "22.1.8", "llvm", "obj"),
+        salt("program", "library2", "22.1.8", "llvm", "obj"),
+        salt("program", "library", "22.1.9", "llvm", "obj"),
+        salt("program", "library", "22.1.8", "auto", "obj"),
+        salt("program", "library", "22.1.8", "llvm", "llvm-ir"),
         // The parts are delimited: moving a byte from one to the next is another salt.
-        salt("progra", "m22.1.8", "llvm", "obj"),
+        salt("progra", "mlibrary", "22.1.8", "llvm", "obj"),
     };
     for (others) |other| try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&other, module)));
     try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&base, module ++ " ")));
@@ -300,7 +308,7 @@ test "a stored object is fetched again, and a missing one is a miss" {
     const fetched = try std.fs.path.join(testing.allocator, &.{ root, "fetched.o" });
     defer testing.allocator.free(fetched);
 
-    var cache = Cache.open(io, cache_path, salt("p", "l", "llvm", "obj"), bytes_per_mib).?;
+    var cache = Cache.open(io, cache_path, salt("p", "h", "l", "llvm", "obj"), bytes_per_mib).?;
     defer cache.close(io);
     const module_key = key(&cache.salt, "module");
     try testing.expect(!cache.fetch(io, &module_key, fetched));
@@ -332,7 +340,7 @@ test "trimming removes the least recently used entries first" {
 
     const entry_size = 1000;
     // Room for two entries and a half: the third one stored pushes the cache past its limit.
-    var cache = Cache.open(io, cache_path, salt("p", "l", "llvm", "obj"), entry_size * 5 / 2).?;
+    var cache = Cache.open(io, cache_path, salt("p", "h", "l", "llvm", "obj"), entry_size * 5 / 2).?;
     defer cache.close(io);
     const zeros: [entry_size]u8 = @splat(0);
     try tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = &zeros });
@@ -393,7 +401,7 @@ const TestCache = struct {
         errdefer arena.deinit();
         const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
         const cache_path = try std.fs.path.join(arena.allocator(), &.{ root, "cache" });
-        const cache = Cache.open(testing.io, cache_path, salt("p", "l", "llvm", "obj"), max_bytes) orelse return error.CacheNotOpened;
+        const cache = Cache.open(testing.io, cache_path, salt("p", "h", "l", "llvm", "obj"), max_bytes) orelse return error.CacheNotOpened;
         return .{ .tmp = tmp, .arena = arena, .root = root, .cache = cache };
     }
 

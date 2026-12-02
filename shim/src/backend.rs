@@ -43,6 +43,10 @@ const CACHE_VERBOSE_ENV: &str = "ZRUST_CACHE_VERBOSE";
 const CODEGEN_CACHE_LINE: &str = "zrust-codegen: object cache:";
 /// The key of an object file among the files of a work product, as rustc's own code generators save it.
 const OBJECT_WORK_PRODUCT: &str = "o";
+/// The library with the LLVM half of `zrust-codegen`, without the platform's prefix and suffix, and the directory it
+/// is installed in, beside the one of `zrust-codegen` (`build.zig`).
+const CODEGEN_LLVM_LIBRARY: &str = "zrust_codegen_llvm";
+const CODEGEN_LLVM_DIR: &str = "lib";
 /// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
 const BACKEND_ENV: &str = "ZRUST_BACKEND";
 /// The file in an incremental session directory that says which ZRust made its work products.
@@ -382,15 +386,25 @@ struct Compiled {
     identity: Option<String>,
 }
 
+/// Where the `zrust-codegen` at `codegen` loads its LLVM half from (`src/codegen/llvm_library.zig`): the `lib`
+/// directory beside its own. `None` for a path too short to have one, as a stand-in found on `PATH` is.
+fn codegen_llvm_library(codegen: &Path) -> Option<PathBuf> {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    let name = format!("{DLL_PREFIX}{CODEGEN_LLVM_LIBRARY}{DLL_SUFFIX}");
+    Some(codegen.parent()?.parent()?.join(CODEGEN_LLVM_DIR).join(name))
+}
+
 /// What decides the object files besides the units themselves, and which rustc's incremental mode cannot see: the
-/// bytes of the shim and of `zrust-codegen`, and the code generator asked for. A rebuilt ZRust or another
-/// `ZRUST_BACKEND` makes the work products of earlier sessions unusable. A file that cannot be read counts as empty.
+/// bytes of the shim, of `zrust-codegen` and of the library with its LLVM half, and the code generator asked for. A
+/// rebuilt ZRust or another `ZRUST_BACKEND` makes the work products of earlier sessions unusable. A file that cannot
+/// be read counts as empty.
 fn backend_identity() -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let shim = std::env::args().find_map(|arg| arg.strip_prefix(CODEGEN_BACKEND_FLAG).map(PathBuf::from));
     let codegen = std::env::var_os(CODEGEN_ENV).map(PathBuf::from);
+    let codegen_llvm = codegen.as_deref().and_then(codegen_llvm_library);
     let mut hasher = DefaultHasher::new();
-    for path in [shim, codegen] {
+    for path in [shim, codegen, codegen_llvm] {
         path.and_then(|path| std::fs::read(path).ok()).unwrap_or_default().hash(&mut hasher);
     }
     std::env::var(BACKEND_ENV).unwrap_or_default().hash(&mut hasher);
@@ -631,5 +645,21 @@ fn run_codegen(codegen: &OsStr, arguments: impl FnOnce(&mut Command) -> &mut Com
         }
         Ok(output) => Err(format!(" ({}):\n{}", output.status, String::from_utf8_lossy(&output.stderr).trim_end())),
         Err(error) => Err(format!(": it cannot be run: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    use std::path::{Path, PathBuf};
+
+    use super::codegen_llvm_library;
+
+    #[test]
+    fn the_llvm_half_is_looked_for_beside_the_directory_of_the_code_generator() {
+        let expected = PathBuf::from(format!("/opt/zrust/lib/{DLL_PREFIX}zrust_codegen_llvm{DLL_SUFFIX}"));
+        assert_eq!(codegen_llvm_library(Path::new("/opt/zrust/bin/zrust-codegen")), Some(expected));
+        // A stand-in named without a directory, as the tests' `false`, has no library to read.
+        assert_eq!(codegen_llvm_library(Path::new("false")), None);
     }
 }

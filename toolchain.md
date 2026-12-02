@@ -5,7 +5,7 @@
 | Program | How to install | Why here | Source |
 | --- | --- | --- | --- |
 | zig 0.17.1 | mise (`mise.toml`) | Builds the driver and the backend; runs the build | https://github.com/ziglang/zig |
-| LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`), Linux and macOS only | Code generation in `zrust-codegen`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
+| LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`), Linux and macOS only | Code generation in `zrust-codegen` (linked by `libzrust_codegen_llvm`, the library it loads when a build needs LLVM) and in `zrust-jit`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
 | rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | mise (`rust` in `mise.toml`; the same pin is in `rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup, which mise's rust backend uses | https://github.com/rust-lang/rust |
 | rustup | installed by mise's rust backend when missing | `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
 | python3 | host `PATH` (the benchmark scripts need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness` and `zjit-coverage` | https://github.com/python/cpython |
@@ -56,7 +56,7 @@ Jobs, all without `continue-on-error`:
 
 `zig build` is not run on Windows. These are the blockers, not skipped checks:
 
-- `build.zig` calls `llvm-config` and links `libLLVM-22`. conda-forge `llvmdev` on Windows ships neither `llvm-config` nor that dylib (LLVM does not build `LLVM_BUILD_LLVM_DYLIB` there). A port would have to drive LLVM from CMake metadata and link a different library, then locate the DLL at run time without rpath.
+- `build.zig` calls `llvm-config` and links `libLLVM-22`. conda-forge `llvmdev` on Windows ships neither `llvm-config` nor that dylib (LLVM does not build `LLVM_BUILD_LLVM_DYLIB` there). A port would have to drive LLVM from CMake metadata and link a different library, then locate the DLL at run time without rpath. `zrust-codegen` loads its LLVM half with the C library's `dlopen` (`src/codegen/llvm_library.zig` refuses to compile without libc), so a port also needs that half as a DLL and a loader for it.
 - Several tests invoke POSIX shell (`tests/support/codegen-args.sh`, and `build.zig` steps that call `grep` or `/bin/sh` to run `llvm-readobj`).
 - Unwinding on MSVC is refused: the code generator has no landing pads on that target.
 - Zig 0.17.1's standard library panics on `dirSetTimestamps` on Windows, so the object cache does not update the last-use time of an entry on that OS (a miss only makes the entry look older), and the LRU-trimming and hard-link unit tests are skipped there (Zig 0.17.1 has no `dirSetTimestamps` or `dirHardLink` on Windows).
