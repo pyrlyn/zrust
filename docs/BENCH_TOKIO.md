@@ -325,8 +325,25 @@ What the time went to:
   goes to LLVM: 5.5 CPU s and 6.3 s of the 274 launches of this build, with or without the cache. Not changed here;
   `ideas.md` has the ways out.
 
-Not measured: a whole tokio build with the cache on (the machine had under 25 GiB of disk free, which the benchmark
-refuses to run with), and a Mac without a scanner, where the copies cost less than here.
+The whole clean tokio test build, measured as the baseline is: main against T22.3, alternating, three builds of each
+with no cache, with an empty one and with a full one. Medians; load average 20 to 49.
+
+| Build | | Wall, s (builds) | CPU, s | Peak RSS, MB |
+| --- | --- | --- | ---: | ---: |
+| no cache | main | 18.53 (20.00, 18.02, 18.53) | 129.87 | 628.8 |
+| | T22.3 | 16.78 (16.78, 17.25, 15.58) | 127.20 | 628.9 |
+| storing into an empty cache | main | 16.86 (22.06, 15.96, 16.86) | 133.28 | 627.7 |
+| | T22.3 | 16.68 (16.68, 18.34, 16.05) | 131.36 | 628.7 |
+| every object from the cache | main | 15.51 (19.21, 14.64, 15.51) | 113.96 | 648.8 |
+| | T22.3 | 16.28 (16.67, 15.59, 16.28) | 115.45 | 629.1 |
+
+A whole build does not tell the two apart. cargo runs many rustc processes at once, so what a storing process waited
+is spread over work that goes on anyway, and under this load builds of the same tree differ by more (4 to 6 s of wall
+time, 6 to 11 CPU s) than T22.3 saves. What the table does show is what the cache is worth to a build: a full one
+takes 12 to 16 CPU s off, which is the code generator's share, and filling it costs 3 to 4. Peak RSS is that of the
+largest rustc process, which the cache does not touch.
+
+Not measured: a Mac without a scanner, where the copies cost less than here.
 
 To see it: `ZRUST_CACHE_VERBOSE=1` prints the hits and misses of each process; `zig test src/object_cache.zig`
 (`mise run test-object-cache`) runs the unit tests of the cache, clones and the interval between trims among them.
