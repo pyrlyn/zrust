@@ -26,7 +26,7 @@ pub const pointer_bytes = 8;
 pub const snippet_max = 160;
 const snippet_ellipsis = "...";
 /// Line 0 is no line of any file.
-const no_line = 0;
+pub const no_line = 0;
 
 /// One thing zjit refused in a unit, and where, for `ZRUST_ZJIT_VERBOSE=2` (`describeRefusals`).
 pub const Refusal = struct {
@@ -81,6 +81,10 @@ pub fn describeRefusals(arena: std.mem.Allocator, refusals: []const Refusal) err
         if (refusal.snippet) |snippet| try text.print(arena, "    zrmir: {s}\n", .{snippet});
     }
     return text.items;
+}
+
+test {
+    _ = body;
 }
 
 test describeRefusals {
