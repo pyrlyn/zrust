@@ -459,6 +459,52 @@ bytes. On real modules: `zrust-codegen --check` reads a binary module and writes
 all 1,034 modules of the streams captured from the tokio build, so the writer in Zig gives the bytes the writer in Rust
 gave. `ZRUST_KEEP_ZRMIR=1` still keeps the units as JSON, which did not change.
 
+## LLVM on demand (T22.6)
+
+`zrust-codegen` was linked to libLLVM, and loading it is most of what a launch costs. The half that calls LLVM is now a
+library of its own, loaded the first time something needs LLVM (`docs/ZRMIR.md` §8.2). Main at `3493e6f` against T22.6,
+alternating, median of 3 with the three in brackets; M3 Max, load average 11 to 16, and 11 to 36 for the whole build.
+
+| | main | T22.6 | |
+| --- | ---: | ---: | ---: |
+| A launch that needs no LLVM (`--help`), 200 launches twice: wall, ms, median | 21.2 (21.2, 21.1) | 4.4 (4.4, 4.5) | -79% |
+| the same: CPU, ms a launch | 18.7 (18.8, 18.5) | 2.7 (2.8, 2.6) | -86% |
+| A launch that needs LLVM (`--version`): wall, ms, median | 21.3 (21.4, 21.2) | 21.6 (21.7, 21.5) | none |
+| the same: CPU, ms a launch | 18.8 (18.9, 18.7) | 18.8 (18.9, 18.7) | none |
+| Launches of a clean tokio test build that load libLLVM, of 274 | 274 | 191 | -83 |
+| The 274 code generator runs replayed, threads as captured: CPU, s, sum | 12.73 (12.76, 12.73, 12.64) | 11.88 (12.08, 11.88, 11.75) | -6.7% |
+| the same: largest peak RSS of a run, MB | 176.0 (175.9, 176.0, 176.0) | 155.5 (155.5, 155.5, 155.5) | -11.6% |
+| The 274 runs replayed, 4 threads each: CPU, s, sum | 12.56 (12.65, 12.56, 12.54) | 11.83 (11.91, 11.83, 11.78) | -5.8% |
+| the same: largest peak RSS of a run, MB | 276.8 (276.8, 282.8, 273.3) | 255.4 (255.4, 255.2, 258.0) | -7.7% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.04 (1.04, 1.05, 1.01) | 1.03 (1.07, 1.03, 1.03) | none |
+| the same: peak RSS, MB | 175.9 (175.9, 175.9, 176.0) | 155.5 (155.5, 155.5, 155.5) | -11.6% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 4.12 (4.13, 4.05, 4.12) | 4.04 (4.04, 3.95, 4.04) | noise |
+| the same: peak RSS, MB | 515.4 (514.5, 518.2, 515.4) | 515.4 (522.5, 515.4, 514.9) | none |
+| Clean tokio test build: wall, s | 20.39 (19.87, 22.21, 20.39) | 20.04 (25.28, 19.58, 20.04) | noise |
+| the same: CPU, s | 131.16 (125.30, 131.16, 133.08) | 127.20 (128.05, 127.08, 127.20) | noise |
+| the same: peak RSS, MB | 628.4 (627.0, 661.9, 628.4) | 644.0 (628.1, 644.0, 648.0) | noise |
+
+Both replays give the two builds the same captured streams and command lines, those of main.
+
+It reaches fewer launches than there are crates without work for LLVM. LLVM compiles a module in 61 of the 274
+launches, but it also writes the object of the atomic helpers, which 170 launches need, so 191 still load it and 83 do
+not. At 16 ms each that would be 1.3 s of CPU; the replays show 0.7 to 0.85 s. Where the rest goes was not measured
+apart. The one known cost on the other side is that a module zjit refuses is decoded twice, once for zjit and once by
+the LLVM half, which takes the module as bytes; on `rt_common`, where zjit refuses six modules of seventeen, that does
+not show. A whole build does not show the gain either: it is under one percent of its CPU time.
+
+The peak falls for another reason. A module zjit refused stayed decoded, with everything zjit had built for it, while
+LLVM compiled it. Now both are freed before the LLVM half starts on the module's bytes, so the peak of the largest run
+is 20 MB lower. rustc's own peak does not move.
+
+The object files are the same: all 1,204 of the replayed build are byte-identical to main's.
+
+What is left for a later change (`ideas.md`): the atomic helpers without LLVM, which would take the 191 down to 61, and
+a build from a warm object cache, which loads LLVM at startup for the keys of the cache.
+
+To see it: `docs/ZRMIR.md` §8.2, "To see it". The count of launches comes from replaying the captured launches with
+`DYLD_PRINT_LIBRARIES=1` and counting those that name `libLLVM`.
+
 ## Profiling the code generator
 
 Most of the code generator's time and memory goes to a few large units, and those can be measured outside a build.
