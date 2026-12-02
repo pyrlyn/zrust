@@ -241,7 +241,8 @@ pub const Unit = struct {
     }
 
     pub fn named(u: *const Unit, name: []const u8) codegen.Error!u32 {
-        // zjit's IR text separates by white space and comments with `#`; rustc's symbol names have neither.
+        // zjit's IR text separates by white space and comments with `#`; rustc's symbol names have neither. A body is
+        // built without that text, but the shims are written in it, and so is the IR a failure quotes.
         if (std.mem.findAny(u8, name, " \t\r\n#") != null) return u.unsupported("the symbol name `{s}`", .{name});
         return u.module.symbol(name) catch |err| u.objectFailed(err);
     }
@@ -449,8 +450,8 @@ pub fn compile(
 const item_backing = std.heap.page_allocator;
 const item_retained_bytes = 64 << 20;
 
-/// Lowers one static or function in an arena of its own, which is reset afterwards: the text of a body, zjit's IR and
-/// what its compiler works with are garbage once the code is in the object (which copies what it keeps), and a module
+/// Lowers one static or function in an arena of its own, which is reset afterwards: zjit's IR of a body and what its
+/// compiler works with are garbage once the code is in the object (which copies what it keeps), and a module
 /// has thousands of functions. Before that, a failure's diagnostic is copied to `keep`.
 fn lowerItem(
     u: *Unit,
@@ -496,7 +497,8 @@ fn debugOf(u: *Unit, debug: *const schema.Debug) codegen.Error!object.Debug {
     return .{ .name = debug.unit_name, .comp_dir = debug.directory, .language = object.dwarf.lang_rust };
 }
 
-/// zjit's `loc` names a file in quotes, up to the first space, tab or comma.
+/// zjit's IR text names the file of a `loc` in quotes, up to the first space, tab or comma. A body is built without
+/// that text, but the IR a failure quotes is written in it, and has to read back as what was compiled.
 fn checkPath(u: *const Unit, path: []const u8) codegen.Error!void {
     if (std.mem.indexOfAny(u8, path, " \t,\"\n") != null) return u.unsupported("debug info of the file `{s}`, whose name has a space, a tab, a comma or a quote", .{path});
 }
@@ -552,25 +554,51 @@ fn function(u: *Unit, item: *const schema.Function) codegen.Error!void {
     };
     const binding = try bindingOf(u, item.linkage, symbol.name) orelse return;
     const fn_abi = &u.source.fn_abis[kind.abi.index()];
-    const text = body.lower(u, item, fn_abi) catch |err| {
+    var lowered = body.lower(u, item, fn_abi) catch |err| {
         // A report names the function apart.
         if (err == error.CodegenFailed and !u.reporting()) {
             u.diagnostic.message = try std.fmt.allocPrint(u.arena, "`{s}`: {s}", .{ symbol.name, u.diagnostic.message });
         }
         return err;
     };
-    try define(u, text, try u.symbolOf(item.symbol), binding, symbol.name);
+    defer lowered.func.deinit();
+    if (lowered.rejected) |err| return compileFailed(u, err, symbol.name, .{ .func = &lowered.func });
+    try defineFunc(u, &lowered.func, try u.symbolOf(item.symbol), binding, symbol.name);
     try visibility(u, try u.symbolOf(item.symbol), binding, item.visibility, symbol.name);
 }
 
-/// Compiles the zjit IR of a function and defines `sym` as its code.
+/// Compiles the zjit IR of a function, given as text, and defines `sym` as its code. For the few functions this file
+/// writes itself; a MIR body is built without text (`defineFunc`).
 pub fn define(u: *Unit, text: []const u8, sym: u32, binding: object.Binding, name: []const u8) codegen.Error!void {
-    var parsed = zjit.ir.parse(u.arena, text) catch |err| return compileFailed(u, err, name, text);
+    var parsed = zjit.ir.parse(u.arena, text) catch |err| return compileFailed(u, err, name, .{ .text = text });
     defer parsed.deinit();
-    u.module.addFunc(u.arena, &parsed, sym, binding) catch |err| return compileFailed(u, err, name, text);
+    u.module.addFunc(u.arena, &parsed, sym, binding) catch |err| return compileFailed(u, err, name, .{ .text = text });
 }
 
-fn compileFailed(u: *const Unit, err: anyerror, name: []const u8, text: []const u8) codegen.Error {
+/// Compiles a function and defines `sym` as its code.
+fn defineFunc(u: *Unit, func: *const zjit.ir.Func, sym: u32, binding: object.Binding, name: []const u8) codegen.Error!void {
+    u.module.addFunc(u.arena, func, sym, binding) catch |err| return compileFailed(u, err, name, .{ .func = func });
+}
+
+/// The IR a failure quotes: the text it was read from, or the function that was built without any, which is written
+/// out only then.
+const Quoted = union(enum) {
+    text: []const u8,
+    func: *const zjit.ir.Func,
+
+    fn print(q: Quoted, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        switch (q) {
+            .text => |written| return written,
+            .func => |func| {
+                var out: std.ArrayList(u8) = .empty;
+                try func.print(arena, &out);
+                return out.items;
+            },
+        }
+    }
+};
+
+fn compileFailed(u: *const Unit, err: anyerror, name: []const u8, quoted: Quoted) codegen.Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     // A report names the function apart, and quotes the IR as its snippet.
     const named = if (u.reporting()) "" else try std.fmt.allocPrint(u.arena, "`{s}`: ", .{name});
@@ -583,10 +611,10 @@ fn compileFailed(u: *const Unit, err: anyerror, name: []const u8, text: []const 
     }
     if (u.reporting()) {
         u.diagnostic.message = try std.fmt.allocPrint(u.arena, "zjit rejected the IR ({s}), which is a bug in zrust-codegen", .{@errorName(err)});
-        try u.record(.{ .item = name, .reason = u.diagnostic.message, .snippet = try snippetOf(u.arena, text) });
+        try u.record(.{ .item = name, .reason = u.diagnostic.message, .snippet = try snippetOf(u.arena, try quoted.print(u.arena)) });
         return error.CodegenFailed;
     }
-    return codegen.fail(u.diagnostic, u.arena, "zjit rejected the IR of `{s}` ({s}), which is a bug in zrust-codegen:\n{s}", .{ name, @errorName(err), text });
+    return codegen.fail(u.diagnostic, u.arena, "zjit rejected the IR of `{s}` ({s}), which is a bug in zrust-codegen:\n{s}", .{ name, @errorName(err), try quoted.print(u.arena) });
 }
 
 /// Defines the function the system starts the program with: `int main(int argc, char **argv)`, which hands the Rust
