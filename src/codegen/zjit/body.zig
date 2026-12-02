@@ -150,7 +150,7 @@ const Blocks = struct {
     placed: [kinds]std.ArrayList(u32) = @splat(.empty),
 
     /// The kinds that name a block: the ones before `none`.
-    const kinds = @intFromEnum(Ref.Kind.none);
+    const kinds = @backingInt(Ref.Kind.none);
     /// The name a block has where the IR is printed (a failure quotes it): a letter for its kind, and its index.
     const letters: [kinds]u8 = .{ 'z', 'b', 'p' };
     const name_max = 1 + std.fmt.count("{d}", .{Ref.index_max});
@@ -159,11 +159,11 @@ const Blocks = struct {
     fn add(blocks: *Blocks, arena: std.mem.Allocator, f: *ir.Func, ref: u32) (error{OutOfMemory} || Rejection)!u32 {
         const r: Ref = @bitCast(ref);
         if (r.kind == .none) return error.Syntax;
-        const placed = &blocks.placed[@intFromEnum(r.kind)];
+        const placed = &blocks.placed[@backingInt(r.kind)];
         if (r.index >= placed.items.len) try placed.appendNTimes(arena, ir.no_block, r.index + 1 - placed.items.len);
         if (placed.items[r.index] != ir.no_block) return error.DuplicateLabel;
         var name: [name_max]u8 = undefined;
-        const block = try f.addBlock(std.fmt.bufPrint(&name, "{c}{d}", .{ letters[@intFromEnum(r.kind)], r.index }) catch unreachable);
+        const block = try f.addBlock(std.fmt.bufPrint(&name, "{c}{d}", .{ letters[@backingInt(r.kind)], r.index }) catch unreachable);
         placed.items[r.index] = block;
         return block;
     }
@@ -171,7 +171,7 @@ const Blocks = struct {
     fn blockOf(blocks: *const Blocks, ref: u32) Rejection!u32 {
         const r: Ref = @bitCast(ref);
         if (r.kind == .none) return error.UnknownLabel;
-        const placed = blocks.placed[@intFromEnum(r.kind)].items;
+        const placed = blocks.placed[@backingInt(r.kind)].items;
         if (r.index >= placed.len or placed[r.index] == ir.no_block) return error.UnknownLabel;
         return placed[r.index];
     }
@@ -675,22 +675,24 @@ const Body = struct {
             taken += 1;
         }
         @memcpy(all[taken..], args);
-        try b.emit(.{ .call = .{
-            .dst = first,
-            .dst2 = if (o.ret2 != null) second else ir.no_vreg,
-            // Every call is to a symbol or through a register.
-            .addr = 0,
-            .args = all,
-            .sym = switch (target) {
-                .name => |name| try b.symbolRef(name, false),
-                .address => ir.no_sym,
+        try b.emit(.{
+            .call = .{
+                .dst = first,
+                .dst2 = if (o.ret2 != null) second else ir.no_vreg,
+                // Every call is to a symbol or through a register.
+                .addr = 0,
+                .args = all,
+                .sym = switch (target) {
+                    .name => |name| try b.symbolRef(name, false),
+                    .address => ir.no_sym,
+                },
+                .indirect = target == .address,
+                .sret = o.sret != null,
+                .ret_ty = o.ret.asIr(),
+                .ret2_ty = if (o.ret2) |t| t.asIr() else .i64,
+                .unwind = if (o.pad) |p| Ref.of(.pad, p) else ir.no_block,
             },
-            .indirect = target == .address,
-            .sret = o.sret != null,
-            .ret_ty = o.ret.asIr(),
-            .ret2_ty = if (o.ret2) |t| t.asIr() else .i64,
-            .unwind = if (o.pad) |p| Ref.of(.pad, p) else ir.no_block,
-        } });
+        });
         return .{ first, second };
     }
 
