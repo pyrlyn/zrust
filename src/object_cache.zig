@@ -4,9 +4,10 @@
 //! checkout, is copied out of the cache instead of being compiled. `docs/ZRMIR.md` §8 describes it.
 //!
 //! The cache is off unless `ZRUST_OBJECT_CACHE` names its directory. Any number of `zrust-codegen` processes may use
-//! one directory at a time: an entry is written under a temporary name and renamed into place, so a reader sees a whole
-//! object file or none. A failure of the cache is never a failure of the build: an entry that cannot be read is a miss,
-//! and one that cannot be written is left out.
+//! one directory at a time: an entry is a clone of the object where the file system makes those (`cloneFile`), and
+//! otherwise written under a temporary name and renamed into place, so a reader sees a whole object file or none. A
+//! failure of the cache is never a failure of the build: an entry that cannot be read is a miss, and one that cannot be
+//! written is left out.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -111,7 +112,17 @@ pub const Cache = struct {
         var name_buffer: [entry_name_len]u8 = undefined;
         const name = entryName(&name_buffer, module_key);
         unlinkOutput(io, out_path);
-        cache.dir.copyFile(name, std.Io.Dir.cwd(), out_path, io, .{}) catch {
+        const cwd = std.Io.Dir.cwd();
+        const cloned = if (cloneFile(cache.dir, name, cwd, out_path)) |_| dated: {
+            // A clone carries the times of its source, and the object of this build is dated now, not to the build that
+            // stored it, for whatever compares the times of files. One that cannot be dated gives way to a copy.
+            cwd.setTimestampsNow(io, out_path, .{}) catch {
+                unlinkOutput(io, out_path);
+                break :dated false;
+            };
+            break :dated true;
+        } else |_| false;
+        if (!cloned) cache.dir.copyFile(name, cwd, out_path, io, .{}) catch {
             _ = cache.misses.fetchAdd(1, .monotonic);
             return false;
         };
@@ -128,7 +139,16 @@ pub const Cache = struct {
     pub fn store(cache: *Cache, io: std.Io, module_key: *const Key, out_path: []const u8) void {
         var name_buffer: [entry_name_len]u8 = undefined;
         const name = entryName(&name_buffer, module_key);
-        std.Io.Dir.cwd().copyFile(out_path, cache.dir, name, io, .{ .make_path = true }) catch return;
+        const cwd = std.Io.Dir.cwd();
+        cloneFile(cwd, out_path, cache.dir, name) catch |first| stored: {
+            if (first == error.FileNotFound) {
+                // The first entry under these digits: their directory is not there yet.
+                cache.dir.createDirPath(io, name[0..fanout_digits]) catch {};
+                if (cloneFile(cwd, out_path, cache.dir, name)) |_| break :stored else |_| {}
+            }
+            // No clone to be had, or an entry of that name is there already, which a copy replaces.
+            cwd.copyFile(out_path, cache.dir, name, io, .{ .make_path = true }) catch return;
+        };
         _ = cache.stored.fetchAdd(1, .monotonic);
     }
 
@@ -164,6 +184,34 @@ pub const Cache = struct {
             total -= entry.size;
         }
     }
+};
+
+const CloneError = error{
+    /// `source` is not there, or the directory `dest` goes in is not.
+    FileNotFound,
+    /// No clones on this OS or file system, `dest` exists, or anything else: the caller copies instead.
+    Unavailable,
+};
+
+/// Makes `dest` a copy-on-write clone of `source`, where the OS and the file system can: macOS on APFS, within one
+/// volume. One call that copies no data, where a copy opens the object just written, writes it again under a temporary
+/// name and renames it. The clone shares the blocks of its source from the start, so no reader sees part of it; and it
+/// is a file of its own, unlike a hard link: writing to either leaves the other as it was. `dest` must not exist.
+fn cloneFile(source_dir: std.Io.Dir, source: []const u8, dest_dir: std.Io.Dir, dest: []const u8) CloneError!void {
+    if (comptime !builtin.os.tag.isDarwin()) return error.Unavailable;
+    const source_z = std.posix.toPosixPath(source) catch return error.Unavailable;
+    const dest_z = std.posix.toPosixPath(dest) catch return error.Unavailable;
+    const result = darwin.clonefileat(source_dir.handle, &source_z, dest_dir.handle, &dest_z, 0);
+    return switch (std.c.errno(result)) {
+        .SUCCESS => {},
+        .NOENT => error.FileNotFound,
+        else => error.Unavailable,
+    };
+}
+
+/// clonefile(2), which Zig 0.17.1's std does not declare.
+const darwin = struct {
+    extern "c" fn clonefileat(source_dir: std.posix.fd_t, source: [*:0]const u8, dest_dir: std.posix.fd_t, dest: [*:0]const u8, flags: u32) c_int;
 };
 
 const entry_name_len = fanout_digits + 1 + @typeInfo(Key).array.len + entry_extension.len;
@@ -309,4 +357,119 @@ test "an object written over a hard link leaves the other name alone" {
     const saved = try tmp.dir.readFileAlloc(io, "saved.o", testing.allocator, .unlimited);
     defer testing.allocator.free(saved);
     try testing.expectEqualStrings("previous object", saved);
+}
+
+/// A cache in a temporary directory, for a test.
+const TestCache = struct {
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+    cache: Cache,
+
+    fn init(max_bytes: u64) !TestCache {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        errdefer arena.deinit();
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
+        const cache_path = try std.fs.path.join(arena.allocator(), &.{ root, "cache" });
+        const cache = Cache.open(testing.io, cache_path, salt("p", "l", "llvm", "obj"), max_bytes) orelse return error.CacheNotOpened;
+        return .{ .tmp = tmp, .arena = arena, .root = root, .cache = cache };
+    }
+
+    fn deinit(self: *TestCache) void {
+        self.cache.close(testing.io);
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// The path of the file `name` next to the cache, which the cache takes its paths relative to the working directory.
+    fn path(self: *TestCache, name: []const u8) ![]const u8 {
+        return std.fs.path.join(self.arena.allocator(), &.{ self.root, name });
+    }
+
+    fn read(self: *TestCache, name: []const u8) ![]const u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, name, self.arena.allocator(), .unlimited);
+    }
+
+    /// Dates the file `name` of the cache directory `seconds` back.
+    fn age(self: *TestCache, name: []const u8, seconds: i96) !std.Io.Timestamp {
+        const then: std.Io.Timestamp = .{ .nanoseconds = std.Io.Timestamp.now(testing.io, .real).nanoseconds - seconds * std.time.ns_per_s };
+        try self.cache.dir.setTimestamps(testing.io, name, .{ .access_timestamp = .now, .modify_timestamp = .{ .new = then } });
+        return then;
+    }
+};
+
+test "an object from the cache and its entry are files of their own" {
+    const io = testing.io;
+    var t: TestCache = try .init(bytes_per_mib);
+    defer t.deinit();
+    const module_key = key(&t.cache.salt, "module");
+
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = "object bytes" });
+    t.cache.store(io, &module_key, try t.path("built.o"));
+    // Written in place, as by a tool that edits an object file: the entry is no hard link of the object stored.
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = "changed since" });
+    try testing.expect(t.cache.fetch(io, &module_key, try t.path("first.o")));
+    try testing.expectEqualStrings("object bytes", try t.read("first.o"));
+    // Nor is the object taken from the cache a hard link of its entry.
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "first.o", .data = "changed too" });
+    try testing.expect(t.cache.fetch(io, &module_key, try t.path("second.o")));
+    try testing.expectEqualStrings("object bytes", try t.read("second.o"));
+}
+
+test cloneFile {
+    const io = testing.io;
+    var t: TestCache = try .init(bytes_per_mib);
+    defer t.deinit();
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = "object bytes" });
+
+    cloneFile(t.tmp.dir, "built.o", t.tmp.dir, "clone.o") catch |err| switch (err) {
+        // Another OS, or a file system without clones: the cache copies there, which the other tests cover.
+        error.Unavailable => return error.SkipZigTest,
+        error.FileNotFound => return err,
+    };
+    try testing.expectEqualStrings("object bytes", try t.read("clone.o"));
+    // What `store` tells apart: a directory to make, and an entry to replace.
+    try testing.expectError(error.FileNotFound, cloneFile(t.tmp.dir, "built.o", t.tmp.dir, "missing/clone.o"));
+    try testing.expectError(error.FileNotFound, cloneFile(t.tmp.dir, "missing.o", t.tmp.dir, "other.o"));
+    try testing.expectError(error.Unavailable, cloneFile(t.tmp.dir, "built.o", t.tmp.dir, "clone.o"));
+}
+
+test "storing a key again replaces its entry" {
+    const io = testing.io;
+    var t: TestCache = try .init(bytes_per_mib);
+    defer t.deinit();
+    const module_key = key(&t.cache.salt, "module");
+
+    // An entry that is not what the module compiles to, as a damaged one: the next object stored takes its place.
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "damaged.o", .data = "damaged" });
+    t.cache.store(io, &module_key, try t.path("damaged.o"));
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = "object bytes" });
+    t.cache.store(io, &module_key, try t.path("built.o"));
+    try testing.expect(t.cache.fetch(io, &module_key, try t.path("fetched.o")));
+    try testing.expectEqualStrings("object bytes", try t.read("fetched.o"));
+    try testing.expectEqual(2, t.cache.stored.load(.monotonic));
+}
+
+test "an object from the cache is dated now, not when its entry was stored" {
+    // The test sets last-use times with setTimestamps. Zig 0.17.1's std panics on that on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = testing.io;
+    var t: TestCache = try .init(bytes_per_mib);
+    defer t.deinit();
+    const module_key = key(&t.cache.salt, "module");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = "object bytes" });
+    t.cache.store(io, &module_key, try t.path("built.o"));
+    var name_buffer: [entry_name_len]u8 = undefined;
+    const name = entryName(&name_buffer, &module_key);
+    const stored_at = try t.age(name, std.time.s_per_hour);
+
+    try testing.expect(t.cache.fetch(io, &module_key, try t.path("fetched.o")));
+    const fetched = try t.tmp.dir.statFile(io, "fetched.o", .{});
+    try testing.expect(fetched.mtime.nanoseconds > stored_at.nanoseconds);
+    // The hit is the entry's last use.
+    const entry = try t.cache.dir.statFile(io, name, .{});
+    try testing.expect(entry.mtime.nanoseconds > stored_at.nanoseconds);
 }
