@@ -459,6 +459,31 @@ bytes. On real modules: `zrust-codegen --check` reads a binary module and writes
 all 1,034 modules of the streams captured from the tokio build, so the writer in Zig gives the bytes the writer in Rust
 gave. `ZRUST_KEEP_ZRMIR=1` still keeps the units as JSON, which did not change.
 
+## Size of the target directory (T22.7)
+
+`scripts/target_size.py` says what a target directory is made of: bytes by kind of file, by section and link-edit
+table of the executables, object files or `.rlib` files, by kind of symbol name, and an estimate of what a
+compressing file system would store.
+
+    mise run target-size -- kinds <target dir>
+    mise run target-size -- sections <target dir> executables   # or objects, rlibs
+    mise run target-size -- names <target dir>
+    mise run target-size -- compressible <target dir>
+
+It reads Mach-O, so it is for macOS. With incremental compilation on, the tokio test build takes 1,896 MB with zrust
+and 2,272 MB with stock rustc:
+
+| Kind of file | zrust, MB | Stock rustc, MB |
+| --- | ---: | ---: |
+| rustc's incremental data | 723.9 | 715.4 |
+| Executables (199) | 709.5 | 586.4 |
+| Object files | 285.7 | 773.6 |
+| `.rlib`, `.rmeta`, `.dylib`, the rest | 177.0 | 196.3 |
+
+[`docs/perf/2026-12-target-size.md`](perf/2026-12-target-size.md) has the breakdown inside each kind, every setting
+tried (1,207 MB with flags and tokio as a shared library, 518 MB with incremental compilation off as well), and what
+stands between that and 200 MB.
+
 ## Profiling the code generator
 
 Most of the code generator's time and memory goes to a few large units, and those can be measured outside a build.

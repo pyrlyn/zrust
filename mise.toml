@@ -64,3 +64,8 @@ run = "python3 scripts/single_harness.py"
 [tasks.zjit-coverage]
 description = "Summarize a ZRUST_ZJIT_VERBOSE build log"
 run = "python3 scripts/zjit_coverage.py"
+
+[tasks.target-size]
+description = "What a Cargo target directory is made of (macOS)"
+usage = "mise run target-size -- kinds <target dir>"
+run = "python3 scripts/target_size.py"
