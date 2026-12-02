@@ -332,7 +332,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (cache) |*open| {
         if (cache_verbose) std.debug.print("zrust-codegen: object cache: {d} hits, {d} misses\n", .{ open.hits.load(.monotonic), open.misses.load(.monotonic) });
-        if (open.stored.load(.monotonic) > 0) try open.trim(init.io, init.gpa);
+        if (open.stored.load(.monotonic) > 0) try open.trimIfDue(init.io, init.gpa);
     }
 
     // In the order the modules were given, whichever finished first: the output of a build must not depend on timing.
