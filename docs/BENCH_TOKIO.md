@@ -285,6 +285,69 @@ the runs. Wall and CPU are medians.
   in one Cargo together with tokio's unit tests. In one process the tests share panic hooks, the working directory
   and global metrics, so a few tests that assume a process of their own fail. That is why it is opt-in.
 
+### What the object cache itself costs (T22.3)
+
+The 274 code generator runs of the clean tokio test build (1,034 objects, 281 MB), captured and replayed one after
+another: main at `db70a38` against T22.3, alternating, three passes each. Sums over the runs, medians; load average
+11 to 20.
+
+| Replay | | Wall, s (passes) | CPU, s | Peak RSS, MB |
+| --- | --- | --- | ---: | ---: |
+| no cache | main | 15.73 (15.73, 15.44, 16.30) | 17.73 | 271.3 |
+| | T22.3 | 15.83 (16.30, 15.83, 15.68) | 17.81 | 261.4 |
+| storing into an empty cache | main | 30.86 (30.28, 31.46, 30.86) | 21.47 | 319.3 |
+| | T22.3 | 16.93 (17.19, 16.93, 16.34) | 18.81 | 264.7 |
+| every object from the cache | main | 12.39 (12.39, 12.92, 11.19) | 4.81 | 115.3 |
+| | T22.3 | 14.75 (14.77, 14.75, 13.50) | 4.53 | 112.3 |
+
+Storing now costs 1.1 s of wall time and 1.0 CPU s over no cache, where it cost 15.1 s and 3.7. The warm passes do
+not tell the two apart: three more of each gave 14.75, 14.58 and 15.77 s for main and 16.31, 13.11 and 12.44 s for
+T22.3. One run at a time, five times each and twice over, the warm cache is faster with T22.3: 129 to 89 ms for a
+crate of 16 objects, about 80 to 60 ms for one of 5, about 45 to 40 ms for one of 2.
+
+What the time went to:
+
+- **Copies.** An object was stored by opening the file just written, writing it again under a temporary name and
+  renaming that, and taken from the cache the same way. On the Mac of this benchmark an antivirus with an on-access
+  scanner checks a file just written when it is next opened (2 to 3 ms) and a Mach-O file when it is renamed (3 ms):
+  the same steps on the same files outside zrust take 6.5 to 8 ms for an object copied in and 3.4 to 4.9 ms for one
+  copied out, against 0.1 to 0.3 ms for a clone (clonefile(2)). A sample of a storing run showed the same two calls:
+  of 579 busy samples 89 were under `Io.Dir.copyFile`, all but a few of them in `openat` and `renameat`, and 3 in the
+  copy itself. A machine
+  without a scanner pays less for a copy, but still writes 281 MB twice. T22.3 clones (`docs/ZRMIR.md` §8.1).
+- **Trimming.** Every process that stored anything walked the whole cache, a `stat` for each entry: 10 ms of CPU with
+  the 1,034 entries of this build, and 161 to 178 ms of wall time (136 to 153 ms of CPU) for the whole run with 35,000 entries,
+  which is a default cache three quarters full. With T22.3 the first process to store in a minute walks (265 ms there) and the
+  others do not (37 to 45 ms for the whole run).
+- **Loading libLLVM.** What is left, and the floor of a build from a warm cache: `zrust-codegen --version` takes 20 ms
+  of CPU and 23 ms of wall time, and so does an empty C program linked to libLLVM (20.1 and 24 ms, against 1.8 and
+  3.3 ms without it). The library is 153 MB with 687 initializers, and every process loads it whether or not a unit
+  goes to LLVM: 5.5 CPU s and 6.3 s of the 274 launches of this build, with or without the cache. Not changed here;
+  `ideas.md` has the ways out.
+
+The whole clean tokio test build, measured as the baseline is: main against T22.3, alternating, three builds of each
+with no cache, with an empty one and with a full one. Medians; load average 20 to 49.
+
+| Build | | Wall, s (builds) | CPU, s | Peak RSS, MB |
+| --- | --- | --- | ---: | ---: |
+| no cache | main | 18.53 (20.00, 18.02, 18.53) | 129.87 | 628.8 |
+| | T22.3 | 16.78 (16.78, 17.25, 15.58) | 127.20 | 628.9 |
+| storing into an empty cache | main | 16.86 (22.06, 15.96, 16.86) | 133.28 | 627.7 |
+| | T22.3 | 16.68 (16.68, 18.34, 16.05) | 131.36 | 628.7 |
+| every object from the cache | main | 15.51 (19.21, 14.64, 15.51) | 113.96 | 648.8 |
+| | T22.3 | 16.28 (16.67, 15.59, 16.28) | 115.45 | 629.1 |
+
+A whole build does not tell the two apart. cargo runs many rustc processes at once, so what a storing process waited
+is spread over work that goes on anyway, and under this load builds of the same tree differ by more (4 to 6 s of wall
+time, 6 to 11 CPU s) than T22.3 saves. What the table does show is what the cache is worth to a build: a full one
+takes 12 to 16 CPU s off, which is the code generator's share, and filling it costs 3 to 4. Peak RSS is that of the
+largest rustc process, which the cache does not touch.
+
+Not measured: a Mac without a scanner, where the copies cost less than here.
+
+To see it: `ZRUST_CACHE_VERBOSE=1` prints the hits and misses of each process; `zig test src/object_cache.zig`
+(`mise run test-object-cache`) runs the unit tests of the cache, clones and the interval between trims among them.
+
 ### Step 8: the frontend cache (planned, step 1 done)
 
 Design: [`FRONTEND_CACHE.md`](FRONTEND_CACHE.md). The cache is zrust's own crate-level cache, one level above
@@ -355,6 +418,47 @@ small CLI, which has a different profile from tokio's 190 test crates.
 Benefit for zrust: less to build and less to store on every build, and a target directory that does not grow
 without bound across branches and toolchain updates.
 
+## Variant names once for a module (T22.4)
+
+The binary form wrote the name of an enum's variant at every use. From version 10 of the format a module numbers the
+variants it uses and names each one once (`docs/ZRMIR.md` §1.3). Main at `db70a38` against T22.4, alternating, median
+of 3 with the three in brackets; M3 Max, load average 12 to 38.
+
+| | main | T22.4 | |
+| --- | ---: | ---: | ---: |
+| Stream to the code generator, clean tokio test build (274 runs) | 550.1 MB | 409.9 MB | -25.5% |
+| Stream of `rt_common`, the largest unit | 89.2 MB | 68.6 MB | -23.2% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.76 (1.76, 1.76, 1.77) | 1.71 (1.71, 1.71, 1.70) | -2.8% |
+| the same: peak RSS, MB | 195.0 | 175.3 | -10.1% |
+| The 274 code generator runs replayed, 4 threads each: CPU, s, sum | 16.62 (16.66, 16.61, 16.62) | 16.30 (16.50, 16.30, 16.23) | -1.9% |
+| the same: largest peak RSS of a run, MB | 260.9 (260.9, 260.9, 260.9) | 243.3 (242.3, 243.3, 243.3) | -6.7% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 4.97 (4.97, 5.32, 4.85) | 4.91 (4.76, 5.06, 4.91) | noise |
+| the same: peak RSS, MB | 517.2 (522.0, 517.2, 517.0) | 518.0 (515.4, 518.0, 518.0) | none |
+| Clean tokio test build: wall, s | 20.63 (19.05, 21.92, 20.63) | 19.40 (19.88, 19.40, 17.04) | noise |
+| the same: CPU, s | 127.79 (126.38, 127.79, 130.06) | 128.44 (128.44, 129.51, 126.55) | noise |
+| the same: peak RSS, MB | 648.2 (628.2, 659.1, 648.2) | 628.7 (638.1, 628.7, 628.1) | noise |
+
+The replay of the 274 runs gives every run 4 threads (measured apart, at a load average of 7 to 9). A captured command
+line has the number of threads rustc's job server allowed that time, which differs from one build to the next:
+`rt_common` had 4 in the capture of main and 1 in the capture of T22.4, and a run with more threads holds more units at
+once. Replayed as captured, the largest peak read 227.7 MB against 260.9, which compared two thread counts.
+
+What it buys is memory in the code generator, which keeps the bytes of a unit for as long as it compiles the unit (the
+strings of the module point into them): `rt_common` peaks 19.7 MB lower, which is what its stream shrank by. The CPU
+gain is small: a variant is read by a table lookup instead of a match of its name, and a quarter less goes through the
+pipe and through the hash of the object cache. A whole build does not show it. rustc's own peak does not move, so it is
+reached elsewhere than where the shim holds the encoded unit. The 14 smallest of the 274 streams grew, by at most 396
+bytes: a unit that uses a variant once now also writes the name of its enum.
+
+The object files are the same: 1,201 of the 1,204 of a clean tokio test build are byte-identical to main's, and the
+other three are the probe crates `autocfg` compiles, which it names differently in every build.
+
+To see it: the unit tests of both sides (`zig build test`; `zig test src/zrmir.zig` for the reader and the writer in
+Zig, `cargo test --release` in `shim/` for the writer in Rust) write the same small sequences and expect the same
+bytes. On real modules: `zrust-codegen --check` reads a binary module and writes it again to compare, and it passes
+all 1,034 modules of the streams captured from the tokio build, so the writer in Zig gives the bytes the writer in Rust
+gave. `ZRUST_KEEP_ZRMIR=1` still keeps the units as JSON, which did not change.
+
 ## Profiling the code generator
 
 Most of the code generator's time and memory goes to a few large units, and those can be measured outside a build.
@@ -375,8 +479,13 @@ Where the time went on `rt_common` (one thread, busy samples). Before these chan
 zjit's text IR (`core.ir.parse`, in zjit) was 41%, writing that text (`Body.lowerBody`) 13%, and zjit's compiler
 (`Module.addFunc`) 18%. LLVM, for the units zjit refuses, was 13%, and decoding ZRMIR 5%. Peak RSS went to
 per-function garbage that the unit's arena kept, which is fixed by the per-item arena in [`ZJIT.md`](ZJIT.md#memory-and-time-of-a-unit).
-The parser is sped up in zjit itself (pyrlyn/zjit#96), and zrust gets that when it moves its zjit dependency to a
-release that has it.
+Since then a body is no longer written as text and parsed: `zjit/body.zig` builds zjit's IR through its builder
+([`ZJIT.md`](ZJIT.md#how-a-body-is-lowered)). On the binary units of `rt_common` at one thread, that took the code
+generator from 1.62 s to 0.94 s of CPU time, at the same peak RSS (195 MB), and from 15.97 s to 11.64 s over every
+code generator run of the tokio test build. Where the time goes now (busy samples of three runs): zjit 55%, of which
+its compiler 28%, the lowering 19% and writing the object 4%; LLVM, for the six units of seventeen that zjit refuses,
+34%; decoding and validating ZRMIR 9%. zjit's parser (sped up in pyrlyn/zjit#96) now reads only the two shims of a
+crate, so that change no longer matters to a build.
 
 ## Profiling the shim
 
