@@ -191,8 +191,8 @@ const Body = struct {
     refused_abi: ?*const schema.ArgAbi = null,
     /// Whether a refusal was recorded and the lowering went on past it (`ZRUST_ZJIT_VERBOSE=2`).
     refused: bool = false,
-    /// The span the last `loc` named, so that a line is said once for the instructions it has in a row.
-    last_span: ?schema.SpanId = null,
+    /// Which `loc` the text needs before its next instruction.
+    lines: Lines = .{},
 
     const SlotDecl = struct { size: u64, @"align": u64 };
 
@@ -250,6 +250,7 @@ const Body = struct {
     // ---- Text -----------------------------------------------------------------------------------------------------
 
     fn emit(b: *Body, comptime format: []const u8, args: anytype) codegen.Error!void {
+        try b.flushLoc();
         try b.out.print(b.u.arena, "  " ++ format ++ "\n", args);
     }
 
@@ -264,6 +265,7 @@ const Body = struct {
     }
 
     fn bind(b: *Body, l: u32) codegen.Error!void {
+        try b.flushLoc();
         try b.out.print(b.u.arena, "z{d}:\n", .{l});
     }
 
@@ -489,6 +491,7 @@ const Body = struct {
         const arena = b.u.arena;
         const first = b.vreg();
         const second = if (o.ret2 != null) b.vreg() else first;
+        try b.flushLoc();
         if (o.ret2) |t2| {
             try b.out.print(arena, "  v{d}, v{d} = call.{s}.{s}", .{ first, second, @tagName(o.ret), @tagName(t2) });
         } else try b.out.print(arena, "  v{d} = call{s}", .{ first, o.ret.suffix() });
@@ -531,6 +534,7 @@ const Body = struct {
     fn lowerPads(b: *Body) codegen.Error!void {
         // A terminate pad calls a panic function, which adds no pad: the list does not grow under the loop.
         for (b.pads.items) |pad| {
+            try b.flushLoc();
             try b.out.print(b.u.arena, "p{d}:\n", .{pad.label});
             const caught = b.vreg();
             switch (pad.action) {
@@ -810,6 +814,7 @@ const Body = struct {
 
         const live = try b.reachable();
         for (mir.blocks, live, 0..) |*block, is_live, index| {
+            try b.flushLoc();
             try b.out.print(u.arena, "b{d}:\n", .{index});
             if (!is_live) {
                 try b.emit("br b{d}", .{index});
@@ -823,7 +828,7 @@ const Body = struct {
                 b.locals[0].addr = .{ .base = .{ .vreg = p } };
             }
             // Every block starts without a line: the one before it in the text need not be the one that runs before.
-            b.last_span = null;
+            b.lines.block();
             for (block.statements, 0..) |*statement, statement_index| {
                 b.at = .{ .block = index, .statement = statement_index };
                 b.current = .{ .statement = statement };
@@ -854,12 +859,18 @@ const Body = struct {
         while (at) |current| : (at = b.mir.scopes[current.index()].parent) {
             if (b.mir.scopes[current.index()].inlined) |inlined| id = inlined.call_site;
         }
-        if (b.last_span) |last| if (last == id) return;
         const span = &b.u.source.spans[id.index()];
         // Line 0 is no line of any file.
-        if (span.start_line == 0) return;
-        b.last_span = id;
-        try b.emit("loc \"{s}\" {d} {d}", .{ try b.u.sourcePath(span.file), span.start_line, span.start_col });
+        if (span.start_line == zjit.no_line) return;
+        b.lines.statement(.{ .file = span.file, .line = span.start_line, .column = span.start_col });
+    }
+
+    /// Says the position of the statement being lowered before its first instruction, unless the instructions before
+    /// are at the same position. A `loc` with no instruction after it, or the same position as the one before, would
+    /// only add a row to the line table that no address is found at.
+    fn flushLoc(b: *Body) codegen.Error!void {
+        const position = b.lines.take() orelse return;
+        try b.out.print(b.u.arena, "  loc \"{s}\" {d} {d}\n", .{ try b.u.sourcePath(position.file), position.line, position.column });
     }
 
     /// The memory of an argument, with the value the caller passed in it.
@@ -3276,3 +3287,72 @@ const Body = struct {
         try b.jump(target);
     }
 };
+
+/// A place in the source that instructions come from: what a `loc` says.
+const Position = struct {
+    file: schema.FileId,
+    line: u32,
+    column: u32,
+
+    fn eql(a: Position, b: Position) bool {
+        return a.file == b.file and a.line == b.line and a.column == b.column;
+    }
+};
+
+/// Which `loc` the text of a body needs, so that zjit's line table has a row only where the position changes, as
+/// LLVM's has. The position of a statement is said before its first instruction (`take`): a statement with none
+/// says nothing, and the position of the next one takes its place; a position the instructions before were already
+/// at is not said again. A block starts without a position: the one before it in the text need not run before it.
+const Lines = struct {
+    /// The position the last `loc` said.
+    last: ?Position = null,
+    /// The position of the statement being lowered, not said yet.
+    pending: ?Position = null,
+
+    fn statement(lines: *Lines, position: Position) void {
+        lines.pending = position;
+    }
+
+    fn block(lines: *Lines) void {
+        lines.last = null;
+    }
+
+    /// The position to say before the next instruction, if one is to be said.
+    fn take(lines: *Lines) ?Position {
+        const position = lines.pending orelse return null;
+        lines.pending = null;
+        if (lines.last) |last| if (last.eql(position)) return null;
+        lines.last = position;
+        return position;
+    }
+};
+
+test Lines {
+    const file: schema.FileId = @fromBackingInt(@intCast(0));
+    const other: schema.FileId = @fromBackingInt(@intCast(1));
+    const a: Position = .{ .file = file, .line = 3, .column = 5 };
+    const b: Position = .{ .file = file, .line = 4, .column = 1 };
+    var lines: Lines = .{};
+    // Nothing to say before the first statement.
+    try std.testing.expectEqual(null, lines.take());
+    lines.statement(a);
+    try std.testing.expectEqual(a, lines.take().?);
+    // Said once for every instruction after it.
+    try std.testing.expectEqual(null, lines.take());
+    // A statement at the same position, from another span, says nothing new.
+    lines.statement(a);
+    try std.testing.expectEqual(null, lines.take());
+    // A statement with no instructions is overtaken by the next one.
+    lines.statement(b);
+    lines.statement(a);
+    try std.testing.expectEqual(null, lines.take());
+    lines.statement(b);
+    try std.testing.expectEqual(b, lines.take().?);
+    // The same line and column in another file is another position.
+    lines.statement(.{ .file = other, .line = 4, .column = 1 });
+    try std.testing.expect(lines.take() != null);
+    // A block says its position again.
+    lines.block();
+    lines.statement(b);
+    try std.testing.expectEqual(b, lines.take().?);
+}

@@ -354,3 +354,26 @@ small CLI, which has a different profile from tokio's 190 test crates.
 
 Benefit for zrust: less to build and less to store on every build, and a target directory that does not grow
 without bound across branches and toolchain updates.
+
+## Profiling the code generator
+
+Most of the code generator's time and memory goes to a few large units, and those can be measured outside a build.
+To keep the units of a crate as JSON next to its objects, build with `ZRUST_KEEP_ZRMIR=1`. Then run `zrust-codegen`
+on them alone. For tokio's largest test crate:
+
+    ZRUST_KEEP_ZRMIR=1 CARGO_INCREMENTAL=0 RUSTC=$PWD/zig-out/bin/zrust-rustc \
+        cargo test -p tokio --features full --test rt_common --no-run      # in a tokio checkout
+    units=(target/debug/deps/rt_common-*.zrmir)
+    /usr/bin/time -l zig-out/bin/zrust-codegen --threads 1 --in $units --out ${units/%.zrmir/.o}
+
+`/usr/bin/time -l` reports the peak RSS ("maximum resident set size"), and the user plus system time is the CPU time.
+macOS `sample <pid> 30 1 -file out.txt` while it runs shows where the time goes. In a build, the shim streams the same
+units in their binary form instead (`docs/ZRMIR.md`). JSON is slower to decode, so it gives a larger total than the
+build sees, but zjit and LLVM do the same work on it.
+
+Where the time went on `rt_common` (one thread, busy samples). Before these changes: zjit 80%, of which parsing
+zjit's text IR (`core.ir.parse`, in zjit) was 41%, writing that text (`Body.lowerBody`) 13%, and zjit's compiler
+(`Module.addFunc`) 18%. LLVM, for the units zjit refuses, was 13%, and decoding ZRMIR 5%. Peak RSS went to
+per-function garbage that the unit's arena kept, which is fixed by the per-item arena in [`ZJIT.md`](ZJIT.md#memory-and-time-of-a-unit).
+The parser is sped up in zjit itself (pyrlyn/zjit#96), and zrust gets that when it moves its zjit dependency to a
+release that has it.
