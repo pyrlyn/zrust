@@ -285,6 +285,52 @@ the runs. Wall and CPU are medians.
   in one Cargo together with tokio's unit tests. In one process the tests share panic hooks, the working directory
   and global metrics, so a few tests that assume a process of their own fail. That is why it is opt-in.
 
+### What the object cache itself costs (T22.3)
+
+The 274 code generator runs of the clean tokio test build (1,034 objects, 281 MB), captured and replayed one after
+another: main at `db70a38` against T22.3, alternating, three passes each. Sums over the runs, medians; load average
+11 to 20.
+
+| Replay | | Wall, s (passes) | CPU, s | Peak RSS, MB |
+| --- | --- | --- | ---: | ---: |
+| no cache | main | 15.73 (15.73, 15.44, 16.30) | 17.73 | 271.3 |
+| | T22.3 | 15.83 (16.30, 15.83, 15.68) | 17.81 | 261.4 |
+| storing into an empty cache | main | 30.86 (30.28, 31.46, 30.86) | 21.47 | 319.3 |
+| | T22.3 | 16.93 (17.19, 16.93, 16.34) | 18.81 | 264.7 |
+| every object from the cache | main | 12.39 (12.39, 12.92, 11.19) | 4.81 | 115.3 |
+| | T22.3 | 14.75 (14.77, 14.75, 13.50) | 4.53 | 112.3 |
+
+Storing now costs 1.1 s of wall time and 1.0 CPU s over no cache, where it cost 15.1 s and 3.7. The warm passes do
+not tell the two apart: three more of each gave 14.75, 14.58 and 15.77 s for main and 16.31, 13.11 and 12.44 s for
+T22.3. One run at a time, five times each and twice over, the warm cache is faster with T22.3: 129 to 89 ms for a
+crate of 16 objects, about 80 to 60 ms for one of 5, about 45 to 40 ms for one of 2.
+
+What the time went to:
+
+- **Copies.** An object was stored by opening the file just written, writing it again under a temporary name and
+  renaming that, and taken from the cache the same way. On the Mac of this benchmark an antivirus with an on-access
+  scanner checks a file just written when it is next opened (2 to 3 ms) and a Mach-O file when it is renamed (3 ms):
+  the same steps on the same files outside zrust take 6.5 to 8 ms for an object copied in and 3.4 to 4.9 ms for one
+  copied out, against 0.1 to 0.3 ms for a clone (clonefile(2)). A sample of a storing run showed the same two calls:
+  of 579 busy samples 89 were under `Io.Dir.copyFile`, all but a few of them in `openat` and `renameat`, and 3 in the
+  copy itself. A machine
+  without a scanner pays less for a copy, but still writes 281 MB twice. T22.3 clones (`docs/ZRMIR.md` §8.1).
+- **Trimming.** Every process that stored anything walked the whole cache, a `stat` for each entry: 10 ms of CPU with
+  the 1,034 entries of this build, and 161 to 178 ms of wall time (136 to 153 ms of CPU) for the whole run with 35,000 entries,
+  which is a default cache three quarters full. With T22.3 the first process to store in a minute walks (265 ms there) and the
+  others do not (37 to 45 ms for the whole run).
+- **Loading libLLVM.** What is left, and the floor of a build from a warm cache: `zrust-codegen --version` takes 20 ms
+  of CPU and 23 ms of wall time, and so does an empty C program linked to libLLVM (20.1 and 24 ms, against 1.8 and
+  3.3 ms without it). The library is 153 MB with 687 initializers, and every process loads it whether or not a unit
+  goes to LLVM: 5.5 CPU s and 6.3 s of the 274 launches of this build, with or without the cache. Not changed here;
+  `ideas.md` has the ways out.
+
+Not measured: a whole tokio build with the cache on (the machine had under 25 GiB of disk free, which the benchmark
+refuses to run with), and a Mac without a scanner, where the copies cost less than here.
+
+To see it: `ZRUST_CACHE_VERBOSE=1` prints the hits and misses of each process; `zig test src/object_cache.zig`
+(`mise run test-object-cache`) runs the unit tests of the cache, clones and the interval between trims among them.
+
 ### Step 8: the frontend cache (planned, step 1 done)
 
 Design: [`FRONTEND_CACHE.md`](FRONTEND_CACHE.md). The cache is zrust's own crate-level cache, one level above

@@ -23,6 +23,12 @@ pub const default_max_mib = 10 * 1024;
 /// Once past its limit, the cache is trimmed to this share of it, so that the next few compilations do not have to
 /// trim it again.
 const trim_to_percent = 80;
+/// A process that stored anything trims the cache, unless one did within this long. Trimming walks the whole cache, a
+/// `stat` for each entry (over a tenth of a second for the 35,000 objects of a default cache three quarters full), and a
+/// build is hundreds of processes that end within seconds of each other.
+const trim_interval_s = 60;
+/// Its time of modification is when the cache was last walked. Not an entry: it lacks their extension.
+const trim_stamp = "last-trim";
 /// Changes whenever the way keys are made or entries are laid out changes, so that an old cache is simply missed.
 const layout_version = "zrust-object-cache-1";
 /// How far into a module the `opt_level` field is looked for (`peekOptLevel`). It follows the target, which is a few
@@ -150,6 +156,20 @@ pub const Cache = struct {
             cwd.copyFile(out_path, cache.dir, name, io, .{ .make_path = true }) catch return;
         };
         _ = cache.stored.fetchAdd(1, .monotonic);
+    }
+
+    /// Trims the cache (`trim`), unless a process did within `trim_interval_s`: the cache may grow past its limit by
+    /// what is stored in that time.
+    pub fn trimIfDue(cache: *Cache, io: std.Io, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        if (cache.dir.statFile(io, trim_stamp, .{})) |stat| {
+            const age_s = stat.mtime.durationTo(std.Io.Timestamp.now(io, .real)).toSeconds();
+            // A stamp from the future, as after the clock was set back, says nothing of when the cache was walked.
+            if (age_s >= 0 and age_s < trim_interval_s) return;
+        } else |_| {}
+        // Stamped before the walk, so that the processes of a build that end together do not all walk. Written rather
+        // than touched: setting times is what Zig 0.17.1's std cannot do on Windows (`fetch`).
+        cache.dir.writeFile(io, .{ .sub_path = trim_stamp, .data = trim_stamp }) catch {};
+        try cache.trim(io, gpa);
     }
 
     /// Removes the least recently used entries while the cache holds more than `max_bytes`, down to `trim_to_percent`
@@ -392,6 +412,14 @@ const TestCache = struct {
         return self.tmp.dir.readFileAlloc(testing.io, name, self.arena.allocator(), .unlimited);
     }
 
+    /// How many of `keys` the cache holds.
+    fn held(self: *TestCache, keys: []const Key) !usize {
+        const fetched = try self.path("held.o");
+        var count: usize = 0;
+        for (keys) |*module_key| count += @intFromBool(self.cache.fetch(testing.io, module_key, fetched));
+        return count;
+    }
+
     /// Dates the file `name` of the cache directory `seconds` back.
     fn age(self: *TestCache, name: []const u8, seconds: i96) !std.Io.Timestamp {
         const then: std.Io.Timestamp = .{ .nanoseconds = std.Io.Timestamp.now(testing.io, .real).nanoseconds - seconds * std.time.ns_per_s };
@@ -472,4 +500,36 @@ test "an object from the cache is dated now, not when its entry was stored" {
     // The hit is the entry's last use.
     const entry = try t.cache.dir.statFile(io, name, .{});
     try testing.expect(entry.mtime.nanoseconds > stored_at.nanoseconds);
+}
+
+test "the cache is trimmed once in a while, not by every process that stored" {
+    // The test sets the time of the last trim with setTimestamps. Zig 0.17.1's std panics on that on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = testing.io;
+    const entry_size = 1000;
+    // Room for two entries and a half, trimmed to two (80%).
+    var t: TestCache = try .init(entry_size * 5 / 2);
+    defer t.deinit();
+    const zeros: [entry_size]u8 = @splat(0);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "built.o", .data = &zeros });
+    const built = try t.path("built.o");
+    const keys = [_]Key{ key(&t.cache.salt, "a"), key(&t.cache.salt, "b"), key(&t.cache.salt, "c"), key(&t.cache.salt, "d"), key(&t.cache.salt, "e") };
+
+    // Never trimmed before: the first process to store does.
+    for (keys[0..3]) |*module_key| t.cache.store(io, module_key, built);
+    try t.cache.trimIfDue(io, testing.allocator);
+    try testing.expectEqual(2, try t.held(&keys));
+
+    // Trimmed a moment ago: the next ones leave the cache past its limit.
+    for (keys[3..]) |*module_key| t.cache.store(io, module_key, built);
+    try t.cache.trimIfDue(io, testing.allocator);
+    try testing.expectEqual(4, try t.held(&keys));
+
+    // Until the last trim is `trim_interval_s` old.
+    const last = try t.age(trim_stamp, trim_interval_s + 1);
+    try t.cache.trimIfDue(io, testing.allocator);
+    try testing.expectEqual(2, try t.held(&keys));
+    const stamp = try t.cache.dir.statFile(io, trim_stamp, .{});
+    try testing.expect(stamp.mtime.nanoseconds > last.nanoseconds);
 }
