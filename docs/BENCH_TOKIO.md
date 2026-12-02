@@ -485,6 +485,27 @@ stream shrank by, and rustc 6 MB lower, as the shim holds neither a second copy 
 for every type. It buys no time: the bytes that are gone were strings, which the reader takes without copying them, and
 the shim looks every subprogram's symbol up where it used to copy a name. The stream is 38.3% smaller than main's.
 
+Main has since taken zjit 0.4.0, T22.1, T22.3 and T22.4 (`3493e6f`). That main and T22.5 merged with it, measured the
+same way, load average 22 to 30:
+
+| | main `3493e6f` | T22.5 | |
+| --- | ---: | ---: | ---: |
+| Stream to the code generator, clean tokio test build (274 runs) | 409.9 MB | 339.6 MB | -17.2% |
+| Stream of `rt_common`, the largest unit | 68.6 MB | 55.5 MB | -19.1% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.01 (0.98, 1.01, 1.02) | 0.99 (0.99, 0.98, 1.01) | noise |
+| the same: peak RSS, MB | 176.0 | 163.5 | -7.1% |
+| The 274 code generator runs replayed, 4 threads each: CPU, s, sum | 12.89 (12.79, 12.89, 12.93) | 13.05 (12.80, 13.06, 13.05) | noise |
+| the same: largest peak RSS of a run, MB | 274.9 (274.9, 276.6, 272.9) | 262.4 (279.6, 261.7, 262.4) | -4.5% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 3.91 (3.82 to 3.99) | 3.93 (3.80 to 3.98) | noise |
+| the same: peak RSS, MB | 517.4 (512.8 to 519.2) | 512.9 (510.2 to 515.4) | -0.9% |
+| Clean tokio test build: wall, s | 13.79 (14.96, 13.79, 12.98) | 13.57 (14.40, 13.57, 13.24) | noise |
+| the same: CPU, s | 107.31 (105.13, 107.97, 107.31) | 106.67 (104.80, 108.61, 106.67) | noise |
+| the same: peak RSS, MB | 639.9 (647.8, 639.9, 627.0) | 628.0 (648.4, 625.1, 628.0) | noise |
+
+The same picture on the faster code generator: memory, no time. The largest run of the 274 depends on which units its
+four threads hold at once, and one replay of the three peaked above main's. All 1,201 objects the two builds share are
+byte-identical.
+
 The object files are the same: 1,201 of the 1,204 of a clean tokio test build are byte-identical to main's, and the
 other three are the probe crates `autocfg` compiles, which it names differently in every build. So is what a refusal
 says: the placeholder `zrust-codegen` writes is the text the shim used to send, and the shim replaces it with the name
