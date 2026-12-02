@@ -68,6 +68,8 @@ Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profi
 
 Stock rustc builds and runs every program too, so a header that is wrong about Rust fails on its own. ZRust builds each supported program twice, with and without `-O`.
 
+`linkage_names.rs` is also read back after it is built: the names of its functions in the dump and in the debug info LLVM writes, and its objects, which must not change when the build keeps its ZRMIR (`addLinkageNameTests` in `build.zig`, scripts in `tests/support/`).
+
 ---
 
 

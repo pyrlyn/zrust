@@ -491,7 +491,19 @@ says: the placeholder `zrust-codegen` writes is the text the shim used to send, 
 as before (the test `check that no type name placeholder reaches the user` of `zig build test`).
 
 To see it: `zig test src/zrmir.zig` has both forms of a linkage name and a type without a name, in JSON and in the
-binary form; `zrust-codegen --check` passes all 1,034 modules of the streams captured from the tokio build.
+binary form; `zrust-codegen --check` passes all 1,034 modules of the streams captured from the tokio build. `zig build
+test` checks it from end to end, through rustc, the shim and `zrust-codegen`, on `tests/run-pass/linkage_names.rs`,
+with and without `-O`:
+
+- `check the linkage names in the debug info of`: in the objects LLVM writes, every function that has code is at the
+  symbol its debug info names (`tests/support/linkage-names.sh` reads `llvm-dwarfdump` and `llvm-nm`), and the
+  functions the test knows are there: plain, generic, not mangled, and inlined away.
+- `check the forms of the linkage names of`: the dump has the `symbol` form for a function of the module and, under
+  `-O`, the `text` form for the one rustc inlined.
+- `compare the objects with and without the names of types of`: a build and the same build under `ZRUST_KEEP_ZRMIR=1`,
+  whose files name every type, write the same objects.
+- `send the code generator no placeholder for a type name`: a stand-in for `zrust-codegen` reads a build's stream and
+  finds none (45 in the two modules of `hello.rs` before this change).
 
 What is left in the stream: a mangled name that is in a module once is still written in full, and the names of one
 crate share long prefixes. A symbol that several units of a crate name is in each of them.
