@@ -396,6 +396,43 @@ bytes. On real modules: `zrust-codegen --check` reads a binary module and writes
 all 1,034 modules of the streams captured from the tokio build, so the writer in Zig gives the bytes the writer in Rust
 gave. `ZRUST_KEEP_ZRMIR=1` still keeps the units as JSON, which did not change.
 
+## A subprogram's linkage name by reference, no type names (T22.5)
+
+From version 11 of the format a subprogram refers to the symbol that has its mangled name where the module has one, and
+a build sends no name for a type: `zrust-codegen` writes the placeholder itself in a message that names the type
+(`docs/ZRMIR.md` §2, §9). Main at `db70a38`, T22.4 and T22.5 on top of it, alternating, median of 3 with the three in
+brackets (of 9 for rustc on `rt_common`, with the lowest and the highest); M3 Max, load average 7 to 48.
+
+| | main | T22.4 | T22.5 | to T22.4 |
+| --- | ---: | ---: | ---: | ---: |
+| Stream to the code generator, clean tokio test build (274 runs) | 550.1 MB | 409.9 MB | 339.6 MB | -17.2% |
+| Stream of `rt_common`, the largest unit | 89.2 MB | 68.6 MB | 55.5 MB | -19.1% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.74 (1.70, 1.74, 1.77) | 1.76 (1.65, 1.76, 1.78) | 1.68 (1.68, 1.64, 1.68) | noise |
+| the same: peak RSS, MB | 195.0 | 175.3 | 162.9 | -7.1% |
+| The 274 code generator runs replayed, 4 threads each: CPU, s, sum | 16.62 (16.66, 16.61, 16.62) | 16.30 (16.50, 16.30, 16.23) | 16.60 (16.60, 16.34, 16.80) | noise |
+| the same: largest peak RSS of a run, MB | 260.9 (260.9, 260.9, 260.9) | 243.3 (242.3, 243.3, 243.3) | 231.8 (231.8, 231.6, 233.0) | -4.7% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 4.70 (4.52 to 4.78) | 4.66 (4.39 to 4.84) | 4.72 (4.36 to 4.81) | noise |
+| the same: peak RSS, MB | 517.0 (513.4 to 520.5) | 518.2 (514.8 to 520.0) | 512.2 (510.0 to 515.0) | -1.2% |
+| Clean tokio test build: wall, s | 13.46 (13.43, 13.46, 17.09) | 13.40 (14.02, 13.12, 13.40) | 13.01 (13.01, 16.43, 11.86) | noise |
+| the same: CPU, s | 108.26 (106.88, 108.26, 110.22) | 107.56 (107.56, 107.84, 106.56) | 108.52 (108.52, 110.95, 107.19) | noise |
+| the same: peak RSS, MB | 643.6 (643.6, 628.8, 652.1) | 626.6 (625.7, 626.6, 635.0) | 638.8 (648.4, 638.8, 628.2) | noise |
+
+What it buys is memory, on both sides of the pipe: the code generator peaks 12.4 MB lower on `rt_common`, about what its
+stream shrank by, and rustc 6 MB lower, as the shim holds neither a second copy of the mangled names nor a placeholder
+for every type. It buys no time: the bytes that are gone were strings, which the reader takes without copying them, and
+the shim looks every subprogram's symbol up where it used to copy a name. The stream is 38.3% smaller than main's.
+
+The object files are the same: 1,201 of the 1,204 of a clean tokio test build are byte-identical to main's, and the
+other three are the probe crates `autocfg` compiles, which it names differently in every build. So is what a refusal
+says: the placeholder `zrust-codegen` writes is the text the shim used to send, and the shim replaces it with the name
+as before (the test `check that no type name placeholder reaches the user` of `zig build test`).
+
+To see it: `zig test src/zrmir.zig` has both forms of a linkage name and a type without a name, in JSON and in the
+binary form; `zrust-codegen --check` passes all 1,034 modules of the streams captured from the tokio build.
+
+What is left in the stream: a mangled name that is in a module once is still written in full, and the names of one
+crate share long prefixes. A symbol that several units of a crate name is in each of them.
+
 ## Profiling the code generator
 
 Most of the code generator's time and memory goes to a few large units, and those can be measured outside a build.
