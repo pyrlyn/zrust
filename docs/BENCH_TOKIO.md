@@ -355,6 +355,42 @@ small CLI, which has a different profile from tokio's 190 test crates.
 Benefit for zrust: less to build and less to store on every build, and a target directory that does not grow
 without bound across branches and toolchain updates.
 
+## Variant names once for a module (T22.4)
+
+The binary form wrote the name of an enum's variant at every use. From version 10 of the format a module numbers the
+variants it uses and names each one once (`docs/ZRMIR.md` §1.3). Main at `db70a38` against T22.4, alternating, median
+of 3 with the three in brackets; M3 Max, load average 12 to 38.
+
+| | main | T22.4 | |
+| --- | ---: | ---: | ---: |
+| Stream to the code generator, clean tokio test build (274 runs) | 550.1 MB | 409.9 MB | -25.5% |
+| Stream of `rt_common`, the largest unit | 89.2 MB | 68.6 MB | -23.2% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.76 (1.76, 1.76, 1.77) | 1.71 (1.71, 1.71, 1.70) | -2.8% |
+| the same: peak RSS, MB | 195.0 | 175.3 | -10.1% |
+| The 274 code generator runs replayed: CPU, s, sum | 17.40 (17.29, 17.40, 17.77) | 17.13 (16.81, 17.13, 17.43) | -1.6% |
+| the same: largest peak RSS of a run, MB | 260.9 (261.0, 260.9, 260.9) | 227.7 (227.7, 208.5, 231.0) | -12.7% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 4.97 (4.97, 5.32, 4.85) | 4.91 (4.76, 5.06, 4.91) | noise |
+| the same: peak RSS, MB | 517.2 (522.0, 517.2, 517.0) | 518.0 (515.4, 518.0, 518.0) | none |
+| Clean tokio test build: wall, s | 20.63 (19.05, 21.92, 20.63) | 19.40 (19.88, 19.40, 17.04) | noise |
+| the same: CPU, s | 127.79 (126.38, 127.79, 130.06) | 128.44 (128.44, 129.51, 126.55) | noise |
+| the same: peak RSS, MB | 648.2 (628.2, 659.1, 648.2) | 628.7 (638.1, 628.7, 628.1) | noise |
+
+What it buys is memory in the code generator, which keeps the bytes of a unit for as long as it compiles the unit (the
+strings of the module point into them): `rt_common` peaks 19.7 MB lower, which is what its stream shrank by. The CPU
+gain is small: a variant is read by a table lookup instead of a match of its name, and a quarter less goes through the
+pipe and through the hash of the object cache. A whole build does not show it. rustc's own peak does not move, so it is
+reached elsewhere than where the shim holds the encoded unit. The 14 smallest of the 274 streams grew, by at most 396
+bytes: a unit that uses a variant once now also writes the name of its enum.
+
+The object files are the same: 1,201 of the 1,204 of a clean tokio test build are byte-identical to main's, and the
+other three are the probe crates `autocfg` compiles, which it names differently in every build.
+
+To see it: the unit tests of both sides (`zig build test`; `zig test src/zrmir.zig` for the reader and the writer in
+Zig, `cargo test --release` in `shim/` for the writer in Rust) write the same small sequences and expect the same
+bytes. On real modules: `zrust-codegen --check` reads a binary module and writes it again to compare, and it passes
+all 1,034 modules of the streams captured from the tokio build, so the writer in Zig gives the bytes the writer in Rust
+gave. `ZRUST_KEEP_ZRMIR=1` still keeps the units as JSON, which did not change.
+
 ## Profiling the code generator
 
 Most of the code generator's time and memory goes to a few large units, and those can be measured outside a build.
