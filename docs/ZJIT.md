@@ -68,6 +68,28 @@ negation (the sign bit), float remainder (`fmod`/`fmodf`), saturating float-to-i
 a symbol that may be defined elsewhere is reached through the GOT, an internal one directly. Linkage and visibility
 map onto global, local, weak and hidden symbols.
 
+## Memory and time of a unit
+
+**An arena per item.** A unit is lowered one static or function at a time (`lowerItem` in `zjit.zig`). Each item gets
+a scratch arena that is reset when the item is done. That arena holds the text of its body, zjit's IR parsed from it,
+and what zjit's compiler allocates for it. The object (`object.Module`) copies whatever it keeps, and a refusal or the
+diagnostic of a failed item is copied to the unit's arena (`Unit.keep`) before the reset. The scratch arena keeps up to
+`item_retained_bytes` (64 MiB) for the next item: many small functions then cost one allocation, and one huge function
+does not hold its memory for the rest of the unit. Before this, a unit kept the garbage of every function until it
+ended. On tokio's largest unit (`rt_common`, 118 MB of binary ZRMIR) that was 572 MB at one thread and 1.29 GB at
+twelve. It is now 228 MB and 421 MB.
+
+**A source position only where it changes.** With debug info, `locate` (in `zjit/body.zig`) gives each statement's
+position to `Lines`, and a `loc` is written before the statement's first instruction (`flushLoc`). Nothing is written
+when the statement has no instructions, or when its position (file, line, column) is the one the instructions before
+it already have. A block starts without a position, because the block before it in the text need not run before it.
+This is how LLVM emits line-table rows: zjit makes a row of every `loc`, and an address now maps to the same file, line
+and column as before, with about 17% fewer rows and less text to write and parse. `tests/run-pass/line_tables.rs`
+compares lines and columns with stock rustc. A unit test of `Lines` covers each rule.
+
+Neither has a switch: both are always on, and the objects they make are the same as before, or only the line table is
+smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md`](BENCH_TOKIO.md).
+
 ## What zjit refuses
 
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
