@@ -68,11 +68,35 @@ negation (the sign bit), float remainder (`fmod`/`fmodf`), saturating float-to-i
 a symbol that may be defined elsewhere is reached through the GOT, an internal one directly. Linkage and visibility
 map onto global, local, weak and hidden symbols.
 
+**No text in between.** `lower` in `zjit/body.zig` builds the function zjit compiles (`ir.Func`) through zjit's own
+builder: `addBlock` and `emit` for the instructions, `addSlot` for the frame, `symbol` for what is called or addressed,
+`addLoc` for source positions. `Module.addFunc` then compiles it. A body used to be written as zjit's text IR and read
+back by `ir.parse`, which was the largest single cost of the code generator (see "Profiling the code generator" in
+[`BENCH_TOKIO.md`](BENCH_TOKIO.md)).
+
+- **Jumps.** A block may be jumped to before it is written, so until the body is done a jump holds a reference
+  (`Ref`): the kind of block (a label of the lowering, a MIR block or a landing pad) and its index. `Blocks` notes the
+  block of each reference as it is written, and `Blocks.resolve` puts the block in every jump at the end. Blocks are
+  kept in the order they are written, and named by kind and index (`z3`, `b0`, `p1`) where the IR is printed.
+- **The same functions as from the text.** The personality routine of a function with landing pads is its first
+  symbol (`personalityFirst`), and the others follow in the order they are first used. What the text could not hold
+  is refused as before, as a bug in `zrust-codegen` with the IR printed: a displacement or an addend outside 32 bits,
+  a slot of 4 GiB or more, more than `ir.max_text_vregs` registers, a jump to a block that is never written, a block
+  written twice (`Rejection`). The objects are byte for byte the ones the text path made.
+- **Where text remains.** The two shims (`entry` and the allocator shim) are a few lines of text each (`define`). A
+  failure quotes the IR as text, printed from the built function only then (`Func.print`). That is why a symbol name
+  with white space or `#` and a source path with a space, a tab, a comma or a quote are still refused (`Unit.named`,
+  `checkPath`): the printed IR has to read back as what was compiled.
+
+There is no switch. To test it: `zig build test` runs the unit tests of `Blocks`, `personalityFirst`, `Access` and
+`Ref` in `zjit/body.zig` (the first also prints the built function, reads the text back and compares), and every
+program of `tests/run-pass` built with zjit goes through this path.
+
 ## Memory and time of a unit
 
 **An arena per item.** A unit is lowered one static or function at a time (`lowerItem` in `zjit.zig`). Each item gets
-a scratch arena that is reset when the item is done. That arena holds the text of its body, zjit's IR parsed from it,
-and what zjit's compiler allocates for it. The object (`object.Module`) copies whatever it keeps, and a refusal or the
+a scratch arena that is reset when the item is done. That arena holds zjit's IR of its body and what zjit's compiler
+allocates for it. The object (`object.Module`) copies whatever it keeps, and a refusal or the
 diagnostic of a failed item is copied to the unit's arena (`Unit.keep`) before the reset. The scratch arena keeps up to
 `item_retained_bytes` (64 MiB) for the next item: many small functions then cost one allocation, and one huge function
 does not hold its memory for the rest of the unit. Before this, a unit kept the garbage of every function until it
@@ -82,9 +106,9 @@ twelve. It is now 228 MB and 421 MB.
 **A source position only where it changes.** With debug info, `locate` (in `zjit/body.zig`) gives each statement's
 position to `Lines`, and a `loc` is written before the statement's first instruction (`flushLoc`). Nothing is written
 when the statement has no instructions, or when its position (file, line, column) is the one the instructions before
-it already have. A block starts without a position, because the block before it in the text need not run before it.
+it already have. A block starts without a position, because the block written before it need not run before it.
 This is how LLVM emits line-table rows: zjit makes a row of every `loc`, and an address now maps to the same file, line
-and column as before, with about 17% fewer rows and less text to write and parse. `tests/run-pass/line_tables.rs`
+and column as before, with about 17% fewer rows. `tests/run-pass/line_tables.rs`
 compares lines and columns with stock rustc. A unit test of `Lines` covers each rule.
 
 Neither has a switch: both are always on, and the objects they make are the same as before, or only the line table is
