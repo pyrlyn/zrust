@@ -1,5 +1,7 @@
 # ZRust on tokio: clean-build benchmark
 
+The same clean build can also be run with [zbmk](https://github.com/pyrlyn/zbmk) and drawn with [pyrlyn-charts](https://github.com/pyrlyn/benchcharts); see [benchmarks/ZBMK.md](benchmarks/ZBMK.md). The numbers in this document still come from `scripts/bench_tokio.py`.
+
 ZRust builds tokio's whole test build, every dependency, build script and proc macro included, and all
 1,607 tests of its 190 test binaries pass. This page compares the build with stock rustc's.
 
