@@ -367,13 +367,18 @@ of 3 with the three in brackets; M3 Max, load average 12 to 38.
 | Stream of `rt_common`, the largest unit | 89.2 MB | 68.6 MB | -23.2% |
 | Code generator alone on `rt_common`, 1 thread: CPU, s | 1.76 (1.76, 1.76, 1.77) | 1.71 (1.71, 1.71, 1.70) | -2.8% |
 | the same: peak RSS, MB | 195.0 | 175.3 | -10.1% |
-| The 274 code generator runs replayed: CPU, s, sum | 17.40 (17.29, 17.40, 17.77) | 17.13 (16.81, 17.13, 17.43) | -1.6% |
-| the same: largest peak RSS of a run, MB | 260.9 (261.0, 260.9, 260.9) | 227.7 (227.7, 208.5, 231.0) | -12.7% |
+| The 274 code generator runs replayed, 4 threads each: CPU, s, sum | 16.62 (16.66, 16.61, 16.62) | 16.30 (16.50, 16.30, 16.23) | -1.9% |
+| the same: largest peak RSS of a run, MB | 260.9 (260.9, 260.9, 260.9) | 243.3 (242.3, 243.3, 243.3) | -6.7% |
 | rustc on `rt_common`, 1 codegen thread: CPU, s | 4.97 (4.97, 5.32, 4.85) | 4.91 (4.76, 5.06, 4.91) | noise |
 | the same: peak RSS, MB | 517.2 (522.0, 517.2, 517.0) | 518.0 (515.4, 518.0, 518.0) | none |
 | Clean tokio test build: wall, s | 20.63 (19.05, 21.92, 20.63) | 19.40 (19.88, 19.40, 17.04) | noise |
 | the same: CPU, s | 127.79 (126.38, 127.79, 130.06) | 128.44 (128.44, 129.51, 126.55) | noise |
 | the same: peak RSS, MB | 648.2 (628.2, 659.1, 648.2) | 628.7 (638.1, 628.7, 628.1) | noise |
+
+The replay of the 274 runs gives every run 4 threads (measured apart, at a load average of 7 to 9). A captured command
+line has the number of threads rustc's job server allowed that time, which differs from one build to the next:
+`rt_common` had 4 in the capture of main and 1 in the capture of T22.4, and a run with more threads holds more units at
+once. Replayed as captured, the largest peak read 227.7 MB against 260.9, which compared two thread counts.
 
 What it buys is memory in the code generator, which keeps the bytes of a unit for as long as it compiles the unit (the
 strings of the module point into them): `rt_common` peaks 19.7 MB lower, which is what its stream shrank by. The CPU
