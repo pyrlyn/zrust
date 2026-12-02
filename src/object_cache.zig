@@ -182,7 +182,7 @@ const testing = std.testing;
 
 test "a key depends on the module and on everything in the salt, and on nothing else" {
     const base = salt("program", "22.1.8", "llvm", "obj");
-    const module = "{\"magic\":\"ZRMIR\",\"version\":10}";
+    const module = "{\"magic\":\"ZRMIR\",\"version\":11}";
     // The same inputs make the same key, in this process and in any other: the key is a pure function of them.
     try testing.expectEqualStrings(&key(&base, module), &key(&salt("program", "22.1.8", "llvm", "obj"), module));
     // A file name: lowercase hex digits only.

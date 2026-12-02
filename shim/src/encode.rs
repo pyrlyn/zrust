@@ -49,8 +49,8 @@ use crate::zrmir as z;
 pub enum TypeNaming {
     /// Each type with its name printed, as a dump has it for people and for `zrust-codegen` run on its own.
     Printed,
-    /// Each type with a placeholder for its name, which `deferred_names::resolve` replaces in what the code generator
-    /// reports: a build prints only the names a report mentions.
+    /// No type with a name. The code generator reports a type by a placeholder with its id, which
+    /// `deferred_names::resolve` replaces: a build prints only the names a report mentions.
     Deferred,
 }
 
@@ -178,6 +178,17 @@ impl<K: Hash + Eq, V> Table<K, V> {
     fn finish(self) -> Vec<V> {
         self.items.into_iter().map(|item| item.expect("every reserved entry is filled")).collect()
     }
+
+    fn filled(&self, id: u32) -> &V {
+        self.items[id as usize].as_ref().expect("every reserved entry is filled")
+    }
+
+    /// Hands every entry to `change` with its key.
+    fn for_each_mut(&mut self, mut change: impl FnMut(&K, &mut V)) {
+        for (key, &id) in &self.ids {
+            change(key, self.items[id as usize].as_mut().expect("every reserved entry is filled"));
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -205,7 +216,7 @@ struct Encoder<'c, 'tcx> {
     namespaces: Table<DefId, z::Namespace>,
     subprograms: Table<ty::Instance<'tcx>, z::Subprogram>,
     types: Table<Ty, z::Type>,
-    /// The types whose names are placeholders, by id, under `TypeNaming::Deferred`.
+    /// The types the module does not name, by id, under `TypeNaming::Deferred`.
     deferred: Deferred<'tcx>,
     layouts: Table<pabi::Layout, z::Layout>,
     fn_abis: Table<z::FnAbi, z::FnAbi>,
@@ -246,7 +257,7 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
 
     /// The module of everything encoded so far.
     fn finish(
-        self,
+        mut self,
         cgu_name: String,
         cpu: String,
         functions: Vec<z::Function>,
@@ -256,6 +267,7 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
     ) -> Encoded<'tcx> {
         let tcx = self.tcx;
         let sess = tcx.sess;
+        self.linkage_names();
         let module = z::Module {
             magic: z::MAGIC,
             version: z::VERSION,
@@ -679,7 +691,8 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         };
         let value = z::Subprogram {
             name,
-            linkage_name: tcx.symbol_name(instance).name.to_string(),
+            // Said by `linkage_names` once the module has all its symbols.
+            linkage_name: z::LinkageName::Text { name: String::new() },
             namespace: self.namespace(scope),
             span: self.span(tcx.def_span(def_id)),
             local_to_unit: !tcx.is_reachable_non_generic(def_id),
@@ -687,6 +700,22 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             main: tcx.entry_fn(()).is_some_and(|(main, _)| main == def_id),
         };
         self.subprograms.insert(instance, value)
+    }
+
+    /// Says the linkage name of every subprogram, which waits for the last symbol of the module: most subprograms are
+    /// of a function the module defines or calls, whose mangled name (270 bytes on average) its symbol already holds.
+    /// Such a subprogram refers to the symbol, and the others spell their name out.
+    fn linkage_names(&mut self) {
+        let tcx = self.tcx;
+        let symbols = &self.symbols;
+        self.subprograms.for_each_mut(|&instance, subprogram| {
+            let name = tcx.symbol_name(instance).name;
+            subprogram.linkage_name = match symbols.get(&SymbolKey::Fn(stable(instance))) {
+                // Compared and not assumed equal: the symbol was named through `rustc_public`.
+                Some(symbol) if symbols.filled(symbol).name == name => z::LinkageName::Symbol { id: symbol },
+                _ => z::LinkageName::Text { name: name.to_string() },
+            };
+        });
     }
 
     /// The scopes of a body: rustc's, which say where the code of a statement was written and what it was inlined
@@ -726,8 +755,11 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         }
         let id = self.types.reserve(ty);
         let name = match self.cache.naming {
-            TypeNaming::Printed => self.type_name(ty),
-            TypeNaming::Deferred => self.deferred.push(id, internal(self.tcx, ty)),
+            TypeNaming::Printed => Some(self.type_name(ty)),
+            TypeNaming::Deferred => {
+                self.deferred.push(id, internal(self.tcx, ty));
+                None
+            }
         };
         // rustc refuses a layout only for types no value of which exists at run time (too large, for one).
         let layout = ty.layout().ok().map(|layout| self.layout(layout));
