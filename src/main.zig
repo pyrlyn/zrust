@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const executable_exports = @import("executable_exports.zig");
 const incremental = @import("incremental.zig");
 
 const usage =
@@ -124,7 +125,7 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     const argv = try std.mem.concat(arena, []const u8, &.{
         rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
-        try chooseIncremental(init.io, arena, rustc_args, mode, &environ),
+        try executable_exports.withRule(arena, try chooseIncremental(init.io, arena, rustc_args, mode, &environ), host.os.tag.isDarwin()),
     });
     const shown = try std.mem.join(arena, " ", rustc);
 

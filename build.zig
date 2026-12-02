@@ -125,6 +125,16 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(incremental_tests).step);
 
+    // The driver's rule for the exported symbols of an executable.
+    const executable_exports_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/executable_exports.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(executable_exports_tests).step);
+
     // The code generator's own unit tests, linked against LLVM like the program.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
@@ -182,6 +192,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addUnverifiedBuildTest(b));
     test_step.dependOn(addIncrementalReuseTest(b));
     test_step.dependOn(addIncrementalChoiceTest(b));
+    // Only an Apple linker exports an executable's symbols unasked (src/executable_exports.zig).
+    if (target.result.os.tag.isDarwin()) test_step.dependOn(addExecutableExportsTest(b));
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
@@ -470,6 +482,40 @@ fn addIncrementalChoiceTest(b: *std.Build) *std.Build.Step {
     refused.expectExitCode(2);
     refused.step.dependOn(&never.step);
     return &refused.step;
+}
+
+/// The name `tests/support/named_export.rs` gives its function, and what the program prints.
+const named_export = "zrust_test_named_export";
+const named_export_output = "7\n";
+
+/// An executable the driver builds exports no symbol and runs; with rustc's `-Zexport-executable-symbols` it exports
+/// the function the program names.
+fn addExecutableExportsTest(b: *std.Build) *std.Build.Step {
+    const none = addExportsCheck(b, "an executable exports no symbol", &.{}, "test -z \"$(nm -gU \"$1\")\" && \"$1\"");
+    const asked = addExportsCheck(
+        b,
+        "an executable exports its named function under -Zexport-executable-symbols",
+        &.{"-Zexport-executable-symbols"},
+        "nm -gU \"$1\" | grep -q " ++ named_export ++ " && \"$1\"",
+    );
+    asked.dependOn(none);
+    return asked;
+}
+
+/// Builds `tests/support/named_export.rs` as an executable with `rustc_args` and runs `check` on it, a shell script
+/// that gets the executable as `$1` and ends by running it.
+fn addExportsCheck(b: *std.Build, name: []const u8, rustc_args: []const []const u8, check: []const u8) *std.Build.Step {
+    const zrust = addZrustRustc(b, b.fmt("zrust named_export.rs for: {s}", .{name}), b.path("tests/support/named_export.rs"), &.{ "--crate-type", "bin" });
+    zrust.addArgs(rustc_args);
+    zrust.addArg("-o");
+    const executable = zrust.addOutputFileArg("named_export");
+    zrust.expectExitCode(0);
+
+    const run = std.Build.Step.Run.create(b, name);
+    run.addArgs(&.{ "sh", "-c", check, "sh" });
+    run.addFileArg(executable);
+    run.expectStdOutEqual(named_export_output);
+    return &run.step;
 }
 
 /// The object cache of the test below, relative to the repository the compilations run in. It outlives the test, so

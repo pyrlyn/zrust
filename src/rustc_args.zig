@@ -5,7 +5,7 @@
 
 const std = @import("std");
 
-pub const Name = enum { codegen, crate_name, emit };
+pub const Name = enum { codegen, crate_name, crate_type, emit, target, unstable };
 
 const Spelling = struct {
     name: Name,
@@ -19,7 +19,10 @@ const spellings = [_]Spelling{
     .{ .name = .codegen, .separate = "-C", .joined = "-C" },
     .{ .name = .codegen, .separate = "--codegen", .joined = "--codegen=" },
     .{ .name = .crate_name, .separate = "--crate-name", .joined = "--crate-name=" },
+    .{ .name = .crate_type, .separate = "--crate-type", .joined = "--crate-type=" },
     .{ .name = .emit, .separate = "--emit", .joined = "--emit=" },
+    .{ .name = .target, .separate = "--target", .joined = "--target=" },
+    .{ .name = .unstable, .separate = "-Z", .joined = "-Z" },
 };
 
 pub const Option = struct {
@@ -74,6 +77,14 @@ test "an option is read in both of its spellings" {
     try testing.expectEqual(Name.emit, optionAt(&args, 3).?.name);
     try testing.expectEqualStrings("hello", optionAt(&args, 4).?.value);
     try testing.expectEqual(@as(?Option, null), optionAt(&args, 6));
+}
+
+test "the options the driver decides by are all read" {
+    const args = [_][]const u8{ "--crate-type", "bin", "--target=aarch64-apple-darwin", "-Zexport-executable-symbols", "-Z", "threads=1" };
+    try testing.expectEqual(Name.crate_type, optionAt(&args, 0).?.name);
+    try testing.expectEqualStrings("aarch64-apple-darwin", optionAt(&args, 2).?.value);
+    try testing.expectEqualStrings("export-executable-symbols", optionAt(&args, 3).?.value);
+    try testing.expectEqualStrings("threads=1", optionAt(&args, 4).?.value);
 }
 
 test "an option whose value is missing is no option" {

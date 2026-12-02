@@ -82,6 +82,7 @@ pub const Command = struct {
                     emits = true;
                     if (emitsCode(option.value)) emits_code = true;
                 },
+                else => {},
             }
             index += option.args;
         }
