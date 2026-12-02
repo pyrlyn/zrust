@@ -124,7 +124,19 @@ pub fn build(b: *std.Build) void {
         addRunPassTests(b, run_pass_step, program);
         if (program.zjit_strict) test_step.dependOn(addZjitObjectTest(b, program, llvm_bin_dir));
     }
-    addZjitRefusalTests(b, test_step);
+    addZjitRefusalTests(b, test_step, target.result.cpu.arch);
+
+    // The shim's own unit tests, such as those of the placeholders for type names (`shim/src/deferred_names.rs`).
+    const shim_tests = addRustCommand(b, &.{ "cargo", "test", "--release", "--locked" });
+    shim_tests.setName("run the shim's unit tests");
+    shim_tests.setCwd(b.path("shim"));
+    // After the shim itself: both lock cargo's target directory.
+    shim_tests.step.dependOn(shim.build);
+    shim_tests.expectStdOutMatch("test result: ok");
+    shim_tests.expectExitCode(0);
+    // Cargo's progress, which would otherwise be shown as if something went wrong.
+    _ = shim_tests.captureStdErr(.{});
+    test_step.dependOn(&shim_tests.step);
 
     // The largest Rust program in the repository whose license is ours to test with: about two thousand lines that
     // lean on generics, closures, trait objects and `std` collections far harder than `tests/run-pass` does.
@@ -654,8 +666,36 @@ fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []con
     return &check.step;
 }
 
+/// A refusal that names a type: in a build the code generator gets a placeholder for each type's name, and the shim
+/// puts the name back into the report, both of a unit that fails the build and of one zjit refuses.
+fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
+    const simd = b.path("tests/zjit-refusals/simd_by_value.rs");
+    const simd_refusal = "passing `std::simd::Simd<f32, 4>`, which is not a scalar, directly is not supported by zjit";
+    const named_strict = addZrustRustc(b, "name the type of a refusal that fails the build", simd, &.{});
+    named_strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    named_strict.addArg("-o");
+    _ = named_strict.addOutputFileArg("simd_by_value");
+    named_strict.expectStdErrMatch(simd_refusal);
+    named_strict.expectExitCode(1);
+    step.dependOn(&named_strict.step);
+
+    const named_report = addZrustRustc(b, "name the type of a refusal under ZRUST_ZJIT_VERBOSE=2", simd, &.{});
+    named_report.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "2");
+    named_report.addArg("-o");
+    _ = named_report.addOutputFileArg("simd_by_value");
+    named_report.expectStdErrMatch("LLVM, zjit refused it: ");
+    named_report.expectStdErrMatch(simd_refusal);
+    named_report.expectExitCode(0);
+    const named_log = named_report.captureStdErr(.{});
+    const no_placeholder = std.Build.Step.Run.create(b, "check that no type name placeholder reaches the user");
+    no_placeholder.addArgs(&.{ "sh", "-c", "! grep -q '<<zrust-type ' \"$1\"", "sh" });
+    no_placeholder.addFileArg(named_log);
+    no_placeholder.expectExitCode(0);
+    step.dependOn(&no_placeholder.step);
+}
+
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
-fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
+fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cpu.Arch) void {
     // zjit has no casts between floats and 128-bit integers.
     const refused = b.path("tests/zjit-refusals/wide_cast.rs");
     const flags: []const []const u8 = &.{};
@@ -704,6 +744,10 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);
     step.dependOn(&coverage.step);
+
+    // A refusal that names a type. Only AArch64 passes a SIMD vector in a register in the Rust ABI; elsewhere it goes
+    // by pointer, which zjit compiles.
+    if (arch == .aarch64) addNamedRefusalTests(b, step);
 
     // Values of 3, 5 and 6 bytes between a unit zjit compiles and one LLVM compiles, both ways.
     const mixed_name = "odd_sizes_mixed";

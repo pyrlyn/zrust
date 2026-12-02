@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use rustc_codegen_ssa::assert_module_sources::CguReuse;
 use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
@@ -23,7 +23,7 @@ use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{binary, encode, zrmir};
+use crate::{binary, deferred_names, encode, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -190,12 +190,14 @@ impl CodegenBackend for ZrustBackend {
         // previous session are kept, in `zrust-codegen` or, with nothing to compile, as they are.
         let previous_helpers = if reused > 0 { previous_helpers(tcx) } else { None };
         // One `run` for the whole crate: rustc_public's handles are only valid inside it.
-        let encode_all = |each: &mut dyn FnMut(usize, zrmir::Module)| {
+        // A dump keeps the names of the types for its readers; a build prints only those a report needs.
+        let naming = if keep { encode::TypeNaming::Printed } else { encode::TypeNaming::Deferred };
+        let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
             let encoded = rustc_public::rustc_internal::run(tcx, || {
-                let mut shared = encode::CrateCache::default();
+                let mut shared = encode::CrateCache::new(naming);
                 for (position, &(index, tracking)) in fresh_units.iter().enumerate() {
                     let cgu = &codegen_units[index];
-                    let mut own = encode::CrateCache::default();
+                    let mut own = encode::CrateCache::new(naming);
                     let cache = if tracked { &mut own } else { &mut shared };
                     let module = match tracking {
                         // As rustc's own code generators do: the unit is read through the query inside the task, so
@@ -237,9 +239,9 @@ impl CodegenBackend for ZrustBackend {
             None
         } else if keep {
             // A dump: a JSON file per unit, for people and `zrust-codegen --check` to read.
-            encode_all(&mut |position, module| {
+            encode_all(&mut |position, encoded| {
                 let zrmir = fresh[position].zrmir.as_ref().expect("a unit to compile has a ZRMIR path");
-                if let Err(error) = write_module(zrmir, &module) {
+                if let Err(error) = write_module(zrmir, &encoded.module) {
                     tcx.dcx().fatal(format!("zrust: cannot write {}: {error}", zrmir.display()));
                 }
             });
@@ -259,14 +261,36 @@ impl CodegenBackend for ZrustBackend {
         } else {
             // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
             // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
-            stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
-                encode_all(&mut |_, module| {
-                    let bytes = binary::to_vec(&module)
+            let mut names: Vec<deferred_names::Deferred<'tcx>> = Vec::with_capacity(fresh.len());
+            let streamed = stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
+                encode_all(&mut |position, encoded| {
+                    let bytes = binary::to_vec(&encoded.module)
                         .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: cannot encode ZRMIR: {error}")));
                     send(&bytes);
+                    assert_eq!(names.len(), position, "units are encoded in the order of `fresh`");
+                    names.push(encoded.names);
                 })
-            })
-            .err()
+            });
+            // The units by the `--in` they are reported under, and the names their placeholders stand for.
+            let labels: Vec<String> = fresh
+                .iter()
+                .map(|unit| unit.zrmir.as_ref().expect("a unit to compile has a ZRMIR path").to_string_lossy().into_owned())
+                .collect();
+            let resolve = |report: &str| {
+                deferred_names::resolve(report, &labels, |unit, id| {
+                    names.get(unit)?.get(id).map(deferred_names::print)
+                })
+            };
+            match streamed {
+                Ok((status, reports)) if status.success() => {
+                    if !reports.is_empty() {
+                        eprint!("{}", resolve(&reports));
+                    }
+                    None
+                }
+                Ok((status, reports)) => Some(format!(" ({status}):\n{}", resolve(reports.trim_end()))),
+                Err(output) => Some(output),
+            }
             .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
         };
         drop(threads);
@@ -519,8 +543,9 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
 }
 
 /// Runs `zrust-codegen --stdin` and hands it each module `encode` sends, as soon as it is sent: its length (8 bytes,
-/// little-endian), then the module. On failure, returns what it has to say, as `run_codegen` does. A process that
-/// stops reading (it crashed) breaks the pipe: the rest is not sent, and its standard error says why.
+/// little-endian), then the module. Returns how it exited and its standard error, for the caller to name the types
+/// in; when it cannot be run, what to say, as `run_codegen` does. A process that stops reading (it crashed) breaks
+/// the pipe: the rest is not sent, and its standard error says why.
 fn stream_codegen<'a>(
     codegen: &OsStr,
     threads: &str,
@@ -528,7 +553,7 @@ fn stream_codegen<'a>(
     zrmirs: impl Iterator<Item = &'a PathBuf>,
     objects: impl Iterator<Item = &'a PathBuf>,
     encode: impl FnOnce(&mut dyn FnMut(&[u8])),
-) -> Result<(), String> {
+) -> Result<(ExitStatus, String), String> {
     let mut command = Command::new(codegen);
     command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
     helper_args(&mut command);
@@ -559,14 +584,7 @@ fn stream_codegen<'a>(
     }
     let status = child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
     let reports = reports.join().unwrap_or_default();
-    if status.success() {
-        if !reports.is_empty() {
-            eprint!("{}", String::from_utf8_lossy(&reports));
-        }
-        Ok(())
-    } else {
-        Err(format!(" ({status}):\n{}", String::from_utf8_lossy(&reports).trim_end()))
-    }
+    Ok((status, String::from_utf8_lossy(&reports).into_owned()))
 }
 
 /// SIGPIPE ignored for as long as it lives, then what it was before.

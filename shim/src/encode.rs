@@ -18,7 +18,6 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{AssertKind, BasicBlock, SourceInfo, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
 use rustc_middle::ty::layout::ValidityRequirement;
-use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, TyCtxt, Unnormalized};
 use rustc_public::abi as pabi;
 use rustc_public::mir::alloc::{AllocId, GlobalAlloc};
@@ -42,20 +41,43 @@ use rustc_target::spec::{
     DebuginfoKind, FramePointer, Os, PanicStrategy, RelocModel, StackProbeType, SymbolVisibility, TlsModel,
 };
 
+use crate::deferred_names::{self, Deferred};
 use crate::zrmir as z;
+
+/// How the modules name their types.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypeNaming {
+    /// Each type with its name printed, as a dump has it for people and for `zrust-codegen` run on its own.
+    Printed,
+    /// Each type with a placeholder for its name, which `deferred_names::resolve` replaces in what the code generator
+    /// reports: a build prints only the names a report mentions.
+    Deferred,
+}
 
 /// What encoding one codegen unit finds out that holds for every unit of the crate. Each module has tables of its own
 /// (a file is self-contained), but the name of a type and the ABI of a function are the same in all of them, and a
 /// crate's units name the same types and call the same functions over and over: printing a type's name is most of
-/// what encoding it costs. Valid for one `rustc_public` run, whose handles it holds.
-#[derive(Default)]
+/// what encoding it costs, when names are printed. Valid for one `rustc_public` run, whose handles it holds.
 pub struct CrateCache<'tcx> {
+    naming: TypeNaming,
     type_names: HashMap<Ty, String>,
     /// The ABI of a call of an instance that passes these extra arguments, as `rustc_public` describes it.
     fn_abis: HashMap<(ty::Instance<'tcx>, &'tcx ty::List<ty::Ty<'tcx>>), pabi::FnAbi>,
 }
 
-pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String, cache: &mut CrateCache<'tcx>) -> z::Module {
+impl<'tcx> CrateCache<'tcx> {
+    pub fn new(naming: TypeNaming) -> Self {
+        CrateCache { naming, type_names: HashMap::new(), fn_abis: HashMap::new() }
+    }
+}
+
+/// A module, and the types its placeholders name (none when its names are printed).
+pub struct Encoded<'tcx> {
+    pub module: z::Module,
+    pub names: Deferred<'tcx>,
+}
+
+pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String, cache: &mut CrateCache<'tcx>) -> Encoded<'tcx> {
     let mut encoder = Encoder::new(tcx, cache);
     let mut functions = Vec::new();
     let mut statics = Vec::new();
@@ -78,7 +100,7 @@ pub fn encode_allocator<'tcx>(
     cpu: String,
     methods: &[AllocatorMethod],
     cache: &mut CrateCache<'tcx>,
-) -> z::Module {
+) -> Encoded<'tcx> {
     let mut shims: Vec<_> = methods
         .iter()
         .map(|method| z::AllocatorShim {
@@ -183,6 +205,8 @@ struct Encoder<'c, 'tcx> {
     namespaces: Table<DefId, z::Namespace>,
     subprograms: Table<ty::Instance<'tcx>, z::Subprogram>,
     types: Table<Ty, z::Type>,
+    /// The types whose names are placeholders, by id, under `TypeNaming::Deferred`.
+    deferred: Deferred<'tcx>,
     layouts: Table<pabi::Layout, z::Layout>,
     fn_abis: Table<z::FnAbi, z::FnAbi>,
     fn_attrs: Table<z::FnAttrs, z::FnAttrs>,
@@ -201,6 +225,7 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             namespaces: Table::new(),
             subprograms: Table::new(),
             types: Table::new(),
+            deferred: Deferred::default(),
             layouts: Table::new(),
             fn_abis: Table::new(),
             fn_attrs: Table::new(),
@@ -228,10 +253,10 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         statics: Vec<z::Static>,
         entry: Option<z::Entry>,
         allocator_shim: Vec<z::AllocatorShim>,
-    ) -> z::Module {
+    ) -> Encoded<'tcx> {
         let tcx = self.tcx;
         let sess = tcx.sess;
-        z::Module {
+        let module = z::Module {
             magic: z::MAGIC,
             version: z::VERSION,
             crate_name: tcx.crate_name(LOCAL_CRATE).to_string(),
@@ -338,7 +363,8 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             statics,
             entry,
             allocator_shim,
-        }
+        };
+        Encoded { module, names: self.deferred }
     }
 
     // Items
@@ -699,10 +725,13 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             return id;
         }
         let id = self.types.reserve(ty);
-        let name = self.type_name(ty);
+        let name = match self.cache.naming {
+            TypeNaming::Printed => self.type_name(ty),
+            TypeNaming::Deferred => self.deferred.push(id, internal(self.tcx, ty)),
+        };
         // rustc refuses a layout only for types no value of which exists at run time (too large, for one).
         let layout = ty.layout().ok().map(|layout| self.layout(layout));
-        let kind = self.ty_kind(ty, &name);
+        let kind = self.ty_kind(ty);
         self.types.fill(id, z::Type { name, layout, kind });
         id
     }
@@ -711,13 +740,14 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         if let Some(name) = self.cache.type_names.get(&ty) {
             return name.clone();
         }
-        let name = with_no_trimmed_paths!(internal(self.tcx, ty).to_string());
+        let name = deferred_names::print(internal(self.tcx, ty));
         self.cache.type_names.insert(ty, name.clone());
         name
     }
 
-    fn ty_kind(&mut self, ty: Ty, name: &str) -> z::TypeKind {
+    fn ty_kind(&mut self, ty: Ty) -> z::TypeKind {
         let TyKind::RigidTy(rigid) = ty.kind() else {
+            let name = self.type_name(ty);
             self.unsupported(format!("type `{name}` is not monomorphic"))
         };
         match rigid {
