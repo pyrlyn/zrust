@@ -25,5 +25,6 @@ Check: `zig build test` passes, with unit tests for both forms of a linkage name
 4. Version 11 on both sides and in the test modules; unit tests in `src/zrmir/tests.zig`.
 5. Verify: capture the streams of a clean tokio test build, compare their sizes and the objects they compile to with main's and T22.4's; `zrust-codegen --check` on every captured module; replay the code generator, `rt_common` under rustc and the whole build, alternating, median of 3.
 6. Docs: `docs/ZRMIR.md` (§2 `LinkageName`, §3 `name`, §9, §10), `docs/BENCH_TOKIO.md`.
+7. End-to-end tests in `zig build test`, on `tests/run-pass/linkage_names.rs` with and without `-O`: the debug info LLVM writes against the object's symbols, both forms in the dump, the same objects with and without the names of types, and no placeholder in a build's stream.
 
 Out of scope: writing a mangled name that is in the module once in fewer bytes (the names of a crate share long prefixes), and a table of symbols for the whole crate, which the report lists as candidate 7.
