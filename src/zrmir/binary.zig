@@ -5,7 +5,10 @@
 //! - `bool` and `u8`: one byte; a `[]const u8` is a length and the bytes.
 //! - Other integers, the ids of `schema.Id` included: LEB128, signed ones zigzag-encoded. Floats: their bits.
 //! - `?T`: a byte, 0 for null, 1 followed by the value. Slices: the length, then the elements. Structs: the fields.
-//! - Enums and tagged unions: the name of the tag as a string, then the payload of a union.
+//! - Enums and tagged unions: the number of the variant, then the payload of a union. A module numbers the variants of
+//!   an enum from 0 in the order it first uses them, and that first use is followed by the names of the enum and of the
+//!   variant. A name is therefore written once for a module, and neither side depends on the order in which the other
+//!   declares its variants.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,6 +24,108 @@ const leb_payload_mask = 0x7f;
 const leb_continue = 0x80;
 const option_none = 0;
 const option_some = 1;
+
+/// Walking the data model at compile time takes more branches than the compiler allows by default.
+const collect_branch_quota = 200_000;
+
+/// What the binary form numbers the variants of: every enum and tagged union `schema.Module` reaches, in the order a
+/// walk of its fields meets them. An id (`schema.Id`) is not one: it is a number already.
+const numbered: []const type = blk: {
+    @setEvalBranchQuota(collect_branch_quota);
+    var found: []const type = &.{};
+    var visited: []const type = &.{};
+    collect(schema.Module, &found, &visited);
+    for (found, 0..) |T, place| {
+        // The name of its enum is what tells a variant from another enum's.
+        for (found[0..place]) |Earlier| {
+            if (std.mem.eql(u8, baseName(Earlier), baseName(T))) @compileError("two enums named " ++ baseName(T));
+        }
+        // `Numbering` keeps a variant by its backing integer, which is its place in the declaration.
+        for (@typeInfo(Tag(T)).@"enum".field_names, 0..) |name, variant| {
+            if (@backingInt(@field(Tag(T), name)) == variant) continue;
+            @compileError(baseName(T) ++ " sets the values of its variants");
+        }
+    }
+    break :blk found;
+};
+
+fn collect(comptime T: type, comptime found: *[]const type, comptime visited: *[]const type) void {
+    for (visited.*) |Visited| if (Visited == T) return;
+    visited.* = visited.* ++ [_]type{T};
+    switch (@typeInfo(T)) {
+        .optional => |optional| collect(optional.child, found, visited),
+        .pointer => |pointer| collect(pointer.child, found, visited),
+        .array => |array| collect(array.child, found, visited),
+        .@"struct" => |info| for (info.field_types) |Field| collect(Field, found, visited),
+        .@"enum" => |info| if (info.mode != .nonexhaustive) {
+            found.* = found.* ++ [_]type{T};
+        },
+        .@"union" => |info| {
+            found.* = found.* ++ [_]type{T};
+            for (info.field_types) |Payload| collect(Payload, found, visited);
+        },
+        else => {},
+    }
+}
+
+/// The enum whose variants `T` has: `T` itself, or the tag of a union.
+fn Tag(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .@"enum" => T,
+        .@"union" => |info| info.tag_type orelse @compileError("an untagged union in ZRMIR: " ++ @typeName(T)),
+        else => @compileError("no variants in " ++ @typeName(T)),
+    };
+}
+
+/// The name `T` is declared under, which is the one `shim/src/zrmir.rs` declares it under too.
+fn baseName(comptime T: type) []const u8 {
+    const full = @typeName(T);
+    const dot = std.mem.findScalarLast(u8, full, '.') orelse return full;
+    return full[dot + 1 ..];
+}
+
+/// The place of `T` among the numbered enums.
+fn placeOf(comptime T: type) comptime_int {
+    for (numbered, 0..) |Numbered, place| if (Numbered == T) return place;
+    @compileError(@typeName(T) ++ " is not part of a module");
+}
+
+/// Where the variants of `T` start in a table that has an entry for every variant of every numbered enum.
+fn firstSlot(comptime T: type) comptime_int {
+    var slot = 0;
+    for (numbered[0..placeOf(T)]) |Earlier| slot += @typeInfo(Tag(Earlier)).@"enum".field_names.len;
+    return slot;
+}
+
+const slot_count = blk: {
+    var slots = 0;
+    for (numbered) |T| slots += @typeInfo(Tag(T)).@"enum".field_names.len;
+    break :blk slots;
+};
+
+/// A variant of a numbered enum or the number of one: there are far fewer of either than this holds.
+const Slot = u16;
+
+/// The numbers a module has given the variants it has used so far. The writer and the reader both keep one, and they
+/// stay equal because a number is given at the same place of the module on both sides.
+const Numbering = struct {
+    /// By `placeOf` the enum: how many of its variants have a number, which is the number the next one takes.
+    used: [numbered.len]Slot = @splat(0),
+    /// By `firstSlot` of the enum plus the variant: its number, once it has one.
+    number_of: [slot_count]?Slot = @splat(null),
+    /// By `firstSlot` of the enum plus the number: the variant.
+    variant_of: [slot_count]Slot = undefined,
+
+    fn give(numbering: *Numbering, comptime T: type, variant: Slot) Slot {
+        const first = comptime firstSlot(T);
+        const used = &numbering.used[comptime placeOf(T)];
+        const number = used.*;
+        numbering.number_of[first + variant] = number;
+        numbering.variant_of[first + number] = variant;
+        used.* = number + 1;
+        return number;
+    }
+};
 
 /// Whether `input` is in the binary form rather than JSON.
 pub fn isBinary(input: []const u8) bool {
@@ -51,14 +156,26 @@ pub fn decode(arena: Allocator, input: []const u8, diagnostic: *Diagnostic) Diag
     return module;
 }
 
-const ReadError = error{ OutOfMemory, Truncated, Overflow, UnknownTag, BadBool, BadOption };
+const ReadError = error{
+    OutOfMemory,
+    Truncated,
+    Overflow,
+    UnknownTag,
+    TagOutOfTurn,
+    TagOfAnotherEnum,
+    TagNamedTwice,
+    BadBool,
+    BadOption,
+};
 
 const Reader = struct {
     input: []const u8,
     at: usize,
     arena: Allocator,
-    /// The tag that was not recognised, for the message.
+    numbering: Numbering = .{},
+    /// The name that was refused and the enum a variant was read for, for the message.
     unknown: []const u8 = "",
+    expected: []const u8 = "",
 
     fn header(r: *Reader) ReadError!struct { magic: []const u8, version: u32 } {
         const name = try r.value([]const u8);
@@ -72,6 +189,21 @@ const Reader = struct {
             error.Truncated => diagnostic.fail(r.arena, "byte {d}: the module ends in the middle of a value", .{r.at}),
             error.Overflow => diagnostic.fail(r.arena, "byte {d}: number out of range", .{r.at}),
             error.UnknownTag => diagnostic.fail(r.arena, "byte {d}: unknown tag `{s}`", .{ r.at, r.unknown }),
+            error.TagOutOfTurn => diagnostic.fail(
+                r.arena,
+                "byte {d}: a variant of `{s}` has a number the module has not given yet",
+                .{ r.at, r.expected },
+            ),
+            error.TagOfAnotherEnum => diagnostic.fail(
+                r.arena,
+                "byte {d}: a variant of `{s}` where one of `{s}` belongs",
+                .{ r.at, r.unknown, r.expected },
+            ),
+            error.TagNamedTwice => diagnostic.fail(
+                r.arena,
+                "byte {d}: the tag `{s}` of `{s}` is named twice",
+                .{ r.at, r.unknown, r.expected },
+            ),
             error.BadBool => diagnostic.fail(r.arena, "byte {d}: a boolean that is neither 0 nor 1", .{r.at}),
             error.BadOption => diagnostic.fail(r.arena, "byte {d}: an optional value marked neither 0 nor 1", .{r.at}),
         };
@@ -114,12 +246,24 @@ const Reader = struct {
         return r.input[r.at..][0..len];
     }
 
-    fn tag(r: *Reader, comptime T: type) ReadError!T {
-        const name = try r.bytes();
-        return std.meta.stringToEnum(T, name) orelse {
-            r.unknown = name;
-            return error.UnknownTag;
-        };
+    /// The variant of `T`, an enum or a tagged union, that comes next.
+    fn tag(r: *Reader, comptime T: type) ReadError!Tag(T) {
+        const first = comptime firstSlot(T);
+        const number = try r.unsigned(Slot);
+        const used = r.numbering.used[comptime placeOf(T)];
+        if (number < used) return @fromBackingInt(@intCast(r.numbering.variant_of[first + number]));
+
+        // The first use of a variant in the module, which names it.
+        r.expected = comptime baseName(T);
+        if (number > used) return error.TagOutOfTurn;
+        r.unknown = try r.bytes();
+        if (!std.mem.eql(u8, r.unknown, r.expected)) return error.TagOfAnotherEnum;
+        r.unknown = try r.bytes();
+        const named = std.meta.stringToEnum(Tag(T), r.unknown) orelse return error.UnknownTag;
+        const variant: Slot = @backingInt(named);
+        if (r.numbering.number_of[first + variant] != null) return error.TagNamedTwice;
+        _ = r.numbering.give(T, variant);
+        return named;
     }
 
     fn value(r: *Reader, comptime T: type) ReadError!T {
@@ -167,14 +311,13 @@ const Reader = struct {
                 return result;
             },
             .@"enum" => |info| {
-                if (info.mode == .nonexhaustive) return @enumFromInt(try r.unsigned(info.tag_type));
+                if (info.mode == .nonexhaustive) return @fromBackingInt(@intCast(try r.unsigned(info.tag_type)));
                 return r.tag(T);
             },
             .@"union" => |info| {
-                const Tag = info.tag_type orelse @compileError("an untagged union in ZRMIR: " ++ @typeName(T));
-                const which = try r.tag(Tag);
+                const which = try r.tag(T);
                 inline for (info.field_names, info.field_types) |name, Payload| {
-                    if (which == @field(Tag, name)) return @unionInit(T, name, try r.value(Payload));
+                    if (which == @field(Tag(T), name)) return @unionInit(T, name, try r.value(Payload));
                 }
                 unreachable;
             },
@@ -185,65 +328,154 @@ const Reader = struct {
 
 /// The binary form of a module, as the shim writes it. The tests use it to prove the reader the inverse of the writer.
 pub fn encode(gpa: Allocator, module: *const schema.Module) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, magic);
-    try write(gpa, &out, schema.Module, module.*);
-    return out.toOwnedSlice(gpa);
+    var writer: Writer = .{ .gpa = gpa };
+    errdefer writer.out.deinit(gpa);
+    try writer.out.appendSlice(gpa, magic);
+    try writer.value(schema.Module, module.*);
+    return writer.out.toOwnedSlice(gpa);
 }
 
-fn writeUnsigned(gpa: Allocator, out: *std.ArrayList(u8), v: anytype) Allocator.Error!void {
-    var rest = v;
-    while (true) {
-        const b: u8 = @intCast(rest & leb_payload_mask);
-        rest >>= leb_payload_bits;
-        if (rest == 0) return out.append(gpa, b);
-        try out.append(gpa, b | leb_continue);
+const Writer = struct {
+    gpa: Allocator,
+    out: std.ArrayList(u8) = .empty,
+    numbering: Numbering = .{},
+
+    fn unsigned(w: *Writer, v: anytype) Allocator.Error!void {
+        var rest = v;
+        while (true) {
+            const b: u8 = @intCast(rest & leb_payload_mask);
+            rest >>= leb_payload_bits;
+            if (rest == 0) return w.out.append(w.gpa, b);
+            try w.out.append(w.gpa, b | leb_continue);
+        }
     }
+
+    fn bytes(w: *Writer, v: []const u8) Allocator.Error!void {
+        try w.unsigned(v.len);
+        try w.out.appendSlice(w.gpa, v);
+    }
+
+    /// The variant `v` of `T`, an enum or a tagged union: named where the module first uses it.
+    fn tag(w: *Writer, comptime T: type, v: Tag(T)) Allocator.Error!void {
+        const first = comptime firstSlot(T);
+        const variant: Slot = @backingInt(v);
+        if (w.numbering.number_of[first + variant]) |number| return w.unsigned(number);
+        try w.unsigned(w.numbering.give(T, variant));
+        try w.bytes(comptime baseName(T));
+        try w.bytes(@tagName(v));
+    }
+
+    fn value(w: *Writer, comptime T: type, v: T) Allocator.Error!void {
+        switch (@typeInfo(T)) {
+            .void => {},
+            .bool => try w.out.append(w.gpa, @intFromBool(v)),
+            .int => |int| {
+                if (T == u8) return w.out.append(w.gpa, v);
+                if (int.signedness == .unsigned) return w.unsigned(v);
+                const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+                const sign_shift = @bitSizeOf(T) - 1;
+                try w.unsigned(@as(U, @bitCast((v << 1) ^ (v >> sign_shift))));
+            },
+            .float => {
+                const Bits = std.meta.Int(.unsigned, @bitSizeOf(T));
+                var buffer: [@sizeOf(Bits)]u8 = undefined;
+                std.mem.writeInt(Bits, &buffer, @bitCast(v), .little);
+                try w.out.appendSlice(w.gpa, &buffer);
+            },
+            .optional => |optional| if (v) |inner| {
+                try w.out.append(w.gpa, option_some);
+                try w.value(optional.child, inner);
+            } else try w.out.append(w.gpa, option_none),
+            .pointer => |pointer| {
+                if (pointer.child == u8) return w.bytes(v);
+                try w.unsigned(v.len);
+                for (v) |item| try w.value(pointer.child, item);
+            },
+            .array => |array| for (v) |item| try w.value(array.child, item),
+            .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
+                try w.value(Field, @field(v, name));
+            },
+            .@"enum" => |info| {
+                if (info.mode == .nonexhaustive) return w.unsigned(@backingInt(v));
+                try w.tag(T, v);
+            },
+            .@"union" => |info| {
+                try w.tag(T, v);
+                inline for (info.field_names, info.field_types) |field, Payload| {
+                    if (v == @field(Tag(T), field)) return w.value(Payload, @field(v, field));
+                }
+            },
+            else => @compileError("no binary form for " ++ @typeName(T)),
+        }
+    }
+};
+
+const testing = std.testing;
+
+/// The message `input` is refused with when read as a sequence of `T`, or nothing when it is read.
+fn readAll(arena: Allocator, comptime T: type, input: []const u8) ![]const u8 {
+    var reader: Reader = .{ .input = input, .at = 0, .arena = arena };
+    var diagnostic: Diagnostic = .{};
+    const items = reader.value([]const T) catch |err| {
+        reader.fail(err, &diagnostic) catch {};
+        return diagnostic.message;
+    };
+    var writer: Writer = .{ .gpa = arena };
+    try writer.value([]const T, items);
+    // What was read is written back as it came: a module has one binary form.
+    try testing.expectEqualSlices(u8, input, writer.out.items);
+    return "";
 }
 
-fn write(gpa: Allocator, out: *std.ArrayList(u8), comptime T: type, v: T) Allocator.Error!void {
-    switch (@typeInfo(T)) {
-        .void => {},
-        .bool => try out.append(gpa, @intFromBool(v)),
-        .int => |int| {
-            if (T == u8) return out.append(gpa, v);
-            if (int.signedness == .unsigned) return writeUnsigned(gpa, out, v);
-            const U = std.meta.Int(.unsigned, @bitSizeOf(T));
-            const sign_shift = @bitSizeOf(T) - 1;
-            try writeUnsigned(gpa, out, @as(U, @bitCast((v << 1) ^ (v >> sign_shift))));
-        },
-        .float => {
-            const Bits = std.meta.Int(.unsigned, @bitSizeOf(T));
-            var buffer: [@sizeOf(Bits)]u8 = undefined;
-            std.mem.writeInt(Bits, &buffer, @bitCast(v), .little);
-            try out.appendSlice(gpa, &buffer);
-        },
-        .optional => |optional| if (v) |inner| {
-            try out.append(gpa, option_some);
-            try write(gpa, out, optional.child, inner);
-        } else try out.append(gpa, option_none),
-        .pointer => |pointer| {
-            try writeUnsigned(gpa, out, v.len);
-            if (pointer.child == u8) return out.appendSlice(gpa, v);
-            for (v) |item| try write(gpa, out, pointer.child, item);
-        },
-        .array => |array| for (v) |item| try write(gpa, out, array.child, item),
-        .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| try write(gpa, out, Field, @field(v, name)),
-        .@"enum" => |info| {
-            if (info.mode == .nonexhaustive) return writeUnsigned(gpa, out, @intFromEnum(v));
-            const name = @tagName(v);
-            try writeUnsigned(gpa, out, name.len);
-            try out.appendSlice(gpa, name);
-        },
-        .@"union" => |info| {
-            const name = @tagName(v);
-            try writeUnsigned(gpa, out, name.len);
-            try out.appendSlice(gpa, name);
-            inline for (info.field_names, info.field_types) |field, Payload| {
-                if (v == @field(info.tag_type.?, field)) return write(gpa, out, Payload, @field(v, field));
-            }
-        },
-        else => @compileError("no binary form for " ++ @typeName(T)),
-    }
+test "a variant is named where a module first uses it, and is a number after that" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var writer: Writer = .{ .gpa = arena };
+    try writer.value([]const schema.Endian, &.{ .big, .big, .little, .big, .little });
+    // The numbers follow the order of use, not the order `Endian` declares its variants in.
+    const endians = "\x05" ++ "\x00\x06Endian\x03big" ++ "\x00" ++ "\x01\x06Endian\x06little" ++ "\x00" ++ "\x01";
+    try testing.expectEqualSlices(u8, endians, writer.out.items);
+    try testing.expectEqualStrings("", try readAll(arena, schema.Endian, endians));
+
+    // Every enum numbers its own variants: the first `PanicStrategy` is 0 again, and a union's payload follows its tag.
+    try writer.value(schema.PanicStrategy, .abort);
+    try writer.value(schema.Endian, .little);
+    try writer.value(schema.StackProbes, .@"inline");
+    try writer.value(schema.StackProbes, .@"inline");
+    const rest = "\x00\x0dPanicStrategy\x05abort" ++ "\x01" ++ "\x00\x0bStackProbes\x06inline" ++ "\x00";
+    try testing.expectEqualSlices(u8, endians ++ rest, writer.out.items);
+}
+
+test "a variant numbered or named wrongly is an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Endian = schema.Endian;
+
+    try testing.expectEqualStrings(
+        "byte 2: a variant of `Endian` has a number the module has not given yet",
+        try readAll(arena, Endian, "\x01\x01"),
+    );
+    try testing.expectEqualStrings(
+        "byte 14: a variant of `Endian` has a number the module has not given yet",
+        try readAll(arena, Endian, "\x02" ++ "\x00\x06Endian\x03big" ++ "\x02"),
+    );
+    try testing.expectEqualStrings(
+        "byte 10: a variant of `Linkage` where one of `Endian` belongs",
+        try readAll(arena, Endian, "\x01" ++ "\x00\x07Linkage\x03big"),
+    );
+    try testing.expectEqualStrings(
+        "byte 16: unknown tag `middle`",
+        try readAll(arena, Endian, "\x01" ++ "\x00\x06Endian\x06middle"),
+    );
+    try testing.expectEqualStrings(
+        "byte 25: the tag `big` of `Endian` is named twice",
+        try readAll(arena, Endian, "\x02" ++ "\x00\x06Endian\x03big" ++ "\x01\x06Endian\x03big"),
+    );
+    try testing.expectEqualStrings(
+        "byte 2: the module ends in the middle of a value",
+        try readAll(arena, Endian, "\x01\x00"),
+    );
 }

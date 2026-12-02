@@ -5,7 +5,7 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":9,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":10,"crate_name":"t","cgu_name":"t.0",
 ++
     \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little","is_like_darwin":true},
 ++
@@ -64,7 +64,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":9", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":10", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -151,7 +151,7 @@ test "a call has an ABI unless LLVM defines it" {
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":9", "\"version\": 9", "the file is not canonical");
+    try expectRejected("\"version\":10", "\"version\": 10", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }
@@ -161,7 +161,7 @@ test "a build reads a module that is not canonical; only a check refuses it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const spaced = try std.mem.replaceOwned(u8, arena, minimal, "\"version\":9", "\"version\": 9");
+    const spaced = try std.mem.replaceOwned(u8, arena, minimal, "\"version\":10", "\"version\": 10");
     var diagnostic: zrmir.Diagnostic = .{};
     const module = try zrmir.load(arena, spaced, &diagnostic);
     try testing.expectEqualStrings("t", module.crate_name);
@@ -175,7 +175,7 @@ test "a build reads a module that is not canonical; only a check refuses it" {
 test "the header of a canonical file is read from its start" {
     const header = zrmir.codec.canonicalHeader(minimal) orelse return error.TestExpectedEqual;
     try testing.expectEqualStrings("ZRMIR", header.magic);
-    try testing.expectEqual(@as(u32, 9), header.version);
+    try testing.expectEqual(@as(u32, 10), header.version);
 
     const other = zrmir.codec.canonicalHeader("{\"magic\":\"ELF\",\"version\":12}") orelse return error.TestExpectedEqual;
     try testing.expectEqualStrings("ELF", other.magic);
@@ -183,20 +183,20 @@ test "the header of a canonical file is read from its start" {
 
     // Any other start is left to the parser, which reads the header wherever it is.
     for ([_][]const u8{
-        "{\"version\":9,\"magic\":\"ZRMIR\"}",
-        "{\"magic\":\"ZRMIR\",\"version\": 9,",
-        "{\"magic\":\"ZR\\u004dIR\",\"version\":9,",
-        "{\"magic\":\"ZRMIR\",\"version\":9.0,",
+        "{\"version\":10,\"magic\":\"ZRMIR\"}",
+        "{\"magic\":\"ZRMIR\",\"version\": 10,",
+        "{\"magic\":\"ZR\\u004dIR\",\"version\":10,",
+        "{\"magic\":\"ZRMIR\",\"version\":10.0,",
         "{\"magic\":\"ZRMIR\",\"version\":-9,",
         "{\"magic\":\"ZRMIR\",\"version\":99999999999,",
-        "{\"magic\":\"ZRMIR\",\"version\":9",
+        "{\"magic\":\"ZRMIR\",\"version\":10",
         "{\"magic\":\"ZRMIR",
-        " {\"magic\":\"ZRMIR\",\"version\":9,",
+        " {\"magic\":\"ZRMIR\",\"version\":10,",
     }) |start| try testing.expect(zrmir.codec.canonicalHeader(start) == null);
 }
 
 test "the version of a file that is not canonical is still named" {
-    try expectRejected("\"version\":9", "\"version\": 1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":10", "\"version\": 1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\":\"ZRMIR\",", "{ \"magic\":\"ELF\",", "not a ZRMIR module: the magic is \"ELF\"");
 }
 

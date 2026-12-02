@@ -7,10 +7,14 @@
 //! - Strings: the length in bytes (LEB128), then UTF-8.
 //! - `Option`: a byte, 0 for none, 1 followed by the value.
 //! - Sequences: the length, then the elements. Structs and tuples: the fields in order.
-//! - Enum variants: the name (a string), then the fields of a struct variant or the value of a newtype one.
+//! - Enum variants: a number, then the fields of a struct variant or the value of a newtype one. A module numbers the
+//!   variants of an enum from 0 in the order it first uses them, and that first use is followed by the names of the
+//!   enum and of the variant (two strings). A name is therefore written once for a module, and the reader does not
+//!   depend on the order in which the variants are declared here.
 
 use std::fmt;
 
+use rustc_data_structures::fx::FxHashMap;
 use serde::ser::{self, Serialize};
 
 /// What a binary ZRMIR stream starts with, before the module.
@@ -27,7 +31,7 @@ const OPTION_SOME: u8 = 1;
 
 /// The module, magic first.
 pub fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut out = Writer { out: MAGIC.to_vec() };
+    let mut out = Writer { out: MAGIC.to_vec(), numbers: FxHashMap::default(), used: FxHashMap::default() };
     value.serialize(&mut out)?;
     Ok(out.out)
 }
@@ -51,6 +55,11 @@ impl ser::Error for Error {
 
 struct Writer {
     out: Vec<u8>,
+    /// The number of every variant the module has used so far, by the names of its enum and of the variant. By name
+    /// and not by address: nothing promises that a literal has one address throughout the shim.
+    numbers: FxHashMap<(&'static str, &'static str), u32>,
+    /// By the name of an enum: how many of its variants have a number, which is the number the next one takes.
+    used: FxHashMap<&'static str, u32>,
 }
 
 impl Writer {
@@ -73,6 +82,21 @@ impl Writer {
     fn bytes(&mut self, bytes: &[u8]) {
         self.unsigned(bytes.len() as u128);
         self.out.extend_from_slice(bytes);
+    }
+
+    /// A variant of the enum `name`: its number, and its names where the module first uses it.
+    fn variant(&mut self, name: &'static str, variant: &'static str) {
+        if let Some(&number) = self.numbers.get(&(name, variant)) {
+            self.unsigned(number.into());
+            return;
+        }
+        let used = self.used.entry(name).or_insert(0);
+        let number = *used;
+        *used += 1;
+        self.numbers.insert((name, variant), number);
+        self.unsigned(number.into());
+        self.bytes(name.as_bytes());
+        self.bytes(variant.as_bytes());
     }
 
     fn length(&mut self, len: Option<usize>) -> Result<(), Error> {
@@ -170,20 +194,21 @@ impl<'a> ser::Serializer for &'a mut Writer {
     fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Error> {
         Ok(())
     }
-    fn serialize_unit_variant(self, _name: &'static str, _index: u32, variant: &'static str) -> Result<(), Error> {
-        self.serialize_str(variant)
+    fn serialize_unit_variant(self, name: &'static str, _index: u32, variant: &'static str) -> Result<(), Error> {
+        self.variant(name, variant);
+        Ok(())
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, value: &T) -> Result<(), Error> {
         value.serialize(self)
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
+        name: &'static str,
         _index: u32,
         variant: &'static str,
         value: &T,
     ) -> Result<(), Error> {
-        self.serialize_str(variant)?;
+        self.variant(name, variant);
         value.serialize(self)
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<Self, Error> {
@@ -198,12 +223,12 @@ impl<'a> ser::Serializer for &'a mut Writer {
     }
     fn serialize_tuple_variant(
         self,
-        _name: &'static str,
+        name: &'static str,
         _index: u32,
         variant: &'static str,
         _len: usize,
     ) -> Result<Self, Error> {
-        self.serialize_str(variant)?;
+        self.variant(name, variant);
         Ok(self)
     }
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
@@ -214,12 +239,12 @@ impl<'a> ser::Serializer for &'a mut Writer {
     }
     fn serialize_struct_variant(
         self,
-        _name: &'static str,
+        name: &'static str,
         _index: u32,
         variant: &'static str,
         _len: usize,
     ) -> Result<Self, Error> {
-        self.serialize_str(variant)?;
+        self.variant(name, variant);
         Ok(self)
     }
     fn is_human_readable(&self) -> bool {
@@ -295,6 +320,9 @@ impl<'a> ser::SerializeStructVariant for &'a mut Writer {
 
 #[cfg(test)]
 mod tests {
+    // The derive as well as the trait, which is all the parent module needs.
+    use serde::Serialize;
+
     use super::*;
 
     fn body<T: Serialize>(value: &T) -> Vec<u8> {
@@ -318,5 +346,50 @@ mod tests {
         assert_eq!(body(&vec![b'a', b'b']), [2, b'a', b'b']);
         assert_eq!(body(&Some(true)), [1, 1]);
         assert_eq!(body(&None::<bool>), [0]);
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Shape {
+        Dot,
+        Line { len: u8 },
+        Wide(u8),
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Ink {
+        Red,
+        Dot,
+    }
+
+    #[test]
+    fn a_variant_is_named_where_it_is_first_used() {
+        // Numbered in the order of use, not of declaration: `wide` is 0 here.
+        let shapes = [Shape::Wide(7), Shape::Dot, Shape::Wide(8), Shape::Line { len: 9 }, Shape::Dot];
+        let mut expected = vec![shapes.len() as u8];
+        expected.extend_from_slice(b"\x00\x05Shape\x04wide\x07");
+        expected.extend_from_slice(b"\x01\x05Shape\x03dot");
+        expected.extend_from_slice(b"\x00\x08");
+        expected.extend_from_slice(b"\x02\x05Shape\x04line\x09");
+        expected.extend_from_slice(b"\x01");
+        assert_eq!(body(&shapes.as_slice()), expected);
+    }
+
+    #[test]
+    fn every_enum_numbers_its_own_variants() {
+        // `dot` of `Ink` is not `dot` of `Shape`: it has a number and a name of its own.
+        let mixed = (Shape::Dot, Ink::Dot, Ink::Red, Shape::Dot, Ink::Dot);
+        let mut expected = b"\x00\x05Shape\x03dot".to_vec();
+        expected.extend_from_slice(b"\x00\x03Ink\x03dot");
+        expected.extend_from_slice(b"\x01\x03Ink\x03red");
+        expected.extend_from_slice(b"\x00\x00");
+        assert_eq!(body(&mixed), expected);
+    }
+
+    #[test]
+    fn numbers_start_again_in_the_next_module() {
+        assert_eq!(body(&Shape::Dot), body(&Shape::Dot));
+        assert_eq!(body(&Shape::Dot), b"\x00\x05Shape\x03dot");
     }
 }

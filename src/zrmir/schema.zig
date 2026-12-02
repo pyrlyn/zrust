@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 9;
+pub const version = 10;
 
 /// What an id points into. `blocks`, `locals` and `scopes` belong to the body the id appears in, the rest to the module.
 pub const Table = enum {

@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 pub type FileId = u32;
 pub type SpanId = u32;

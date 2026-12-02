@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 9**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 10**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -64,11 +64,20 @@ encodes the next (§8, §9). The binary form is the JSON tree written without na
   then LEB128; a float is its IEEE bits, little-endian;
 - a string or byte string is its length (LEB128) and its bytes; a sequence its length and its items; an optional value
   0 (absent) or 1 and the value;
-- an enum is the name of its variant as a string, then the variant's payload as a struct.
+- an enum is the number of its variant (LEB128), then the variant's payload as a struct. A module numbers the variants
+  of each enum from 0 in the order it first uses them. That first use, which is the one whose number is the count of
+  the enum's variants used so far, is followed by two strings: the name of the enum as §2–§7 call it (`PassMode`) and
+  the name of the variant as JSON spells it (`indirect`). So a name is written once for a module and one byte stands
+  for it after that, and neither side depends on the order in which the other declares its variants. Numbers start
+  again with every module.
+
+For example the sequence `big`, `big`, `little`, `big` of **Endian** is `00 06 "Endian" 03 "big"`, `00`,
+`01 06 "Endian" 06 "little"`, `00`.
 
 The `version` field is checked as in JSON. The decoder is as strict as the JSON one: a truncated module, a number that
-does not fit its field, an unknown variant, a `bool` or an option tag that is neither 0 nor 1, and bytes after the
-module are errors. `zrust-codegen --check` accepts both forms; it checks a binary module by encoding it again.
+does not fit its field, an unknown variant, a variant number the module has not given yet, a variant named under
+another enum or named twice, a `bool` or an option tag that is neither 0 nor 1, and bytes after the module are errors.
+`zrust-codegen --check` accepts both forms; it checks a binary module by encoding it again.
 
 ## 2. Module
 
@@ -77,7 +86,7 @@ The top-level object.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `magic` | string | Always `"ZRMIR"`. |
-| `version` | u32 | Always `8` for this document. |
+| `version` | u32 | Always `10` for this document. |
 | `crate_name` | string | The crate being compiled. |
 | `cgu_name` | string | rustc's name of the codegen unit. |
 | `target` | Target | What code is generated for. |
@@ -623,7 +632,7 @@ Both forms take any number of modules and deal with them in parallel, on `--thre
 
 The first form reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
-1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":9,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
+1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":10,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
    - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, of an `abort` and of a `terminate` action, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
@@ -695,7 +704,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **Type names.** Printing a type's name was about a quarter of what encoding a unit cost, and `zrust-codegen` only needs names for what it says about a unit it fails on or that zjit refuses. So in a build (the binary form over a pipe) every type's `name` is a placeholder, `<<zrust-type <id>>>`, and the shim keeps the type. When `zrust-codegen` exits, the shim replaces each placeholder in its standard error with the name of that type in the unit the line is about: the unit whose `--in` follows `zrust-codegen: ` on that line, or on the closest such line before it for a message of several lines (`shim/src/deferred_names.rs`). A placeholder of no unit it knows is left as it is. The files of `ZRUST_KEEP_ZRMIR` and `ZRUST_ZRMIR_ONLY` are for people and for `zrust-codegen` run on its own, so they have the printed names. The objects are the same either way.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 9 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
+The shim stops with an error, prefixed `zrust:`, for what version 10 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
 
 ## 10. Versioning and known gaps
 
@@ -716,7 +725,9 @@ Versions so far:
 
 - **9** (phase A8): what the crates of tokio's test build need. An `adt` says how it is packed (`pack`), which decides where a trait object that is its last field starts. An assertion that a type may be left zeroed or uninitialised (`assert_zero_valid`, `assert_mem_uninitialized_valid`) that holds is written as a `goto`, as rustc's backends emit nothing for it.
 
-What version 9 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **10** (T22.4): the binary form (§1.3) numbers the variants of an enum where a module first uses them, in place of writing the name of the variant at every use, which was a third of the bytes a build handed over. The data model and the JSON form are those of version 9.
+
+What version 10 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
