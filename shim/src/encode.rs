@@ -2,7 +2,6 @@
 //!
 //! Everything here is a lookup or a change of shape. Decisions about code generation belong to `zrust-codegen`.
 
-use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::hash::Hash;
 use std::path::PathBuf;
@@ -14,6 +13,7 @@ use rustc_ast::expand::allocator::{
 use rustc_attr_ir::{InlineAttr, LangItem, Linkage, OptimizeAttr, find_attr};
 use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
 use rustc_codegen_ssa::debuginfo::type_names;
+use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{AssertKind, BasicBlock, SourceInfo, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
@@ -60,14 +60,14 @@ pub enum TypeNaming {
 /// what encoding it costs, when names are printed. Valid for one `rustc_public` run, whose handles it holds.
 pub struct CrateCache<'tcx> {
     naming: TypeNaming,
-    type_names: HashMap<Ty, String>,
+    type_names: FxHashMap<Ty, String>,
     /// The ABI of a call of an instance that passes these extra arguments, as `rustc_public` describes it.
-    fn_abis: HashMap<(ty::Instance<'tcx>, &'tcx ty::List<ty::Ty<'tcx>>), pabi::FnAbi>,
+    fn_abis: FxHashMap<(ty::Instance<'tcx>, &'tcx ty::List<ty::Ty<'tcx>>), pabi::FnAbi>,
 }
 
 impl<'tcx> CrateCache<'tcx> {
     pub fn new(naming: TypeNaming) -> Self {
-        CrateCache { naming, type_names: HashMap::new(), fn_abis: HashMap::new() }
+        CrateCache { naming, type_names: FxHashMap::default(), fn_abis: FxHashMap::default() }
     }
 }
 
@@ -143,14 +143,16 @@ fn allocator_params(ty: AllocatorTy) -> Vec<z::AllocatorParam> {
 }
 
 /// A table of the module under construction: `K` identifies an entry on the rustc side, the position is its id in the file.
+/// The ids come from the order of insertion and the map is only looked up in, never walked, so how it hashes does not
+/// show in the module: it hashes as rustc's own tables do, which costs a fraction of the standard library's SipHash.
 struct Table<K, V> {
-    ids: HashMap<K, u32>,
+    ids: FxHashMap<K, u32>,
     items: Vec<Option<V>>,
 }
 
 impl<K: Hash + Eq, V> Table<K, V> {
     fn new() -> Self {
-        Table { ids: HashMap::new(), items: Vec::new() }
+        Table { ids: FxHashMap::default(), items: Vec::new() }
     }
 
     fn get(&self, key: &K) -> Option<u32> {
@@ -210,7 +212,7 @@ struct Encoder<'c, 'tcx> {
     layouts: Table<pabi::Layout, z::Layout>,
     fn_abis: Table<z::FnAbi, z::FnAbi>,
     fn_attrs: Table<z::FnAttrs, z::FnAttrs>,
-    instance_abis: HashMap<Instance, z::FnAbiId>,
+    instance_abis: FxHashMap<Instance, z::FnAbiId>,
     allocs: Table<AllocId, z::GlobalAlloc>,
     symbols: Table<SymbolKey, z::Symbol>,
 }
@@ -229,7 +231,7 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             layouts: Table::new(),
             fn_abis: Table::new(),
             fn_attrs: Table::new(),
-            instance_abis: HashMap::new(),
+            instance_abis: FxHashMap::default(),
             allocs: Table::new(),
             symbols: Table::new(),
         }
@@ -1803,5 +1805,31 @@ fn bin_op(op: mir::BinOp) -> z::BinOp {
         B::Gt => z::BinOp::Gt,
         B::Cmp => z::BinOp::Cmp,
         B::Offset => z::BinOp::Offset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Table;
+
+    #[test]
+    fn a_table_numbers_its_entries_in_the_order_they_come() {
+        // Keys whose hashes are in no particular order: an id is a position, whatever the map does with the key.
+        let keys = ["types", "layouts", "fn_abis", "symbols", "spans", "files", "allocs"];
+        let mut table = Table::new();
+        for (position, key) in keys.iter().enumerate() {
+            assert_eq!(table.get(key), None);
+            assert_eq!(table.insert(*key, key.len()), position as u32);
+        }
+        // An entry can be referred to before it is filled.
+        let reserved = table.reserve("subprograms");
+        assert_eq!(reserved, keys.len() as u32);
+        assert_eq!(table.get(&"subprograms"), Some(reserved));
+        table.fill(reserved, 0);
+        for (position, key) in keys.iter().enumerate() {
+            assert_eq!(table.get(key), Some(position as u32));
+        }
+        let lengths: Vec<usize> = keys.iter().map(|key| key.len()).chain([0]).collect();
+        assert_eq!(table.finish(), lengths);
     }
 }
