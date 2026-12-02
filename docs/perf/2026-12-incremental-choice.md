@@ -21,7 +21,9 @@ the tokio test build gain from rustc's incremental data, the rule the driver cho
   an Apple M3 Max. The machine was in use by other work throughout: load averages between 12 and 60. Wall times are
   to be compared within a table, not across tables or with other notes; CPU time is the steadier figure.
 - One build of zrust, with `ZRUST_INCREMENTAL` set to `always` (every crate, as before this change), `auto` (the
-  choice) and `never` (no crate); and the same nightly's rustc with its own backend (`stock`).
+  choice) and `never` (no crate); and the same nightly's rustc with its own backend (`stock`). The build is this
+  change on top of T22.8 (units reused after an edit that changes how a crate is split into units): the rebuild
+  times and the counts of reused units depend on that fix, the sizes and the clean build do not.
 - Clean build: `cargo test -p tokio --features full --lib --tests --no-run` into an empty target directory.
 - Rebuilds: the body of one function of the library (`tokio/src/sync/batch_semaphore.rs`) is changed, and Cargo
   builds the library (`cargo build -p tokio --features full`), the library and one test
