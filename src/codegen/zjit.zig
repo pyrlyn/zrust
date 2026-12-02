@@ -42,6 +42,17 @@ pub const Refusal = struct {
     snippet: ?[]const u8 = null,
 
     pub const Location = struct { block: usize, statement: usize };
+
+    /// The refusal with all its text in `allocator`: one is made in the arena of the item it is in, which dies first.
+    fn copy(refusal: Refusal, allocator: std.mem.Allocator) error{OutOfMemory}!Refusal {
+        return .{
+            .item = try allocator.dupe(u8, refusal.item),
+            .at = refusal.at,
+            .span = if (refusal.span) |span| try allocator.dupe(u8, span) else null,
+            .reason = try allocator.dupe(u8, refusal.reason),
+            .snippet = if (refusal.snippet) |snippet| try allocator.dupe(u8, snippet) else null,
+        };
+    }
 };
 
 /// The JSON of a piece of ZRMIR, cut at `snippet_max` bytes, and never inside a UTF-8 sequence.
@@ -90,6 +101,31 @@ test describeRefusals {
     , text);
 }
 
+test "Refusal.copy outlives the arena of its item" {
+    var keep_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer keep_state.deinit();
+    var item_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    const item = item_state.allocator();
+    const made: Refusal = .{
+        .item = try item.dupe(u8, "f"),
+        .at = .{ .block = 2, .statement = 0 },
+        .span = try item.dupe(u8, "src/lib.rs:1:1"),
+        .reason = try item.dupe(u8, "the intrinsic `x` is not supported by zjit"),
+        .snippet = try item.dupe(u8, "{}"),
+    };
+    const kept = try made.copy(keep_state.allocator());
+    // The item's arena dies first: what was copied must not point into it.
+    item_state.deinit();
+    try std.testing.expectEqualStrings("f", kept.item);
+    try std.testing.expectEqual(made.at, kept.at);
+    try std.testing.expectEqualStrings("src/lib.rs:1:1", kept.span.?);
+    try std.testing.expectEqualStrings("the intrinsic `x` is not supported by zjit", kept.reason);
+    try std.testing.expectEqualStrings("{}", kept.snippet.?);
+    const bare = try (Refusal{ .reason = "r" }).copy(keep_state.allocator());
+    try std.testing.expectEqual(null, bare.span);
+    try std.testing.expectEqual(null, bare.snippet);
+}
+
 test snippetOf {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -107,7 +143,11 @@ test snippetOf {
 
 /// Everything the lowering of one module shares.
 pub const Unit = struct {
+    /// Where the lowering allocates: `keep` outside any item, and while a static or a function is lowered the arena
+    /// of that item alone (`lowerItem`), which is reset once it is done. What outlives an item is copied to `keep`.
     arena: std.mem.Allocator,
+    /// What lives as long as the module: the refusals and the diagnostic of an item that failed.
+    keep: std.mem.Allocator,
     source: *const schema.Module,
     diagnostic: *zrmir.Diagnostic,
     module: *object.Module,
@@ -133,7 +173,7 @@ pub const Unit = struct {
 
     /// Records a refusal, whose reason is the diagnostic, and clears the diagnostic for the next one.
     pub fn record(u: *const Unit, refusal: Refusal) codegen.Error!void {
-        try u.refusals.?.append(u.arena, refusal);
+        try u.refusals.?.append(u.keep, try refusal.copy(u.keep));
         u.diagnostic.* = .{};
     }
 
@@ -362,6 +402,7 @@ pub fn compile(
     var module: object.Module = .init(arena, target);
     var unit: Unit = .{
         .arena = arena,
+        .keep = arena,
         .source = source,
         .diagnostic = diagnostic,
         .module = &module,
@@ -378,14 +419,10 @@ pub fn compile(
         const before = unit.recorded();
         if (debugOf(&unit, described)) |debug| module.debug = debug else |err| try unit.keepGoing(err, "", before);
     }
-    for (source.statics) |*item| {
-        const before = unit.recorded();
-        static(&unit, item) catch |err| try unit.keepGoing(err, source.symbols[item.symbol.index()].name, before);
-    }
-    for (source.functions) |*item| {
-        const before = unit.recorded();
-        function(&unit, item) catch |err| try unit.keepGoing(err, source.symbols[item.symbol.index()].name, before);
-    }
+    var scratch: std.heap.ArenaAllocator = .init(item_backing);
+    defer scratch.deinit();
+    for (source.statics) |*item| try lowerItem(&unit, &scratch, static, item);
+    for (source.functions) |*item| try lowerItem(&unit, &scratch, function, item);
     if (source.entry) |*item| {
         const before = unit.recorded();
         entry(&unit, item) catch |err| try unit.keepGoing(err, item.name, before);
@@ -399,6 +436,33 @@ pub fn compile(
     const bytes = module.write(arena) catch |err| return unit.objectFailed(err);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| {
         return codegen.fail(diagnostic, arena, "cannot write {s}: {s}", .{ path, @errorName(err) });
+    };
+}
+
+/// What the arena of an item gets its memory from. The arena keeps what it took for the next item, up to
+/// `item_retained_bytes`, so that a module of many small functions asks for memory once and one huge function does not
+/// hold on to it for the rest of the module.
+const item_backing = std.heap.page_allocator;
+const item_retained_bytes = 64 << 20;
+
+/// Lowers one static or function in an arena of its own, which is reset afterwards: the text of a body, zjit's IR and
+/// what its compiler works with are garbage once the code is in the object (which copies what it keeps), and a module
+/// has thousands of functions. Before that, a failure's diagnostic is copied to `keep`.
+fn lowerItem(
+    u: *Unit,
+    scratch: *std.heap.ArenaAllocator,
+    comptime lowerOne: anytype,
+    item: anytype,
+) codegen.Error!void {
+    const before = u.recorded();
+    u.arena = scratch.allocator();
+    defer {
+        u.arena = u.keep;
+        _ = scratch.reset(.{ .retain_with_limit = item_retained_bytes });
+    }
+    lowerOne(u, item) catch |err| {
+        if (err == error.CodegenFailed) u.diagnostic.message = try u.keep.dupe(u8, u.diagnostic.message);
+        try u.keepGoing(err, u.source.symbols[item.symbol.index()].name, before);
     };
 }
 
