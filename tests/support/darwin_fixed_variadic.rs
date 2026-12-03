@@ -3,6 +3,7 @@ use std::hint::black_box;
 
 unsafe extern "C" {
     fn zrust_fixed_probe(a: i32, b: u64, p: *const u64, ...) -> u64;
+    #[cfg(with_extra)]
     fn zrust_extra_probe(a: i32, ...) -> i32;
 }
 
