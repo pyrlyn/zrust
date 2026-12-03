@@ -4,6 +4,7 @@
     target_size.py kinds <target dir>                  bytes by kind of file
     target_size.py sections <target dir> <what>        bytes by section and link-edit table, summed over the files
     target_size.py names <target dir>                  what the symbol names of the executables are
+    target_size.py storage <target dir>                lossless compression and dedup estimates
     target_size.py compressible <target dir>           bytes by kind after zlib over 64 KiB chunks
 
 `<what>` is `executables`, `objects` or `rlibs`. A file with several hard links is counted once: rustc links the
@@ -14,6 +15,8 @@ MB of 10^6 bytes; `du` counts allocated blocks and says a few percent more for a
 """
 
 import collections
+import hashlib
+import stat as stat_module
 import os
 import struct
 import sys
@@ -136,6 +139,64 @@ def print_compressible(root):
         if content[k]:
             ratio = content[k] / max(compressed[k], 1)
             print(f"{compressed[k] / MB:8.1f} MB compressed {content[k] / MB:8.1f} MB of content ({ratio:.2f}x)  {k}")
+
+
+def storage_estimate(root):
+    """Read-only payload estimates; no files are replaced and no compressed store is created."""
+    seen_inodes = set()
+    seen_files = set()
+    seen_chunks = set()
+    rows = collections.defaultdict(collections.Counter)
+    for directory, dirs, names in os.walk(root, followlinks=False):
+        dirs.sort()
+        for name in sorted(names):
+            path = os.path.join(directory, name)
+            st = os.lstat(path)
+            if not stat_module.S_ISREG(st.st_mode):
+                continue
+            inode = (st.st_dev, st.st_ino)
+            if inode in seen_inodes:
+                continue
+            seen_inodes.add(inode)
+            row = rows[kind(path, name)]
+            row["logical"] += st.st_size
+            row["allocated"] += st.st_blocks * 512
+            row["files"] += 1
+            digest = hashlib.sha256()
+            size = 0
+            with open(path, "rb") as source:
+                while chunk := source.read(COMPRESSION_CHUNK):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    packed = min(len(chunk), len(zlib.compress(chunk, COMPRESSION_LEVEL)))
+                    row["compressed"] += packed
+                    row["chunk_refs"] += 1
+                    key = (len(chunk), hashlib.sha256(chunk).digest())
+                    if key not in seen_chunks:
+                        seen_chunks.add(key)
+                        row["unique_chunks"] += 1
+                        row["chunk_dedup"] += len(chunk)
+                        row["combined"] += packed
+            key = (size, digest.digest())
+            if key not in seen_files:
+                seen_files.add(key)
+                row["file_dedup"] += size
+            if size != st.st_size:
+                raise ValueError(f"file changed while reading: {path}")
+    return rows
+
+
+def print_storage(root):
+    rows = storage_estimate(root)
+    fields = ("logical", "allocated", "compressed", "file_dedup", "chunk_dedup", "combined")
+    total = sum(rows.values(), collections.Counter())
+    print("MB (decimal); estimates exclude store metadata and do not establish debugger compatibility")
+    print("Cross-kind duplicate payloads are attributed to the first visited kind.")
+    print("kind".ljust(38) + "".join(f"{field:>13}" for field in fields))
+    for label, row in [*sorted(rows.items()), ("TOTAL", total)]:
+        print(f"{label:38}" + "".join(f"{row[field] / MB:13.2f}" for field in fields))
+    print(f"Unique chunks: {total['unique_chunks']}; chunk references: {total['chunk_refs']}; files: {total['files']}")
+    print("Allocated blocks may double-count APFS clones; combined is an optimistic payload estimate.")
 
 
 def load_commands(data, base):
@@ -310,6 +371,8 @@ def print_names(root):
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "kinds":
         print_kinds(arguments[1])
+    elif len(arguments) == 2 and arguments[0] == "storage":
+        print_storage(arguments[1])
     elif len(arguments) == 2 and arguments[0] == "compressible":
         print_compressible(arguments[1])
     elif len(arguments) == 2 and arguments[0] == "names":

@@ -1,0 +1,61 @@
+---
+status: in progress
+priority: P1
+complexity: 5
+readiness: 10%
+agent: OpenAI / Pickme
+---
+
+# T24. Tokio target directory at or below 200 MB without sacrificing debugging or incremental builds
+
+The owner requested a 200 MB target directory with debugging and incremental compilation retained. T22 already made the inexpensive changes. This is a measured research and implementation programme, not a promise that the target is feasible on every filesystem or platform.
+
+## Baseline and acceptance
+
+Use the pinned toolchain, Tokio revision and test selection from [T22 measurements](../../docs/perf/2026-12-small-target.md).
+With nightly Cargo, legacy mangling, dynamic std and a Tokio dylib, the reported clean target is 531 MB:
+210.9 MB executables, 200.2 MB objects with debug information, 50.8 MB rmeta, 35.1 MB rlib, 33.1 MB dylibs.
+Rebuilds add about 287.8 MB incremental data; reported total is 820 MB. These are historical logical bytes,
+not fresh measurements. Record both unique logical bytes and allocated blocks (including caches and sidecars);
+APFS clones can share physical blocks, so acknowledge accounting uncertainty and do not count moving data as savings.
+
+- Goal: <=200,000,000 bytes after clean build and repeated edits/reverts, including necessary retained artifacts.
+  Report logical and allocated results independently; compression that only lowers allocation is a separate outcome.
+- Preserve the current debug information, panic backtraces, function/source breakpoints, stepping and inlined frames.
+  Do not introduce strip, lower debuginfo, or remove live objects; verify variable/type debugging when implemented.
+- Preserve incremental reuse and correctness; report clean, one-crate, one-test, all-target and edit/revert wall/CPU
+  times and peak RSS. Compare at least three alternating runs, record environmental load and exact flags.
+- Run the same Tokio test selection and compare pass/skip counts; run compiler tests and smoke checks.
+  Test debugger/backtrace after rebuild, and after cache restore. Report tradeoffs; no silent regression.
+- Use separate bounded scratch targets, no changes to existing Cargo caches or user data, no new dependencies without approval.
+
+## Execution plan
+
+1. **Inventory and bounds.** Extend the read-only target-size analyser to report exact duplicate payloads,
+   chunk-level deduplication estimates and per-kind compressibility, hardlink-aware. Compare compression alone,
+   dedup alone and combined, including bookkeeping overhead and the incremental directory. Inspect Mach-O
+   sections and link-edit tables to identify why test binaries repeat bytes. No changes to artifacts.
+2. **Lossless debug storage.** Compare current object files and debug maps with supported DWARF compression or
+   debugger-readable split debug formats. On Mach-O verify the actual linker/LLDB support before choosing an
+   approach; do not assume ELF compressed-DWARF flags work. Try on a small scratch fixture first. If a compressed
+   external store requires restoration, count that store plus simultaneously materialized files, validate checksums,
+   and test atomic publication, interrupted builds and independent debugger sessions. Reject any option that makes
+   normal debugger use unreliable. Evaluate separate platform-specific ELF support later.
+3. **Shared executable code.** Attribute duplicate functions/sections across test executables; distinguish
+   identical bytes from relocatable code and symbol identity. Measure safe existing compiler/linker options and
+   sharing common test library code first, without changing program semantics or Cargo test discovery. Explore a
+   shared test harness only as an opt-in experiment; preserve isolation, test names, selection, panic behavior,
+   ABI, TLS, constructors and debugging. Do not conflate identical code folding within a binary with sharing
+   across binaries. Compare the 194-executable workload, not just one small test.
+4. **Incremental storage.** Measure dependency graph, query cache, work products and duplicated objects after
+   every edit/revert. Compare content-addressed immutable storage and lossless compression, keeping rustc's
+   required file layout and mmap/seek behavior. Explicitly test cache invalidation on toolchain/flags/target
+   changes, concurrent builds, crash recovery and corrupted entries. Never hardlink mutable files or delete
+   an artifact still referenced by another compilation, debugger, or process. Count all retained cache bytes.
+5. **Metadata and remaining artifacts.** Inspect rmeta/rlib/dylib overlap and serialization/metadata compression;
+   preserve compatibility with rustc and linker and use upstream format support where available.
+6. **Integrate only verified wins.** One PR per subtask with measurements, fixture tests, rollback and platform
+   limits. Re-measure the combined candidate against the same baseline, including peak storage during builds.
+   If 200 MB remains unreachable under the constraints, report the measured lower bound and remaining blockers.
+
+The first PR adds the measurement foundation. Runtime/storage changes must follow evidence.
