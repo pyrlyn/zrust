@@ -20,7 +20,7 @@ mise run build     # zig build
 mise run test      # zig build test
 ```
 
-`mise exec -- zig build` is the same build with the same tools on `PATH`. This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen` and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools, versions and `mise run` tasks are listed in [`toolchain.md`](toolchain.md).
+`mise exec -- zig build` is the same build with the same tools on `PATH`. This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen`, `zig-out/lib/libzrust_codegen_llvm.{dylib,so}` (the half of `zrust-codegen` that calls LLVM, which it loads from `../lib` when a build needs LLVM: [`docs/ZRMIR.md`](docs/ZRMIR.md) §8.2) and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools, versions and `mise run` tasks are listed in [`toolchain.md`](toolchain.md).
 
 CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, and only if it is green do the macOS and Windows jobs start, in parallel. Linux and macOS run `mise run build`, `mise run test` and `mise run smoke`. Windows runs `mise run ci-windows`.
 

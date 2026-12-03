@@ -6,6 +6,9 @@ const incremental_choice = @import("src/incremental.zig");
 /// The LLVM major version Zig 0.17.1 is built against. `zrust-codegen` must not drift from it.
 const llvm_major = "22";
 
+/// The library with the LLVM half of `zrust-codegen`, without the prefix and suffix the target gives a library.
+const codegen_llvm_name = "zrust_codegen_llvm";
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // Optimized unless asked otherwise: a debug build of the code generator takes several times longer over a crate,
@@ -51,20 +54,42 @@ pub fn build(b: *std.Build) void {
     });
     llvm_c.addSystemIncludePath(.{ .cwd_relative = llvm.include_dir });
 
+    // Everything of the code generator that needs LLVM is a library of its own, which `zrust-codegen` loads the first
+    // time a build needs LLVM (`src/codegen/llvm_library.zig`): loading libLLVM is most of what a launch costs, and
+    // most launches of a build compile nothing with it.
+    const codegen_llvm = b.addLibrary(.{
+        .name = codegen_llvm_name,
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/codegen_llvm.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    codegen_llvm.root_module.addOptions("build_options", options);
+    codegen_llvm.root_module.addImport("llvm_c", llvm_c.createModule());
+    codegen_llvm.root_module.addLibraryPath(.{ .cwd_relative = llvm.lib_dir });
+    // libLLVM lives outside the system search path (mise or a versioned prefix), so the library carries its location.
+    codegen_llvm.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
+    codegen_llvm.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
+    // In `lib`, next to the shim, where `zrust-codegen` looks for it from `bin`.
+    b.installArtifact(codegen_llvm);
+    options.addOption([]const u8, "codegen_llvm_library", b.fmt("{s}{s}{s}", .{
+        target.result.libPrefix(), codegen_llvm_name, target.result.dynamicLibSuffix(),
+    }));
+
     const codegen = b.addExecutable(.{
         .name = "zrust-codegen",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/codegen_main.zig"),
             .target = target,
             .optimize = optimize,
+            // The C library's loader is what loads the LLVM half and the libLLVM it needs.
+            .link_libc = true,
         }),
     });
     codegen.root_module.addOptions("build_options", options);
-    codegen.root_module.addImport("llvm_c", llvm_c.createModule());
-    codegen.root_module.addLibraryPath(.{ .cwd_relative = llvm.lib_dir });
-    // libLLVM lives outside the system search path (mise or a versioned prefix), so the binary carries its location.
-    codegen.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
-    codegen.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
     // zjit compiles unoptimized builds without LLVM (docs/ZJIT.md). Only its x86-64 and AArch64 code generators are
     // needed, and none of its bytecode front end.
     const zjit = b.dependency("zjit", .{ .target = target, .optimize = optimize, .bc2jit = false, .targets = "x86_64,aarch64" });
@@ -139,9 +164,11 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(executable_exports_tests).step);
 
-    // The code generator's own unit tests, linked against LLVM like the program.
+    // The code generator's own unit tests, and those of its LLVM half, linked against LLVM like the library.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
+    const codegen_llvm_tests = b.addTest(.{ .root_module = codegen_llvm.root_module });
+    test_step.dependOn(&b.addRunArtifact(codegen_llvm_tests).step);
 
     for (runPassPrograms(b)) |*program| {
         test_step.dependOn(addDumpTest(b, program.source, program.rustc_flags));
@@ -202,6 +229,8 @@ pub fn build(b: *std.Build) void {
     // Only an Apple linker exports an executable's symbols unasked (src/executable_exports.zig).
     if (target.result.os.tag.isDarwin()) test_step.dependOn(addExecutableExportsTest(b));
     test_step.dependOn(addObjectCacheTest(b));
+    test_step.dependOn(addOptimizedObjectCacheTest(b));
+    addLlvmOnDemandTests(b, test_step, codegen, target);
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
@@ -598,6 +627,177 @@ fn addObjectCacheTest(b: *std.Build) *std.Build.Step {
     run.expectStdOutEqual("hello\n");
     return &run.step;
 }
+
+/// The object cache of the test below, apart from the others so that none trims another's entries.
+const optimized_object_cache_test_dir = ".zig-cache/zrust-object-cache-optimized-test";
+
+/// Under `ZRUST_ZJIT_VERBOSE` the cache keeps only what is LLVM's from the start, which is told from the optimization
+/// level of a module before it is decoded: of the binary module of a build too, not only of a JSON dump. Every object
+/// of an optimized build is such a module.
+fn addOptimizedObjectCacheTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/hello.rs");
+    const first = addZrustRustc(b, "zrust hello.rs -O under ZRUST_ZJIT_VERBOSE with an empty ZRUST_OBJECT_CACHE", source, &.{"-O"});
+    first.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
+    first.setEnvironmentVariable("ZRUST_OBJECT_CACHE", optimized_object_cache_test_dir);
+    first.setEnvironmentVariable("ZRUST_OBJECT_CACHE_MAX_MB", object_cache_test_max_mib);
+    first.addArg("-o");
+    _ = first.addOutputFileArg("hello");
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust hello.rs -O under ZRUST_ZJIT_VERBOSE again, every object from ZRUST_OBJECT_CACHE", source, &.{"-O"});
+    second.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
+    second.setEnvironmentVariable("ZRUST_OBJECT_CACHE", optimized_object_cache_test_dir);
+    second.setEnvironmentVariable("ZRUST_OBJECT_CACHE_MAX_MB", object_cache_test_max_mib);
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("hello");
+    second.expectStdErrMatch("zrust-codegen: object cache: 2 hits, 0 misses");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run hello.rs -O linked from cached objects");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// What a `zrust-codegen` without its LLVM half says of whatever needs it.
+const llvm_half = "the LLVM half of zrust-codegen";
+
+/// `zrust-codegen` loads its LLVM half (`src/codegen_llvm.zig`) when something needs LLVM and not before. A copy of
+/// the program with no `lib` directory beside its own has no LLVM half to load: what it still does, it does without
+/// LLVM, and what needs LLVM names the file that is missing.
+fn addLlvmOnDemandTests(
+    b: *std.Build,
+    step: *std.Build.Step,
+    codegen: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+) void {
+    // Laid out as an install is, the program in `bin`, but with no `lib`.
+    const lone = b.addWriteFiles().addCopyFile(codegen.getEmittedBin(), "bin/zrust-codegen");
+
+    // A program zjit compiles all of (`zjit: strict`), as the modules of an unoptimized build.
+    const dump = addZrustRustc(b, "dump enums.rs for a zrust-codegen without its LLVM half", b.path("tests/run-pass/enums.rs"), &.{});
+    dump.setEnvironmentVariable("ZRUST_ZRMIR_ONLY", "1");
+    dump.addArg("--out-dir");
+    const modules = dump.addOutputDirectoryArg("zrmir");
+    dump.expectStdErrMatch(dump_warning);
+    dump.expectExitCode(0);
+
+    // Every module of the dump, one launch each, into an object file beside it in the third argument.
+    const compile_each =
+        \\set -e
+        \\for module in "$2"/*.zrmir; do
+        \\  "$1" --in "$module" --out "$3/$(basename "$module").o"
+        \\  test -s "$3/$(basename "$module").o"
+        \\done
+    ;
+    const Case = struct {
+        name: []const u8,
+        backend: ?[]const u8 = null,
+        object_cache: bool = false,
+        /// What the standard error must say; nothing is expected of it otherwise.
+        stderr: ?[]const u8 = null,
+        exit_code: u8,
+    };
+    for ([_]Case{
+        .{ .name = "compile an unoptimized build without loading LLVM", .exit_code = 0 },
+        .{
+            .name = "name the missing LLVM half when a module needs LLVM",
+            .backend = "llvm",
+            .stderr = ".zrmir: cannot load ",
+            .exit_code = 1,
+        },
+        // The object cache names the LLVM in its keys, so it is what goes, and the build goes on.
+        .{
+            .name = "go on without the object cache when the LLVM half is missing",
+            .object_cache = true,
+            .stderr = "zrust-codegen: warning: ZRUST_OBJECT_CACHE is not used: cannot load ",
+            .exit_code = 0,
+        },
+    }) |case| {
+        const run = std.Build.Step.Run.create(b, case.name);
+        run.addArgs(&.{ "sh", "-c", compile_each, "sh" });
+        run.addFileArg(lone);
+        run.addDirectoryArg(modules);
+        _ = run.addOutputDirectoryArg("objects");
+        if (case.backend) |backend| run.setEnvironmentVariable("ZRUST_BACKEND", backend) else run.removeEnvironmentVariable("ZRUST_BACKEND");
+        if (case.object_cache) {
+            run.setEnvironmentVariable("ZRUST_OBJECT_CACHE", missing_half_object_cache_test_dir);
+        } else {
+            run.removeEnvironmentVariable("ZRUST_OBJECT_CACHE");
+        }
+        if (case.stderr) |text| {
+            run.expectStdErrMatch(text);
+            run.expectStdErrMatch(llvm_half);
+        } else {
+            run.expectStdErrEqual("");
+        }
+        run.expectExitCode(case.exit_code);
+        step.dependOn(&run.step);
+    }
+
+    const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
+    lone_version.addFileArg(lone);
+    lone_version.addArg("--version");
+    lone_version.expectStdErrMatch("zrust-codegen: cannot load ");
+    lone_version.expectStdErrMatch(llvm_half);
+    lone_version.expectExitCode(1);
+    step.dependOn(&lone_version.step);
+
+    const installed_version = std.Build.Step.Run.create(b, "print the version of the LLVM the installed zrust-codegen loads");
+    installed_version.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    installed_version.step.dependOn(b.getInstallStep());
+    installed_version.has_side_effects = true;
+    installed_version.addArg("--version");
+    installed_version.expectStdOutMatch("(LLVM " ++ llvm_major ++ ".");
+    installed_version.expectExitCode(0);
+    step.dependOn(&installed_version.step);
+
+    // A library under the name of the LLVM half that is not the one this `zrust-codegen` was built with is refused
+    // before any of it is called but the question of what it is.
+    const Other = struct { name: []const u8, says_identity: bool, stderr: []const u8 };
+    for ([_]Other{
+        .{
+            .name = "refuse the LLVM half of another build",
+            .says_identity = true,
+            .stderr = "is `zrust-codegen-llvm of another build`, and this zrust-codegen needs `zrust-codegen-llvm ",
+        },
+        .{
+            .name = "refuse a library that is not the LLVM half",
+            .says_identity = false,
+            .stderr = "is not " ++ llvm_half ++ ": it has no `zrust_codegen_llvm_identity`",
+        },
+    }) |other| {
+        const options = b.addOptions();
+        options.addOption(bool, "says_identity", other.says_identity);
+        const library = b.addLibrary(.{
+            .name = codegen_llvm_name,
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/support/other_codegen_llvm.zig"),
+                .target = target,
+                .optimize = .safe,
+            }),
+        });
+        library.root_module.addOptions("options", options);
+        // The program in `bin` and this library in `lib`, under the name of the LLVM half.
+        const tree = b.addWriteFiles();
+        const program = tree.addCopyFile(codegen.getEmittedBin(), "bin/zrust-codegen");
+        _ = tree.addCopyFile(library.getEmittedBin(), b.fmt("lib/{s}{s}{s}", .{
+            target.result.libPrefix(), codegen_llvm_name, target.result.dynamicLibSuffix(),
+        }));
+        const run = std.Build.Step.Run.create(b, other.name);
+        run.addFileArg(program);
+        run.addArg("--version");
+        run.expectStdErrMatch(other.stderr);
+        run.expectExitCode(1);
+        step.dependOn(&run.step);
+    }
+}
+
+/// The object cache the test of a missing LLVM half names. Nothing is ever written there: the cache stays off.
+const missing_half_object_cache_test_dir = ".zig-cache/zrust-object-cache-missing-half-test";
 
 /// The object cache of the zjit test below, apart from the LLVM one so that neither trims the other's entries.
 const zjit_object_cache_test_dir = ".zig-cache/zrust-object-cache-zjit-test";
