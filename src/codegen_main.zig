@@ -321,6 +321,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
         var diagnostic: zrmir.Diagnostic = .{};
+        object_cache.unlinkOutput(io, path);
         atomics.registry.write(results, path, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.CodegenFailed => {
