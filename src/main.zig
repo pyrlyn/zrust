@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn namesOutput(rustc_args: []const []const u8) bool {
     for (rustc_args) |arg| {
-        if (std.mem.eql(u8, arg, "-o") or std.mem.startsWith(u8, arg, "--out-dir")) return true;
+        if (std.mem.startsWith(u8, arg, "-o") or std.mem.startsWith(u8, arg, "--out-dir")) return true;
     }
     return false;
 }
@@ -239,4 +239,12 @@ fn zrmirFiles(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]const [
         }
     }.lessThan);
     return names.items;
+}
+
+test "build respects both forms of rustc output options" {
+    try std.testing.expect(namesOutput(&.{ "hello.rs", "-ohello" }));
+    try std.testing.expect(namesOutput(&.{ "hello.rs", "-o", "hello" }));
+    try std.testing.expect(namesOutput(&.{ "hello.rs", "--out-dir=bin" }));
+    try std.testing.expect(namesOutput(&.{ "hello.rs", "--out-dir", "bin" }));
+    try std.testing.expect(!namesOutput(&.{ "hello.rs", "-O" }));
 }

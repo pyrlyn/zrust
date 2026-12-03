@@ -6,3 +6,7 @@ target/
 .DS_Store
 .rtok/
 zig-pkg/
+
+# zbmk local install and reports
+.tools/
+zbmk-out/

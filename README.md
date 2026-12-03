@@ -26,16 +26,19 @@ CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, 
 
 ## Usage
 
+`zrust build` writes to `target/` by default. Use `-o <file>`, `-o<file>` or `--out-dir <dir>` to choose another destination.
+
 ```sh
 zig-out/bin/zrust build tests/run-pass/exit42.rs -C panic=abort -C default-linker-libraries -o a.out
 ./a.out; echo $?                                        # 42
-zig-out/bin/zrust build tests/run-pass/hello.rs && ./hello   # hello
+zig-out/bin/zrust build tests/run-pass/hello.rs && ./target/hello   # hello
 zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of every codegen unit, print the paths
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
 RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
 mise run bench-tokio -- --tokio <tokio> --out <dir>     # clean-build benchmark against stock rustc
+mise run bench                                          # same comparison through zbmk (needs ZBMK_TOKIO); see docs/benchmarks/ZBMK.md
 mise run bench-tokio-incremental -- --tokio <tokio> --out <dir>  # incremental rebuilds against stock rustc
 mise run test                                           # everything below (`zig build test`)
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
@@ -51,7 +54,7 @@ The driver starts the pinned nightly's rustc by the path `rustup which` gave whe
 
 Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free; `ZRUST_RUSTC=<path>` runs that rustc instead of the pinned nightly's (it must be that nightly's: the shim loads into no other); `ZRUST_OBJECT_CACHE=<dir>` keeps the object files LLVM writes in `<dir>`, keyed by a hash of the unit's ZRMIR, and reuses them instead of compiling an unchanged unit again (bounded by `ZRUST_OBJECT_CACHE_MAX_MB`, 10 GiB by default); `ZRUST_CACHE_VERBOSE=1` reports how many units came from rustc's incremental cache and from the object cache; `ZRUST_INCREMENTAL` says which crates `-C incremental` holds for (`auto`, the default: those large enough to gain from it; `always`; `never`). [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
 
-Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again ([`docs/BENCH_TOKIO.md`](docs/BENCH_TOKIO.md#incremental-rebuilds) measures it). ZRust compiles a crate incrementally only if it is large enough to gain from it: a small crate, and one it has not compiled before, is compiled without rustc's incremental data, which would cost disk space and time and save none ([`docs/perf/2026-12-incremental-choice.md`](docs/perf/2026-12-incremental-choice.md)).
+Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again (see [how the shim reuses objects](docs/ZRMIR.md#9-writing-the-shim)). ZRust compiles a crate incrementally only if it is large enough to gain from it: a small crate, and one it has not compiled before, is compiled without rustc's incremental data, which would cost disk space and time and save none ([`docs/perf/2026-12-incremental-choice.md`](docs/perf/2026-12-incremental-choice.md)).
 
 On macOS an executable is linked without exported symbols, which the linker there writes for every global symbol unasked; backtraces and debuggers do not use them. A program that looks its own symbols up at run time, or loads plug-ins that link back to it, asks for them with rustc's `-Zexport-executable-symbols` ([`docs/perf/2026-12-executable-exports.md`](docs/perf/2026-12-executable-exports.md)).
 
@@ -69,6 +72,8 @@ On macOS an executable is linked without exported symbols, which the linker ther
 | `// zjit: strict` | The unoptimized build uses zjit alone (`ZRUST_BACKEND=zjit`), and LLVM's tools read its object file. |
 
 Stock rustc builds and runs every program too, so a header that is wrong about Rust fails on its own. ZRust builds each supported program twice, with and without `-O`.
+
+`linkage_names.rs` is also read back after it is built: the names of its functions in the dump and in the debug info LLVM writes, and its objects, which must not change when the build keeps its ZRMIR (`addLinkageNameTests` in `build.zig`, scripts in `tests/support/`).
 
 ---
 

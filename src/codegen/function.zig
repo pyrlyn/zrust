@@ -221,7 +221,7 @@ pub const Function = struct {
             const ty = l.typeOf(args[args.len - 1].ty);
             break :fields switch (ty.kind) {
                 .tuple => |tuple| tuple.fields,
-                else => return l.malformed("`{s}` is passed field by field and is not a tuple", .{ty.name}),
+                else => return l.malformed("`{f}` is passed field by field and is not a tuple", .{l.typeLabel(args[args.len - 1].ty)}),
             };
         } else &.{};
         // The arguments that are passed as the body names them.
@@ -426,7 +426,7 @@ pub const Function = struct {
         const l = f.l;
         const layout = try f.sized(ty, "a local");
         if (l.layoutOf(arg.layout).size != layout.size) {
-            return l.malformed("`{s}` is passed as a value of another size", .{l.typeOf(ty).name});
+            return l.malformed("`{f}` is passed as a value of another size", .{l.typeLabel(ty)});
         }
         return layout;
     }
@@ -434,14 +434,14 @@ pub const Function = struct {
     /// The layout of a type whose values have a size of their own, which is every type a value is read or written as.
     pub fn sized(f: *Function, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
         const layout = try f.laidOut(id, what);
-        if (unsized(layout)) return f.l.unsupported(what ++ " of the unsized type `{s}`", .{f.l.typeOf(id).name});
+        if (unsized(layout)) return f.l.unsupported(what ++ " of the unsized type `{f}`", .{f.l.typeLabel(id)});
         return layout;
     }
 
     pub fn laidOut(f: *Function, id: schema.TypeId, comptime what: []const u8) codegen.Error!*const schema.Layout {
         const l = f.l;
         const ty = l.typeOf(id);
-        return l.layoutOf(ty.layout orelse return l.unsupported(what ++ " of `{s}`, a type without a layout", .{ty.name}));
+        return l.layoutOf(ty.layout orelse return l.unsupported(what ++ " of `{f}`, a type without a layout", .{l.typeLabel(id)}));
     }
 
     /// Stack memory that lives as long as the call. It is taken in the entry block whichever block needs it: an
@@ -588,7 +588,7 @@ pub const Function = struct {
             .single => |single| {
                 const discr: u128 = switch (ty.kind) {
                     .adt => |adt| if (single.index < adt.variants.len) adt.variants[single.index].discr else {
-                        return l.malformed("`{s}` has no variant {d}", .{ ty.name, single.index });
+                        return l.malformed("`{f}` has no variant {d}", .{ l.typeLabel(of.ty), single.index });
                     },
                     // rustc defines the discriminant of a type that is no enum as the index of its only variant.
                     else => single.index,
@@ -664,9 +664,9 @@ pub const Function = struct {
                 .single => |single| single.index + 1,
                 .empty => 0,
             },
-            else => return l.unsupported("a variant of `{s}`", .{ty.name}),
+            else => return l.unsupported("a variant of `{f}`", .{l.typeLabel(place.ty)}),
         };
-        if (variant >= count) return l.malformed("`{s}` has no variant {d}", .{ ty.name, variant });
+        if (variant >= count) return l.malformed("`{f}` has no variant {d}", .{ l.typeLabel(place.ty), variant });
         var seen = place;
         seen.variant = variant;
         return seen;
@@ -727,9 +727,9 @@ pub const Function = struct {
             .tuple => {
                 const fields = switch (ty.kind) {
                     .tuple => |tuple| tuple.fields,
-                    else => return l.malformed("`{s}` is built as a tuple", .{ty.name}),
+                    else => return l.malformed("`{f}` is built as a tuple", .{l.typeLabel(aggregate.ty)}),
                 };
-                if (operands.len != fields.len) return l.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                if (operands.len != fields.len) return l.malformed("`{f}` is built from {d} values", .{ l.typeLabel(aggregate.ty), operands.len });
                 for (operands, fields, 0..) |*operand, field, index| {
                     try f.write(try f.fieldOf(into, @intCast(index), field), try f.read(operand));
                 }
@@ -737,18 +737,18 @@ pub const Function = struct {
             .adt => |adt| {
                 const declared = switch (ty.kind) {
                     .adt => |declared| declared,
-                    else => return l.malformed("`{s}` is built as a struct", .{ty.name}),
+                    else => return l.malformed("`{f}` is built as a struct", .{l.typeLabel(aggregate.ty)}),
                 };
-                if (adt.variant >= declared.variants.len) return l.malformed("`{s}` has no variant {d}", .{ ty.name, adt.variant });
+                if (adt.variant >= declared.variants.len) return l.malformed("`{f}` has no variant {d}", .{ l.typeLabel(aggregate.ty), adt.variant });
                 const fields = declared.variants[adt.variant].fields;
                 const is_enum = declared.kind == .@"enum";
                 const target = if (is_enum) try f.variantOf(into, adt.variant) else into;
                 if (adt.active_field) |active| {
                     // A union is built from the one field that is written.
-                    if (operands.len != 1 or active >= fields.len) return l.malformed("`{s}` is built from a field it does not have", .{ty.name});
+                    if (operands.len != 1 or active >= fields.len) return l.malformed("`{f}` is built from a field it does not have", .{l.typeLabel(aggregate.ty)});
                     return f.write(try f.fieldOf(target, active, fields[active].ty), try f.read(&operands[0]));
                 }
-                if (operands.len != fields.len) return l.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                if (operands.len != fields.len) return l.malformed("`{f}` is built from {d} values", .{ l.typeLabel(aggregate.ty), operands.len });
                 for (operands, fields, 0..) |*operand, field, index| {
                     try f.write(try f.fieldOf(target, @intCast(index), field.ty), try f.read(operand));
                 }
@@ -774,9 +774,9 @@ pub const Function = struct {
             .closure => {
                 const captures = switch (into.layout.fields) {
                     .arbitrary => |fields| fields.offsets.len,
-                    else => return l.malformed("the closure `{s}` is not laid out as a struct", .{ty.name}),
+                    else => return l.malformed("the closure `{f}` is not laid out as a struct", .{l.typeLabel(aggregate.ty)}),
                 };
-                if (operands.len != captures) return l.malformed("`{s}` is built from {d} values", .{ ty.name, operands.len });
+                if (operands.len != captures) return l.malformed("`{f}` is built from {d} values", .{ l.typeLabel(aggregate.ty), operands.len });
                 for (operands, 0..) |*operand, index| {
                     const captured = try f.typed(operand);
                     const field = captured.ty orelse return l.malformed("a closure captures the answer to a runtime check", .{});
@@ -860,7 +860,7 @@ pub const Function = struct {
             else => {},
         }
         const to = scalar orelse {
-            return l.unsupported("the cast `{s}` to `{s}`, which is not a scalar", .{ @tagName(cast.kind), l.typeOf(cast.ty).name });
+            return l.unsupported("the cast `{s}` to `{f}`, which is not a scalar", .{ @tagName(cast.kind), l.typeLabel(cast.ty) });
         };
         try f.write(into, .{ .scalar = try rvalue.cast(l, cast.kind, try f.scalarIn(operand, null), to) });
     }
@@ -871,7 +871,7 @@ pub const Function = struct {
         const pair = switch (into.layout.repr) {
             .scalar_pair => |pair| pair,
             // A struct that holds the pointer among fields of its own, which would have to be copied around it.
-            else => return l.unsupported("an unsizing cast to `{s}`, which is not a pair of scalars", .{l.typeOf(into.ty).name}),
+            else => return l.unsupported("an unsizing cast to `{f}`, which is not a pair of scalars", .{l.typeLabel(into.ty)}),
         };
         const address: Value, const carried: ?Value = switch (operand) {
             .scalar => |thin| .{ thin, null },
@@ -1334,7 +1334,7 @@ pub const Function = struct {
         };
         if (!unsized(place.layout)) return null;
         if (f.l.typeOf(f.tailOf(place.ty)).kind != .dynamic or place.extra == null) {
-            return f.l.unsupported("passing a value of the unsized type `{s}`", .{f.l.typeOf(place.ty).name});
+            return f.l.unsupported("passing a value of the unsized type `{f}`", .{f.l.typeLabel(place.ty)});
         }
         return place;
     }
@@ -1353,7 +1353,7 @@ pub const Function = struct {
         const id = tuple.ty orelse return l.malformed("a `rust-call` call ends with the answer to a runtime check", .{});
         const fields = switch (l.typeOf(id).kind) {
             .tuple => |declared| declared.fields,
-            else => return l.malformed("a `rust-call` call ends with `{s}`, which is not a tuple", .{l.typeOf(id).name}),
+            else => return l.malformed("a `rust-call` call ends with `{f}`, which is not a tuple", .{l.typeLabel(id)}),
         };
         const whole: ?Place = switch (tuple.read) {
             .nothing => null,
@@ -1531,7 +1531,7 @@ pub const Function = struct {
         return switch (ty.kind) {
             .ref => |ref| ref.pointee,
             .raw_ptr => |raw| raw.pointee,
-            else => l.unsupported("a dereference of `{s}`", .{ty.name}),
+            else => l.unsupported("a dereference of `{f}`", .{l.typeLabel(pointer.?)}),
         };
     }
 
@@ -1614,12 +1614,12 @@ pub const Function = struct {
         const l = f.l;
         const target = try f.pointeeOf(pointer.ty);
         const layout = try f.laidOut(target, "a place");
-        const name = l.typeOf(target).name;
+        const name = l.typeLabel(target);
         switch (try f.readPlace(pointer)) {
             .scalar => |thin| {
                 if (thin.kind.primitive != .pointer) return l.malformed("a dereference of a `{s}`", .{@tagName(thin.kind.primitive)});
                 // An `extern type`: what is behind the pointer is for foreign code to know.
-                if (unsized(layout)) return l.unsupported("a place of the type `{s}`, whose size nothing here knows", .{name});
+                if (unsized(layout)) return l.unsupported("a place of the type `{f}`, whose size nothing here knows", .{name});
                 return .{ .address = .{ .pointer = thin.value, .alignment = layout.@"align" }, .ty = target, .layout = layout };
             },
             .memory => |wide| {
@@ -1627,16 +1627,16 @@ pub const Function = struct {
                     .scalar_pair => |pair| pair,
                     else => return l.malformed("a dereference of a value that is no pointer", .{}),
                 };
-                if (!unsized(layout)) return l.malformed("a wide pointer to `{s}`, which has a size", .{name});
+                if (!unsized(layout)) return l.malformed("a wide pointer to `{f}`, which has a size", .{name});
                 // What the pointer carries: a length, or the vtable of the type behind a trait object.
                 const expected: std.meta.Tag(schema.Primitive) = switch (l.typeOf(f.tailOf(target)).kind) {
                     .slice, .str => .int,
                     .dynamic => .pointer,
-                    else => return l.unsupported("a place of the type `{s}`", .{name}),
+                    else => return l.unsupported("a place of the type `{f}`", .{name}),
                 };
                 const address, const carried = try f.loadPair(wide.address, pair);
                 if (address.kind.primitive != .pointer or carried.kind.primitive != expected) {
-                    return l.malformed("a pointer to `{s}` that does not carry what the type asks for", .{name});
+                    return l.malformed("a pointer to `{f}` that does not carry what the type asks for", .{name});
                 }
                 return .{ .address = .{ .pointer = address.value, .alignment = layout.@"align" }, .ty = target, .layout = layout, .extra = carried };
             },
@@ -1681,7 +1681,7 @@ pub const Function = struct {
     /// Where a field starts in its value.
     fn fieldOffset(f: *Function, parent: Place, index: u32) codegen.Error!u64 {
         const l = f.l;
-        const name = l.typeOf(parent.ty).name;
+        const name = l.typeLabel(parent.ty);
         if (absent(parent)) {
             // `variantOf` has checked that the type has the variant. Its fields hold nothing, and rustc puts them
             // all where the value starts.
@@ -1710,16 +1710,16 @@ pub const Function = struct {
                 // The layout's own fields are only the tag; of a coroutine, also what it captures, which every state
                 // shares and the body reaches without naming a state.
                 const variant = parent.variant orelse {
-                    if (l.typeOf(parent.ty).kind != .coroutine) return l.unsupported("a field of `{s}` that is of none of its variants", .{name});
+                    if (l.typeOf(parent.ty).kind != .coroutine) return l.unsupported("a field of `{f}` that is of none of its variants", .{name});
                     break :by_variant switch (parent.layout.fields) {
                         .arbitrary => |fields| fields.offsets,
-                        else => return l.malformed("the coroutine `{s}` is not laid out as a struct", .{name}),
+                        else => return l.malformed("the coroutine `{f}` is not laid out as a struct", .{name}),
                     };
                 };
-                if (variant >= multiple.variants.len) return l.malformed("`{s}` has no layout for variant {d}", .{ name, variant });
+                if (variant >= multiple.variants.len) return l.malformed("`{f}` has no layout for variant {d}", .{ name, variant });
                 break :by_variant multiple.variants[variant].offsets;
             },
-            .empty => return l.unsupported("a field of `{s}`, a type without values", .{name}),
+            .empty => return l.unsupported("a field of `{f}`, a type without values", .{name}),
         };
         if (index >= offsets.len) return l.malformed("field {d} of a variant with {d} fields", .{ index, offsets.len });
         return offsets[index];
@@ -1731,26 +1731,26 @@ pub const Function = struct {
         const element, const is_slice = switch (ty.kind) {
             .array => |array| .{ array.elem, false },
             .slice => |slice| .{ slice.elem, true },
-            else => return l.unsupported("an element of `{s}`", .{ty.name}),
+            else => return l.unsupported("an element of `{f}`", .{l.typeLabel(place.ty)}),
         };
         const shape = switch (place.layout.fields) {
             .array => |array| array,
-            else => return l.malformed("`{s}` is not laid out as an array", .{ty.name}),
+            else => return l.malformed("`{f}` is not laid out as an array", .{l.typeLabel(place.ty)}),
         };
         const layout = try f.sized(element, "an element");
-        if (layout.size > shape.stride) return l.malformed("the elements of `{s}` overlap", .{ty.name});
+        if (layout.size > shape.stride) return l.malformed("the elements of `{f}` overlap", .{l.typeLabel(place.ty)});
         if (is_slice) {
             const len = place.extra orelse return l.malformed("a slice without a length", .{});
             return .{ .element = element, .layout = layout, .stride = shape.stride, .count = .{ .carried = len } };
         }
         if (shape.count != 0 and shape.stride > place.layout.size / shape.count) {
-            return l.malformed("the elements of `{s}` do not fit into it", .{ty.name});
+            return l.malformed("the elements of `{f}` do not fit into it", .{l.typeLabel(place.ty)});
         }
         return .{ .element = element, .layout = layout, .stride = shape.stride, .count = .{ .fixed = shape.count } };
     }
 
     fn readPlace(f: *Function, place: Place) codegen.Error!Read {
-        if (unsized(place.layout)) return f.l.unsupported("a value of the unsized type `{s}`", .{f.l.typeOf(place.ty).name});
+        if (unsized(place.layout)) return f.l.unsupported("a value of the unsized type `{f}`", .{f.l.typeLabel(place.ty)});
         if (place.layout.size == 0) return .nothing;
         return switch (place.layout.repr) {
             .scalar => |repr| .{ .scalar = try f.loadScalar(place.address, repr.scalar) },
@@ -1760,7 +1760,7 @@ pub const Function = struct {
 
     pub fn write(f: *Function, into: Place, value: Read) codegen.Error!void {
         const l = f.l;
-        if (unsized(into.layout)) return l.unsupported("a value of the unsized type `{s}`", .{l.typeOf(into.ty).name});
+        if (unsized(into.layout)) return l.unsupported("a value of the unsized type `{f}`", .{l.typeLabel(into.ty)});
         switch (value) {
             .nothing => if (into.layout.size != 0) {
                 return l.malformed("a value without a size is assigned to a place that has one", .{});

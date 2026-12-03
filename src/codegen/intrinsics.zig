@@ -129,7 +129,7 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
             const ty = try site.typeArg(0);
             // rustc has the call panic with the name of the type, through a function no MIR names.
             if ((try f.laidOut(ty, "a value")).uninhabited) {
-                return l.unsupported("`assert_inhabited` of `{s}`, a type without values", .{l.typeOf(ty).name});
+                return l.unsupported("`assert_inhabited` of `{f}`, a type without values", .{l.typeLabel(ty)});
             }
             break :checked null;
         },
@@ -373,7 +373,7 @@ pub fn lowerLlvm(f: *Function, call: *const Call, name: []const u8) codegen.Erro
                     llvm.LLVMSetAlignment(loaded, @intCast(place.address.alignment));
                     break :vector loaded;
                 },
-                else => return l.unsupported("passing `{s}` to the LLVM intrinsic `{s}`", .{ l.typeOf(place.ty).name, name }),
+                else => return l.unsupported("passing `{f}` to the LLVM intrinsic `{s}`", .{ l.typeLabel(place.ty), name }),
             },
         };
         try args.append(l.arena, value);
@@ -382,7 +382,7 @@ pub fn lowerLlvm(f: *Function, call: *const Call, name: []const u8) codegen.Erro
     const ret: llvm.LLVMTypeRef = if (destination.layout.size == 0) llvm.LLVMVoidTypeInContext(l.context) else switch (destination.layout.repr) {
         .scalar => |repr| try types.scalar(l, repr.scalar, .immediate),
         .vector => try types.vector(l, destination.layout),
-        else => return l.unsupported("the LLVM intrinsic `{s}`, which gives `{s}`", .{ name, l.typeOf(destination.ty).name }),
+        else => return l.unsupported("the LLVM intrinsic `{s}`, which gives `{f}`", .{ name, l.typeLabel(destination.ty) }),
     };
     const ty = llvm.LLVMFunctionType(ret, params.items.ptr, @intCast(params.items.len), 0);
     const name_z = try l.arena.dupeSentinel(u8, name, 0);
@@ -457,7 +457,7 @@ const Site = struct {
             },
             else => {},
         }
-        return l.malformed("`{s}` of `{s}`, which is neither an integer nor a pointer", .{ site.intrinsic.name, l.typeOf(ty).name });
+        return l.malformed("`{s}` of `{f}`, which is neither an integer nor a pointer", .{ site.intrinsic.name, l.typeLabel(ty) });
     }
 
     /// The scalar the call gives back, which is what its destination holds.
@@ -548,24 +548,24 @@ pub fn sizeAndAlign(f: *Function, ty: schema.TypeId, carried: ?Value) codegen.Er
     const l = f.l;
     const word = types.pointerSized(l);
     const layout = try f.laidOut(ty, "the size of a value");
-    const name = l.typeOf(ty).name;
+    const name = l.typeLabel(ty);
     if (!function.unsized(layout)) {
-        if (carried != null) return l.malformed("a wide pointer to `{s}`, which has a size", .{name});
+        if (carried != null) return l.malformed("a wide pointer to `{f}`, which has a size", .{name});
         return .{ llvm.LLVMConstInt(word, layout.size, 0), llvm.LLVMConstInt(word, layout.@"align", 0) };
     }
     switch (l.typeOf(ty).kind) {
         .slice, .str => {
-            const len = carried orelse return l.malformed("a thin pointer to `{s}`", .{name});
-            if (len.kind.primitive != .int) return l.malformed("a pointer to `{s}` that does not carry a length", .{name});
+            const len = carried orelse return l.malformed("a thin pointer to `{f}`", .{name});
+            if (len.kind.primitive != .int) return l.malformed("a pointer to `{f}` that does not carry a length", .{name});
             const stride = switch (layout.fields) {
                 .array => |array| array.stride,
-                else => return l.malformed("`{s}` is not laid out as an array", .{name}),
+                else => return l.malformed("`{f}` is not laid out as an array", .{name}),
             };
             return .{ existing(l, len.value, stride), llvm.LLVMConstInt(word, layout.@"align", 0) };
         },
         // The vtable of the type behind a trait object says both, after its drop glue.
         .dynamic => {
-            const vtable = carried orelse return l.malformed("a thin pointer to `{s}`", .{name});
+            const vtable = carried orelse return l.malformed("a thin pointer to `{f}`", .{name});
             return .{ try f.vtableWord(vtable, 1), try f.vtableWord(vtable, 2) };
         },
         // A struct or a tuple that ends with such a value, as rustc computes it (`size_and_align_of_dst`): the
@@ -575,21 +575,21 @@ pub fn sizeAndAlign(f: *Function, ty: schema.TypeId, carried: ?Value) codegen.Er
             const last, const pack = switch (l.typeOf(ty).kind) {
                 .adt => |adt| struct_tail: {
                     if (adt.kind != .@"struct" or adt.variants.len != 1 or adt.variants[0].fields.len == 0) {
-                        return l.malformed("`{s}` is unsized and no struct with a last field", .{name});
+                        return l.malformed("`{f}` is unsized and no struct with a last field", .{name});
                     }
                     break :struct_tail .{ adt.variants[0].fields[adt.variants[0].fields.len - 1].ty, adt.pack };
                 },
                 .tuple => |tuple| tuple_tail: {
-                    if (tuple.fields.len == 0) return l.malformed("`{s}` is unsized and has no fields", .{name});
+                    if (tuple.fields.len == 0) return l.malformed("`{f}` is unsized and has no fields", .{name});
                     break :tuple_tail .{ tuple.fields[tuple.fields.len - 1], null };
                 },
                 else => unreachable,
             };
             const offsets = switch (layout.fields) {
                 .arbitrary => |fields| fields.offsets,
-                else => return l.malformed("`{s}` is not laid out as a struct", .{name}),
+                else => return l.malformed("`{f}` is not laid out as a struct", .{name}),
             };
-            if (offsets.len == 0) return l.malformed("`{s}` is laid out without fields", .{name});
+            if (offsets.len == 0) return l.malformed("`{f}` is laid out without fields", .{name});
             const tail_size, var tail_align = try sizeAndAlign(f, last, carried);
             if (pack) |packed_to| tail_align = l.callIntrinsic("llvm.umin", &.{word}, &.{ tail_align, llvm.LLVMConstInt(word, packed_to, 0) });
             const full_align = l.callIntrinsic("llvm.umax", &.{word}, &.{ llvm.LLVMConstInt(word, layout.@"align", 0), tail_align });
@@ -597,7 +597,7 @@ pub fn sizeAndAlign(f: *Function, ty: schema.TypeId, carried: ?Value) codegen.Er
             return .{ roundUp(l, unrounded, full_align), full_align };
         },
         // An `extern type`, whose size is for foreign code to know. rustc has the program panic.
-        else => return l.unsupported("the size of a value of `{s}`", .{name}),
+        else => return l.unsupported("the size of a value of `{f}`", .{name}),
     }
 }
 

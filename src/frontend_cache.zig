@@ -130,7 +130,9 @@ pub const Graph = struct {
     pub fn add(g: *Graph, name: []const u8, own: Fingerprint) !Node {
         const id: Node = @intCast(g.own.items.len);
         try g.own.append(g.gpa, own);
+        errdefer _ = g.own.pop();
         try g.names.append(g.gpa, name);
+        errdefer _ = g.names.pop();
         try g.deps.append(g.gpa, .empty);
         return id;
     }
@@ -234,7 +236,9 @@ pub const Graph = struct {
                         try component.append(gpa, w);
                         if (w == v) break;
                     }
-                    try members.append(gpa, try component.toOwnedSlice(gpa));
+                    const nodes = try component.toOwnedSlice(gpa);
+                    errdefer gpa.free(nodes);
+                    try members.append(gpa, nodes);
                 }
             }
         }
@@ -489,4 +493,31 @@ test "a deep chain needs no deep recursion" {
     const d = try g.dirty(&.{0});
     defer testing.allocator.free(d);
     for (d) |x| try testing.expect(x);
+}
+
+test "component construction releases every allocation on failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn build(gpa: std.mem.Allocator) !void {
+            var g = Graph.init(gpa);
+            defer g.deinit();
+            _ = try tokioLike(&g, "mio");
+            var comps = try g.components();
+            defer comps.deinit(gpa);
+        }
+    }.build, .{});
+}
+
+test "a failed insertion leaves the graph unchanged" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn insert(gpa: std.mem.Allocator) !void {
+            var g = Graph.init(gpa);
+            defer g.deinit();
+            _ = g.add("crate", ownOf("crate")) catch |err| {
+                try testing.expectEqual(0, g.len());
+                try testing.expectEqual(g.len(), g.names.items.len);
+                try testing.expectEqual(g.len(), g.deps.items.len);
+                return err;
+            };
+        }
+    }.insert, .{});
 }
