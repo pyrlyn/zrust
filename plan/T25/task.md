@@ -210,3 +210,20 @@ log validation without building ZRust. The full CI suite now also has positive/n
 fixtures and an atomic helper accounting assertion; these need an actual compiler build. A cold full compiler
 integration run, real strict/mixed/optimized
 fixture comparison and fresh Tokio refusal/provider inventory remain required before claiming N0 complete.
+
+### Static source inventory before the first fresh workload
+
+Do not reuse the T21 Tokios's refusal counts as current measurements. Source inspection at `a2403b2` shows
+several historical blockers changed since the T21 table in `docs/BENCH_TOKIO.md`. The current routes to test:
+
+| Historical blocker | Current source evidence / next check |
+|---|---|
+| Atomic intrinsics (449 sole-blocked units in T21) | `Body.lowerAtomic` now handles supported forms through LLVM-generated helper objects; `atomics.rs` is strict and `atomic-helpers.sh` checks the helper. Audit the provider, not just fallback counts. Native atomic instruction/helper generation is a separate substantial N1 task. |
+| Odd-sized mixed `cast` pass modes (270 sole-blocked) | `Body` has `fromCast` / `toCast`; `tests/zjit-refusals/odd_sizes_mixed.rs` checks both crossing directions. Recount remaining ABI refusals. |
+| Saturating add/sub, `raw_eq`, `arith_offset` | Present in `Body.lowerIntrinsic`'s enum and lowering. Historical counts do not prove current refusal. |
+| `bswap` (6 sole-blocked in T21) | Not in the current intrinsic dispatch; `tests/zjit-refusals/many.rs` explicitly exercises `swap_bytes` as a refusal. Candidate small N1 slice: integer-width byte permutation using existing native integer ops, plus signed/unsigned and wide-value differential tests; measure fresh refusal impact first. |
+| Casts involving float and 128-bit integer | `wide_cast.rs` is an explicit strict refusal; do not approximate Rust saturating float-to-int or correctly rounded int-to-float semantics. |
+| Registers live into a landing pad, SIMD, ISA-specific intrinsics | Require capability checks in ZJIT and careful contracts/target tests, not a blanket pin bump or unsafe codegen approximation. |
+
+`mise run bench-backend-audit` provides six small strict/mixed/optimized/atomic fixtures compared with pinned
+stock rustc. It is a prerequisite to a new real-workload provider/refusal histogram, not a substitute for it.

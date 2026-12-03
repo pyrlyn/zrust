@@ -34,6 +34,11 @@ class BaselineAssessment(unittest.TestCase):
         self.assertTrue(harness.assessment(case, result(stderr_extra=log, native=1, llvm_compile=1), True)["passed"])
         self.assertFalse(harness.assessment(case, result(stderr_extra=log.replace("1/1", "1/2"), native=1, llvm_compile=1), True)["passed"])
 
+    def test_timeout_is_not_a_valid_strict_refusal(self):
+        candidate = result(1, "zjit writes only unoptimized object files")
+        candidate["timed_out"] = True
+        self.assertFalse(harness.assessment(harness.CASES[2], candidate, None)["passed"])
+
     def test_helper_case_not_confused_with_native_only(self):
         self.assertTrue(harness.assessment(harness.CASES[5], result(llvm_helpers=1), True)["passed"])
         self.assertFalse(harness.assessment(harness.CASES[0], result(llvm_helpers=1), True)["passed"])

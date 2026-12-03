@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -54,8 +55,13 @@ def audit_env(backend):
 
 def run(command, cwd, env, timeout):
     started = time.monotonic()
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=timeout)
-    return {"rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr, "seconds": time.monotonic() - started}
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=timeout)
+        return {"rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
+                "seconds": time.monotonic() - started, "timed_out": False}
+    except subprocess.TimeoutExpired as expired:
+        return {"rc": -1, "stdout": expired.stdout or b"", "stderr": expired.stderr or b"",
+                "seconds": time.monotonic() - started, "timed_out": True}
 
 
 def assessment(case, result, runtime_matches):
@@ -66,7 +72,7 @@ def assessment(case, result, runtime_matches):
     totals = counts["totals"]
     refusal = zjit_coverage.summarize(zjit_coverage.read(stderr.splitlines(), True), 25, [])
     # Exactly one fresh shim invocation for this single crate. Unit count includes its optional allocator module.
-    common = len(entries) == 1 and totals["units"] > 0 and totals["cache"] == 0
+    common = len(entries) == 1 and totals["units"] > 0 and totals["cache"] == 0 and not result.get("timed_out", False)
     if case.expectation == "refuse":
         # An optimized or unsupported strict build must refuse rather than invoke any LLVM service.
         passed = (common and result["rc"] != 0 and totals["success"] == 0
@@ -88,7 +94,7 @@ def assessment(case, result, runtime_matches):
         else:
             raise ValueError(f"unknown fixture expectation: {case.expectation}")
     return {"case": case.name, "expectation": case.expectation, "build_rc": result["rc"],
-            "build_seconds": result["seconds"], "audit": counts, "refusals": refusal,
+            "build_seconds": result["seconds"], "timed_out": result.get("timed_out", False), "audit": counts, "refusals": refusal,
             "runtime_matches_stock": runtime_matches, "passed": bool(passed)}
 
 
@@ -114,7 +120,12 @@ def main():
     out = args.out.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=False)
     stock = ["rustup", "run", NIGHTLY, "rustc"]
-    metadata = {"nightly": NIGHTLY, "driver_sha256": hashlib.sha256(driver.read_bytes()).hexdigest(),
+    installed = REPO / "zig-out"
+    binaries = [driver, installed / "bin/zrust-codegen", *sorted((installed / "lib").glob("*zrust*"))]
+    metadata = {"nightly": NIGHTLY, "platform": platform.platform(), "load_before": os.getloadavg(),
+                "stock_version": subprocess.check_output([*stock, "-vV"], cwd=REPO, text=True).strip(),
+                "installed_sha256": {str(path.relative_to(installed)): hashlib.sha256(path.read_bytes()).hexdigest()
+                                     for path in binaries if path.is_file()},
                 "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
                 "rows": []}
     for case in CASES:
@@ -136,8 +147,11 @@ def main():
                 expected = run([str(reference_exe)], work, env, args.timeout)
                 save_log(work / "candidate-run", actual)
                 save_log(work / "stock-run", expected)
-                matches = expected["rc"] == 0 and all(expected[key] == actual[key] for key in ("rc", "stdout", "stderr"))
+                matches = not actual["timed_out"] and not expected["timed_out"] and expected["rc"] == 0 and all(expected[key] == actual[key] for key in ("rc", "stdout", "stderr"))
         row = assessment(case, candidate, matches)
+        row["source"] = case.source
+        row["backend"] = case.backend
+        row["opt_level"] = case.opt
         metadata["rows"].append(row)
         (out / "report.json").write_text(json.dumps(metadata, indent=2) + "\n")
         print(f"{case.name}: {'PASS' if row['passed'] else 'FAIL'}", flush=True)
