@@ -27,8 +27,9 @@ pins to `v0.1.0` once those tags exist. The pins live in
   used only to check that zbmk and pyrlyn-charts are wired up. It does **not**
   build tokio.
 - `mise run bench` runs the suite and copies the JSON report to
-  [`zbmk-report.json`](zbmk-report.json). `mise run bench-charts` draws SVG into
-  [`charts/`](charts/) with `--ours zrust`.
+  `zbmk-report.json` in this directory. `mise run bench-charts` draws SVG into
+  `charts/` beside it with `--ours zrust`. Both are made by a run and are not in the
+  repository.
 
 ## Run
 
