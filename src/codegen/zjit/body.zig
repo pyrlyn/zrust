@@ -835,16 +835,21 @@ const Body = struct {
         };
     }
 
-    /// A direct Apple AArch64 C variadic call with *no unnamed arguments* uses the normal
-    /// GP calling convention. This is not variadic definition support, an indirect call,
-    /// or the Darwin unnamed-argument stack convention.
-    fn fixedOnlyDarwinVariadic(b: *const Body, fn_abi: *const schema.FnAbi) bool {
+    /// Direct Apple AArch64 C variadic calls of GP scalars only: named scalars fit in registers,
+    /// promoted unnamed i32/u32/i64/u64/pointers each occupy one eight-byte stack slot. The
+    /// ordinary all-integer object-code call can represent this placement by filling unused
+    /// GP argument registers before the unnamed arguments. No definitions, indirect calls,
+    /// named spills, FP, aggregates, wide or unpromoted arguments are selected.
+    fn directDarwinVariadic(b: *const Body, fn_abi: *const schema.FnAbi) bool {
         if (!fn_abi.c_variadic or fn_abi.conv != .c or b.u.module.target.arch != .aarch64 or
-            b.u.module.target.format != .macho or fn_abi.fixed_count != fn_abi.args.len or
-            fn_abi.args.len > gp_arg_regs_aarch64) return false;
+            b.u.module.target.format != .macho or fn_abi.fixed_count > fn_abi.args.len or
+            fn_abi.fixed_count > gp_arg_regs_aarch64) return false;
+        const extra = fn_abi.args.len - fn_abi.fixed_count;
+        if (extra != 0 and (fn_abi.fixed_count == 0 or extra > ir.max_args - gp_arg_regs_aarch64)) return false;
         if (fn_abi.ret.mode != .ignore and !b.fixedCRegister(&fn_abi.ret)) return false;
         for (fn_abi.args) |*arg| {
             if (!b.fixedCRegister(arg)) return false;
+            if (extra != 0 and arg.mode.direct.attrs.ext != .none) return false;
         }
         return true;
     }
@@ -2950,11 +2955,11 @@ const Body = struct {
             .llvm_intrinsic => |intrinsic| return b.lowerLlvmIntrinsic(call, intrinsic.name),
             else => return b.malformed("a call without an ABI", .{}),
         };
-        // Only the ordinary direct-call entry may use the narrow fixed-only variadic exception.
+        // Only the ordinary direct-call entry may use the narrow Darwin variadic exception.
         // Definitions, compiler-generated scalar calls and all other ABIs retain callable's refusal.
-        if (call.callee != .direct or !b.fixedOnlyDarwinVariadic(fn_abi)) {
-            try b.callable(fn_abi, false);
-        }
+        const darwin_variadic = call.callee == .direct and !call.rust_call and call.caller_location == null and b.directDarwinVariadic(fn_abi);
+        if (!darwin_variadic) try b.callable(fn_abi, false);
+        const unnamed_stack = darwin_variadic and fn_abi.fixed_count < fn_abi.args.len;
 
         var passing: std.ArrayList(Passing) = .empty;
         if (call.rust_call and call.args.len == 0) return b.malformed("a `rust-call` call without the tuple of its arguments", .{});
@@ -3045,8 +3050,22 @@ const Body = struct {
             },
         };
 
-        for (fn_abi.args[taken..passing.items.len], passing.items[taken..]) |*arg, value| {
-            try b.passArgument(&args, arg, value, if (call.callee == .direct) fn_abi.conv else null);
+        for (fn_abi.args[taken..passing.items.len], passing.items[taken..], taken..) |*arg, value, index| {
+            if (unnamed_stack and index == fn_abi.fixed_count) {
+                // The named GP values were passed in their exact positions. Fill only the remaining
+                // registers, which the variadic callee does not use to retrieve unnamed arguments.
+                if (args.regs.items.len != fn_abi.fixed_count) return b.malformed("a Darwin variadic argument with unexpected register count", .{});
+                while (args.regs.items.len < gp_arg_regs_aarch64) try args.add(u.arena, try b.constant(0), .i64);
+            }
+            if (unnamed_stack and index >= fn_abi.fixed_count) {
+                // Each promoted unnamed scalar has an eight-byte stack slot even for i32. Its
+                // lower 32 bits are what va_arg(int/unsigned int) reads. This special case does
+                // not relax stackFits for ordinary named narrow arguments.
+                const kind = b.u.layoutOf(arg.layout).repr.scalar.scalar;
+                const passed = try b.scalarIn(value.value, null);
+                if (!std.meta.eql(passed.kind.primitive, kind.primitive)) return b.malformed("a variadic argument of another kind than its ABI names", .{});
+                try args.add(u.arena, passed.v, .i64);
+            } else try b.passArgument(&args, arg, value, if (call.callee == .direct) fn_abi.conv else null);
         }
         if (call.caller_location) |*location| {
             const arg = &fn_abi.args[passing.items.len];

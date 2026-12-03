@@ -11,7 +11,7 @@ unsafe extern "C" {
 #[inline(never)]
 fn printed(x: i32) -> i32 {
     let mut buffer = [0u8; 8];
-    unsafe { snprintf(buffer.as_mut_ptr(), buffer.len(), b"%d\0".as_ptr(), abs(x)) }
+    unsafe { snprintf(buffer.as_mut_ptr(), buffer.len(), b"%.0f\0".as_ptr(), abs(x) as f64) }
 }
 
 /// A static in a section of its own, which zjit does not place.

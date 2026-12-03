@@ -21,7 +21,7 @@ grep -Fxq 'zrust-backend-audit-v1: success=1 units=2 native=2 cache=0 llvm_load=
 "$work/native" >"$work/native.stdout"
 cmp "$work/stock.stdout" "$work/native.stdout"
 
-for mode in with_extra with_indirect; do
+for mode in with_indirect with_indirect_fixed with_fp with_named_fp with_named_spill with_aggregate with_narrow with_cap; do
     rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-stock"
     "$work/$mode-stock" >"$work/$mode-stock.stdout"
     cmp "$work/stock.stdout" "$work/$mode-stock.stdout"

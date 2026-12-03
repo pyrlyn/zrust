@@ -17,6 +17,10 @@ fn main() {
         const F_GETFD: i32 = 1;
         assert!(unsafe { fcntl(fds[0], F_GETFD) } >= 0);
         assert!(unsafe { fcntl(fds[1], F_GETFD) } >= 0);
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        assert!(unsafe { fcntl(fds[0], F_SETFD, FD_CLOEXEC) } == 0);
+        assert!(unsafe { fcntl(fds[0], F_GETFD) } & FD_CLOEXEC != 0);
         assert!(unsafe { close(fds[0]) } == 0);
         assert!(unsafe { close(fds[1]) } == 0);
     }
