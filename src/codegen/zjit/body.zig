@@ -880,6 +880,26 @@ const Body = struct {
         return kind.primitive == .int and kind.primitive.int.bits == wide_bits;
     }
 
+    /// The Rust ABI of a 32-byte scalar pair of (u128, i32), such as signal-hook-registry's SigId.
+    /// Stock Apple AArch64 and Linux x86-64 pass this as three consecutive GP registers, including at
+    /// an odd GP index. Other layouts, conventions, targets, stack placements and pair returns are
+    /// deliberately not selected here. The return of this Rust type is indirect, not a three-reg result.
+    fn wideRustPairArg(b: *const Body, arg: *const schema.ArgAbi, pair: Passed.Pair, conv: schema.CallConv) bool {
+        const target = b.u.module.target;
+        if (conv != .rust or !((target.arch == .aarch64 and target.format == .macho) or
+            (target.arch == .x86_64 and target.format == .elf))) return false;
+        if (!isWide(pair.a) or pair.a.primitive.int.signed or
+            pair.b.primitive != .int or pair.b.primitive.int.bits != 32 or !pair.b.primitive.int.signed) return false;
+        const layout = b.u.layoutOf(arg.layout);
+        return layout.size == 32 and layout.@"align" == 16 and pair.b_offset == 16 and
+            arg.mode == .pair and arg.mode.pair.a.ext == .none and arg.mode.pair.b.ext == .none;
+    }
+
+    fn wideRustPairFits(b: *const Body, gp: usize) codegen.Error!void {
+        const regs: usize = if (b.u.module.target.arch == .aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
+        if (gp + 3 > regs) return b.unsupported("passing a wide scalar pair on the stack", .{});
+    }
+
     /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it: AAPCS64
     /// passes it in an even-numbered pair, but Apple's AArch64 does not, and takes the next two registers whatever
     /// their numbers. One that does not fit the registers would go on the stack, aligned as zjit does not align
@@ -967,8 +987,16 @@ const Body = struct {
                 .ignore => {},
                 .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), narrowInt(kind)),
                 .pair => |pair| {
-                    _ = try b.paramOf(try b.tyOf(pair.a), narrowInt(pair.a));
-                    _ = try b.paramOf(try b.tyOf(pair.b), narrowInt(pair.b));
+                    if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
+                        const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
+                        try b.wideRustPairFits(gpCount(b.params.items) - @intFromBool(sret_apart));
+                        _ = try b.param(.i64);
+                        _ = try b.param(.i64);
+                        _ = try b.paramOf(.i64, true);
+                    } else {
+                        _ = try b.paramOf(try b.tyOf(pair.a), narrowInt(pair.a));
+                        _ = try b.paramOf(try b.tyOf(pair.b), narrowInt(pair.b));
+                    }
                 },
                 .cast => |cast| for (0..cast.count) |_| {
                     _ = try b.paramOf(.i64, cast.unit < word);
@@ -1100,7 +1128,12 @@ const Body = struct {
             .ignore => {},
             .direct => |kind| try b.storeScalar(.{ .v = first, .kind = kind }, place.addr, kind),
             .wide => try b.storeHalves(place.addr, .{ first, first + 1 }),
-            .pair => |pair| try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = first + 1, .kind = pair.b }),
+            .pair => |pair| {
+                if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
+                    try b.storeHalves(place.addr, .{ first, first + 1 });
+                    try b.storeScalar(.{ .v = first + 2, .kind = pair.b }, place.addr.offset(pair.b_offset), pair.b);
+                } else try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = first + 1, .kind = pair.b });
+            },
             .cast => |cast| try b.fromCast(first, cast.unit, cast.count, place.addr, layout.size),
             // The caller made this memory for the call. It is copied into a slot all the same: the register would
             // have to live through the whole function.
@@ -3012,7 +3045,9 @@ const Body = struct {
             },
         };
 
-        for (fn_abi.args[taken..passing.items.len], passing.items[taken..]) |*arg, value| try b.passArgument(&args, arg, value);
+        for (fn_abi.args[taken..passing.items.len], passing.items[taken..]) |*arg, value| {
+            try b.passArgument(&args, arg, value, if (call.callee == .direct) fn_abi.conv else null);
+        }
         if (call.caller_location) |*location| {
             const arg = &fn_abi.args[passing.items.len];
             const passed = try b.classify(arg);
@@ -3078,7 +3113,7 @@ const Body = struct {
     }
 
     /// Appends what a call passes for one argument, in the form its pass mode asks for.
-    fn passArgument(b: *Body, args: *Args, arg: *const schema.ArgAbi, passing: Passing) codegen.Error!void {
+    fn passArgument(b: *Body, args: *Args, arg: *const schema.ArgAbi, passing: Passing, direct_conv: ?schema.CallConv) codegen.Error!void {
         const arena = b.u.arena;
         const layout = b.u.layoutOf(arg.layout);
         switch (try b.classify(arg)) {
@@ -3092,9 +3127,18 @@ const Body = struct {
             },
             .pair => |pair| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                const first, const second = try b.loadPair(place.addr, pair);
-                try args.addOf(arena, first.v, try b.tyOf(pair.a), narrowInt(pair.a));
-                try args.addOf(arena, second.v, try b.tyOf(pair.b), narrowInt(pair.b));
+                if (direct_conv != null and b.wideRustPairArg(arg, pair, direct_conv.?)) {
+                    try b.wideRustPairFits(args.gp_before + gpCount(args.tys.items));
+                    const lo, const hi = try b.halves(place.addr);
+                    const second = try b.loadScalar(place.addr.offset(pair.b_offset), pair.b);
+                    try args.add(arena, lo, .i64);
+                    try args.add(arena, hi, .i64);
+                    try args.addOf(arena, second.v, .i64, true);
+                } else {
+                    const first, const second = try b.loadPair(place.addr, pair);
+                    try args.addOf(arena, first.v, try b.tyOf(pair.a), narrowInt(pair.a));
+                    try args.addOf(arena, second.v, try b.tyOf(pair.b), narrowInt(pair.b));
+                }
             },
             .cast => |cast| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");

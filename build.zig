@@ -349,6 +349,24 @@ pub fn build(b: *std.Build) void {
     }
 
 
+    if ((target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) or
+        (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
+    {
+        const wide_pair = b.addSystemCommand(&.{"sh"});
+        wide_pair.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        wide_pair.addFileArg(b.graph.path(.install_bin, "zrust"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_callee.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_caller.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_spill.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_other.rs"));
+        wide_pair.step.dependOn(b.getInstallStep());
+        wide_pair.has_side_effects = true;
+        wide_pair.expectStdOutMatch("wide Rust pair interop ok");
+        wide_pair.expectExitCode(0);
+        b.step("test-wide-pair-abi", "Check exact wide Rust pair argument interop and refusal controls").dependOn(&wide_pair.step);
+        test_step.dependOn(&wide_pair.step);
+    }
+
     if (target.result.cpu.arch == .aarch64) {
         const isb = b.addSystemCommand(&.{"sh"});
         isb.addFileArg(b.path("tests/support/native-isb.sh"));
