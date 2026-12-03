@@ -5,7 +5,7 @@ const zrmir = @import("../zrmir.zig");
 
 /// The smallest module with one of everything a reference can point at: `fn f() {}`.
 const minimal =
-    \\{"magic":"ZRMIR","version":10,"crate_name":"t","cgu_name":"t.0",
+    \\{"magic":"ZRMIR","version":11,"crate_name":"t","cgu_name":"t.0",
 ++
     \\"target":{"triple":"aarch64-apple-darwin","llvm_target":"arm64-apple-macosx11.0.0","data_layout":"e","cpu":"generic","features":"","relocation_model":"pic","tls_model":"general_dynamic","pointer_width":64,"c_int_width":32,"endian":"little","is_like_darwin":true},
 ++
@@ -64,7 +64,7 @@ test "a minimal module passes" {
 
 test "another format or version is named as such" {
     try expectRejected("\"magic\":\"ZRMIR\"", "\"magic\":\"ELF\"", "not a ZRMIR module: the magic is \"ELF\"");
-    try expectRejected("\"version\":10", "\"version\":1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":11", "\"version\":1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\"", "[{\"magic\"", "not a ZRMIR module");
 }
 
@@ -151,7 +151,7 @@ test "a call has an ABI unless LLVM defines it" {
 }
 
 test "only the canonical form is accepted" {
-    try expectRejected("\"version\":10", "\"version\": 10", "the file is not canonical");
+    try expectRejected("\"version\":11", "\"version\": 11", "the file is not canonical");
     try expectRejected("\"endian\":\"little\"", "\"endian\":0", "the file is not canonical");
     try expectRejected("\"arg_count\":0,\"spread_arg\":null", "\"spread_arg\":null,\"arg_count\":0", "the file is not canonical");
 }
@@ -161,7 +161,7 @@ test "a build reads a module that is not canonical; only a check refuses it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const spaced = try std.mem.replaceOwned(u8, arena, minimal, "\"version\":10", "\"version\": 10");
+    const spaced = try std.mem.replaceOwned(u8, arena, minimal, "\"version\":11", "\"version\": 11");
     var diagnostic: zrmir.Diagnostic = .{};
     const module = try zrmir.load(arena, spaced, &diagnostic);
     try testing.expectEqualStrings("t", module.crate_name);
@@ -175,7 +175,7 @@ test "a build reads a module that is not canonical; only a check refuses it" {
 test "the header of a canonical file is read from its start" {
     const header = zrmir.codec.canonicalHeader(minimal) orelse return error.TestExpectedEqual;
     try testing.expectEqualStrings("ZRMIR", header.magic);
-    try testing.expectEqual(@as(u32, 10), header.version);
+    try testing.expectEqual(@as(u32, 11), header.version);
 
     const other = zrmir.codec.canonicalHeader("{\"magic\":\"ELF\",\"version\":12}") orelse return error.TestExpectedEqual;
     try testing.expectEqualStrings("ELF", other.magic);
@@ -183,21 +183,76 @@ test "the header of a canonical file is read from its start" {
 
     // Any other start is left to the parser, which reads the header wherever it is.
     for ([_][]const u8{
-        "{\"version\":10,\"magic\":\"ZRMIR\"}",
-        "{\"magic\":\"ZRMIR\",\"version\": 10,",
-        "{\"magic\":\"ZR\\u004dIR\",\"version\":10,",
-        "{\"magic\":\"ZRMIR\",\"version\":10.0,",
+        "{\"version\":11,\"magic\":\"ZRMIR\"}",
+        "{\"magic\":\"ZRMIR\",\"version\": 11,",
+        "{\"magic\":\"ZR\\u004dIR\",\"version\":11,",
+        "{\"magic\":\"ZRMIR\",\"version\":11.0,",
         "{\"magic\":\"ZRMIR\",\"version\":-9,",
         "{\"magic\":\"ZRMIR\",\"version\":99999999999,",
-        "{\"magic\":\"ZRMIR\",\"version\":10",
+        "{\"magic\":\"ZRMIR\",\"version\":11",
         "{\"magic\":\"ZRMIR",
-        " {\"magic\":\"ZRMIR\",\"version\":10,",
+        " {\"magic\":\"ZRMIR\",\"version\":11,",
     }) |start| try testing.expect(zrmir.codec.canonicalHeader(start) == null);
 }
 
 test "the version of a file that is not canonical is still named" {
-    try expectRejected("\"version\":10", "\"version\": 1", "ZRMIR version 1 is not supported");
+    try expectRejected("\"version\":11", "\"version\": 1", "ZRMIR version 1 is not supported");
     try expectRejected("{\"magic\":\"ZRMIR\",", "{ \"magic\":\"ELF\",", "not a ZRMIR module: the magic is \"ELF\"");
+}
+
+/// `minimal` with debug information of two functions: `f`, which is its symbol, and one inlined from elsewhere.
+fn withSubprograms(arena: std.mem.Allocator, first: []const u8) ![]const u8 {
+    const subprograms = try std.fmt.allocPrint(
+        arena,
+        "\"namespaces\":[{{\"name\":\"t\",\"parent\":null}}],\"subprograms\":[" ++
+            "{{\"name\":\"f\",\"linkage_name\":{s},\"namespace\":0,\"span\":0,\"local_to_unit\":false,\"no_return\":false,\"main\":false}}," ++
+            "{{\"name\":\"g\",\"linkage_name\":{{\"text\":{{\"name\":\"_g\"}}}},\"namespace\":0,\"span\":0,\"local_to_unit\":true,\"no_return\":false,\"main\":false}}]",
+        .{first},
+    );
+    return std.mem.replaceOwned(u8, arena, minimal, "\"namespaces\":[],\"subprograms\":[]", subprograms);
+}
+
+test "a subprogram takes its linkage name from a symbol or spells it out" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diagnostic: zrmir.Diagnostic = .{};
+    const input = try withSubprograms(arena, "{\"symbol\":{\"id\":0}}");
+    const module = zrmir.check(arena, input, &diagnostic) catch |err| {
+        std.debug.print("{s}\n", .{diagnostic.message});
+        return err;
+    };
+    try testing.expectEqualStrings("f", zrmir.linkageName(&module, &module.subprograms[0]));
+    try testing.expectEqualStrings("_g", zrmir.linkageName(&module, &module.subprograms[1]));
+
+    // Both forms survive the binary form.
+    const decoded = try zrmir.check(arena, try zrmir.binary.encode(arena, &module), &diagnostic);
+    try testing.expectEqualStrings(input, try zrmir.codec.encode(arena, &decoded));
+
+    try testing.expectError(error.Malformed, zrmir.check(arena, try withSubprograms(arena, "{\"symbol\":{\"id\":5}}"), &diagnostic));
+    try testing.expectEqualStrings("subprograms[0].linkage_name.symbol.id: id 5 is out of range: `symbols` has 1 entries", diagnostic.message);
+    try testing.expectError(error.Malformed, zrmir.check(arena, try withSubprograms(arena, "\"f\""), &diagnostic));
+}
+
+test "a type the module does not name is reported by its id" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diagnostic: zrmir.Diagnostic = .{};
+    const named = try zrmir.check(arena, minimal, &diagnostic);
+    const unit = named.functions[0].body.locals[0].ty;
+    try testing.expectEqualStrings("`()`", try std.fmt.allocPrint(arena, "`{f}`", .{zrmir.TypeLabel.of(&named, unit)}));
+
+    const input = try std.mem.replaceOwned(u8, arena, minimal, "\"name\":\"()\"", "\"name\":null");
+    const unnamed = try zrmir.check(arena, input, &diagnostic);
+    try testing.expectEqualStrings("`<<zrust-type 0>>`", try std.fmt.allocPrint(arena, "`{f}`", .{zrmir.TypeLabel.of(&unnamed, unit)}));
+
+    // The binary form says that a name is absent, and gives the module back.
+    const decoded = try zrmir.check(arena, try zrmir.binary.encode(arena, &unnamed), &diagnostic);
+    try testing.expectEqual(@as(?[]const u8, null), decoded.types[0].name);
+    try testing.expectEqualStrings(input, try zrmir.codec.encode(arena, &decoded));
 }
 
 test "the binary form gives back the module the JSON has" {

@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -211,7 +211,7 @@ pub struct Namespace {
 #[derive(Serialize)]
 pub struct Subprogram {
     pub name: String,
-    pub linkage_name: String,
+    pub linkage_name: LinkageName,
     pub namespace: NamespaceId,
     pub span: SpanId,
     pub local_to_unit: bool,
@@ -219,11 +219,18 @@ pub struct Subprogram {
     pub main: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkageName {
+    Symbol { id: SymbolId },
+    Text { name: String },
+}
+
 // Types
 
 #[derive(Serialize)]
 pub struct Type {
-    pub name: String,
+    pub name: Option<String>,
     pub layout: Option<LayoutId>,
     pub kind: TypeKind,
 }

@@ -19,4 +19,6 @@ esac
 
 zig test src/zrmir.zig
 zig test src/frontend_cache.zig
+zig test src/incremental.zig
+zig test src/executable_exports.zig
 zig test src/object_cache.zig

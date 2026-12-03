@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const version = @import("build.zig.zon").version;
+const incremental_choice = @import("src/incremental.zig");
 
 /// The LLVM major version Zig 0.17.1 is built against. `zrust-codegen` must not drift from it.
 const llvm_major = "22";
@@ -120,6 +121,10 @@ pub fn build(b: *std.Build) void {
     const run_pass_step = b.step("test-run-pass", "Build and run the programs in tests/run-pass");
     test_step.dependOn(run_pass_step);
 
+    const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = zrust.root_module }));
+    test_step.dependOn(&driver_tests.step);
+    b.step("test-driver", "Run driver argument tests").dependOn(&driver_tests.step);
+
     const zrmir_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zrmir.zig"),
@@ -139,6 +144,26 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
+    // The driver's choice of the crates rustc compiles incrementally.
+    const incremental_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/incremental.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(incremental_tests).step);
+
+    // The driver's rule for the exported symbols of an executable.
+    const executable_exports_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/executable_exports.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(executable_exports_tests).step);
+
     // The code generator's own unit tests, and those of its LLVM half, linked against LLVM like the library.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
@@ -150,6 +175,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(addDumpTest(b, program.source, concat(b, program.rustc_flags, &.{"-O"})));
         addRunPassTests(b, run_pass_step, program);
         if (program.zjit_strict) test_step.dependOn(addZjitObjectTest(b, program, llvm_bin_dir));
+        if (std.mem.eql(u8, program.name, linkage_names_program)) addLinkageNameTests(b, test_step, program, llvm_bin_dir);
     }
     addZjitRefusalTests(b, test_step, target.result.cpu.arch);
 
@@ -191,12 +217,17 @@ pub fn build(b: *std.Build) void {
         .threads = "0",
         .expect = "error: zrust: ZRUST_CODEGEN_THREADS is `0`; set it to a count of at least 1",
     }));
+    test_step.dependOn(addNamelessStreamTest(b, shim));
     test_step.dependOn(addThreadCountTest(b, codegen));
     test_step.dependOn(addEveryFailureTest(b, codegen));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
     test_step.dependOn(addIncrementalReuseTest(b));
+    test_step.dependOn(addIncrementalEditTest(b));
+    test_step.dependOn(addIncrementalChoiceTest(b));
+    // Only an Apple linker exports an executable's symbols unasked (src/executable_exports.zig).
+    if (target.result.os.tag.isDarwin()) test_step.dependOn(addExecutableExportsTest(b));
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addOptimizedObjectCacheTest(b));
     addLlvmOnDemandTests(b, test_step, codegen, target);
@@ -204,6 +235,19 @@ pub fn build(b: *std.Build) void {
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
     test_step.dependOn(addIncrementalHelpersTest(b));
+
+    const helpers = b.addSystemCommand(&.{"sh"});
+    helpers.addFileArg(b.path("tests/support/atomic-helpers.sh"));
+    helpers.addFileArg(b.graph.path(.install_bin, "zrust"));
+    helpers.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    helpers.addFileArg(b.path("tests/run-pass/atomics.rs"));
+    helpers.step.dependOn(b.getInstallStep());
+    helpers.has_side_effects = true;
+    helpers.expectStdErrMatch(dump_warning);
+    helpers.expectExitCode(0);
+    test_step.dependOn(&helpers.step);
+    b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
 }
@@ -444,6 +488,111 @@ fn addIncrementalReuseTest(b: *std.Build) *std.Build.Step {
     return &other.step;
 }
 
+/// `hello.rs` compiled under `-C incremental` as the crate `hello`, which is what lets the driver choose
+/// (`src/incremental.zig`); `expected` is what the compilation says of it.
+fn addNamedIncremental(b: *std.Build, name: []const u8, incremental_dir: std.Build.LazyPath, expected: []const u8) *std.Build.Step.Run {
+    const zrust = addZrustRustc(b, name, b.path("tests/run-pass/hello.rs"), &.{ "--crate-name", "hello" });
+    zrust.setEnvironmentVariable(cache_verbose_env, "1");
+    zrust.addPrefixedDirectoryArg("-Cincremental=", incremental_dir);
+    zrust.addArg("-o");
+    _ = zrust.addOutputFileArg("hello");
+    zrust.expectStdErrMatch(expected);
+    zrust.expectExitCode(0);
+    return zrust;
+}
+
+/// A crate the command line names is compiled incrementally only if it was large when it was last compiled. `hello`
+/// is, once, with a recorded size that no crate is under; that compilation records its real size, and the next one is
+/// not incremental. `ZRUST_INCREMENTAL` overrides the choice both ways and takes nothing but the names of its modes.
+/// Not incremental, `hello.rs` is one unit instead of six.
+fn addIncrementalChoiceTest(b: *std.Build) *std.Build.Step {
+    // The directory outlives the test, and the first compilation replaces the size: every run writes it again.
+    const seed = std.Build.Step.Run.create(b, "record a size for hello that no crate is under");
+    seed.has_side_effects = true;
+    const record = b.fmt("mkdir -p \"$1/{0s}\" && echo {1d} > \"$1/{0s}/hello\"", .{ incremental_choice.sizes_dir, std.math.maxInt(u64) });
+    seed.addArgs(&.{ "sh", "-c", record, "sh" });
+    const dir = seed.addOutputDirectoryArg("incremental");
+    seed.expectExitCode(0);
+
+    const large = addNamedIncremental(b, "zrust hello.rs under -C incremental, recorded as large", dir, "incremental compilation on");
+    const small = addNamedIncremental(b, "zrust hello.rs under -C incremental, recorded as small", dir, "incremental compilation off");
+    small.step.dependOn(&large.step);
+
+    const always = addNamedIncremental(b, "zrust hello.rs under -C incremental with ZRUST_INCREMENTAL=always", dir, "zrust: hello: reused 6 of 6 codegen units");
+    always.setEnvironmentVariable(incremental_choice.mode_env, "always");
+    always.step.dependOn(&small.step);
+    const never = addNamedIncremental(b, "zrust hello.rs under -C incremental with ZRUST_INCREMENTAL=never", dir, "zrust: hello: reused 0 of 1 codegen units");
+    never.setEnvironmentVariable(incremental_choice.mode_env, "never");
+    never.step.dependOn(&always.step);
+
+    const refused = addZrustRustc(b, "refuse a ZRUST_INCREMENTAL that is not a mode", b.path("tests/run-pass/hello.rs"), &.{});
+    refused.setEnvironmentVariable(incremental_choice.mode_env, "yes");
+    refused.expectStdErrMatch("zrust: ZRUST_INCREMENTAL is `yes`; set it to auto, always or never");
+    refused.expectExitCode(2);
+    refused.step.dependOn(&never.step);
+    return &refused.step;
+}
+
+/// The name `tests/support/named_export.rs` gives its function, and what the program prints.
+const named_export = "zrust_test_named_export";
+const named_export_output = "7\n";
+
+/// An executable the driver builds exports no symbol and runs; with rustc's `-Zexport-executable-symbols` it exports
+/// the function the program names.
+fn addExecutableExportsTest(b: *std.Build) *std.Build.Step {
+    const none = addExportsCheck(b, "an executable exports no symbol", &.{}, "test -z \"$(nm -gU \"$1\")\" && \"$1\"");
+    const asked = addExportsCheck(
+        b,
+        "an executable exports its named function under -Zexport-executable-symbols",
+        &.{"-Zexport-executable-symbols"},
+        "nm -gU \"$1\" | grep -q " ++ named_export ++ " && \"$1\"",
+    );
+    asked.dependOn(none);
+    return asked;
+}
+
+/// Builds `tests/support/named_export.rs` as an executable with `rustc_args` and runs `check` on it, a shell script
+/// that gets the executable as `$1` and ends by running it.
+fn addExportsCheck(b: *std.Build, name: []const u8, rustc_args: []const []const u8, check: []const u8) *std.Build.Step {
+    const zrust = addZrustRustc(b, b.fmt("zrust named_export.rs for: {s}", .{name}), b.path("tests/support/named_export.rs"), &.{ "--crate-type", "bin" });
+    zrust.addArgs(rustc_args);
+    zrust.addArg("-o");
+    const executable = zrust.addOutputFileArg("named_export");
+    zrust.expectExitCode(0);
+
+    const run = std.Build.Step.Run.create(b, name);
+    run.addArgs(&.{ "sh", "-c", check, "sh" });
+    run.addFileArg(executable);
+    run.expectStdOutEqual(named_export_output);
+    return &run.step;
+}
+
+/// An edit that changes how the crate is split into codegen units (here, a function gains a call, so its unit gains
+/// a copy of the callee) still leaves the units it does not touch to be taken from the incremental directory, and the
+/// program linked from old and new objects is the edited one. `incremental_edit.rs` is split into sixteen units, three
+/// of which the edit changes.
+fn addIncrementalEditTest(b: *std.Build) *std.Build.Step {
+    const source = b.path("tests/run-pass/incremental_edit.rs");
+    const first = addZrustRustc(b, "zrust incremental_edit.rs under -C incremental", source, &.{});
+    const incremental = first.addPrefixedOutputDirectoryArg("-Cincremental=", "incremental");
+    first.addArg("-o");
+    _ = first.addOutputFileArg("incremental_edit");
+    first.expectExitCode(0);
+
+    const second = addZrustRustc(b, "zrust incremental_edit.rs edited under -C incremental, reusing the untouched units", source, &.{ "--cfg", "edited" });
+    second.setEnvironmentVariable(cache_verbose_env, "1");
+    second.addPrefixedDirectoryArg("-Cincremental=", incremental);
+    second.addArg("-o");
+    const exe = second.addOutputFileArg("incremental_edit");
+    second.expectStdErrMatch("zrust: incremental_edit: reused 13 of 16 codegen units from the incremental cache");
+    second.expectExitCode(0);
+    second.step.dependOn(&first.step);
+
+    const run = std.Build.Step.Run.create(b, "run the edited incremental_edit.rs linked from old and new objects");
+    run.addFileArg(exe);
+    run.expectStdOutEqual("15\n");
+    return &run.step;
+}
 /// The object cache of the test below, relative to the repository the compilations run in. It outlives the test, so
 /// only the second compilation's hits are certain; a new `zrust-codegen` makes new keys, and the size limit keeps the
 /// directory small.
@@ -866,8 +1015,96 @@ fn addZjitObjectTest(b: *std.Build, program: *const Program, llvm_bin_dir: []con
     return &check.step;
 }
 
-/// A refusal that names a type: in a build the code generator gets a placeholder for each type's name, and the shim
-/// puts the name back into the report, both of a unit that fails the build and of one zjit refuses.
+/// The program of `tests/run-pass` whose functions the tests of linkage names know by name.
+const linkage_names_program = "linkage_names.rs";
+
+/// A subprogram of a function the module has a symbol for refers to that symbol for its mangled name, and any other
+/// spells the name out. Checked from end to end on one program, with and without optimizations: in the debug info LLVM
+/// writes, where every function with code has to be at the symbol its description names; in the dump, which has to
+/// hold both forms; and in the objects, which must not depend on the names of types, which a build does not send.
+fn addLinkageNameTests(b: *std.Build, step: *std.Build.Step, program: *const Program, llvm_bin_dir: []const u8) void {
+    const stem = std.fs.path.stem(program.name);
+    for ([_][]const []const u8{ &.{}, &.{"-O"} }) |variant| {
+        const optimized = variant.len != 0;
+        const rustc_args = concat(b, program.rustc_flags, variant);
+        const object_args = concat(b, rustc_args, &.{ "--emit=obj", "-C", "codegen-units=1" });
+
+        // Only LLVM's debug info has a linkage name: zjit describes a function under its symbol alone.
+        const llvm = addZrustRustc(b, describe(b, "zrust (LLVM)", program.name, object_args), program.source, object_args);
+        llvm.setEnvironmentVariable("ZRUST_BACKEND", "llvm");
+        llvm.addArg("--out-dir");
+        const llvm_objects = llvm.addOutputDirectoryArg(b.fmt("{s}-llvm-objects", .{stem}));
+        llvm.expectExitCode(0);
+        const names = std.Build.Step.Run.create(b, describe(b, "check the linkage names in the debug info of", program.name, variant));
+        names.addArg("sh");
+        names.addFileArg(b.path("tests/support/linkage-names.sh"));
+        names.addArg(llvm_bin_dir);
+        names.addDirectoryArg(llvm_objects);
+        // A v0 name begins with `_R`. Each of these has code, at the symbol of its linkage name.
+        names.expectStdOutMatch("code plain _R");
+        names.expectStdOutMatch("code generic<u8> _R");
+        names.expectStdOutMatch("code generic<u64> _R");
+        names.expectStdOutMatch("code zrust_test_unmangled (its only name)");
+        // Inlined away either way: by LLVM, which had its symbol to refer to, or before the shim saw it.
+        names.expectStdOutMatch("inlined inlined _R");
+        names.expectExitCode(0);
+        step.dependOn(&names.step);
+
+        const dump = addZrustRustc(b, describe(b, "dump for its linkage names", program.name, rustc_args), program.source, rustc_args);
+        dump.setEnvironmentVariable("ZRUST_ZRMIR_ONLY", "1");
+        dump.addArg("--out-dir");
+        const modules = dump.addOutputDirectoryArg(b.fmt("{s}-zrmir", .{stem}));
+        // Said on the standard error, which a step that expects nothing of it would show as if something went wrong.
+        dump.expectStdErrMatch(dump_warning);
+        dump.expectExitCode(0);
+        const forms = std.Build.Step.Run.create(b, describe(b, "check the forms of the linkage names of", program.name, variant));
+        // The start of every subprogram in the dump: its name and the form of its linkage name.
+        const subprograms =
+            \\cat "$1"/*.zrmir | grep -o '"name":"[^"]*","linkage_name":{"[a-z]*"'
+        ;
+        forms.addArgs(&.{ "sh", "-c", subprograms, "sh" });
+        forms.addDirectoryArg(modules);
+        forms.expectStdOutMatch(linkageNameForm(b, "plain", .symbol));
+        forms.expectStdOutMatch(linkageNameForm(b, "generic<u8>", .symbol));
+        forms.expectStdOutMatch(linkageNameForm(b, "generic<u64>", .symbol));
+        forms.expectStdOutMatch(linkageNameForm(b, "zrust_test_unmangled", .symbol));
+        // Optimizing, rustc inlines the function in MIR and the module has neither its code nor its symbol.
+        forms.expectStdOutMatch(linkageNameForm(b, "inlined", if (optimized) .text else .symbol));
+        forms.expectExitCode(0);
+        step.dependOn(&forms.step);
+
+        // The same build twice: as a build is, over a binary stream without the names of types, and keeping its
+        // ZRMIR, which is then JSON with every name printed.
+        const plain = addZrustRustc(b, describe(b, "zrust", program.name, object_args), program.source, object_args);
+        plain.addArg("--out-dir");
+        const plain_objects = plain.addOutputDirectoryArg(b.fmt("{s}-objects", .{stem}));
+        plain.expectExitCode(0);
+        const kept = addZrustRustc(b, describe(b, "zrust (ZRUST_KEEP_ZRMIR=1)", program.name, object_args), program.source, object_args);
+        kept.setEnvironmentVariable("ZRUST_KEEP_ZRMIR", "1");
+        kept.addArg("--out-dir");
+        const kept_objects = kept.addOutputDirectoryArg(b.fmt("{s}-kept-objects", .{stem}));
+        kept.expectExitCode(0);
+        const same = std.Build.Step.Run.create(b, describe(b, "compare the objects with and without the names of types of", program.name, variant));
+        same.addArg("sh");
+        same.addFileArg(b.path("tests/support/same-objects.sh"));
+        same.addDirectoryArg(plain_objects);
+        same.addDirectoryArg(kept_objects);
+        same.expectStdOutMatch(" objects are the same with every type named");
+        same.expectExitCode(0);
+        step.dependOn(&same.step);
+    }
+}
+
+const LinkageNameForm = enum { symbol, text };
+
+/// How a dump begins the subprogram of the function: its name, and the form of its linkage name.
+fn linkageNameForm(b: *std.Build, function: []const u8, form: LinkageNameForm) []const u8 {
+    return b.fmt("\"name\":\"{s}\",\"linkage_name\":{{\"{s}\"", .{ function, @tagName(form) });
+}
+
+/// A refusal that names a type: a build sends the code generator no name of a type, the code generator writes a
+/// placeholder where a report names one, and the shim puts the name there, both in the report of a unit that fails the
+/// build and in that of one zjit refuses.
 fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     const simd = b.path("tests/zjit-refusals/simd_by_value.rs");
     const simd_refusal = "passing `std::simd::Simd<f32, 4>`, which is not a scalar, directly is not supported by zjit";
@@ -1055,6 +1292,20 @@ fn addCodegenThreadsTest(b: *std.Build, shim: Shim, case: CodegenThreads) *std.B
     rustc.removeEnvironmentVariable("ZRUST_KEEP_ZRMIR");
     if (case.threads) |threads| rustc.setEnvironmentVariable(threads_env, threads) else rustc.removeEnvironmentVariable(threads_env);
     rustc.expectStdErrMatch(case.expect);
+    rustc.expectExitCode(1);
+    return &rustc.step;
+}
+
+/// A build's stream has no name of a type in it, not even the placeholder that stood for one before the code generator
+/// wrote it itself. Seen by a stand-in that reads the stream and counts.
+fn addNamelessStreamTest(b: *std.Build, shim: Shim) *std.Build.Step {
+    const rustc = addShimRustc(b, shim);
+    rustc.setName("send the code generator no placeholder for a type name");
+    rustc.setEnvironmentVariable("ZRUST_CODEGEN", b.root.joinString(b.allocator, "tests/support/codegen-stream.sh") catch @panic("OOM"));
+    // Either would have the shim write files with every name in them, and no stream.
+    rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
+    rustc.removeEnvironmentVariable("ZRUST_KEEP_ZRMIR");
+    rustc.expectStdErrMatch(" modules with 0 placeholders for a type name");
     rustc.expectExitCode(1);
     return &rustc.step;
 }

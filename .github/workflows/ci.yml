@@ -23,15 +23,12 @@ jobs:
 
       - name: Install tools (mise.toml)
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          version: "2026.11.14"
 
-      - name: Build
-        run: mise run build
-
-      - name: Test
-        run: mise run test
-
-      - name: Smoke test
-        run: mise run smoke
+      # A clean checkout also checks that the local CI task builds before smoke testing.
+      - name: Build, test and smoke-check
+        run: mise run ci
 
   build-macos:
     name: build (macos-latest)
@@ -53,6 +50,8 @@ jobs:
 
       - name: Install tools (mise.toml)
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          version: "2026.11.14"
 
       - name: Windows subset
         run: mise run ci-windows
