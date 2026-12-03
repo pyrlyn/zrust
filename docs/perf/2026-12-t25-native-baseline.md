@@ -568,3 +568,56 @@ Codegen SHA-256 `61ed6ff0565949f577004e66ff6a710395afe366eb4d17785f1ba39ca40cf87
 True Darwin variadic stack arguments remain eight sole-blocker CGUs; a later
 ABI implementation must model their exact stack layout rather than weaken this
 gate. Cross-platform CI remains pending.
+
+
+## Native Mach-O linker-kept statics (five proc-macro sole blockers removed)
+
+The fixed-only variadic-stage full inventory recorded five sole refusals of
+`used(linker)` registration statics in proc-macro CGUs. The actual previous
+LLVM-produced tokio_macros object showed defined external N_SECT
+`___rustc_proc_macro_decls_2ffe8183e0105446__` with n_desc NoDeadStrip (0x20).
+The pinned native writer already emits MH_SUBSECTIONS_VIA_SYMBOLS, but
+did not carry the per-symbol retention bit. This increment marks only the
+exact source linker-kept statics in generated thin little-endian ARM64 MH_OBJECT
+symbol metadata, after ordinary native definitions. The shared checked table
+parser validates names, all string indices, segments/section ordinals and
+selected symbol values; missing, undefined, duplicate, malformed or unsupported
+inputs fail before any metadata change. It transactionally ORs only N_NO_DEAD_STRIP,
+preserving all other bytes, binding/weak/visibility flags. Non-ARM64 Mach-O,
+ELF, TLS and custom/missing definitions retain previous refusal; no dependency bump.
+
+Two standalone transactional tests, 33 focused encoding/reader/ZRMIR tests and
+actual generated local/global/weak writer metadata test passed. Stock object
+marked only linker-used static and relocated pointer root; the old mixed ZRust
+fixture refused both such statics in its sole CGU. Rebuilt compiler from
+`b80f48638adc4dc85c86c60356b3253331073269` passed. Strict native object audit
+1/1 native, zero LLVM; exact stock retention flag set. Actual restricted-export
+dead_strip link with both providers preserved linker-used roots and their
+transitive function dependency, removed compiler-used and ordinary controls.
+Strict real proc macro compiled 2/2 native CGUs with every LLVM counter zero,
+registration symbol exported, pinned stock consumer expanded and ran both
+stock and native macros with exact output. Native atomic-symbol cache/reuse
+regression and all thirteen provider contracts also passed.
+
+Same fresh pinned Tokio subset and flags, two low-priority jobs:
+
+| Metric | Fixed-only variadic | Native Mach-O linker retention |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 59 | 63 |
+| Native CGUs | 836 / 891 | 841 / 891 |
+| LLVM compile requests | 55 | 50 |
+| LLVM provider loads | 25 | 21 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 796 | 791 |
+| Linker-kept static refusals | 5 | 0 |
+
+Native CGU coverage 94.39% for this bounded subset, not whole-Rust parity.
+Both accounting scripts passed, zero incomplete/orphan records. Verified
+the actual retained native tokio_macros registration object independently
+with llvm-readobj: N_SECT external, NoDeadStrip0x20. Wall15.12s, CPU27.23s,
+maximum RSS519,241,728 bytes; single sample, no speed claim. Exact retained
+log SHA-256 `ec2aaf605515d546accdf83fec06e726b1cf4c14dcef2bab6ae5a266afb89e54`,
+codegen SHA-256 `7bc5474e90f8b8a6074387ffca8edf739f79cb20f1a5b11d16f23bb236e92ab5`.
+Cross-platform CI remains pending.

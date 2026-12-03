@@ -527,7 +527,7 @@ provider contracts passed. Fresh same Tokio subset: 149/149, native CGUs
 LLVM loads29→25, C variadic refusals54→35, total815→796. Helper/inspection/version/
 cache remained zero. Cross-platform CI remains pending.
 
-### Native Mach-O linker-kept statics (focused verification; full provider pending)
+### Native Mach-O linker-kept statics
 
 Five remaining sole-blocker CGUs are proc-macro registration statics
 (futures-macro, tokio-macros, pin-project-internal, async-stream-impl,
@@ -553,5 +553,14 @@ Pinned stock object marks only linker-used statics; actual dead_strip link
 with restricted exports retains linker static and transitive function pointer,
 drops compiler-used/ordinary controls. Stock proc macro + consumer ran.
 Previous mixed compiler refused both linker-used statics in the fixture's sole
-CGU. Full native compiler rebuild, exact linker and strict proc-macro consumer
-test, and fresh bounded Tokio audit remain pending; no new measured coverage yet.
+CGU. Full local compiler rebuild passed. Strict native object (one native CGU, zero
+LLVM) and stock object have exactly the same linker-retained symbol set,
+ordinary/ compiler-used controls removed by real dead_strip, and transitive
+relocated function retained. Strict real proc macro compiled 2/2 native with
+zero LLVM; pinned stock consumer loaded both stock/native dylibs and produced
+identical expected output. Re-ran native atomic-symbol cache/reuse test and
+all 13 provider contracts; passed. Fresh same pinned Tokio subset:
+149/149, native CGUs 836→841/891, LLVM compilation55→50, native-only processes
+59→63/84, LLVM loads25→21, linker-kept refusals5→0, total796→791. No helper/
+inspection/version/cache requests. Actual retained tokio_macros object confirms
+NoDeadStrip0x20 on the native registration symbol; cross-platform CI pending.
