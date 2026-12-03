@@ -3211,6 +3211,31 @@ const Body = struct {
     }
 
     /// The number of bits set in a 64-bit register: sums of bits in ever wider fields, then of the bytes by a product.
+    /// Reverse the byte order within an integer register. The masks swap pairs of bytes, then pairs of
+    /// 16-bit words, then the 32-bit halves. For a narrow value, the groups above its width never enter its
+    /// low bits, even when the input was sign-extended. The store keeps exactly its width.
+    fn byteSwap(b: *Body, input: VReg, bits: u32) codegen.Error!VReg {
+        switch (bits) {
+            8, 16, 32, 64 => {},
+            else => return b.unsupported("a byte swap of a {d}-bit integer", .{bits}),
+        }
+        const stages = [_]struct { shift: u32, mask: i64 }{
+            .{ .shift = 8, .mask = 0x00ff00ff00ff00ff },
+            .{ .shift = 16, .mask = 0x0000ffff0000ffff },
+            .{ .shift = 32, .mask = 0x00000000ffffffff },
+        };
+        var x = input;
+        for (stages) |stage| {
+            if (bits <= stage.shift) break;
+            const mask = try b.constant(stage.mask);
+            const shift = try b.constant(stage.shift);
+            const lo = try b.arith(.@"and", x, mask);
+            const hi = try b.arith(.@"and", try b.arith(.shr, x, shift), mask);
+            x = try b.arith(.@"or", try b.arith(.shl, lo, shift), hi);
+        }
+        return x;
+    }
+
     fn popCount(b: *Body, x: VReg) codegen.Error!VReg {
         const pairs = try b.arith(.sub, x, try b.arithImm(.@"and", try b.arithImm(.shr, x, 1), pop_mask_1));
         const quads = try b.arith(.add, try b.arithImm(.@"and", pairs, pop_mask_2), try b.arithImm(.@"and", try b.arithImm(.shr, pairs, 2), pop_mask_2));
@@ -3325,14 +3350,14 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
+            .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
             .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
@@ -3407,6 +3432,24 @@ const Body = struct {
                 const size = try b.constant(@intCast(element.size));
                 const count = if (known == .ptr_offset_from) try b.arith(.sdiv, bytes, size) else (try b.udiv(bytes, size))[0];
                 try b.write(destination, .{ .scalar = .{ .v = count, .kind = try b.scalarAt(destination, "a distance") } });
+            },
+            .bswap => {
+                const value = try b.read(&args[0]);
+                const kind = try b.scalarAt(destination, "a byte swap result");
+                if (kind.primitive != .int) return b.malformed("`bswap` returns a non-integer", .{});
+                if (try b.wideIn(value)) |wide| {
+                    if (!isWide(kind)) return b.malformed("`bswap` changes the integer width", .{});
+                    // A 128-bit permutation reverses the bytes in each half and swaps the halves.
+                    try b.storeHalves(destination.addr, .{
+                        try b.byteSwap(wide.halves[1], 64),
+                        try b.byteSwap(wide.halves[0], 64),
+                    });
+                } else {
+                    const operand = try b.scalarIn(value, .int);
+                    const info = try b.intInfo(operand.kind);
+                    if (kind.primitive.int.bits != info.bits) return b.malformed("`bswap` changes the integer width", .{});
+                    try b.write(destination, .{ .scalar = .{ .v = try b.byteSwap(operand.v, info.bits), .kind = kind } });
+                }
             },
             .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
                 // A 128-bit integer is two halves in memory, which these are not built for: a refusal, where reading it

@@ -29,7 +29,7 @@ fn two_refusals(x: f64, y: f64) -> (i128, u128) {
     (x as i128, y as u128)
 }
 
-/// The intrinsic `bswap`, in `core`'s `u32::swap_bytes`.
+/// The now-supported intrinsic `bswap`, in `core`'s `u32::swap_bytes`, alongside the refusals.
 #[inline(never)]
 fn swapped(a: u32) -> u32 {
     a.swap_bytes()

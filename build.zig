@@ -1262,7 +1262,6 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     report.expectStdErrMatch("LLVM, zjit refused it: ");
     report.expectStdErrMatch("refused 1/");
     report.expectStdErrMatch("a C-variadic function is not supported by zjit");
-    report.expectStdErrMatch("the intrinsic `bswap` is not supported by zjit");
     report.expectStdErrMatch("SECTIONED` in the section `");
     report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
@@ -1276,7 +1275,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     coverage.addFileArg(b.path("scripts/zjit_coverage.py"));
     coverage.setStdIn(.{ .lazy_path = log });
     coverage.expectStdOutMatch("zjit share: 50.0%");
-    coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
+    coverage.expectStdOutMatch("units by number of distinct reasons: 4: 1");
     coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
     coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);

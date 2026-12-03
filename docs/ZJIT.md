@@ -153,7 +153,7 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Atomics and fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
   inline assembly and LLVM intrinsics.
-- Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `caller_location`, `catch_unwind`,
+- Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling

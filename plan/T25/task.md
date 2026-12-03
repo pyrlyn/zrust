@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 5
-readiness: 5%
+readiness: 10%
 agent: OpenAI / Pickme
 ---
 
@@ -252,3 +252,13 @@ accounting, including optimized/direct LLVM units and cache requests, not the na
 and report the failed build/reasons if it stops; compile-only success is not runtime parity. Run the same test
 selection for stock and mixed backends, then a separate strict attempt and optimized profile only after the cold
 mixed baseline is validated and there is enough workstation time and disk; do not run competing heavy builds.
+
+### Measured first baseline and native implementation
+
+[Dec 3 diagnostic baseline](../../docs/perf/2026-12-t25-native-baseline.md): the six direct fixture contracts
+passed against pinned stock rustc; the scoped real Tokio sync subset ran 149/149 tests with 824 native of 891
+CGUs (67 LLVM compile requests), 31 LLVM-generated helper objects and 47 provider loads. The new native
+`bswap` lowering passed a strict signed/unsigned/128-bit differential fixture with zero LLVM requests and
+removed four refusal occurrences; the identical fresh Tokio subset still passed 149/149, with 825 native CGUs
+and 66 LLVM compile requests. Native helper and optimized backend work remain separate; full-workload and
+cross-platform verification are not claimed.
