@@ -3395,16 +3395,16 @@ const Body = struct {
             // are ANDed with the mask. This does not dereference the result or assert it is in bounds;
             // the native backend carries pointer values in full-width general-purpose registers.
             .ptr_mask => {
-                const pointer = try b.scalarOf(&args[0], .pointer);
+                const ptr = try b.scalarOf(&args[0], .pointer);
                 const mask = try b.scalarOf(&args[1], .int);
                 const kind = try b.scalarAt(destination, "a masked pointer");
                 if (kind.primitive != .pointer or mask.kind.primitive.int.bits != word * 8 or mask.kind.primitive.int.signed) {
                     return b.malformed("`ptr_mask` requires a thin pointer and an unsigned pointer-width mask", .{});
                 }
-                if (pointer.kind.primitive.pointer.address_space != 0 or kind.primitive.pointer.address_space != 0) {
+                if (ptr.kind.primitive.pointer.address_space != 0 or kind.primitive.pointer.address_space != 0) {
                     return b.unsupported("a pointer mask in a non-default address space", .{});
                 }
-                try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"and", pointer.v, mask.v), .kind = kind } });
+                try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"and", ptr.v, mask.v), .kind = kind } });
             },
             .saturating_add, .saturating_sub => {
                 const left = try b.scalarOf(&args[0], .int);
