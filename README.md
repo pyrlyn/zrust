@@ -31,7 +31,7 @@ CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, 
 ```sh
 zig-out/bin/zrust build tests/run-pass/exit42.rs -C panic=abort -C default-linker-libraries -o a.out
 ./a.out; echo $?                                        # 42
-zig-out/bin/zrust build tests/run-pass/hello.rs && ./hello   # hello
+zig-out/bin/zrust build tests/run-pass/hello.rs && ./target/hello   # hello
 zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of every codegen unit, print the paths
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
