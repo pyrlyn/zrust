@@ -210,7 +210,6 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             }
             helpers = args[at];
-            atomics.enabled = true;
         } else if (std.mem.eql(u8, arg, "--helpers-from")) {
             at += 1;
             if (at >= args.len) {
@@ -242,6 +241,9 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
     }
+
+    if (check) helpers = null;
+    atomics.enabled = helpers != null;
 
     options.verify = verifyRequested(init.environ_map.get(verify_env)) catch {
         std.debug.print("zrust-codegen: {s} is `{s}`; set it to 1 or leave it empty\n", .{ verify_env, init.environ_map.get(verify_env).? });

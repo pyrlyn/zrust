@@ -26,3 +26,7 @@ if "$codegen" --in "$unit" --out "$work/standalone.o" 2>"$work/refusal"; then
     exit 1
 fi
 grep -q 'atomic_.*is not supported by zjit' "$work/refusal"
+
+# Checking modules must not copy or regenerate helpers from a previous compilation.
+"$codegen" --check --in "$unit" --helpers-from "$work/helpers.o" --helpers "$work/checked.o" > /dev/null
+test ! -e "$work/checked.o"
