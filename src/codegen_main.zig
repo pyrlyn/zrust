@@ -269,8 +269,8 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });
             return 2;
         };
-        // The keys of the cache name the LLVM that would compile a module, so the cache loads it whatever the build
-        // goes on to need; without it the build goes on without the cache.
+        // Mixed/LLVM keys name the LLVM that may compile a module. Explicit strict native objects use
+        // their own executable-only keys; LLVM is not needed merely to open the cache.
         if (try cacheSalt(init.arena.allocator(), init.io, options)) |process_salt| {
             cache = object_cache.Cache.open(init.io, cache_path, process_salt, max_bytes);
         } else {
@@ -513,12 +513,24 @@ fn process(
         if (!cache_everything and !straight_to_llvm) break :lookup null;
         const module_key = object_cache.key(&open.salt, input);
         if (open.fetch(io, &module_key, out_path)) {
-            backend_audit.current.record(.cache);
-            fetchedHelpers(arena, io, input, out_path) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Unavailable => return .{ .failed = try std.fmt.allocPrint(results, "{s}: {s}", .{ unit.in, llvm_library.whyUnavailable() }) },
+            const recovered = recovered: {
+                fetchedHelpers(arena, io, input, out_path) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Unavailable => {
+                        // A strict native cache can exist without LLVM. If an unsupported object format
+                        // still needs LLVM inspection, recompile this unit, as a cold strict build would.
+                        if (options.backend == .zjit) break :recovered false;
+                        return .{ .failed = try std.fmt.allocPrint(results, "{s}: {s}", .{ unit.in, llvm_library.whyUnavailable() }) };
+                    },
+                    error.Unreadable => break :recovered options.backend != .zjit,
+                };
+                break :recovered true;
             };
-            return .compiled;
+            if (recovered) {
+                backend_audit.current.record(.cache);
+                return .compiled;
+            }
+            open.rejectHit();
         }
         break :lookup module_key;
     };
@@ -595,13 +607,9 @@ fn fetchedHelpers(
     io: std.Io,
     input: []const u8,
     out_path: []const u8,
-) error{ OutOfMemory, Unavailable }!void {
+) error{ OutOfMemory, Unavailable, Unreadable }!void {
     if (!atomics.enabled) return;
-    const found = addHelpersOf(io, out_path) catch |err| switch (err) {
-        error.OutOfMemory, error.Unavailable => |passed| return passed,
-        // An object the cache gave must be one this program wrote; the linker will say what is wrong with it.
-        error.Unreadable => return,
-    };
+    const found = try addHelpersOf(io, out_path);
     if (found == 0 or atomics.registry.hasTarget()) return;
     var diagnostic: zrmir.Diagnostic = .{};
     const module = zrmir.load(arena, input, &diagnostic) catch |err| switch (err) {
@@ -654,18 +662,19 @@ test goesToLlvm {
 /// that half loaded, the code generator asked for and the kind of output. Null when there is no LLVM half to load
 /// (`llvm_library.whyUnavailable` says why): nothing then says which LLVM the objects of the cache would be from.
 fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !?object_cache.Digest {
-    const loaded = llvm_library.get(io) catch return null;
-    const llvm_version = llvm_library.llvmVersion(io) catch return null;
-    const path = try std.process.executablePathAlloc(io, arena);
-    const cwd = std.Io.Dir.cwd();
-    const program = try cwd.readFileAlloc(io, path, arena, .unlimited);
-    const library = try cwd.readFileAlloc(io, loaded.path, arena, .unlimited);
-    const version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ llvm_version.major, llvm_version.minor, llvm_version.patch });
     // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
     const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
         "obj+helpers"
     else
         @tagName(options.output);
+    const path = try std.process.executablePathAlloc(io, arena);
+    const cwd = std.Io.Dir.cwd();
+    const program = try cwd.readFileAlloc(io, path, arena, .unlimited);
+    if (options.backend == .zjit) return object_cache.nativeSalt(program, output);
+    const loaded = llvm_library.get(io) catch return null;
+    const llvm_version = llvm_library.llvmVersion(io) catch return null;
+    const library = try cwd.readFileAlloc(io, loaded.path, arena, .unlimited);
+    const version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ llvm_version.major, llvm_version.minor, llvm_version.patch });
     return object_cache.salt(program, library, version, @tagName(options.backend), output);
 }
 

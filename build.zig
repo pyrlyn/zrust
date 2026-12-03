@@ -874,7 +874,7 @@ fn addLlvmOnDemandTests(
             .stderr = ".zrmir: cannot load ",
             .exit_code = 1,
         },
-        // The object cache names the LLVM in its keys, so it is what goes, and the build goes on.
+        // The default (auto) object cache still names LLVM in its keys; it remains disabled without the library.
         .{
             .name = "go on without the object cache when the LLVM half is missing",
             .object_cache = true,
@@ -908,6 +908,29 @@ fn addLlvmOnDemandTests(
         run.expectExitCode(case.exit_code);
         step.dependOn(&run.step);
     }
+
+    const lone_cache = b.addSystemCommand(&.{"sh"});
+    lone_cache.addFileArg(b.path("tests/support/native-cache-lone.sh"));
+    lone_cache.addFileArg(lone);
+    lone_cache.addDirectoryArg(modules);
+    lone_cache.has_side_effects = true;
+    lone_cache.expectStdOutMatch("lone strict native cache ok");
+    lone_cache.expectExitCode(0);
+    b.step("test-native-cache-lone", "Check strict native caching with no LLVM half").dependOn(&lone_cache.step);
+    step.dependOn(&lone_cache.step);
+
+    const segregation = b.addSystemCommand(&.{"sh"});
+    segregation.addFileArg(b.path("tests/support/cache-provider-segregation.sh"));
+    segregation.addFileArg(b.graph.path(.install_bin, "zrust"));
+    segregation.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    segregation.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+    segregation.step.dependOn(b.getInstallStep());
+    segregation.has_side_effects = true;
+    segregation.expectStdErrMatch(dump_warning);
+    segregation.expectStdOutMatch("cache provider segregation ok");
+    segregation.expectExitCode(0);
+    b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
+    step.dependOn(&segregation.step);
 
     const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
     lone_version.addFileArg(lone);

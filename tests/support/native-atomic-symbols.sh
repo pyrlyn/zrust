@@ -32,10 +32,17 @@ export ZRUST_OBJECT_CACHE="$work/cache"
 for phase in cold warm; do
     "$codegen" --in "$unit" --out "$work/$phase.o" --helpers "$work/$phase.helpers.o" 2>"$work/cache-$phase.log"
 done
-grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=1 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=1' "$work/cache-cold.log"
-grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 llvm_load=1 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=1' "$work/cache-warm.log"
+grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/cache-cold.log"
+grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/cache-warm.log"
 cmp "$work/cold.o" "$work/warm.o"
 cmp "$work/cold.helpers.o" "$work/warm.helpers.o"
+# The same executable bytes in a directory with no lib beside it have the same strict native key.
+mkdir -p "$work/lone/bin"
+cp "$codegen" "$work/lone/bin/zrust-codegen"
+"$work/lone/bin/zrust-codegen" --in "$unit" --out "$work/lone.o" --helpers "$work/lone.helpers.o" 2>"$work/lone.log"
+grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/lone.log"
+cmp "$work/warm.o" "$work/lone.o"
+cmp "$work/warm.helpers.o" "$work/lone.helpers.o"
 
 # A malformed recognized symbol table must fail, not quietly lose the helper set.
 printf '\317\372\355\376' >"$work/bad.o"

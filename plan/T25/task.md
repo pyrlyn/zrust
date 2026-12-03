@@ -389,3 +389,29 @@ and no registry mutation); the final full compiler rebuild and end-to-end
 `test-native-atomic-symbols` passed again, including byte-identical cold/warm cache
 and legacy/native helper-object parity. A fresh warm/edit Tokio audit is pending
 shared-machine scheduling.
+
+### Strict native object-cache identity (focused verification; full provider test pending)
+
+The warm cache fixture still observed an LLVM version and provider-load request solely
+because all cache salts included the dynamic LLVM half. Explicit `ZRUST_BACKEND=zjit`
+cannot fall back for a CGU: unsupported inputs fail, and optimized/non-object inputs are
+rejected. Atomic helper objects are regenerated separately, not cached as CGUs. The
+native machine code and helper-call ABI are both covered by the executable bytes.
+Thus a new versioned strict-native salt domain covers executable bytes, output kind
+(including obj+helpers) and module bytes, and is distinct from every mixed/LLVM/old
+strict domain. Mixed/LLVM salt algorithm and entry layout do not change. Old strict
+keys miss safely; no cache migrations, deletions or shared-directory changes.
+
+Where a fetched strict object still needs unavailable LLVM inspection (for example,
+ELF with helper capability enabled), rejecting the hit and recompiling preserves
+cold-build behavior; malformed/unreadable helper recovery is also a strict miss.
+Mixed/LLVM inspection behavior is unchanged. The rustc incremental identity
+continues to hash the LLVM half's bytes conservatively, without loading it.
+
+All 12 object-cache Zig tests passed, including strict-vs-mixed/old-strict namespace,
+executable rebuild, output/helper capability and module invalidation, and rejected
+hit accounting. Added CI/end-to-end cases for a lone executable with no LLVM library,
+native helper cache hit with that lone executable, and a cached auto-fallback CGU
+that explicit strict must refuse. Updated the existing unsupported helper contract
+to retain LLVM helper generation but not LLVM version. Full local rebuild and
+these provider cases remain pending the shared machine's heavy build slot.

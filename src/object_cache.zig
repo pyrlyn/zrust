@@ -1,4 +1,4 @@
-//! A cache of the object files LLVM writes, keyed by what they are made from: the bytes of a ZRMIR module and
+//! A cache of the object files ZRust writes, keyed by what they are made from: the bytes of a ZRMIR module and
 //! everything outside of it that decides the object (this program and its LLVM half, the LLVM that half loads, the
 //! code generator and the kind of output asked for). A module that comes again, in another compilation, another target directory or another
 //! checkout, is copied out of the cache instead of being compiled. `docs/ZRMIR.md` §8 describes it.
@@ -52,8 +52,19 @@ pub fn salt(
     backend: []const u8,
     output: []const u8,
 ) Digest {
+    return hashParts(&.{ layout_version, program, library, llvm_version, backend, output });
+}
+
+/// Explicit strict zjit objects are always written by the native executable, never by LLVM. Its helpers are
+/// generated separately; their symbol ABI is part of this executable. Keep this namespace disjoint from every
+/// mixed/LLVM cache, including older strict keys, and distinguish obj+helpers from standalone objects.
+pub fn nativeSalt(program: []const u8, output: []const u8) Digest {
+    return hashParts(&.{ "zrust-object-cache-native-1", program, "zjit", output });
+}
+
+fn hashParts(parts: []const []const u8) Digest {
     var hash = Hash.init(.{});
-    for ([_][]const u8{ layout_version, program, library, llvm_version, backend, output }) |part| {
+    for (parts) |part| {
         // Each part is preceded by its length, so that no two different lists of parts hash the same bytes.
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, part.len, .little);
@@ -146,6 +157,12 @@ pub const Cache = struct {
         }
         _ = cache.hits.fetchAdd(1, .monotonic);
         return true;
+    }
+
+    /// A fetched object whose helper set could not be recovered is unusable. Report it as a miss.
+    pub fn rejectHit(cache: *Cache) void {
+        _ = cache.hits.fetchSub(1, .monotonic);
+        _ = cache.misses.fetchAdd(1, .monotonic);
     }
 
     /// Copies the object file at `out_path`, just compiled, into the cache as the entry of `module_key`.
@@ -275,6 +292,24 @@ test "a key depends on the module and on everything in the salt, and on nothing 
     try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&base, module ++ " ")));
 }
 
+test "strict native cache identity is disjoint from every LLVM-capable namespace" {
+    const program = "native executable bytes";
+    const module = "{\"magic\":\"ZRMIR\",\"version\":11}";
+    const base = nativeSalt(program, "obj");
+    try testing.expectEqual(key(&base, module), key(&nativeSalt(program, "obj"), module));
+    const other = [_]Digest{
+        nativeSalt(program ++ "rebuilt", "obj"),
+        nativeSalt(program, "obj+helpers"),
+        nativeSalt(program, "llvm-ir"),
+        salt(program, "library", "22.1.8", "auto", "obj"),
+        salt(program, "library", "22.1.8", "llvm", "obj"),
+        salt(program, "library", "22.1.8", "zjit", "obj"),
+        salt(program, "", "", "zjit", "obj"),
+    };
+    for (other) |digest| try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&digest, module)));
+    try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&base, module ++ " edited")));
+}
+
 test peekOptLevel {
     try testing.expectEqualStrings("none", peekOptLevel("{\"magic\":\"ZRMIR\",\"target\":{},\"opt_level\":\"none\",\"x\":1}").?);
     try testing.expectEqualStrings("aggressive", peekOptLevel("{\"opt_level\":\"aggressive\"}").?);
@@ -322,6 +357,9 @@ test "a stored object is fetched again, and a missing one is a miss" {
     try testing.expectEqual(1, cache.hits.load(.monotonic));
     try testing.expectEqual(1, cache.misses.load(.monotonic));
     try testing.expectEqual(1, cache.stored.load(.monotonic));
+    cache.rejectHit();
+    try testing.expectEqual(0, cache.hits.load(.monotonic));
+    try testing.expectEqual(2, cache.misses.load(.monotonic));
 }
 
 test "trimming removes the least recently used entries first" {
