@@ -3350,7 +3350,7 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -3358,7 +3358,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
-            .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
+            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -3390,6 +3390,18 @@ const Body = struct {
                 const bytes = try b.arithImm(.mul, count.v, @intCast(element.size));
                 const moved = try b.arith(.add, from.v, bytes);
                 try b.write(destination, .{ .scalar = .{ .v = moved, .kind = try b.scalarAt(destination, "a pointer") } });
+            },
+            // ptr_mask<T>(*const T, usize) -> *const T is a thin pointer whose address bits
+            // are ANDed with the mask. This does not dereference the result or assert it is in bounds;
+            // the native backend carries pointer values in full-width general-purpose registers.
+            .ptr_mask => {
+                const pointer = try b.scalarOf(&args[0], .pointer);
+                const mask = try b.scalarOf(&args[1], .int);
+                const kind = try b.scalarAt(destination, "a masked pointer");
+                if (kind.primitive != .pointer or mask.kind.primitive.int.bits != word * 8 or mask.kind.primitive.int.signed) {
+                    return b.malformed("`ptr_mask` requires a thin pointer and an unsigned pointer-width mask", .{});
+                }
+                try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"and", pointer.v, mask.v), .kind = kind } });
             },
             .saturating_add, .saturating_sub => {
                 const left = try b.scalarOf(&args[0], .int);

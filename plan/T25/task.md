@@ -419,3 +419,27 @@ and `test-helpers`. The exact same bitwise ZRMIR compiled and fetched from a scr
 cache using a copy of codegen with no LLVM half; cold native=1 and warm cache=1,
 both zero LLVM service requests, byte-identical CGU/helper to the original old-cache
 baseline. No change to mixed/LLVM cache identity or the whole-backend fallback.
+
+### Native ptr_mask lowering (focused fixture; full native verification pending)
+
+Fresh bitwise-stage Tokio reported two `ptr_mask` refusals in two CGUs, one a sole
+blocker (the std rwlock queue read_unlock closure in tokio itself; the other is in
+proptest). This is a smaller narrow native lowering than a target-specific instruction
+barrier. The pinned core intrinsic signature is `ptr_mask<T>(*const T, usize) -> *const T`;
+`ptr::mask` for mutable or const thin pointers masks the address while retaining
+provenance. ZJIT represents supported pointers as full 64-bit general-purpose values,
+so lowering is an ordinary pointer-width AND and write to a pointer-typed result,
+with explicit thin pointer and unsigned pointer-width mask validation. No dereference,
+alignment assertion, metadata or integer-address exposure is introduced by lowering.
+
+The dedicated fixture iterates all low four tag bits inside a 16-byte aligned
+allocation, recovers and dereferences through the original provenance, compares all-one,
+zero, alternating and high-bit masks as addresses (never dereferencing invalid masks),
+and verifies a recovered pointer can write the original allocation. Both const and
+mutable pointer APIs are exercised. Pinned stock Rust ran it successfully; optimized
+stock ARM64 assembly is AND X0,X0,X1 / RET, independently confirmed by llvm-mc
+(0x8a010000, 0xd65f03c0). The previous mixed ZRust ran the fixture with 1 native and
+1 LLVM CGU; precisely two refusals, both ptr_mask. Added strict provider contract.
+The native implementation and fixture await the coordinated compiler rebuild and
+actual strict audit; no new real-workload coverage number yet. ISB remains separate
+because it needs a target-specific side-effecting instruction/barrier contract.
