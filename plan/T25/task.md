@@ -564,3 +564,29 @@ all 13 provider contracts; passed. Fresh same pinned Tokio subset:
 59→63/84, LLVM loads25→21, linker-kept refusals5→0, total796→791. No helper/
 inspection/version/cache requests. Actual retained tokio_macros object confirms
 NoDeadStrip0x20 on the native registration symbol; cross-platform CI pending.
+
+### Direct 128-bit tags and population count
+
+Exact frontend-only bitflags dump confirmed type 161 `Option<u128>` and
+181 `Option<i128>` are size32/align16, direct unsigned 128-bit tags at offset
+0 and payloads at offset16. Their six sole aggregate refusals enter
+`setDiscriminant` after writing the payload. Store both tag halves; direct
+scalar result <=64 reads the low half, matching resize/truncation semantics.
+Wide niche tags, wide discriminant result and direct pair ABI remain refused.
+`ctpop` of either signedness adds each existing 64-bit popcount. Other wide
+bit-count intrinsics remain refused. Stock and rebuilt strict fixture passed,
+2/2 native CGUs and no LLVM/cache; all fourteen provider contracts passed.
+Fresh same pinned Tokio subset: 149/149, native CGUs841→843/891,
+LLVM compilation50→48, native-only processes63→64/84, LLVM loads21→20,
+total refusals791→775, integer128 refusals21→7, ctpop128 refusals2→0.
+Actual bitflags exact CGU now native. No helper/inspection/version/cache;
+zero incomplete/orphans. Cross-platform CI pending.
+
+Packed Darwin narrow stack remains a separate dependency gate: all seven
+refusals are three syn CGUs. The pinned ZJIT IR conflates integer virtual
+register width and ABI argument placement (`abi.place`, `callPlaces`,
+`paramPlaces`); GP stack loads/stores are 8-byte instructions. Correct future
+support requires optional per-argument ABI width and extension metadata on
+calls and definitions, including indirect target and x8 sret exclusion,
+width-appropriate loads/stores, frame size/alignment, and caller/callee
+interoperation tests. Do not remove `stackFits` merely to improve coverage.

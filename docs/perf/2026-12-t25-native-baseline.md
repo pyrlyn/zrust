@@ -621,3 +621,51 @@ maximum RSS519,241,728 bytes; single sample, no speed claim. Exact retained
 log SHA-256 `ec2aaf605515d546accdf83fec06e726b1cf4c14dcef2bab6ae5a266afb89e54`,
 codegen SHA-256 `7bc5474e90f8b8a6074387ffca8edf739f79cb20f1a5b11d16f23bb236e92ab5`.
 Cross-platform CI remains pending.
+
+## Native direct 128-bit enum tags and population count
+
+A bounded frontend-only dump of bitflags 2.13.2 at the same CGU identifier
+`bitflags.2981ed999d5d1e70-cgu.0` identified the sole blocker precisely: all
+six original aggregate refusals construct `Option<u128>` or `Option<i128>`.
+Both have size 32, alignment 16, direct unsigned 128-bit tag at offset 0
+(None=0, Some=1) and 128-bit payload at offset 16. They are not niche tags or
+unsupported direct aggregate calls. The native path stores the full two-word
+128-bit direct tag, and when reading a direct tag into a scalar discriminant
+of at most 64 bits, reads its low half (exact truncation). Wide niche tags and
+pair ABI lowering are unchanged. Population count uses the sum of counts of
+the two disjoint halves, signedness irrelevant. Other wide bit-count
+intrinsics retain the existing refusal.
+
+The old strict fixture refused `ctpop`; pinned stock fixture passed. Exact
+fixture dump showed Some/None aggregates and subsequent discriminant read.
+The first local run caught a missing intrinsic return edge, corrected before
+the final rebuild. Final compiler at `ca56bb311af84296f7f715043e51b4bc67502cb3`
+ran the strict fixture with 2/2 native CGUs, zero LLVM/cache requests, and
+matched stock for both signed and unsigned payloads, high-half-only and
+low-half-only bits, sign bit, all ones, zero and mixed patterns. All 14
+provider contracts passed.
+
+Same fresh pinned Tokio subset, original flags, two low-priority jobs:
+
+| Metric | Native Mach-O retention | Direct wide tags + ctpop |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 63 | 64 |
+| Native CGUs | 841 / 891 | 843 / 891 |
+| LLVM compile requests | 50 | 48 |
+| LLVM provider loads | 21 | 20 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 791 | 775 |
+| Wide integer refusals | 21 | 7 |
+| Wide ctpop refusals | 2 | 0 |
+
+Bitflags' exact former fallback unit now compiles natively. Native coverage
+94.61% refers only to this bounded workload, not whole-Rust parity. Both
+accounting scripts passed, zero incomplete/orphan records. Wall 15.17s, CPU
+26.88s, maximum RSS 517,783,552 bytes; single sample, no speed claim.
+Exact retained log SHA-256
+`b3b53c650b96cfae88347420063407de1b0c69ce33402f661e8f8b53425fd11d`,
+codegen SHA-256
+`2c82f10350187e4d62eaa2a61f0038f5b8984a4412b19959e19c0e370001d8ef`.
+Cross-platform CI remains pending.
