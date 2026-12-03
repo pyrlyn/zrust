@@ -486,3 +486,21 @@ code generator run of the tokio test build. Where the time goes now (busy sample
 its compiler 28%, the lowering 19% and writing the object 4%; LLVM, for the six units of seventeen that zjit refuses,
 34%; decoding and validating ZRMIR 9%. zjit's parser (sped up in pyrlyn/zjit#96) now reads only the two shims of a
 crate, so that change no longer matters to a build.
+
+## Profiling the shim
+
+The shim runs inside rustc, so a crate's rustc is what to measure. Take the rustc command of one crate from
+`cargo test ... -v` (or keep it with a `RUSTC_WRAPPER`), run it again on its own under `/usr/bin/time -l`, and sample
+it with `sample <pid> 60 1 -file out.txt`. `ZRUST_CODEGEN_THREADS=1` keeps the code generator's share of the CPU time
+the same from run to run. In the call graph, `zrust_shim::encode::encode_cgu` is the encoding of the units, and the
+closure of `codegen_crate` around it is their serializing (`binary::to_vec`) and the writing to the code generator.
+
+For `rt_common`, encoding is about a second of rustc's 4.6 s of CPU time. The tables of a module and the caches of a
+crate (`Table`, `CrateCache` in `shim/src/encode.rs`) hash their keys as rustc's own tables do (`FxHashMap`): with the
+standard library's SipHash, hashing was 82 to 102 ms of that second (five runs), not least because whole `FnAbi`
+values are keys, and it is now 6 to 18 ms. A table's ids are positions and no map is walked, so the stream does not
+depend on the hasher: it is byte for byte the same.
+
+Tried and left out: writing every unit into one buffer in place of one buffer per unit. It saved 9 ms of serializing
+on `rt_common`, and raised rustc's peak RSS by 3 MB, because the buffer of the largest unit stays while the later ones
+are encoded.
