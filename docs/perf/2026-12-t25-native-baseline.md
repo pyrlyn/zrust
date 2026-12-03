@@ -383,3 +383,42 @@ Tested code `ce7b3794e8ed628286912bb29d54a8cac6cc9590`; codegen SHA-256
 `90028dce48b1fe5bb213bb185329fd33f3a9b9ce6580ede420ad06f98c1d8a03`.
 Bounded real Tokio warm/edit audit and full cross-platform CI are still pending; no
 claim of removal of LLVM compile, inspection on other object formats, or cache identity.
+
+
+## Strict native cache identity without LLVM
+
+The previous native inspector removed object symbol inspection from strict ARM64 Mach-O
+cache hits, but cache startup still loaded LLVM and asked its version. A separate
+versioned strict-native key domain now hashes the native codegen executable, output kind
+(including helper capability) and the module bytes. No LLVM-produced CGU can be admitted
+in strict mode, and helper objects are regenerated separately. The old strict namespace
+misses safely; mixed/LLVM namespace and key formula remain unchanged. If a strict cache
+hit cannot recover helper symbols (e.g. an unsupported format with no LLVM installed),
+it is rejected and the module compiled normally, not a new warm-only build failure.
+
+All 12 standalone object-cache tests passed, including namespace segregation, rebuild,
+module and helper-capability invalidation, and hit rejection accounting. Full local
+compiler build from `0fbe85a7e62a5b78f0cba52887ca648815486371` passed. Four
+end-to-end targets passed: `test-native-cache-lone`, `test-cache-provider-segregation`,
+`test-native-atomic-symbols` and `test-helpers`. They include a native executable in an
+isolated directory with no LLVM half, cache-capability segregation, shared-directory
+auto fallback that still strictly refuses the unsupported ZRMIR, and the old helper set
+still requiring LLVM generation (without a version request).
+
+Independent direct run with the exact previously retained bitwise ZRMIR and a copy of
+the new codegen executable with **no LLVM half beside it**, fresh scratch cache:
+
+| Phase | Native CGUs | Hits | LLVM loads | Compile / helpers / inspection / version |
+|---|---:|---:|---:|---:|
+| Old cache cold | 1 | 0 | 1 | 0 / 0 / 0 / 1 |
+| Old cache warm (before native inspector) | 0 | 1 | 1 | 0 / 0 / 1 / 1 |
+| New strict native cold | 1 | 0 | 0 | 0 / 0 / 0 / 0 |
+| New strict native warm | 0 | 1 | 0 | 0 / 0 / 0 / 0 |
+
+Cold and warm CGU/helper objects were identical to one another and byte-for-byte
+identical to the original old cache outputs (CGU SHA-256 `f949f1e784df2eb394d9e6735b22a67f8a0e9e85373800d7589e3135e8c765c3`,
+helper SHA-256 `710884e94c1a3afb9d638b98b073800d95f45987f42d721ab6bb01863038ccd1`).
+New codegen SHA-256 `c3544ec58177a8fe579451be9fec5b8f389502b240b22a5e3b3aca45818d9d67`.
+This proves strict native-cache reuse for the supported fixture, not for mixed mode
+or all targets/helper sets. No real incremental Tokio or performance result in this
+slice; that and cross-platform CI remain pending.

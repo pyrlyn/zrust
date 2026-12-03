@@ -390,7 +390,7 @@ and no registry mutation); the final full compiler rebuild and end-to-end
 and legacy/native helper-object parity. A fresh warm/edit Tokio audit is pending
 shared-machine scheduling.
 
-### Strict native object-cache identity (focused verification; full provider test pending)
+### Strict native object-cache identity
 
 The warm cache fixture still observed an LLVM version and provider-load request solely
 because all cache salts included the dynamic LLVM half. Explicit `ZRUST_BACKEND=zjit`
@@ -413,5 +413,9 @@ executable rebuild, output/helper capability and module invalidation, and reject
 hit accounting. Added CI/end-to-end cases for a lone executable with no LLVM library,
 native helper cache hit with that lone executable, and a cached auto-fallback CGU
 that explicit strict must refuse. Updated the existing unsupported helper contract
-to retain LLVM helper generation but not LLVM version. Full local rebuild and
-these provider cases remain pending the shared machine's heavy build slot.
+to retain LLVM helper generation but not LLVM version. Full local rebuild and all four targeted provider cases passed:
+`test-native-cache-lone`, `test-cache-provider-segregation`, `test-native-atomic-symbols`,
+and `test-helpers`. The exact same bitwise ZRMIR compiled and fetched from a scratch
+cache using a copy of codegen with no LLVM half; cold native=1 and warm cache=1,
+both zero LLVM service requests, byte-identical CGU/helper to the original old-cache
+baseline. No change to mixed/LLVM cache identity or the whole-backend fallback.
