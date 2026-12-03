@@ -210,7 +210,6 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             }
             helpers = args[at];
-            atomics.enabled = true;
         } else if (std.mem.eql(u8, arg, "--helpers-from")) {
             at += 1;
             if (at >= args.len) {
@@ -242,6 +241,9 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
     }
+
+    if (check) helpers = null;
+    atomics.enabled = helpers != null;
 
     options.verify = verifyRequested(init.environ_map.get(verify_env)) catch {
         std.debug.print("zrust-codegen: {s} is `{s}`; set it to 1 or leave it empty\n", .{ verify_env, init.environ_map.get(verify_env).? });
@@ -321,6 +323,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
         var diagnostic: zrmir.Diagnostic = .{};
+        object_cache.unlinkOutput(io, path);
         atomics.registry.write(results, path, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.CodegenFailed => {
@@ -579,7 +582,12 @@ fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !ob
     var patch: c_uint = 0;
     llvm.LLVMGetVersion(&major, &minor, &patch);
     const llvm_version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ major, minor, patch });
-    return object_cache.salt(program, llvm_version, @tagName(options.backend), @tagName(options.output));
+    // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
+    const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
+        "obj+helpers"
+    else
+        @tagName(options.output);
+    return object_cache.salt(program, llvm_version, @tagName(options.backend), output);
 }
 
 test {

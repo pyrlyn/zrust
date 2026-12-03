@@ -43,6 +43,14 @@ const CACHE_VERBOSE_ENV: &str = "ZRUST_CACHE_VERBOSE";
 const CODEGEN_CACHE_LINE: &str = "zrust-codegen: object cache:";
 /// The key of an object file among the files of a work product, as rustc's own code generators save it.
 const OBJECT_WORK_PRODUCT: &str = "o";
+/// The file the `zrust` driver wants the crate's size in: it decides from it whether rustc compiles the crate
+/// incrementally the next time (`src/incremental.zig`).
+const SIZE_FILE_ENV: &str = "ZRUST_CRATE_SIZE_FILE";
+/// What one body of the crate (a function, a closure, a constant) adds to the crate's size, in the unit of rustc's
+/// size estimate of a codegen unit. The estimate counts the code that is generated; type checking and borrow checking
+/// a body are in no estimate, and they are most of what a crate with much code of its own and little generated code
+/// costs to compile again (docs/perf/2026-12-incremental-choice.md).
+const BODY_SIZE: usize = 100;
 /// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
 const BACKEND_ENV: &str = "ZRUST_BACKEND";
 /// The file in an incremental session directory that says which ZRust made its work products.
@@ -102,6 +110,7 @@ impl CodegenBackend for ZrustBackend {
         }
 
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
+        record_size(tcx, codegen_units);
         let outputs = tcx.output_filenames(());
         let cpu = self.target_cpu(tcx.sess);
         let zrmir_only = is_set(ZRMIR_ONLY_ENV);
@@ -114,6 +123,13 @@ impl CodegenBackend for ZrustBackend {
         let reuse: Vec<CguReuse> = if zrmir_only || !same_backend {
             vec![CguReuse::No; codegen_units.len()]
         } else {
+            // A unit's task reads `codegen_unit`, which rustc cannot run again from its dependency node alone (the
+            // key is a name): left for the check below to settle, it would count as changed in every unit as soon as
+            // the partitioning differs anywhere, and no unit would be reused. Asked for here, each is settled on its
+            // own, as rustc's own backends do.
+            for cgu in codegen_units {
+                tcx.ensure_ok().codegen_unit(cgu.name());
+            }
             codegen_units.iter().map(|cgu| determine_cgu_reuse(tcx, cgu)).collect()
         };
         // The dependency graph only sees the queries a unit's own encoding runs: what one unit put in a cache shared
@@ -395,6 +411,23 @@ fn backend_identity() -> String {
     }
     std::env::var(BACKEND_ENV).unwrap_or_default().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Writes the crate's size where the driver asked for it, if it did: rustc's own size estimates of the units and
+/// `BODY_SIZE` for each body of the crate, which together follow what the crate costs to compile and so what
+/// compiling incrementally can save. A file that cannot be written leaves the crate's size unknown to the driver,
+/// which then compiles it without `-C incremental`.
+fn record_size(tcx: TyCtxt<'_>, codegen_units: &[CodegenUnit<'_>]) {
+    let Some(path) = std::env::var_os(SIZE_FILE_ENV).filter(|path| !path.is_empty()).map(PathBuf::from) else { return };
+    let generated: usize = codegen_units.iter().map(CodegenUnit::size_estimate).sum();
+    let size = generated.saturating_add(tcx.mir_keys(()).len().saturating_mul(BODY_SIZE));
+    let incremental = if tcx.sess.opts.incremental.is_some() { "on" } else { "off" };
+    report_cache(&format!("zrust: {}: size {size}, incremental compilation {incremental}", tcx.crate_name(LOCAL_CRATE)));
+    // The newline ends the number: the driver takes a file without it for one cut short, not for a smaller crate.
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, format!("{size}\n")));
+    if let Err(error) = written {
+        tcx.dcx().warn(format!("zrust: cannot record the size of the crate in {}: {error}", path.display()));
+    }
 }
 
 /// The identity the previous incremental session recorded, if there is one.

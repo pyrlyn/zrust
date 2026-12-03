@@ -8,7 +8,7 @@
 | LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`), Linux and macOS only | Code generation in `zrust-codegen`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
 | rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | mise (`rust` in `mise.toml`; the same pin is in `rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup, which mise's rust backend uses | https://github.com/rust-lang/rust |
 | rustup | installed by mise's rust backend when missing | `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
-| python3 | host `PATH` (the benchmark scripts need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness`, `zjit-coverage` and `target-size` | https://github.com/python/cpython |
+| python3 | host `PATH` (the benchmarks and smoke checks need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness`, `zjit-coverage`, `target-size` and `tests/support/docs.py` | https://github.com/python/cpython |
 
 ## mise
 
@@ -24,7 +24,7 @@
 | --- | --- |
 | `mise run build` | `zig build` |
 | `mise run test` | `zig build test` |
-| `mise run smoke` | version checks of `zrust` and `zrust-codegen`, and a listing of `zig-out/lib` |
+| `mise run smoke` | version checks of `zrust` and `zrust-codegen`, a listing of `zig-out/lib`, and documentation checks |
 | `mise run ci` | `build`, then `test`, then `smoke` (Linux and macOS CI) |
 | `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |
@@ -49,7 +49,7 @@ Jobs, all without `continue-on-error`:
 
 | Job name | Runner | When it runs | Commands |
 | --- | --- | --- | --- |
-| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run build`, `mise run test`, `mise run smoke` |
+| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run ci` (build, test, smoke in order) |
 | `build (macos-latest)` | `macos-latest` | after Linux is green, in parallel with Windows | same as Linux |
 | `build (windows-latest)` | `windows-latest` | after Linux is green, in parallel with macOS | `mise run ci-windows` |
 

@@ -1,5 +1,7 @@
 # ZRust on tokio: clean-build benchmark
 
+The same clean build can also be run with [zbmk](https://github.com/pyrlyn/zbmk) and drawn with [pyrlyn-charts](https://github.com/pyrlyn/benchcharts); see [benchmarks/ZBMK.md](benchmarks/ZBMK.md). The numbers in this document still come from `scripts/bench_tokio.py`.
+
 ZRust builds tokio's whole test build, every dependency, build script and proc macro included, and all
 1,607 tests of its 190 test binaries pass. This page compares the build with stock rustc's.
 
@@ -459,6 +461,76 @@ bytes. On real modules: `zrust-codegen --check` reads a binary module and writes
 all 1,034 modules of the streams captured from the tokio build, so the writer in Zig gives the bytes the writer in Rust
 gave. `ZRUST_KEEP_ZRMIR=1` still keeps the units as JSON, which did not change.
 
+## A subprogram's linkage name by reference, no type names (T22.5)
+
+From version 11 of the format a subprogram refers to the symbol that has its mangled name where the module has one, and
+a build sends no name for a type: `zrust-codegen` writes the placeholder itself in a message that names the type
+(`docs/ZRMIR.md` §2, §9). Main at `db70a38`, T22.4 and T22.5 on top of it, alternating, median of 3 with the three in
+brackets (of 9 for rustc on `rt_common`, with the lowest and the highest); M3 Max, load average 7 to 48.
+
+| | main | T22.4 | T22.5 | to T22.4 |
+| --- | ---: | ---: | ---: | ---: |
+| Stream to the code generator, clean tokio test build (274 runs) | 550.1 MB | 409.9 MB | 339.6 MB | -17.2% |
+| Stream of `rt_common`, the largest unit | 89.2 MB | 68.6 MB | 55.5 MB | -19.1% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.74 (1.70, 1.74, 1.77) | 1.76 (1.65, 1.76, 1.78) | 1.68 (1.68, 1.64, 1.68) | noise |
+| the same: peak RSS, MB | 195.0 | 175.3 | 162.9 | -7.1% |
+| The 274 code generator runs replayed, 4 threads each: CPU, s, sum | 16.62 (16.66, 16.61, 16.62) | 16.30 (16.50, 16.30, 16.23) | 16.60 (16.60, 16.34, 16.80) | noise |
+| the same: largest peak RSS of a run, MB | 260.9 (260.9, 260.9, 260.9) | 243.3 (242.3, 243.3, 243.3) | 231.8 (231.8, 231.6, 233.0) | -4.7% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 4.70 (4.52 to 4.78) | 4.66 (4.39 to 4.84) | 4.72 (4.36 to 4.81) | noise |
+| the same: peak RSS, MB | 517.0 (513.4 to 520.5) | 518.2 (514.8 to 520.0) | 512.2 (510.0 to 515.0) | -1.2% |
+| Clean tokio test build: wall, s | 13.46 (13.43, 13.46, 17.09) | 13.40 (14.02, 13.12, 13.40) | 13.01 (13.01, 16.43, 11.86) | noise |
+| the same: CPU, s | 108.26 (106.88, 108.26, 110.22) | 107.56 (107.56, 107.84, 106.56) | 108.52 (108.52, 110.95, 107.19) | noise |
+| the same: peak RSS, MB | 643.6 (643.6, 628.8, 652.1) | 626.6 (625.7, 626.6, 635.0) | 638.8 (648.4, 638.8, 628.2) | noise |
+
+What it buys is memory, on both sides of the pipe: the code generator peaks 12.4 MB lower on `rt_common`, about what its
+stream shrank by, and rustc 6 MB lower, as the shim holds neither a second copy of the mangled names nor a placeholder
+for every type. It buys no time: the bytes that are gone were strings, which the reader takes without copying them, and
+the shim looks every subprogram's symbol up where it used to copy a name. The stream is 38.3% smaller than main's.
+
+Main has since taken zjit 0.4.0, T22.1, T22.3 and T22.4 (`3493e6f`). That main and T22.5 merged with it, measured the
+same way, load average 22 to 30:
+
+| | main `3493e6f` | T22.5 | |
+| --- | ---: | ---: | ---: |
+| Stream to the code generator, clean tokio test build (274 runs) | 409.9 MB | 339.6 MB | -17.2% |
+| Stream of `rt_common`, the largest unit | 68.6 MB | 55.5 MB | -19.1% |
+| Code generator alone on `rt_common`, 1 thread: CPU, s | 1.01 (0.98, 1.01, 1.02) | 0.99 (0.99, 0.98, 1.01) | noise |
+| the same: peak RSS, MB | 176.0 | 163.5 | -7.1% |
+| The 274 code generator runs replayed, 4 threads each: CPU, s, sum | 12.89 (12.79, 12.89, 12.93) | 13.05 (12.80, 13.06, 13.05) | noise |
+| the same: largest peak RSS of a run, MB | 274.9 (274.9, 276.6, 272.9) | 262.4 (279.6, 261.7, 262.4) | -4.5% |
+| rustc on `rt_common`, 1 codegen thread: CPU, s | 3.91 (3.82 to 3.99) | 3.93 (3.80 to 3.98) | noise |
+| the same: peak RSS, MB | 517.4 (512.8 to 519.2) | 512.9 (510.2 to 515.4) | -0.9% |
+| Clean tokio test build: wall, s | 13.79 (14.96, 13.79, 12.98) | 13.57 (14.40, 13.57, 13.24) | noise |
+| the same: CPU, s | 107.31 (105.13, 107.97, 107.31) | 106.67 (104.80, 108.61, 106.67) | noise |
+| the same: peak RSS, MB | 639.9 (647.8, 639.9, 627.0) | 628.0 (648.4, 625.1, 628.0) | noise |
+
+The same picture on the faster code generator: memory, no time. The largest run of the 274 depends on which units its
+four threads hold at once, and one replay of the three peaked above main's. All 1,201 objects the two builds share are
+byte-identical.
+
+The object files are the same: 1,201 of the 1,204 of a clean tokio test build are byte-identical to main's, and the
+other three are the probe crates `autocfg` compiles, which it names differently in every build. So is what a refusal
+says: the placeholder `zrust-codegen` writes is the text the shim used to send, and the shim replaces it with the name
+as before (the test `check that no type name placeholder reaches the user` of `zig build test`).
+
+To see it: `zig test src/zrmir.zig` has both forms of a linkage name and a type without a name, in JSON and in the
+binary form; `zrust-codegen --check` passes all 1,034 modules of the streams captured from the tokio build. `zig build
+test` checks it from end to end, through rustc, the shim and `zrust-codegen`, on `tests/run-pass/linkage_names.rs`,
+with and without `-O`:
+
+- `check the linkage names in the debug info of`: in the objects LLVM writes, every function that has code is at the
+  symbol its debug info names (`tests/support/linkage-names.sh` reads `llvm-dwarfdump` and `llvm-nm`), and the
+  functions the test knows are there: plain, generic, not mangled, and inlined away.
+- `check the forms of the linkage names of`: the dump has the `symbol` form for a function of the module and, under
+  `-O`, the `text` form for the one rustc inlined.
+- `compare the objects with and without the names of types of`: a build and the same build under `ZRUST_KEEP_ZRMIR=1`,
+  whose files name every type, write the same objects.
+- `send the code generator no placeholder for a type name`: a stand-in for `zrust-codegen` reads a build's stream and
+  finds none (45 in the two modules of `hello.rs` before this change).
+
+What is left in the stream: a mangled name that is in a module once is still written in full, and the names of one
+crate share long prefixes. A symbol that several units of a crate name is in each of them.
+
 ## Size of the target directory (T22.7)
 
 `scripts/target_size.py` says what a target directory is made of: bytes by kind of file, by section and link-edit
@@ -511,3 +583,21 @@ code generator run of the tokio test build. Where the time goes now (busy sample
 its compiler 28%, the lowering 19% and writing the object 4%; LLVM, for the six units of seventeen that zjit refuses,
 34%; decoding and validating ZRMIR 9%. zjit's parser (sped up in pyrlyn/zjit#96) now reads only the two shims of a
 crate, so that change no longer matters to a build.
+
+## Profiling the shim
+
+The shim runs inside rustc, so a crate's rustc is what to measure. Take the rustc command of one crate from
+`cargo test ... -v` (or keep it with a `RUSTC_WRAPPER`), run it again on its own under `/usr/bin/time -l`, and sample
+it with `sample <pid> 60 1 -file out.txt`. `ZRUST_CODEGEN_THREADS=1` keeps the code generator's share of the CPU time
+the same from run to run. In the call graph, `zrust_shim::encode::encode_cgu` is the encoding of the units, and the
+closure of `codegen_crate` around it is their serializing (`binary::to_vec`) and the writing to the code generator.
+
+For `rt_common`, encoding is about a second of rustc's 4.6 s of CPU time. The tables of a module and the caches of a
+crate (`Table`, `CrateCache` in `shim/src/encode.rs`) hash their keys as rustc's own tables do (`FxHashMap`): with the
+standard library's SipHash, hashing was 82 to 102 ms of that second (five runs), not least because whole `FnAbi`
+values are keys, and it is now 6 to 18 ms. A table's ids are positions and no map is walked, so the stream does not
+depend on the hasher: it is byte for byte the same.
+
+Tried and left out: writing every unit into one buffer in place of one buffer per unit. It saved 9 ms of serializing
+on `rt_common`, and raised rustc's peak RSS by 3 MB, because the buffer of the largest unit stays while the later ones
+are encoded.

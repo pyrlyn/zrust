@@ -2,15 +2,17 @@
 //!
 //! In a build the code generator reads a module's types for their layouts and kinds; their names only appear in what
 //! it says about a module it fails on or that zjit refuses. Printing the name of every type of every unit was a quarter
-//! of what encoding a unit cost, so a build sends a placeholder for each name instead and keeps the type itself. When
-//! the code generator's standard error comes back, the shim replaces the placeholders with the names. A dump (the
+//! of what encoding a unit cost, so a build sends no names and keeps the types themselves. The code generator then
+//! reports a type by a placeholder with its id, and when its standard error comes back, the shim replaces the
+//! placeholders with the names. A dump (the
 //! JSON of `ZRUST_KEEP_ZRMIR` or `ZRUST_ZRMIR_ONLY`) is read by people and by `zrust-codegen` on its own, so it keeps
 //! the printed names.
 
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty;
 
-/// How a placeholder starts: no type rustc prints contains it.
+/// How a placeholder starts: no type rustc prints contains it. The code generator writes placeholders
+/// (`TypeLabel` in `src/zrmir.zig`); `docs/ZRMIR.md` §9 has their form.
 pub const OPEN: &str = "<<zrust-type ";
 /// How a placeholder ends.
 pub const CLOSE: &str = ">>";
@@ -18,11 +20,6 @@ pub const CLOSE: &str = ">>";
 pub const REPORT_PREFIX: &str = "zrust-codegen: ";
 /// What follows the `--in` of the unit a line is about.
 const LABEL_END: char = ':';
-
-/// What a type is called where the module has no name for it: its id in the module's table of types.
-pub fn placeholder(id: u32) -> String {
-    format!("{OPEN}{id}{CLOSE}")
-}
 
 /// The name of a type as the code generator reports it, and as a module of a dump has it.
 pub fn print(ty: ty::Ty<'_>) -> String {
@@ -36,11 +33,10 @@ pub struct Deferred<'tcx> {
 }
 
 impl<'tcx> Deferred<'tcx> {
-    /// Takes the type with the next id and gives the placeholder for its name.
-    pub fn push(&mut self, id: u32, ty: ty::Ty<'tcx>) -> String {
+    /// Takes the type with the next id.
+    pub fn push(&mut self, id: u32, ty: ty::Ty<'tcx>) {
         assert_eq!(self.types.len(), id as usize, "types are named in the order of their ids");
         self.types.push(ty);
-        placeholder(id)
     }
 
     pub fn get(&self, id: u32) -> Option<ty::Ty<'tcx>> {
@@ -100,6 +96,11 @@ fn unit_of(rest: &str, labels: &[String]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the code generator calls the type `id` of a module that does not name it.
+    fn placeholder(id: u32) -> String {
+        format!("{OPEN}{id}{CLOSE}")
+    }
 
     fn labels() -> Vec<String> {
         vec!["a.cgu-1.zrmir".to_string(), "a.cgu-10.zrmir".to_string()]

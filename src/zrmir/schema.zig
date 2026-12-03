@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 10;
+pub const version = 11;
 
 /// What an id points into. `blocks`, `locals` and `scopes` belong to the body the id appears in, the rest to the module.
 pub const Table = enum {
@@ -159,7 +159,7 @@ pub const Namespace = struct {
 
 pub const Subprogram = struct {
     name: []const u8,
-    linkage_name: []const u8,
+    linkage_name: LinkageName,
     namespace: NamespaceId,
     span: SpanId,
     local_to_unit: bool,
@@ -167,10 +167,15 @@ pub const Subprogram = struct {
     main: bool,
 };
 
+pub const LinkageName = union(enum) {
+    symbol: struct { id: SymbolId },
+    text: struct { name: []const u8 },
+};
+
 // Types
 
 pub const Type = struct {
-    name: []const u8,
+    name: ?[]const u8,
     layout: ?LayoutId,
     kind: TypeKind,
 };
