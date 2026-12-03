@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 5
-readiness: 10%
+readiness: 20%
 agent: OpenAI / Pickme
 ---
 
@@ -21,8 +21,10 @@ APFS clones can share physical blocks, so acknowledge accounting uncertainty and
 
 - Goal: <=200,000,000 bytes after clean build and repeated edits/reverts, including necessary retained artifacts.
   Report logical and allocated results independently; compression that only lowers allocation is a separate outcome.
-- Preserve the current debug information, panic backtraces, function/source breakpoints, stepping and inlined frames.
-  Do not introduce strip, lower debuginfo, or remove live objects; verify variable/type debugging when implemented.
+- Preserve the current debug information, panic backtraces, function/source breakpoints and stepping.
+  Do not introduce strip, lower debuginfo, or remove live objects. As documented in `docs/ZJIT.md`, the current
+  backend emits line tables, not variable/type descriptions or separate frames for MIR-inlined code. Verify these
+  additional capabilities when implemented; do not claim they are supported by this baseline.
 - Preserve incremental reuse and correctness; report clean, one-crate, one-test, all-target and edit/revert wall/CPU
   times and peak RSS. Compare at least three alternating runs, record environmental load and exact flags.
 - Run the same Tokio test selection and compare pass/skip counts; run compiler tests and smoke checks.
@@ -59,3 +61,5 @@ APFS clones can share physical blocks, so acknowledge accounting uncertainty and
    If 200 MB remains unreachable under the constraints, report the measured lower bound and remaining blockers.
 
 The first PR adds the measurement foundation. Runtime/storage changes must follow evidence.
+
+Initial measured results: [T24 storage experiments](../../docs/perf/2026-12-t24-storage.md).

@@ -196,7 +196,7 @@ def print_storage(root):
     for label, row in [*sorted(rows.items()), ("TOTAL", total)]:
         print(f"{label:38}" + "".join(f"{row[field] / MB:13.2f}" for field in fields))
     print(f"Unique chunks: {total['unique_chunks']}; chunk references: {total['chunk_refs']}; files: {total['files']}")
-    print("Allocated blocks may double-count APFS clones; combined is an optimistic payload estimate.")
+    print("Allocated blocks may double-count APFS clones; combined is a fixed-grid payload estimate, not a lower bound.")
 
 
 def load_commands(data, base):
