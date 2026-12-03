@@ -31,7 +31,7 @@ python3 tests/support/docs.py
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
+run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
@@ -71,6 +71,14 @@ run = "python3 scripts/zjit_coverage.py"
 [tasks.test-zjit-coverage]
 description = "Test refusal inventory accounting without compiling Rust or Zig"
 run = "python3 -m unittest discover -s scripts -p test_zjit_coverage.py"
+
+[tasks.bench-backend-audit]
+description = "Compare real native, mixed and optimized fixtures against pinned stock rustc"
+run = "python3 scripts/bench_backend_audit.py"
+
+[tasks.test-bench-backend-audit]
+description = "Test backend baseline fixture accounting"
+run = "python3 -m unittest discover -s scripts -p test_bench_backend_audit.py"
 
 [tasks.backend-audit]
 description = "Summarize ZRUST_BACKEND_AUDIT codegen-process summaries"

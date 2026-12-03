@@ -1,0 +1,47 @@
+"""Fixture-assessment tests for the baseline harness."""
+
+import unittest
+
+import backend_audit
+import bench_backend_audit as harness
+
+
+def result(rc=0, stderr_extra="", **fields):
+    row = dict.fromkeys(backend_audit.FIELDS, 0)
+    row.update(success=int(rc == 0), units=2, native=2 if rc == 0 else 0)
+    row.update(fields)
+    summary = backend_audit.PREFIX + " " + " ".join(f"{key}={value}" for key, value in row.items())
+    return {"rc": rc, "seconds": 0.1, "stderr": (stderr_extra + summary + "\n").encode()}
+
+
+class BaselineAssessment(unittest.TestCase):
+    def test_native_requires_output_parity_and_no_helper_provider(self):
+        case = harness.CASES[0]
+        self.assertTrue(harness.assessment(case, result(), True)["passed"])
+        self.assertFalse(harness.assessment(case, result(), False)["passed"])
+        self.assertFalse(harness.assessment(case, result(llvm_helpers=1), True)["passed"])
+
+    def test_optimized_uses_llvm_and_strict_refuses(self):
+        self.assertTrue(harness.assessment(harness.CASES[1], result(native=0, llvm_compile=2), True)["passed"])
+        msg = "zrust-codegen: zjit writes only unoptimized object files\n"
+        self.assertTrue(harness.assessment(harness.CASES[2], result(1, msg), None)["passed"])
+        self.assertFalse(harness.assessment(harness.CASES[2], result(1, msg, llvm_compile=1), None)["passed"])
+
+    def test_mixed_requires_complete_refusal_sequence(self):
+        log = ("zrust-codegen: unit: LLVM, zjit refused it: cast is not supported by zjit\n"
+               "zrust-codegen: unit: refused 1/1 in the unit: cast is not supported by zjit\n")
+        case = harness.CASES[3]
+        self.assertTrue(harness.assessment(case, result(stderr_extra=log, native=1, llvm_compile=1), True)["passed"])
+        self.assertFalse(harness.assessment(case, result(stderr_extra=log.replace("1/1", "1/2"), native=1, llvm_compile=1), True)["passed"])
+
+    def test_helper_case_not_confused_with_native_only(self):
+        self.assertTrue(harness.assessment(harness.CASES[5], result(llvm_helpers=1), True)["passed"])
+        self.assertFalse(harness.assessment(harness.CASES[0], result(llvm_helpers=1), True)["passed"])
+
+    def test_missing_summary_and_wrong_unit_accounting_fail(self):
+        self.assertFalse(harness.assessment(harness.CASES[0], {"rc": 0, "seconds": 0.0, "stderr": b""}, True)["passed"])
+        self.assertFalse(harness.assessment(harness.CASES[1], result(native=0, llvm_compile=1), True)["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

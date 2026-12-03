@@ -84,6 +84,12 @@ in strict native mode. Treat that as measured evidence of an unmet requirement, 
 Keep real incremental parity tests separate from this cold audit. For a decisive negative test, run the isolated
 `zrust-codegen` executable copied without its LLVM library (as in `addLlvmOnDemandTests` in `build.zig`).
 
+For a bounded first baseline after building the checkout, run
+`mise run bench-backend-audit -- --out /path/to/new/scratch-directory`. It compares six small native,
+mixed, optimized, strict-refusal and atomic-helper cases; successful candidates execute and compare with
+pinned stock rustc. Raw build/run logs and per-case accounting are retained. An expected refusal is not
+native parity; no Tokio or full compiler workload runs in this fixture harness.
+
 ## How a body is lowered
 
 As in `function.zig`, but on zjit's IR: every local lives in a frame slot, every use loads it into a virtual register
