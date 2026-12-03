@@ -26,10 +26,12 @@ CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, 
 
 ## Usage
 
+`zrust build` writes to `target/` by default. Use `-o <file>`, `-o<file>` or `--out-dir <dir>` to choose another destination.
+
 ```sh
 zig-out/bin/zrust build tests/run-pass/exit42.rs -C panic=abort -C default-linker-libraries -o a.out
 ./a.out; echo $?                                        # 42
-zig-out/bin/zrust build tests/run-pass/hello.rs && ./hello   # hello
+zig-out/bin/zrust build tests/run-pass/hello.rs && ./target/hello   # hello
 zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of every codegen unit, print the paths
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
@@ -51,7 +53,7 @@ The driver starts the pinned nightly's rustc by the path `rustup which` gave whe
 
 Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free; `ZRUST_RUSTC=<path>` runs that rustc instead of the pinned nightly's (it must be that nightly's: the shim loads into no other); `ZRUST_OBJECT_CACHE=<dir>` keeps the object files LLVM writes in `<dir>`, keyed by a hash of the unit's ZRMIR, and reuses them instead of compiling an unchanged unit again (bounded by `ZRUST_OBJECT_CACHE_MAX_MB`, 10 GiB by default); `ZRUST_CACHE_VERBOSE=1` reports how many units came from rustc's incremental cache and from the object cache. [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
 
-Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again ([`docs/BENCH_TOKIO.md`](docs/BENCH_TOKIO.md#incremental-rebuilds) measures it).
+Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again (see [how the shim reuses objects](docs/ZRMIR.md#9-writing-the-shim)).
 
 ## Tests
 

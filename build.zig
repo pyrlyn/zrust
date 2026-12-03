@@ -95,6 +95,10 @@ pub fn build(b: *std.Build) void {
     const run_pass_step = b.step("test-run-pass", "Build and run the programs in tests/run-pass");
     test_step.dependOn(run_pass_step);
 
+    const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = zrust.root_module }));
+    test_step.dependOn(&driver_tests.step);
+    b.step("test-driver", "Run driver argument tests").dependOn(&driver_tests.step);
+
     const zrmir_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zrmir.zig"),
@@ -178,6 +182,19 @@ pub fn build(b: *std.Build) void {
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
     test_step.dependOn(addIncrementalHelpersTest(b));
+
+    const helpers = b.addSystemCommand(&.{"sh"});
+    helpers.addFileArg(b.path("tests/support/atomic-helpers.sh"));
+    helpers.addFileArg(b.graph.path(.install_bin, "zrust"));
+    helpers.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    helpers.addFileArg(b.path("tests/run-pass/atomics.rs"));
+    helpers.step.dependOn(b.getInstallStep());
+    helpers.has_side_effects = true;
+    helpers.expectStdErrMatch(dump_warning);
+    helpers.expectExitCode(0);
+    test_step.dependOn(&helpers.step);
+    b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
 }

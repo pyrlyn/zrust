@@ -1,6 +1,6 @@
 # ZRust — Project Plan
 
-> Status: **planning**. Nothing is implemented yet. This document is the canonical plan; `README.md` embeds it.
+> For implementation status, see the [README](../README.md). The [roadmap](../roadmap.md) lists approved future work.
 > "ZRust" is an unofficial, experimental project and is **not affiliated with or endorsed by the official Rust project or Rust Foundation**. "Rust" is a trademark of Rust Foundation ([trademark policy](https://rustfoundation.org/policy/rust-trademark-policy/)). "ZRust" still contains "Rust", so that policy may still apply; the name is provisional.
 
 ## 0. Goal and two tracks
@@ -150,7 +150,7 @@ docs/
 - **Two LLVMs in one process.** `librustc_driver` statically contains rustc's LLVM; loading a second libLLVM into the same process can clash. Mitigation: the Zig codegen runs **out of process** (`zrust-codegen` executable) and talks to the shim through `.zrmir` files.
 - **ABI correctness.** Use rustc's computed layouts and `FnAbi` (exported into ZRMIR) instead of reimplementing them, so objects link with the prebuilt std.
 - **Naming/trademark.** "Rust" is a Rust Foundation trademark; "ZRust" is less risky than the earlier working name but still contains "Rust", so the [Rust Foundation trademark policy](https://rustfoundation.org/policy/rust-trademark-policy/) may still apply. Review the name before any public release.
-- **License:** Apache License 2.0 — see [LICENSE](LICENSE).
+- **License:** Apache License 2.0 — see [LICENSE](../LICENSE).
 
 ## 6. References
 All links above were checked to resolve (HTTP 200) on 2026-11-26.

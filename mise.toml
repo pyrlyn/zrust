@@ -26,11 +26,12 @@ run = """
 zig-out/bin/zrust --version
 zig-out/bin/zrust-codegen --version
 ls -l zig-out/lib
+python3 tests/support/docs.py
 """
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-depends = ["build", "test", "smoke"]
+run = [{ task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
