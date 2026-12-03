@@ -51,7 +51,10 @@ standard error of a `zrust` build) and prints the units on zjit and on LLVM and 
 every refusal by reason, the units that have each reason, how many units have one, two or more distinct reasons, and
 the units each reason alone keeps on LLVM, which fixing it would move to zjit. A reason is the refusal with its names
 (types, symbols, files) replaced by `_`; kinds (an intrinsic, a cast, an operator) stay, and the atomic and SIMD
-intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share.
+intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share. For a complete level-2 refusal inventory,
+`--require-full-refusals` rejects missing, partial, or orphaned sequences; estimates of fixes count only complete
+observations. Repeated unit names in concatenated logs count as distinct observations. Coverage is of reported
+units only: LLVM-only optimized paths or reused objects may not emit a unit line. It is not a native-only proof.
 
 ```sh
 ZRUST_ZJIT_VERBOSE=2 cargo test -p tokio --features full --lib --tests --no-run 2> build.log

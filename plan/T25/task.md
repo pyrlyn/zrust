@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 5
-readiness: 0%
+readiness: 5%
 agent: OpenAI / Pickme
 ---
 
@@ -191,3 +191,11 @@ are separate explicit capability gates, not implied by host-conditional compilat
    operation, add the minimal lowering fixture in ZRust. If not, propose an upstream ZJIT capability and tests
    before changing the pin. Do not combine it with a blanket version bump or the Cargo Slim work.
 3. Obtain native-only O0 parity before choosing an optimizer pipeline or implementing a new link manifest.
+
+### First N0 implementation
+
+The refusal inventory now counts compilation observations rather than merging identical CGU names across
+concatenated logs, excludes incomplete sequences from fix projections, and provides `--require-full-refusals`
+to reject untrustworthy level-2 inventories. `mise run test-zjit-coverage` runs focused fixture tests without
+compiling Rust or Zig. This is not the native-only provider gate: direct LLVM and cached/reused units can be
+absent from the verbose log. Provider/helper accounting and a fresh real-workload inventory remain N0 work.
