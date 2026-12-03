@@ -3349,9 +3349,9 @@ const Body = struct {
             return b.unsupported("the LLVM intrinsic `{s}`", .{name});
         }
         if (call.args.len != 1) return b.malformed("`llvm.aarch64.isb` requires one immediate", .{});
-        const argument = &call.args[0];
-        if (argument.* != .constant) return b.unsupported("a nonconstant LLVM AArch64 ISB immediate", .{});
-        const c = &argument.constant;
+        const operand = &call.args[0];
+        if (operand.* != .constant) return b.unsupported("a nonconstant LLVM AArch64 ISB immediate", .{});
+        const c = &operand.constant;
         const layout = try b.sized(c.ty, "an ISB immediate");
         if (layout.size != 4 or layout.repr != .scalar or layout.repr.scalar.scalar.primitive != .int or c.value != .memory) {
             return b.malformed("`llvm.aarch64.isb` requires an i32 constant", .{});
