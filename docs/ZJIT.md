@@ -85,7 +85,7 @@ Keep real incremental parity tests separate from this cold audit. For a decisive
 `zrust-codegen` executable copied without its LLVM library (as in `addLlvmOnDemandTests` in `build.zig`).
 
 For a bounded first baseline after building the checkout, run
-`mise run bench-backend-audit -- --out /path/to/new/scratch-directory`. It compares seven small native,
+`mise run bench-backend-audit -- --out /path/to/new/scratch-directory`. It compares eight small native,
 mixed, optimized, strict-refusal and atomic-helper cases; successful candidates execute and compare with
 pinned stock rustc. Raw build/run logs and per-case accounting are retained. An expected refusal is not
 native parity; no Tokio or full compiler workload runs in this fixture harness.
@@ -196,7 +196,9 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   `zrust-codegen --helpers <file>` writes the helpers the units of the crate called into one more object of
   the crate (`src/codegen/atomics.zig`), weak/`linkonce_odr` and hidden, so that the crates of a program may each have
   the same one. On Apple AArch64, `atomics_native.zig` writes complete sets containing only aligned 8/16/32/64-bit
-  loads/stores or fences without LLVM, using baseline Armv8 LDR/STR, LDAR/STLR, full DMB ISH and leaf compact unwind.
+  loads/stores, fences, or wrapping fetch-add/sub without LLVM, using baseline Armv8 LDR/STR, LDAR/STLR, full
+  DMB ISH, LDXR/LDAXR + STXR/STLXR retry loops and leaf compact unwind. The RMW returns the old value, uses
+  only caller-saved registers, and does not depend on optional LSE instructions.
   The existing external helper call is a compiler barrier; the single-thread fence is a leaf return. Acquire loads
   and fences may be stronger than LLVM's target-specific LDAPR / DMB ISHLD. If *any* helper is unsupported (e.g. CAS or
   another RMW, or another target), the entire helper object still goes to LLVM. Cached/reused object inspection may

@@ -190,3 +190,55 @@ cross-platform CI for this increment remain pending. This does not remove LLVM i
 objects, prove all atomic operations native, or establish full memory-model parity under contention. RMW/CAS
 and other targets remain explicit fallback, and the next standalone memory-order/threaded tests are necessary
 before broadening selection.
+
+## Native wrapping fetch-add/sub and independent contention fixture
+
+The next scope adds only wrapping 8/16/32/64-bit fetch-add/sub to the Apple AArch64 native helper set. The
+existing helper ABI takes pointer X0 and 64-bit operand X1, returns old bits X0. Native encoding uses X2 for
+old, X3 for new and W4 for store-exclusive status, with width-correct zero-extending load and truncating store.
+`llvm-mc --show-encoding` independently confirmed each width, exclusive instruction, arithmetic and branch
+back (`CBNZ W4,-12`). For memory-order validation, baseline ARMv8 LLVM compilation of `__atomic_fetch_add`
+with `-target aarch64-unknown-linux-gnu -march=armv8-a -mno-outline-atomics -O2 -S` independently chose
+LDXR/STXR (Relaxed), LDAXR/STXR (Acquire), LDXR/STLXR (Release), LDAXR/STLXR (AcqRel and SeqCst).
+The native helper uses the same acquire/release instruction pairs and no CPU-specific LSE dependency. Native
+scope is deliberately still Apple AArch64 only; other operations/targets remain whole-object LLVM fallback.
+
+The old leaf-only compiler compiled `atomic_rmw_leaf.rs` with 2 native CGUs but 1 LLVM helper and load. The
+rebuilt compiler compiled it with 2 native CGUs and zero LLVM provider requests; the runtime matched pinned
+stock compiler byte-for-byte (`atomic rmw leaf ok`, empty stderr, exit zero). Cases include all five orderings,
+signed/unsigned wraparound and narrow signed old values. Seven encoding/selection/ABI fixtures and the
+independent object-writer test passed; all eight end-to-end provider fixture contracts passed.
+
+The new standalone helper fixture dumps the RMW crate's ZRMIR, compiles its unit and native helper object with
+`zrust-codegen` and verifies the strict audit is one native unit, zero LLVM requests. It then links the exact
+helper object into a *stock rustc* threaded executable. All 40,000 contended increments and 40,000 contended
+decrements returned distinct old values in the expected ranges and reached the right final counter. 128 native
+release RMW→native acquire-load handoffs and 128 stock release-store→native acquire-RMW handoffs observed
+the expected payload; a deadline prevents an indefinite handoff test. This establishes real machine-code
+contention and stock interop, not a formal proof of all possible weak-memory interleavings. The native helpers
+use no stack/calls or nonvolatile registers, and the retained `sync_mutex` helper object was independently
+inspected: weak-hidden symbols, LDXR/ADD/STXR/CBNZ/MOV/RET and a 24-byte frameless (`0x02000000`) compact
+unwind entry. New codegen SHA-256:
+`5bd01bbca52ff452bb81250913996490be5a8bdecb1e6f4f21aadf0a078828e7`.
+
+The same three-target pinned Tokio diagnostic ran in another fresh scratch target, same debug/incremental flags
+and two jobs, without overlapping a separate compiler workload:
+
+| Metric | Leaf-only baseline | Native fetch-add/sub |
+|---|---:|---:|
+| Passed runtime tests | 149 | 149 |
+| Complete codegen process summaries | 84 | 84 |
+| Fully native observed processes | 40 | 47 |
+| Native CGUs | 825 / 891 | 825 / 891 |
+| LLVM compile requests | 66 | 66 |
+| LLVM helper-generation requests | 24 | 13 |
+| LLVM provider loads | 44 | 37 |
+| Refusal occurrences | 823 | 823 |
+| Cache / inspection / version requests | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Eleven fewer helper-generation requests in this step (45.8% fewer than the leaf-only baseline); combined with
+the first native helper slice, 31→13 (58.1%). Seven fewer LLVM loads in this step, ten fewer than before native
+helper generation. Both accounting scripts passed with zero incomplete/orphan records. Wall 18.30 s, CPU 30.74 s,
+maximum resident set size 518,701,056 bytes; single shared-machine samples do not establish speed/RSS change.
+The full latest cross-platform CI remains pending, as do native CAS/other RMW operations, broader memory-order
+verification, LLVM-independent helper inspection and cache identity. See T25 for the explicit CAS contract.

@@ -30,7 +30,7 @@ jobs:
       - name: Build, test and smoke-check
         run: mise run ci
 
-      # The existing build supplies the provider under test; don't rebuild it merely to measure the seven tiny fixtures.
+      # The existing build supplies the provider under test; don't rebuild it merely to measure the eight tiny fixtures.
       - name: Native provider fixture baseline
         run: |
           report_dir="$RUNNER_TEMP/zrust-backend-audit"

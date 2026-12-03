@@ -262,6 +262,22 @@ pub fn build(b: *std.Build) void {
     helpers.expectExitCode(0);
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const rmw = b.addSystemCommand(&.{"sh"});
+        rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        rmw.addFileArg(b.graph.path(.install_bin, "zrust"));
+        rmw.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        rmw.addFileArg(b.path("tests/run-pass/atomic_rmw_leaf.rs"));
+        rmw.addFileArg(b.path("tests/support/native_atomic_rmw_contention.rs"));
+        rmw.step.dependOn(b.getInstallStep());
+        rmw.has_side_effects = true;
+        rmw.expectStdErrMatch(dump_warning);
+        rmw.expectStdOutMatch("native atomic rmw contention ok");
+        rmw.expectExitCode(0);
+        b.step("test-native-atomic-rmw", "Run native RMW helper contention fixture").dependOn(&rmw.step);
+        test_step.dependOn(&rmw.step);
+    }
+
 
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));

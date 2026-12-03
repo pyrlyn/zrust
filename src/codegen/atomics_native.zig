@@ -39,7 +39,7 @@ fn objectBytes(
             const code = a64.encode(helper).?;
             var name: [atomics.name_max]u8 = undefined;
             const sym = module.symbol(helper.name(&name)) catch |err| return objectError(arena, diagnostic, err);
-            var buffer: [8]u8 = undefined;
+            var buffer: [a64.max_words * @sizeOf(u32)]u8 = undefined;
             for (code.words[0..code.len], 0..) |instruction, i| {
                 std.mem.writeInt(u32, buffer[i * 4 ..][0..4], instruction, .little);
             }
@@ -87,12 +87,16 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     atomics.mark(&used, .{ .op = .load, .bits = 64, .ordering = .acquire });
     atomics.mark(&used, .{ .op = .store, .bits = 16, .ordering = .release });
     atomics.mark(&used, .{ .op = .fence, .ordering = .seq_cst });
+    atomics.mark(&used, .{ .op = .xadd, .bits = 64, .ordering = .acq_rel });
     const bytes = (try objectBytes(arena, &target, &used, &diagnostic)).?;
     try std.testing.expectEqualSlices(u8, &.{ 0xcf, 0xfa, 0xed, 0xfe }, bytes[0..4]);
     try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_load_64_acquire") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_store_16_release") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_fence_seq_cst") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "__compact_unwind") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_xadd_64_acq_rel") != null);
+    // Six instructions must be retained, not truncated to the original two-word leaf buffer.
+    try std.testing.expect(std.mem.find(u8, bytes, &.{ 0x02, 0xfc, 0x5f, 0xc8, 0x43, 0x00, 0x01, 0x8b, 0x03, 0xfc, 0x04, 0xc8, 0xa4, 0xff, 0xff, 0x35, 0xe0, 0x03, 0x02, 0xaa, 0xc0, 0x03, 0x5f, 0xd6 }) != null);
     try std.testing.expect(std.mem.find(u8, bytes, &.{ 0x00, 0xfc, 0xdf, 0xc8, 0xc0, 0x03, 0x5f, 0xd6 }) != null);
     target.triple = "aarch64-unknown-linux-gnu";
     target.is_like_darwin = false;

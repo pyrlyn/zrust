@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a small cold native/mixed/optimized provider baseline against the pinned stock compiler.
 
-A new output directory is required. All seven cases build their existing repository fixtures with one CGU
+A new output directory is required. All eight cases build their existing repository fixtures with one CGU
 and one codegen worker, requested full debug info and a fresh output path. There is no Cargo or object
 cache. Stock and backend executables must agree on exit status, stdout and stderr where compilation is
 expected to succeed. Expected strict refusals are recorded as such, not benchmark successes.
@@ -45,6 +45,8 @@ CASES = (
     Case("atomics-with-helpers", "tests/run-pass/atomics.rs", "zjit", "0", "helpers"),
     # The first native helper emitter is explicitly Apple AArch64; elsewhere the fixture must still work via LLVM.
     Case("atomic-leaf", "tests/run-pass/atomic_leaf.rs", "zjit", "0",
+         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
+    Case("atomic-rmw-leaf", "tests/run-pass/atomic_rmw_leaf.rs", "zjit", "0",
          "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
 )
 

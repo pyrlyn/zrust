@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 5
-readiness: 15%
+readiness: 20%
 agent: OpenAI / Pickme
 ---
 
@@ -281,3 +281,41 @@ weak/strong semantics, zero extension, signed/unsigned min/max, alignment, and c
 baseline Armv8 LL/SC or verified ZJIT native atomic primitive, avoiding CPU-feature-dependent LSE unless gated.
 Add real cross-thread handoff and contention tests and retained helper/cache inspection coverage before expanding
 selection. Existing LLVM inspection and cache identity remain separate N1/N5 blockers; do not claim them removed.
+
+### Native fetch-add/sub RMW slice (Apple AArch64)
+
+The next measured increment adds wrapping 8/16/32/64-bit fetch-add/sub using the existing atomic C helper ABI.
+The baseline Armv8 LL/SC loop uses LDXR or LDAXR according to acquire semantics and STXR or STLXR according
+to release semantics: relaxed/relaxed, acquire/relaxed, relaxed/release, acquire/release, acquire/release for
+Relaxed, Acquire, Release, AcqRel, SeqCst respectively. Retry only failed exclusive stores; return the old
+zero-extended loaded bits, preserve natural width truncation and signed caller semantics. Independent LLVM
+assembler encodings and baseline Armv8 compiler lowering confirm the sequence/order pairs. No optional LSE,
+stack, calls or callee-saved registers; ZJIT emits a 24-byte frameless function and compact unwind entry.
+
+All eight provider fixture contracts passed; the new strict signed/unsigned RMW fixture removed its LLVM
+helper/load and matched stock rustc. A standalone native object linked into a *stock* threaded harness passed
+80,000 contended add/sub operations (each old value unique) and 256 native/stock acquire-release handoffs.
+Same fresh Tokio selection: 149/149 runtime tests, helper requests 24→13, loads 44→37, fully native processes
+40→47/84, unchanged 825 native CGUs. This is stress/differential evidence, not a formal memory-model proof.
+
+### CAS contract to implement next (not yet selected natively)
+
+The pinned nightly's `core/src/sync/atomic.rs::atomic_compare_exchange{,_weak}` actually enumerates all 15
+combinations of five success orders with failure Relaxed, Acquire or SeqCst, including failure stronger than
+success. Reject release/acq-rel failure, not the legal stronger pairs. A conservative success promotion
+when needed is preferable to weakening failure semantics: acquire exclusive load if either order needs acquire;
+release exclusive store if success needs release, and promote to the acquire/release SC pair when failure is
+SeqCst. Baseline LLVM's Armv8 strong SC CAS uses LDAXR, compare, STLXR retry and CLREX on mismatch. Verify
+this mapping for all 15 combinations against pinned stock Rust/independent assembler before enabling it.
+
+Keep the existing helper ABI X0 address, X1 expected, X2 replacement, X0 old value. For narrow compares,
+normalize expected to 8/16/32 bits before comparing the zero-extended exclusive load; otherwise a negative
+expected value's upper sign bits falsely mismatch. On observed-value mismatch: CLREX and return that old
+value, without a store. On store-exclusive failure: retry from the load. Weak may act strong, as the existing
+wrapper infers success by old==expected and cannot represent a spurious failure with the same old value. Do
+not add a failure flag or alter helper-name ABI in this slice. Validate branch displacements, register alias
+constraints, target width/sign, pointer CAS, weak/strong results, and compact unwind. Tests must include both
+success and mismatch for the legal pairs, old-value uniqueness/retry under contention and native/stock
+release/acquire handoff; retain the whole-set LLVM fallback until the separate implementation and CI pass.
+Other RMWs (exchange, bitwise, signed/unsigned min/max and NAND) and native helper-object inspection remain
+separate work.

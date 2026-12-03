@@ -1,5 +1,5 @@
 //! AArch64 baseline atomic leaf helper encodings for the existing 64-bit helper ABI.
-//! x0 is the naturally aligned pointer, x1 the store value, and x0 the zero-extended load result.
+//! x0 is the naturally aligned pointer, x1 the store/RMW value, and x0 the zero-extended old result.
 //! Keep this table independent of the object writer so the instruction/order matrix can be tested without LLVM.
 const std = @import("std");
 const atomics = @import("atomics.zig");
@@ -7,24 +7,56 @@ const atomics = @import("atomics.zig");
 pub const ret: u32 = 0xd65f03c0;
 const dmb_ish: u32 = 0xd5033bbf;
 
+pub const max_words = 6;
 pub const Code = struct {
-    words: [2]u32,
-    len: usize,
+    words: [max_words]u32 = @splat(0),
+    len: usize = 0,
+
+    fn of(instructions: []const u32) Code {
+        var code: Code = .{ .len = instructions.len };
+        @memcpy(code.words[0..code.len], instructions);
+        return code;
+    }
 };
 
+fn widthField(bits: u16) ?u32 {
+    return switch (bits) {
+        8 => 0 << 30,
+        16 => 1 << 30,
+        32 => 2 << 30,
+        64 => 3 << 30,
+        else => null,
+    };
+}
+
+/// Baseline Armv8 exclusive loop for wrapping fetch-add/sub, returning the old value. The LDXR/LDAXR writes W2
+/// for narrow widths (zero-extended); arithmetic in W3 truncates naturally, and STXR/STLXR stores only its width.
+/// X0 remains the pointer until after a successful store. W4 is the nonoverlapping exclusive-store status.
+/// No stack or calls, only caller-saved registers. Strong RMW retries on failed reservation.
+fn rmw(h: atomics.Helper) ?Code {
+    if (h.@"volatile") return null;
+    const width = widthField(h.bits) orelse return null;
+    const acquire: bool = switch (h.ordering) { .acquire, .acq_rel, .seq_cst => true, else => false };
+    const release: bool = switch (h.ordering) { .release, .acq_rel, .seq_cst => true, else => false };
+    const load: u32 = (if (acquire) @as(u32, 0x085ffc02) else 0x085f7c02) | width;
+    const store: u32 = (if (release) @as(u32, 0x0804fc03) else 0x08047c03) | width;
+    const arith: u32 = (if (h.op == .xadd) @as(u32, 0x0b010043) else 0x4b010043) |
+        (if (h.bits == 64) @as(u32, 0x80000000) else 0);
+    return Code.of(&.{
+        load, arith, store,
+        0x35ffffa4, // CBNZ W4, -12 (back to the exclusive load)
+        0xaa0203e0, // MOV X0,X2 (old value, zero-extended by narrow load)
+        ret,
+    });
+}
+
 /// Null means the existing LLVM helper object must handle the set. Do not approximate unsupported widths,
-/// ordering combinations or RMW: they retain the existing fallback.
+/// ordering combinations or other RMW operations: they retain the existing fallback.
 pub fn encode(h: atomics.Helper) ?Code {
     if (h.failure != .relaxed) return null;
     const word: u32 = switch (h.op) {
         .load, .store => access: {
-            const width: u32 = switch (h.bits) {
-                8 => 0,
-                16 => 1,
-                32 => 2,
-                64 => 3,
-                else => return null,
-            };
+            const width = widthField(h.bits) orelse return null;
             // Natural alignment is a Rust atomic access precondition. Loads into W0 zero-extend X0;
             // sub-word stores consume only the low bits of W1. LDAR/STLR are baseline Armv8 instructions.
             const base: u32 = if (h.op == .load) switch (h.ordering) {
@@ -36,18 +68,19 @@ pub fn encode(h: atomics.Helper) ?Code {
                 .release, .seq_cst => 0x089ffc01, // STLRB W1,[X0]
                 else => return null,
             };
-            break :access base | (width << 30);
+            break :access base | width;
         },
+        .xadd, .xsub => return rmw(h),
         .fence, .singlethreadfence => fence: {
             if (h.bits != 0 or h.@"volatile" or h.ordering == .relaxed) return null;
             // The external helper call is a compiler barrier, including a single-thread fence. Ordinary hardware
             // fences use the conservative full inner-shareable DMB for every permitted ordering.
-            if (h.op == .singlethreadfence) return .{ .words = .{ ret, 0 }, .len = 1 };
+            if (h.op == .singlethreadfence) return Code.of(&.{ret});
             break :fence dmb_ish;
         },
         else => return null,
     };
-    return .{ .words = .{ word, ret }, .len = 2 };
+    return Code.of(&.{ word, ret });
 }
 
 /// Choose the native provider only when the *entire* helper set is supported. Do not mix object formats or
@@ -75,6 +108,10 @@ test "the whole helper set must be native-supported" {
     atomics.mark(&used, .{ .op = .fence, .ordering = .seq_cst });
     try std.testing.expect(supports(&used));
     atomics.mark(&used, .{ .op = .xadd, .bits = 64, .ordering = .relaxed });
+    try std.testing.expect(supports(&used));
+    atomics.mark(&used, .{ .op = .xsub, .bits = 16, .ordering = .seq_cst });
+    try std.testing.expect(supports(&used));
+    atomics.mark(&used, .{ .op = .cxchg, .bits = 64, .ordering = .seq_cst });
     try std.testing.expect(!supports(&used));
 }
 
@@ -88,11 +125,11 @@ test "all load/store widths and permitted ordering encodings" {
             for ([_]atomics.Ordering{ .relaxed, .acquire, .seq_cst }) |order| {
                 const code = encode(.{ .op = .load, .bits = bits, .ordering = order, .@"volatile" = volatile_access }).?;
                 try std.testing.expectEqual(@as(usize, 2), code.len);
-                try std.testing.expectEqualSlices(u32, &.{ if (order == .relaxed) load_relaxed[i] else load_ordered[i], ret }, &code.words);
+                try std.testing.expectEqualSlices(u32, &.{ if (order == .relaxed) load_relaxed[i] else load_ordered[i], ret }, code.words[0..code.len]);
             }
             for ([_]atomics.Ordering{ .relaxed, .release, .seq_cst }) |order| {
                 const code = encode(.{ .op = .store, .bits = bits, .ordering = order, .@"volatile" = volatile_access }).?;
-                try std.testing.expectEqualSlices(u32, &.{ if (order == .relaxed) store_relaxed[i] else store_ordered[i], ret }, &code.words);
+                try std.testing.expectEqualSlices(u32, &.{ if (order == .relaxed) store_relaxed[i] else store_ordered[i], ret }, code.words[0..code.len]);
             }
         }
         try std.testing.expectEqual(null, encode(.{ .op = .load, .bits = bits, .ordering = .release }));
@@ -102,12 +139,43 @@ test "all load/store widths and permitted ordering encodings" {
 
 test "fences and refused requests" {
     for ([_]atomics.Ordering{ .acquire, .release, .acq_rel, .seq_cst }) |order| {
-        try std.testing.expectEqualDeep(Code{ .words = .{ dmb_ish, ret }, .len = 2 }, encode(.{ .op = .fence, .ordering = order }).?);
-        try std.testing.expectEqualDeep(Code{ .words = .{ ret, 0 }, .len = 1 }, encode(.{ .op = .singlethreadfence, .ordering = order }).?);
+        try std.testing.expectEqualDeep(Code.of(&.{ dmb_ish, ret }), encode(.{ .op = .fence, .ordering = order }).?);
+        try std.testing.expectEqualDeep(Code.of(&.{ret}), encode(.{ .op = .singlethreadfence, .ordering = order }).?);
     }
     try std.testing.expectEqual(null, encode(.{ .op = .fence, .ordering = .relaxed }));
     try std.testing.expectEqual(null, encode(.{ .op = .singlethreadfence, .ordering = .seq_cst, .@"volatile" = true }));
     try std.testing.expectEqual(null, encode(.{ .op = .load, .bits = 128, .ordering = .relaxed }));
-    try std.testing.expectEqual(null, encode(.{ .op = .xadd, .bits = 64, .ordering = .seq_cst }));
+    try std.testing.expectEqual(null, encode(.{ .op = .xadd, .bits = 64, .ordering = .seq_cst, .@"volatile" = true }));
     try std.testing.expectEqual(null, encode(.{ .op = .cxchg, .bits = 64, .ordering = .acq_rel, .failure = .acquire }));
+}
+
+test "exclusive RMW encodings for every width, operation and ordering" {
+    // Independent llvm-mc AArch64 output, fixed ABI registers. Baseline LLVM lowering uses these same
+    // acquire/release exclusive-instruction pairs for all five orderings (no LSE or outline helpers).
+    const relaxed_load = [_]u32{ 0x085f7c02, 0x485f7c02, 0x885f7c02, 0xc85f7c02 };
+    const acquire_load = [_]u32{ 0x085ffc02, 0x485ffc02, 0x885ffc02, 0xc85ffc02 };
+    const relaxed_store = [_]u32{ 0x08047c03, 0x48047c03, 0x88047c03, 0xc8047c03 };
+    const release_store = [_]u32{ 0x0804fc03, 0x4804fc03, 0x8804fc03, 0xc804fc03 };
+    const Pair = struct { order: atomics.Ordering, acquire: bool, release: bool };
+    const pairs = [_]Pair{
+        .{ .order = .relaxed, .acquire = false, .release = false },
+        .{ .order = .acquire, .acquire = true, .release = false },
+        .{ .order = .release, .acquire = false, .release = true },
+        .{ .order = .acq_rel, .acquire = true, .release = true },
+        .{ .order = .seq_cst, .acquire = true, .release = true },
+    };
+    for (atomics.widths, 0..) |bits, i| {
+        for (pairs) |pair| for ([_]atomics.Op{ .xadd, .xsub }) |op| {
+            const code = encode(.{ .op = op, .bits = bits, .ordering = pair.order }).?;
+            const opcode: u32 = if (op == .xadd)
+                (if (bits == 64) 0x8b010043 else 0x0b010043)
+            else if (bits == 64) 0xcb010043 else 0x4b010043;
+            try std.testing.expectEqualSlices(u32, &.{
+                if (pair.acquire) acquire_load[i] else relaxed_load[i], opcode,
+                if (pair.release) release_store[i] else relaxed_store[i],
+                0x35ffffa4, 0xaa0203e0, ret,
+            }, code.words[0..code.len]);
+        };
+    }
+    try std.testing.expectEqual(null, encode(.{ .op = .xsub, .bits = 128, .ordering = .relaxed }));
 }
