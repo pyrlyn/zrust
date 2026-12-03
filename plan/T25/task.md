@@ -485,7 +485,7 @@ processes 52→55/84, provider loads 32→29, ISB refusals 6→0, total 821→81
 All helper/inspection/version/cache counters stayed zero. Cross-platform CI
 remains pending.
 
-### Fixed-only direct Darwin C variadic call (prepared, verification pending)
+### Fixed-only direct Darwin C variadic call
 
 The ISB-stage full inventory has 60 remaining LLVM units: direct non-scalar ABI
 33 units/18 sole (observed sole types are vector/NEON Group, not ordinary scalar
@@ -517,5 +517,12 @@ Prepared strict fixture exercises fcntl(F_GETFD) on newly created process-local
 pipe descriptors. Independent tiny C oracle checks mixed i32/u64/pointer fixed
 arguments and u64 return, plus genuine extra argument read using C va_list;
 indirect fixed-only and nonempty vararg calls must still strictly refuse and
-mixed mode match stock. Full compiler, provider fixtures and real Tokio
-measurement remain pending; do not claim the estimated five CGUs were removed.
+mixed mode match stock. Full compiler rebuild passed. Old mixed fixture ran with one native and one LLVM
+CGU and exactly two variadic refusals; the strict rebuilt fixture ran with both
+CGUs native, zero LLVM requests and exact stock runtime. The independent C oracle
+passed mixed-width/pointer fixed call and strict refusal of real extra/indirect
+calls, with mixed runtime matching pinned stock for each control. All thirteen
+provider contracts passed. Fresh same Tokio subset: 149/149, native CGUs
+831→836/891, LLVM compilation60→55, native-only observed processes55→59/84,
+LLVM loads29→25, C variadic refusals54→35, total815→796. Helper/inspection/version/
+cache remained zero. Cross-platform CI remains pending.

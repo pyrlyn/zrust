@@ -515,3 +515,56 @@ CPU30.24s, maximum resident set 520,830,976 bytes; one shared-machine run is not
 performance claim. Codegen SHA-256
 `5d5be2b59109d3b8e2d992d724274417f6fd50597007deadc71a734bbcf1f55c`.
 Cross-platform CI remains pending.
+
+
+## Fixed-only direct Darwin C variadic calls (five further sole blockers removed)
+
+The ISB-stage inventory identified 13 sole-variadic CGUs, five of which call only
+the pinned std debug assertion's `fcntl(fd, F_GETFD)` with zero unnamed arguments.
+The shim already records per-call C variadic ABI and fixed_count. Independent
+pinned stock Rust stdin-to-assembly oracle: fixed-only get moves command 1 into
+W1 before branching to fcntl; extra-argument set allocates a stack frame and STR X1
+at SP before loading command 2 and calling fcntl. Darwin unnamed extras cannot
+be treated like regular GP named arguments.
+
+The narrow gate accepts only ordinary direct C-variadic calls on Apple AArch64
+with fixed_count equal to the actual ABI argument count, at most eight direct GP
+scalar fixed args (32/64-bit integers/default-space pointers) and scalar or
+ignored return. Variadic definitions, indirect calls, nonempty extras, other
+targets, FP/aggregate/stack argument cases still refuse. All existing call-site
+argument and return validation is preserved.
+
+Pinned stock and old mixed fixture ran `fcntl(F_GETFD)` on new process-owned pipe
+descriptors; old audit 1/2 native CGUs, exactly two variadic refusals, one LLVM
+compile/load. Rebuilt compiler from `4d3202d9f7db2d1515ef778308cda58a1f343b24`
+passed. Strict fixture 2/2 native, zero LLVM/cache requests, byte-exact runtime
+parity with pinned stock; all thirteen provider contracts passed. Independent
+disassembly of actual native linked fixture confirmed both fcntl calls use
+fd in X0 and command 1 in X1, BL to the linked fcntl stub. Independently compiled
+C ABI oracle (fixed i32/u64/pointer and u64 return) passed strict native/runtime
+parity; genuine nonempty vararg read via C va_list and indirect fixed-only call
+both strictly refused and mixed fallback matched stock. The control-only Rust
+fixture declaration warning was removed in `f9db2831fbf448f8cbee8565c25f5b21d6b6b267`
+and the targeted C ABI test passed again.
+
+Same fresh pinned Tokio subset, original flags, two low-priority jobs:
+
+| Metric | Native ISB | Fixed-only Darwin variadic |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 55 | 59 |
+| Native CGUs | 831 / 891 | 836 / 891 |
+| LLVM compile requests | 60 | 55 |
+| LLVM provider loads | 29 | 25 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 815 | 796 |
+| C variadic refusals | 54 | 35 |
+
+Native CGU coverage is 93.83% for the bounded subset, not whole-Rust parity.
+Both accounting scripts passed, zero incomplete/orphan records. Wall 14.94s,
+CPU27.02s, maximum resident set 519,077,888 bytes; single sample, no speed claim.
+Codegen SHA-256 `61ed6ff0565949f577004e66ff6a710395afe366eb4d17785f1ba39ca40cf871`.
+True Darwin variadic stack arguments remain eight sole-blocker CGUs; a later
+ABI implementation must model their exact stack layout rather than weaken this
+gate. Cross-platform CI remains pending.
