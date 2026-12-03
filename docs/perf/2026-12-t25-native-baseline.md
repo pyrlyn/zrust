@@ -339,3 +339,47 @@ scripts passed with zero incomplete/orphan refusals. Wall 16.06 s, CPU 28.14 s, 
 resident set size 520,093,696 bytes; no speed claim from one shared-machine diagnostic.
 New codegen SHA-256: `ab0f410857469cba2f25c41a5062abbd84d578c3f967b0c0f0dc25b76de5170e`.
 Full CI pending.
+
+
+## Native Mach-O helper inspection on incremental and object-cache reuse
+
+A separate actual fixture isolated the provider service left behind after native atomic helper
+generation. It copies `atomic_bitwise_leaf.rs` to a scratch source and invokes the strict
+backend with -Cincremental, one codegen unit, debug level 2, then repeats unchanged, changes
+an output string and reverts. The same old compiler was also used with a persistent isolated
+object cache for one fixed dumped ZRMIR, compiling cold then fetching the identical input.
+
+| Fixture phase | Old LLVM inspect | Native inspector LLVM inspect | Old/new LLVM load | Runtime/output |
+|---|---:|---:|---:|---|
+| Incremental cold (2 native CGUs) | 0 | 0 | 0 / 0 | pass |
+| Incremental unchanged (1 native allocator CGU) | 1 | 0 | 1 / 0 | pass |
+| Incremental edit (2 native CGUs) | 0 | 0 | 0 / 0 | edited expected output |
+| Incremental revert (2 native CGUs) | 0 | 0 | 0 / 0 | original expected output |
+| Object cache cold (1 native) | 0 | 0 | 1 / 1 | byte-identical CGU and helper |
+| Object cache warm (1 cache hit) | 1 | 0 | 1 / 1 | byte-identical CGU and helper |
+
+Object cache identity still requests LLVM version, so this is not a zero-LLVM cache hit. The
+warm incremental build, unlike the object-cache case, now requests zero LLVM services.
+
+The reader uses the standard Mach-O header/symbol-table definitions, validates bounds and
+terminators, and reads only a header first for unsupported formats. Thin little-endian ARM64
+relocatable objects up to 64 MiB can use native symbol inspection; unsupported, missing or
+empty tables retain existing LLVM fallback. A malformed recognized table fails without
+merging a partial registry. The reader scans definitions and references using the same helper
+name parser. It is not a general Mach-O validator. Synthetic malformed bounds, names, empty
+tables, file-level unsupported/truncated input, no partial registry update, and generated
+Mach-O roundtrip passed. The focused encoding/reader suite passed 31/31 tests, standalone
+writer and full local compiler rebuild passed. The new CI-integrated
+`test-native-atomic-symbols` target passed all cold/warm/edit/revert, cached byte-equality and
+malformed-helper failure checks on the final rebuilt binary.
+
+Independent parity check on the old LLVM-produced and native-produced retained
+futures-executor Mach-O helper files: both recovered exactly the same 130-symbol union with
+the fixture and emitted byte-identical helpers with zero LLVM provider requests. Old/new
+cache outputs also matched byte-for-byte from the exact same ZRMIR:
+CGU SHA-256 `f949f1e784df2eb394d9e6735b22a67f8a0e9e85373800d7589e3135e8c765c3`;
+helper SHA-256 `710884e94c1a3afb9d638b98b073800d95f45987f42d721ab6bb01863038ccd1`.
+Tested code `ce7b3794e8ed628286912bb29d54a8cac6cc9590`; codegen SHA-256
+`90028dce48b1fe5bb213bb185329fd33f3a9b9ce6580ede420ad06f98c1d8a03`.
+Bounded real Tokio warm/edit audit and full cross-platform CI are still pending; no
+claim of removal of LLVM compile, inspection on other object formats, or cache identity.

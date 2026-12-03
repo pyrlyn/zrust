@@ -385,5 +385,7 @@ matched. Retained older LLVM and native futures-executor helper objects yielded 
 regenerated 130-symbol union and bytes, both zero LLVM requests. Malformed truncated
 Mach-O returned failure instead of a partial set. The subsequent header-only preflight
 refinement and empty-table fallback passed 31 focused tests (including file inspection
-and no registry mutation); final full-rebuild verification for that refinement and
-fresh warm/edit Tokio audit are pending shared-machine scheduling.
+and no registry mutation); the final full compiler rebuild and end-to-end
+`test-native-atomic-symbols` passed again, including byte-identical cold/warm cache
+and legacy/native helper-object parity. A fresh warm/edit Tokio audit is pending
+shared-machine scheduling.
