@@ -222,6 +222,11 @@ pub const Unit = struct {
         return &u.source.types[id.index()];
     }
 
+    /// The type as a message names it, for `{f}`.
+    pub fn typeLabel(u: *const Unit, id: schema.TypeId) zrmir.TypeLabel {
+        return .of(u.source, id);
+    }
+
     pub fn layoutOf(u: *const Unit, id: schema.LayoutId) *const schema.Layout {
         return &u.source.layouts[id.index()];
     }

@@ -1,0 +1,33 @@
+# Clean-build tokio test targets: ZRust vs stock rustc, same command as docs/BENCH_TOKIO.md.
+# Each case is one `cargo test -p tokio --features full --lib --tests --no-run` of one variant.
+# Requires ZBMK_TOKIO (a tokio checkout) and a built ZRust for the zrust runtime.
+name = "tokio"
+description = "Clean tokio test build: ZRust vs stock rustc 1.100.0 and the pinned nightly"
+profile = "server"
+
+[defaults]
+warmups = 0
+runs = 3
+timeout_ms = 3600000
+
+[[runtimes]]
+name = "zrust"
+kind = "cli"
+command = ["../scripts/zbmk_tokio_once.py", "zrust"]
+version_args = []
+
+[[runtimes]]
+name = "stock"
+kind = "cli"
+command = ["../scripts/zbmk_tokio_once.py", "stock"]
+version_args = []
+
+[[runtimes]]
+name = "nightly"
+kind = "cli"
+command = ["../scripts/zbmk_tokio_once.py", "nightly"]
+version_args = []
+
+[[benchmarks]]
+name = "tokio-test-build"
+# The existing script records target-directory size separately; zbmk measures the process.

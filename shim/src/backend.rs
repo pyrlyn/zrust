@@ -123,6 +123,13 @@ impl CodegenBackend for ZrustBackend {
         let reuse: Vec<CguReuse> = if zrmir_only || !same_backend {
             vec![CguReuse::No; codegen_units.len()]
         } else {
+            // A unit's task reads `codegen_unit`, which rustc cannot run again from its dependency node alone (the
+            // key is a name): left for the check below to settle, it would count as changed in every unit as soon as
+            // the partitioning differs anywhere, and no unit would be reused. Asked for here, each is settled on its
+            // own, as rustc's own backends do.
+            for cgu in codegen_units {
+                tcx.ensure_ok().codegen_unit(cgu.name());
+            }
             codegen_units.iter().map(|cgu| determine_cgu_reuse(tcx, cgu)).collect()
         };
         // The dependency graph only sees the queries a unit's own encoding runs: what one unit put in a cache shared
