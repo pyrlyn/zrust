@@ -67,3 +67,20 @@ run = "python3 scripts/single_harness.py"
 [tasks.zjit-coverage]
 description = "Summarize a ZRUST_ZJIT_VERBOSE build log"
 run = "python3 scripts/zjit_coverage.py"
+
+# zbmk + pyrlyn-charts. The pinned tool revisions live in scripts/zbmk_bench.py.
+[tasks.bench]
+description = "Run the main zbmk suite and write docs/benchmarks/zbmk-report.json"
+run = "python3 scripts/zbmk_bench.py run"
+
+[tasks.bench-charts]
+description = "Draw pyrlyn-charts from docs/benchmarks/zbmk-report.json"
+run = "python3 scripts/zbmk_bench.py charts"
+
+[tasks.bench-validate]
+description = "Validate every zbmk suite without running it"
+run = "python3 scripts/zbmk_bench.py validate"
+
+[tasks.bench-smoke]
+description = "Short zbmk + pyrlyn-charts wiring check (one tiny workload)"
+run = "python3 scripts/zbmk_bench.py smoke"
