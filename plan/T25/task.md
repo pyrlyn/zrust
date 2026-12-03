@@ -590,3 +590,24 @@ support requires optional per-argument ABI width and extension metadata on
 calls and definitions, including indirect target and x8 sret exclusion,
 width-appropriate loads/stores, frame size/alignment, and caller/callee
 interoperation tests. Do not remove `stackFits` merely to improve coverage.
+
+### Exact register-only Rust wide scalar pair arguments
+
+Exact signal-hook-registry frontend dump shows `SigId` Rust `.pair`, `u128`
+then `i32`, size32 align16, b_offset16, neither extension attribute.
+Independent pinned stock assembly confirms Apple AArch64 and Linux x86-64
+consecutive three GP argument registers even after odd scalar prefix, and
+indirect return rather than an unsupported three-register return. Added
+exact shape/target Rust-only direct call/definition lowering, all-three GP
+fit gate, correctly counting sret only on x86-64, no broad stack/return/other
+shape relaxation. Existing ZJIT suffices. Strict native Mac runtime, stock/native
+object linkage both directions, negative spill/other shape refusal and mixed
+parity, and all 15 local provider contracts passed. Hosted Linux native
+execution remains pending (stock Linux assembly only proved locally); persistent
+bidirectional test is included in both supported target CI suites.
+Fresh pinned Tokio 149/149, native CGUs843→846/891, LLVM compile48→45,
+fully native64→65/84, loads20→19, total refusals775→772, integer128 refusals7→4,
+all other LLVM services zero. All three exact former sole units now native;
+no sole wide integer refusal remains. Remaining 45 units: non-scalar direct
+521 occurrences (33 units, 20 sole), SIMD205 (12,1), real variadic35 (8,8),
+packed narrow-stack7 (3,3), other wide integer4 (2,0).

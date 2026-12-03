@@ -669,3 +669,58 @@ Exact retained log SHA-256
 codegen SHA-256
 `2c82f10350187e4d62eaa2a61f0038f5b8984a4412b19959e19c0e370001d8ef`.
 Cross-platform CI remains pending.
+
+## Exact register-only Rust wide scalar pair arguments
+
+The remaining three sole integer128 refusals were all related to
+signal-hook-registry's `SigId { signal: i32, action: ActionId(u128) }`.
+An exact frontend-only dump of signal-hook-registry 1.4.8 CGU
+`signal_hook_registry.d077b26880b5d90a-cgu.0` confirms Rust FnAbi `pair`, size
+32, align16, unsigned i128 at offset0 and signed i32 at offset16, neither
+scalar with an extension attribute. An independently emitted stock signature
+fixture shows Apple AArch64 passes the pair in x0/x1/w2, and after an odd
+one-register prefix in x1/x2/w3 (following argument x4). Linux x86-64 stock
+shows RDI/RSI/EDX, or RSI/RDX/ECX after RDI (following R8). Returning this
+struct is already indirect (x8 on Darwin, RDI on Linux), not a three-register
+result. No change to return lowering is required.
+
+The gate selects only that exact Rust pair shape and verified target ABI,
+ordinary direct calls and definitions, and only when all three GP slots fit.
+AArch64 sret x8 is excluded, SysV's result pointer is counted. No spill,
+other wide pair, indirect call, C ABI, or return classification is relaxed;
+Linux ARM64 still refuses. Existing ZJIT GP ABI suffices without a dependency
+change. Native macOS direct fixture and independently compiled stock/native
+Rust object linkage in both directions passed, including odd prefix,
+independent side arguments, high/low halves, signed low-width values and sret.
+Stack spill and an unsigned narrow component control strictly refused and
+mixed output matched stock. Strict positive 2/2 native, object 1/1 native,
+all LLVM counters zero; all fifteen provider contracts pass locally. The
+same interop script is included in Linux x86-64 and Apple AArch64 test targets;
+Linux stock assembly is an oracle, actual native Linux runtime awaits CI.
+
+Same pinned fresh Tokio subset, original flags, two low-priority jobs, tested
+code `0b63ec864318d415499ba6bb5058335f8abb5b28` (source/tests unchanged after
+rebase onto prior CI-only correction `b430702`):
+
+| Metric | Direct wide tag + ctpop | Register-only Rust wide pair |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 64 | 65 |
+| Native CGUs | 843 / 891 | 846 / 891 |
+| LLVM compile requests | 48 | 45 |
+| LLVM provider loads | 20 | 19 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 775 | 772 |
+| Wide integer refusals | 7 | 4 |
+
+All three exact former sole-refusal CGUs (signal-hook-registry unregister,
+Tokio signal-enable closure and its Result::map call) now native; no sole
+wide integer refusal remains. Both accounting scripts passed, zero incomplete
+orphan records. Bounded native CGU coverage 94.95%, not whole-Rust parity.
+Wall17.60s, CPU30.44s, maximum RSS520,486,912 bytes; single sample, no speed
+claim. Exact retained log SHA-256
+`babd709bb44cc2070549ea1247f6698149823955727b927e68bf29e240e3d9a5`,
+codegen SHA-256
+`3cab246ebb70320d51238bd096de4e26b8942a0a942b1d25ff65673c1a4b20ea`.
+Cross-platform CI remains pending.
