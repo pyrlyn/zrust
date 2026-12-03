@@ -2299,7 +2299,13 @@ const Body = struct {
                 const array = try b.arrayOf(current);
                 const len = switch (array.count) {
                     .carried => |len| len,
-                    .fixed => return b.unsupported("a place that is a part of an array", .{}),
+                    .fixed => {
+                        const sub = @import("../array_subslice.zig").resolve(b.u.source.types, b.u.source.layouts, current.ty, part.from, part.to, part.from_end) catch |err| return switch (err) {
+                            error.Malformed => b.malformed("invalid fixed-array subslice bounds or layout", .{}),
+                            error.Unsupported => b.unsupported("a fixed-array subslice without an exact result type", .{}),
+                        };
+                        break :kept .{ .addr = current.addr.offset(sub.offset), .ty = sub.ty, .layout = sub.layout };
+                    },
                 };
                 if (!part.from_end) return b.malformed("a part of a slice whose end is counted from its start", .{});
                 const dropped = std.math.add(u64, part.from, part.to) catch {

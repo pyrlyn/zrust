@@ -54,6 +54,24 @@ jobs:
           # Hosted runners are separate, small ephemeral disks; sparse checkout is bounded.
           mise run rust-upstream-suite -- --checkout "$checkout_dir" --out "$report_dir" --suite all-inventory --mode both --min-free-gib 4 || status=$?
           if [ -f "$report_dir/report.json" ]; then cat "$report_dir/report.json"; fi
+          if [ "$status" -ne 0 ] && [ -f "$report_dir/report.json" ]; then
+            # Show only relevant reviewed failed diagnostics; strict capability refusals
+            # already have a distinct result and are not unexpected CI failures.
+            python3 - "$report_dir" <<'PY_LOGS'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          report = json.loads((root / 'report.json').read_text())
+          for index, row in enumerate(report['rows']):
+              for mode in ('stock', 'auto', 'zjit'):
+                  if row[mode]['status'] == 'PASS' or row[mode]['provider'] == 'strict-refused':
+                      continue
+                  folder = root / f"{index:03d}-{pathlib.Path(row['path']).stem}" / mode
+                  for name in ('build.stderr', 'run.stderr'):
+                      file = folder / name
+                      if file.is_file():
+                          print(f"{row['path']} {mode} {name}:\n{file.read_text(errors='replace')[-12000:]}")
+          PY_LOGS
+          fi
           if { [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; } && [ -f "$report_dir/report.json" ]; then
             # Native is still incomplete. Preserve strict-refused FAIL rows in the report,
             # but gate the CI on stock/auto compatibility and any unexpected strict failure.

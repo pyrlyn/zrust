@@ -177,6 +177,16 @@ pub fn build(b: *std.Build) void {
     b.step("test-native-atomic-object", "Test the native atomic helper object writer").dependOn(&atomic_object_run.step);
     test_step.dependOn(&atomic_object_run.step);
 
+    // Fixed-array subslice resolution is shared and independently testable without LLVM.
+    const array_subslice_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/array_subslice_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(array_subslice_tests).step);
+
     // The code generator's own unit tests, and those of its LLVM half, linked against LLVM like the library.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);

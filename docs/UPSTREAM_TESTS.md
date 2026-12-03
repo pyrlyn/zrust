@@ -91,6 +91,29 @@ The native label has the same scope as `ZRUST_BACKEND_AUDIT`: project-owned
 codegen invocations for the fresh test crate, not the prebuilt sysroot, tools
 or linker. It is not a proof of eliminating LLVM from the entire Rust build.
 
+## First expanded baseline and fixed-array subslice
+
+Hosted Linux run 47218160011 at commit `20a9462` measured 24/24 stock
+passes; auto 23/24 (16 native, four frontend-only, three mixed) and strict
+20/24 (16 native, four frontend-only, four capability refusals). The pinned
+UI inventory had 21,892 `.rs` paths, of which 21,868 were unreviewed and not
+executed. The sole auto failure was
+`array-slice-vec/fixed-length-vector-pattern-matching-7784.rs`, which stock
+passed; both backends had refused fixed-array MIR subslice projection.
+
+The exact source blob `7d987e92b63aada3818cd4e1f4c583e54c85f08f` also
+reproduced the auto compilation error on Apple ARM64. The actual projection
+was `[&str; 4] -> [&str; 2]`, absolute range `1..3`, stride 16 bytes. The
+shared resolver now accepts only bounds-checked absolute ranges whose exact
+result type and compatible layout are already present in the module. It
+refuses missing/ambiguous result types and unsupported relative ends instead
+of inventing a layout. Both the explicit LLVM provider and strict ZJIT now
+compile and run that exact reviewed file on Apple ARM64; the strict audit
+has 2/2 native CGUs and zero LLVM services. A standalone fixture additionally
+checks copied and borrowed middle elements, mutation boundaries and empty
+subslice; unit tests check zero-sized elements, overflow and malformed layouts.
+These are local results; the expanded hosted baseline is verified separately.
+
 ## Roadmap to broader compiler testing
 
 1. Extend the checked manifest with independently reviewed ordinary upstream
