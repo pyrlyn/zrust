@@ -1,0 +1,193 @@
+---
+status: in progress
+priority: P1
+complexity: 5
+readiness: 0%
+agent: OpenAI / Pickme
+---
+
+# T25. Own the complete native backend; retain rustc for semantic analysis
+
+## Decision and boundary
+
+Continue Track A, but replace the LLVM-backed code generation pipeline rather than reimplementing Rust's
+frontend. ZRust should own machine-independent lowering and optimization, instruction selection, register
+allocation, machine emission, object/relocation/unwind/debug emission, and the link orchestration that assembles
+those outputs. Build on the existing Zig code and the existing `pyrlyn/zjit` dependency; do not start a second
+engine or hand-copy upstream compiler code. Any required ZJIT capabilities belong in independent upstream PRs,
+then in a dedicated pinned dependency bump. New dependencies need owner approval.
+
+Rustc remains the source of truth for lexing, parsing, expansion (including proc macros), name resolution and
+HIR, type and trait checking, exhaustiveness, borrow checking, const evaluation, drop elaboration, MIR transforms,
+monomorphization and target-specific layouts/`FnAbi`. The shim remains responsible for translating those values,
+rustc's crate metadata format and pinned driver/query API interoperation. Do not try to infer layout or reimplement
+unsafe language semantics from ZRMIR type names. The initial boundary is fully analyzed, instantiated MIR plus
+ABI and semantic metadata; later changes to that boundary must preserve the frontend's behavior and be justified
+by a measured gain. Rustc's own executable may still contain/depend on LLVM, and the prebuilt sysroot may have
+been produced with it. The goal is no LLVM code generation/link runtime in the ZRust-owned native pipeline, not
+an LLVM-free upstream Rust distribution or a new frontend.
+
+**Separate project:** physical compression/deduplication, packing/materialization and storage lifecycle of rustc
+incremental graphs/query caches belong to Cargo Slim. T24's existing measurements are baseline evidence only.
+T25 continues correct incremental compilation and backend identity/work-product integration; it does not rewrite
+rustc's dependency graph or silently disable incremental compilation, move bytes outside the measured directory,
+or strip debug information to meet a size target. Coordinate the toolchain/cache contract with Cargo Slim without
+making either project depend on the other's delivery.
+
+## Current state (origin/main `688bacc`, Dec 3)
+
+- `shim/src/backend.rs::codegen_crate` reads `tcx.collect_and_partition_mono_items`, exports ZRMIR, honors rustc
+  incremental work-product reuse, and `join_codegen` returns `CompiledModules`/`WorkProductMap`. `link` still calls
+  `rustc_codegen_ssa::back::link` and its archive builder.
+- `docs/ZRMIR.md` specifies v11 with canonical JSON for saved modules and a binary form for streamed modules.
+  `shim/src/zrmir.rs` and `src/zrmir/schema.zig` are the versioned wire contract. Inputs contain per-CGU layouts,
+  ABI, linkage, bodies, allocations and spans. Extend the schema and both encoders/decoders together when needed.
+- `src/codegen/compile.zig::withZjit` and `src/codegen/zjit{.zig,/body.zig}` already implement native O0 object
+  emission via ZJIT (Mach-O/ELF, AArch64/x86-64). `auto` falls back per entire CGU; strict `ZRUST_BACKEND=zjit`
+  refuses optimized output. `docs/ZJIT.md` reports historical Tokio coverage 90.8% and 1,607 passing tests in
+  mixed mode, not full-native correctness. Use `ZRUST_ZJIT_VERBOSE=2` to enumerate all refusals; refresh
+  against the current pin, as coverage and refusal categories may have changed.
+- `src/codegen_llvm.zig`, `src/codegen/llvm_library.zig`, LLVM-only helpers and `src/jit_main.zig` (LLVM ORC)
+  remain separate. `build.zig` unconditionally discovers LLVM 22 and builds the LLVM library/JIT executable;
+  lazy loading is not the same as a dependency-free build. Debug is currently line tables only, not complete
+  local/type/inlined-frame debugging; the experimental JIT additionally has debugger, TLS and unwind gaps.
+- `src/object_cache.zig` already has codegen object identity and cache behavior. Retain it, with complete
+  compiler/target/options/pass-pipeline/version identity and cold/warm parity. `src/incremental.zig` and the
+  shim keep rustc's own planning and invalidation correct; do not conflate their result reuse with Cargo Slim's
+  storage representation.
+
+## Phases and acceptance gates
+
+Every phase is one or several narrowly scoped PRs. Keep `auto`/`llvm` reference behavior during migration and
+require an explicitly selected strict native path to fail for unsupported input rather than approximate it or use
+LLVM. Do not make the new backend default until its correctness gates are green. A failed phase must not silently
+fall through to the next. First support macOS arm64 Mach-O and Linux x86-64 ELF, then Linux arm64, then other
+existing supported target combinations through runnable CI. MSVC/COFF, Windows GNU, Wasm and other targets
+are separate explicit capability gates, not implied by host-conditional compilation.
+
+### N0. Baseline and precise ownership
+
+- Capture the pinned toolchain, ZJIT revision, source SHAs, host/target, linker, lockfile, rustc flags and workload.
+  Preserve the T24 storage data without claiming it predicts a native-backend saving. Record loaded libraries
+  and current call sites that use LLVM for objects, helpers, optimization, JIT, and tests, plus rustc linking.
+- Build `mise run ci`; run existing strict program suite, stock rustc and mixed mode. Build/run the documented
+  pinned Tokio workload in mixed and strict mode, recording failure categories and number of executed tests.
+- Make a capability table by architecture, object format, opt level, panic mode, crate type and emit type;
+  unsupported cases must produce actionable explicit diagnostics. Add a negative CI check that native-strict
+  cannot accidentally invoke LLVM (e.g. test with unavailable LLVM library, plus observable backend counters).
+- **Exit**: test and refusal baseline recorded reproducibly and test harness distinguishes native vs fallback;
+  no new backend implementation yet. Keep the pin unchanged between comparisons.
+
+### N1. Native O0 semantic completeness and ABI contract
+
+- Rank current `zjit_coverage.py` failures by units uniquely blocked, verify minimal fixtures first. Cover atomic
+  widths/orderings/fences, unaligned/mixed `cast` and scalar-pair modes, integer/floating conversions, SIMD, live
+  values on exceptional edges and native/TLS helpers as the current baseline demands. Follow Rust's target
+  capabilities and reject unsupported operations; unsupported inline asm/target features need an explicit plan.
+- Lower every MIR statement/terminator, allocation provenance/relocations, aggregate layout including niches,
+  trait/vtable and closure calls, coroutine states, external/variadic calls, indirect/sret/pair pass modes, and
+  Rust/C boundary attributes. Use exported `FnAbi`/layouts, not guessed register classes. Share normalization
+  and ABI contracts across O0 and optimizers rather than duplicate MIR semantics.
+- Test Rust calling C and C calling Rust in both directions, and stock-rustc object calling native object and
+  vice versa (including generics, unwinding, panic=abort, TLS, variadics, zero-sized values, large aggregates,
+  i128, float/vector register classes, alignment and stack probes). Retain independent object inspection.
+- Replace LLVM-produced helpers only after their platform ABI and semantics are covered; use existing runtime
+  helpers where correct and documented. Do not accidentally enable LLVM via helper generation.
+- **Exit**: strict O0 executes all presently supported run-pass tests plus the pinned Tokio suite on both initial
+  platforms; no fallback or LLVM-generated helper objects, clean diagnostic for every remaining unsupported case;
+  no drop in current stock/mixed test coverage. Record tests executed, not merely compile-only success.
+
+### N2. Native optimization pipeline
+
+- Introduce a verified machine-independent SSA-like or equivalent IR within ZJIT, with stable typed CFG,
+  memory effects, exceptional edges, source locations, explicit integer widths and target ABI constraints.
+  Verify dominance/uses, CFG/phis, memory effects and ABI constraints after transformations. Share operation
+  semantics with N1; keep deterministic output and reproduce optimizer failures from saved ZRMIR.
+- Implement only evidence-led passes in isolation: constant folding and propagation, dead-code and CFG
+  simplification, promotion of local slots, redundant load/store elimination with aliasing constraints,
+  target-aware lowering and register allocation; follow with bounded inlining and loop optimizations when
+  supported by measurements. Respect volatile, atomics, overflow/poison/validity, aliasing and panic/unwind;
+  a pass must not introduce undefined behavior into a previously defined Rust program.
+- Define native `-C opt-level=0,1,2,3,s,z` policies and size/latency budgets; do not relabel O0 as release.
+  Code size levels must be measured; LTO/codegen-unit policy is its own late milestone, with explicit diagnostic
+  until supported. `--emit=llvm-ir`/bitcode/LLVM-specific options remain compatibility-only in the migration,
+  and are documented as unsupported in the final native-only mode rather than returning invented LLVM output.
+- **Exit**: same semantic/differential matrix for each supported native optimization level, including release
+  Tokio and representative compute workloads, reproducible code-size/runtime/compile-time measurements and
+  per-pass tests; no LLVM fallback in native strict; optimization regressions tracked independently.
+
+### N3. Object, linker and runtime interoperability
+
+- Own platform-native sections, symbol visibility/linkage, weak definitions/COMDAT semantics, GOT/PLT/TLS
+  relocations, PIC/PIE, archive members and linking inputs. Verify Mach-O and ELF against independent tools
+  and the system linker, cross-crate static and dynamic linking, build scripts, proc macros, sysroot crates,
+  incremental/no-incremental, panic runtime and third-party C libraries. Test linker diagnostics and flags.
+- Export a versioned link manifest with crate types, native libs/search paths, dependency ordering, archives,
+  metadata injection, rpath/install names, exports, startup/runtime objects and platform argument spelling.
+  Use it first in an opt-in Zig link driver; compare final artifacts and behavior against rustc's existing
+  `link_binary`/archive builder. Keep existing rustc metadata serialization so Cargo and the pinned compiler
+  can load Rust dependencies, and continue delegating the actual native link to the platform's system linker.
+  Owning orchestration does not require writing an independent platform linker from scratch.
+- Preserve executable semantics (argv/env, self-launch, constructors/destructors, dynamic library resolution,
+  codesign/inspection and file identities). AOT native is the priority: experimental JIT is not a shortcut to
+  lower `target/` size or a substitute for native AOT. Either migrate JIT to ZJIT and verify its unwind/TLS/debug
+  behavior or leave it as an explicitly legacy separate optional feature during the migration.
+- **Exit**: real executable, test, rlib, dylib/cdylib, staticlib, proc macro and host/target use cases pass through
+  the Zig-owned link orchestration on supported targets; run paths with Cargo and direct rustc-style CLI.
+
+### N4. Debugging and unwinding
+
+- Preserve current line tables, names, locations, backtraces, stepping and function/source breakpoints from
+  the first new backend experiment. Extend ZRMIR and ZJIT with typed locals and location ranges, lexical scopes,
+  source/inlining callsite metadata, register/stack locations and optimized-out semantics. Use native DWARF
+  and (for MSVC support) CodeView/PDB as separate platform capabilities. Include frame/unwind information,
+  CFI/LSDA or platform unwind/personality tables and correct landing-pad/register transitions.
+- Test symbol and source breakpoints, stepping through functions and optimized code, variable inspection when
+  available, panic/cleanup across mixed/native objects and threads, `panic=abort` and unwind, and a debugger
+  after incremental edits. Inspect native objects with independent readers; prove `-C debuginfo=1/2` behavior
+  rather than quietly collapsing full requested debug info into line tables. Existing backend lacks variables,
+  types and separate MIR-inlined frames; this phase adds those capabilities, not falsely claims baseline parity.
+- **Exit**: scripts/fixtures and at least one documented real LLDB/GDB run on supported targets; no lost supported
+  debug capability at intermediate milestones, full requested debug features required for default switch.
+
+### N5. Retire the LLVM-dependent owned path
+
+- Add an opt-in native-only build configuration that neither discovers nor links external LLVM 22, omits
+  the LLVM dylib and old LLVM JIT/helper binaries, and works with only the pinned rustc frontend/toolchain,
+  ZJIT and normal target system linker. CI must build and execute the native pipeline without external LLVM;
+  optional LLVM-based inspection/oracle tests belong in a separate reference job, not native-only prerequisites.
+- Verify that no LLVM codegen provider loads during native-only O0 or optimized compilation and that no
+  object/helper was generated by LLVM. Check dynamic dependencies, explicit counters and negative tests.
+  Distinguish the prebuilt upstream rustc/sysroot from ZRust-owned code and the installed LLVM toolchain.
+- Measure AOT/optimized CPU/wall time, runtime throughput, executable/object/debug sizes, target's logical and
+  allocated bytes, peak RSS, cold/warm cache and rebuild parity. Incremental reuse remains enabled; record
+  separate runs with Cargo Slim only after its implementation is independently validated. Keep comparison
+  conditions and debug fidelity identical, and state unresolved tradeoffs. No fixed 200 MB promise from this PR.
+- **Exit**: no fallback needed for supported configurations, correctness/debug/ABI gates passed, policy decision
+  on unsupported legacy flags and targets documented, native-only CI real execution green. Switch default in
+  a separate reviewed PR; retain opt-in reference/rollback until user approves retirement of LLVM provider.
+
+## Shared verification contract
+
+- `mise run ci` on pinned tools; differential results compare stock rustc, existing LLVM and native-strict where
+  the input is defined, with exit status, stdout/stderr and runtime assertions. Include compiler/UI subset,
+  minimized regression fixtures and cross-language ABI tests; track pass/fail/skip and refused CGUs separately.
+- Reuse real Tokio baseline plus serde, regex, ripgrep, small ABI-heavy and debug-heavy fixtures. Every benchmark
+  configuration validates output each iteration. Time measurements compare at least three interleaved runs
+  (same toolchain, lockfile, flags, load, roots and hardware; report CPU/wall/peak RSS); separate compile and run.
+- Test equivalent compiler outputs after clean build, incremental edit/revert, toolchain/target/flag/backend
+  identity changes, and multiple independent Cargo targets; native algorithm changes cannot reuse stale objects.
+  Ownership of generic persistent-storage optimization is Cargo Slim, and debug data must remain reachable.
+- Do not modify the existing producer/consumer contract without bumping schema/backend identity and furnishing
+  JSON/binary round-trip and failure fixtures. No new unsupported-path silent success, no deleting live build
+  artifacts, no main pushes or merges by agents.
+
+## Immediately actionable first implementation slice
+
+1. Record the pinned-source refusal and provider inventory (N0); extend an existing test with an observable
+   assertion that strict native compilation never invokes the LLVM provider or helper generation. Use a small
+   fixture before scheduling a real workload; avoid heavy repeated builds in a shared workstation.
+2. Select the first N1 blocker only from a fresh full-refusal histogram; if the pinned ZJIT already supplies the
+   operation, add the minimal lowering fixture in ZRust. If not, propose an upstream ZJIT capability and tests
+   before changing the pin. Do not combine it with a blanket version bump or the Cargo Slim work.
+3. Obtain native-only O0 parity before choosing an optimizer pipeline or implementing a new link manifest.
