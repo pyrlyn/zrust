@@ -724,3 +724,66 @@ claim. Exact retained log SHA-256
 codegen SHA-256
 `3cab246ebb70320d51238bd096de4e26b8942a0a942b1d25ff65673c1a4b20ea`.
 Cross-platform CI remains pending.
+
+## Direct GP-only Apple AArch64 unnamed variadic stack arguments
+
+The remaining 35 true C-variadic refusals were the eight sole-blocker CGUs
+containing `fcntl`, `ioctl`, `open`/`openat`. Actual source sites promote the
+unnamed integers or use pointers. Pinned stock Rust independently emitted a
+call with three mixed named GP scalars and four unnamed signed/unsigned32,
+unsigned64 and pointer values: stack stores at SP+0/8/16/24, named registers
+unchanged, aligned 48-byte frame. Clang C va_list reads signed with LDRSW,
+unsigned with LDR W, 64-bit/pointer with LDR X, advancing each by eight.
+An explicit independent assembly adapter storing those slots and zeroing
+unused X3..X7 matched stock's exact runtime checksum; eight named plus one
+unnamed also passed. ZRMIR confirmed direct scalar `FnAbi`, conv C, variadic
+and exact fixed_count, no extension attributes on tested integers/pointers.
+The pinned ZJIT ordinary integer call already reserves all trailing GP slots
+as eight-byte outgoing stack arguments and maintains 16-byte SP alignment.
+
+The new gate permits only direct Mach-O ARM64 C calls: at most eight named
+GP scalars, at most eight promoted unnamed GP scalars, each i32/u32/i64/u64
+or default-address-space pointer, scalar/ignored return and no unusual
+extension on true-vararg operands. After the exact fixed register prefix,
+unused GP positions become zero and each actual unnamed operand occupies its
+own eight-byte stack slot. No named stack shape is relaxed, no change to ZJIT
+or object/ABI schema, and definitions, indirect calls, FP, aggregates, narrow
+named or unpromoted unnamed types, spill and excess count still refuse.
+
+The rebuilt compiler `360aabfcecaa329f72834c02c4378e7084116cd0` passed strict
+actual libc `F_SETFD` on a process-owned pipe, 2/2 native and all LLVM counters
+zero. Independent C va_list oracle for signed negative/unsigned high bits,
+pointer and 64-bit values, odd prefix and all eight named arguments matched
+stock. Native disassembly `_natural` emits STR X3/X4/X5/X6 to SP+0/8/16/24,
+LDRSW for signed and LDR W for unsigned, clears only X3..X7 then BL to the
+C callee; `_all_named` emits STR X9,[SP] after preserving eight named regs.
+Both use 16-aligned frames. Eight negative controls (indirect true/fixed,
+unnamed/named FP, named spill, aggregate, narrow named, extra cap) refuse
+strictly and match stock under mixed mode. All 15 local provider contracts
+passed. The exhaustive refusal report fixture now uses a true FP ellipsis
+(still refused), preserving five occurrences/four distinct reasons and
+exact original cast positions. Linux/other targets remain conservative;
+no claim of new native variadic capability there.
+
+Same fresh pinned Tokio subset, original flags, two low-priority jobs:
+
+| Metric | Register-only wide pair | GP-only Darwin variadic extras |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 65 | 68 |
+| Native CGUs | 846 / 891 | 854 / 891 |
+| LLVM compile requests | 45 | 37 |
+| LLVM provider loads | 19 | 16 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 772 | 737 |
+| C-variadic refusals | 35 | 0 |
+
+All eight former sole variadic units native. Both accounting scripts passed,
+zero incomplete/orphan records. Coverage95.85% for this bounded subset, not
+whole-Rust parity. Wall15.04s, CPU26.39s, maximum RSS517,292,032 bytes; single
+sample, no speed claim. Exact retained log SHA-256
+`250ec8286cdd4bf5af29bf45e58673008d1100e498bf8fd56af23ff365a2ac6c`,
+codegen SHA-256
+`73127fb941e932fbb9962bf15f055fd5d4b2e2223d79056a878ef16c6719b427`.
+Cross-platform CI pending.

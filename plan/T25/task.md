@@ -611,3 +611,26 @@ all other LLVM services zero. All three exact former sole units now native;
 no sole wide integer refusal remains. Remaining 45 units: non-scalar direct
 521 occurrences (33 units, 20 sole), SIMD205 (12,1), real variadic35 (8,8),
 packed narrow-stack7 (3,3), other wide integer4 (2,0).
+
+### Direct Apple AArch64 GP-only promoted variadic stack arguments
+
+35 remaining real variadic refusals in eight sole CGUs use fcntl/ioctl/open/
+openat with promoted integers or pointers. Independent pinned stock Rust
+assembly and Clang C va_list oracle confirmed four unnamed signed/unsigned32,
+64 and pointer slots at SP+0/8/16/24, odd three-register prefix and 16-byte
+alignment; an explicit assembly adapter clearing only unused GP registers
+matched the stock checksum. Eight named/register arguments + one stack also
+passed. ZRMIR actual C variadic scalar fixed_count and direct ext=none.
+Pinned ZJIT already uses eight-byte incoming/outgoing GP stack slots, so the
+narrow direct C variadic adapter may insert zeros only after the exact fixed
+register prefix, then place promoted GP extras (<=8). Does not relax normal
+packed named stack guard or indirect/definitions/FP/aggregate/narrow
+unpromoted/oversize calls. No dependency bump. Actual rebuilt strict libc and
+independent C va_list native fixture stock parity passed, machine code confirms
+exact slot placement and zero padding. Eight controls refuse strict but mixed
+matches stock. All15 provider contracts and corrected exhaustive refusal
+report passed. Same pinned Tokio 149/149, native CGUs846→854/891, LLVM45→37,
+loads19→16, fully-native65→68/84, refusals772→737 and C-variadic35→0.
+Remaining 37 units: nonscalar direct 521 occurrences(20 sole), SIMD205(1 sole),
+packed named stack7(3 sole), wide integer4(no sole). All other LLVM counters
+zero, no incomplete/orphans. Other targets unchanged. Cross-platform CI pending.
