@@ -42,6 +42,7 @@ CASES = (
     Case("hello-optimized-strict", "tests/run-pass/hello.rs", "zjit", "2", "refuse"),
     Case("wide-cast-mixed", "tests/zjit-refusals/wide_cast.rs", "auto", "0", "fallback"),
     Case("wide-cast-strict", "tests/zjit-refusals/wide_cast.rs", "zjit", "0", "refuse"),
+    Case("wide-tag-popcount-native", "tests/run-pass/wide_tag_popcount.rs", "zjit", "0", "native"),
     Case("ptr-mask-native", "tests/run-pass/ptr_mask.rs", "zjit", "0", "native"),
     *((Case("aarch64-isb-native", "tests/run-pass/aarch64_isb.rs", "zjit", "0", "native"),)
       if platform.machine() in ("arm64", "aarch64") else ()),

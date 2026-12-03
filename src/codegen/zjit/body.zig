@@ -2488,7 +2488,17 @@ const Body = struct {
             },
             .multiple => |multiple| {
                 if (multiple.tag.primitive == .float) return b.malformed("a tag that is a float", .{});
-                const tag = try b.loadScalar(try b.tagOf(of, multiple.tag_field, multiple.tag), multiple.tag);
+                const address = try b.tagOf(of, multiple.tag_field, multiple.tag);
+                if (isWide(multiple.tag) and multiple.tag_encoding == .direct) {
+                    // A direct tag is the discriminant itself. The scalar result has at most 64 bits,
+                    // so resizing a 128-bit integer (signed or unsigned) is exactly its low half.
+                    _ = try b.intInfo(to);
+                    const base, const disp = try b.based(address);
+                    const low = b.vreg();
+                    try b.load(low, .word, base, disp);
+                    return .{ .v = low, .kind = to };
+                }
+                const tag = try b.loadScalar(address, multiple.tag);
                 const tag_info = try b.intInfo(multiple.tag);
                 switch (multiple.tag_encoding) {
                     // The tag is the discriminant: the load extended it as its type is signed or not, and the store
@@ -2545,8 +2555,17 @@ const Body = struct {
                     },
                 };
                 if (multiple.tag.primitive == .float) return b.malformed("a tag that is a float", .{});
+                const address = try b.tagOf(place, multiple.tag_field, multiple.tag);
+                if (isWide(multiple.tag) and multiple.tag_encoding == .direct) {
+                    // The full tag (not just its discriminant's low bits) is stored in the enum.
+                    // Wide niche decoding is a separate case and remains unsupported.
+                    return b.storeHalves(address, .{
+                        try b.constant(@bitCast(@as(u64, @truncate(pattern)))),
+                        try b.constant(@bitCast(@as(u64, @truncate(pattern >> 64)))),
+                    });
+                }
                 const v = try b.constant(@bitCast(@as(u64, @truncate(pattern))));
-                try b.storeScalar(.{ .v = v, .kind = multiple.tag }, try b.tagOf(place, multiple.tag_field, multiple.tag), multiple.tag);
+                try b.storeScalar(.{ .v = v, .kind = multiple.tag }, address, multiple.tag);
             },
         }
     }
@@ -3523,25 +3542,31 @@ const Body = struct {
                 }
             },
             .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
-                // A 128-bit integer is two halves in memory, which these are not built for: a refusal, where reading it
-                // as a scalar would blame the ZRMIR.
                 const value = try b.read(&args[0]);
-                if (value == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
-                const operand = try b.scalarIn(value, .int);
-                const info = try b.intInfo(operand.kind);
-                // The bits of the type alone: a signed value was loaded extended.
-                const x = if (info.bits < 64) try b.arithImm(.@"and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;
-                const counted = switch (known) {
-                    .ctpop => try b.popCount(x),
-                    // The trailing zeros are the ones of `!x & (x - 1)`; of 0 that is all 64, the width of the type.
-                    .cttz, .cttz_nonzero => try b.atMost(try b.popCount(try b.arith(.@"and", try b.arithImm(.xor, x, -1), try b.arithImm(.sub, x, 1))), info.bits),
-                    // The bits from the highest one set down, counted, taken from the width of the type.
-                    else => leading: {
-                        var smeared = x;
-                        var shift: i64 = 1;
-                        while (shift < 64) : (shift *= 2) smeared = try b.arith(.@"or", smeared, try b.arithImm(.shr, smeared, shift));
-                        break :leading try b.arith(.sub, try b.constant(info.bits), try b.popCount(smeared));
-                    },
+                const counted = if (value == .memory) wide_count: {
+                    // Population count is additive over disjoint halves. The sign bit is just a bit.
+                    if (known == .ctpop) {
+                        const wide = (try b.wideIn(value)) orelse return b.unsupported("the intrinsic `{s}` of a non-scalar value", .{name});
+                        break :wide_count try b.arith(.add, try b.popCount(wide.halves[0]), try b.popCount(wide.halves[1]));
+                    }
+                    return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                } else narrow_count: {
+                    const operand = try b.scalarIn(value, .int);
+                    const info = try b.intInfo(operand.kind);
+                    // The bits of the type alone: a signed value was loaded extended.
+                    const x = if (info.bits < 64) try b.arithImm(.@"and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;
+                    break :narrow_count switch (known) {
+                        .ctpop => try b.popCount(x),
+                        // The trailing zeros are the ones of `!x & (x - 1)`; of 0 that is all 64, the width of the type.
+                        .cttz, .cttz_nonzero => try b.atMost(try b.popCount(try b.arith(.@"and", try b.arithImm(.xor, x, -1), try b.arithImm(.sub, x, 1))), info.bits),
+                        // The bits from the highest one set down, counted, taken from the width of the type.
+                        else => leading: {
+                            var smeared = x;
+                            var shift: i64 = 1;
+                            while (shift < 64) : (shift *= 2) smeared = try b.arith(.@"or", smeared, try b.arithImm(.shr, smeared, shift));
+                            break :leading try b.arith(.sub, try b.constant(info.bits), try b.popCount(smeared));
+                        },
+                    };
                 };
                 try b.write(destination, .{ .scalar = .{ .v = counted, .kind = try b.scalarAt(destination, "a bit count") } });
             },
