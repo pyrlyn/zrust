@@ -48,7 +48,7 @@ Jobs, all without `continue-on-error`:
 
 | Job name | Runner | When it runs | Commands |
 | --- | --- | --- | --- |
-| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run build`, `mise run test`, `mise run smoke` |
+| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run ci` (build, test, smoke in order) |
 | `build (macos-latest)` | `macos-latest` | after Linux is green, in parallel with Windows | same as Linux |
 | `build (windows-latest)` | `windows-latest` | after Linux is green, in parallel with macOS | `mise run ci-windows` |
 
