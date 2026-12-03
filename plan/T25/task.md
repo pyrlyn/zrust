@@ -484,3 +484,38 @@ All twelve provider contracts passed. Same fresh pinned Tokio subset:
 processes 52→55/84, provider loads 32→29, ISB refusals 6→0, total 821→815.
 All helper/inspection/version/cache counters stayed zero. Cross-platform CI
 remains pending.
+
+### Fixed-only direct Darwin C variadic call (prepared, verification pending)
+
+The ISB-stage full inventory has 60 remaining LLVM units: direct non-scalar ABI
+33 units/18 sole (observed sole types are vector/NEON Group, not ordinary scalar
+casts), C variadic 16/13 sole, integer 128 bits 8/4 sole, linker-kept static 5/5
+(proc-macro registrations), packed narrow Apple stack 3/3, simd intrinsics 12/1,
+ctpop u128 1/0. These categories overlap; the sole counts do not imply eliminating
+all second-stage refusals. The narrow next ABI opportunity is **only** a direct C
+variadic declaration called with zero unnamed arguments on Apple AArch64.
+
+Five exact sole-refusal units (quote/proc-macro2/libc build scripts, tempfile and
+predicates) each call `libc::fcntl(fd, F_GETFD)` in pinned std
+`sys/fs/unix.rs::debug_assert_fd_is_open`. Retained LLVM-produced build script
+disassembly confirmed w0 fd, w1=1 and BL to the linked fcntl stub. Independent
+pinned stock Rust stdin-to-assembly test: fixed-only fcntl emits MOV W1,#1 and
+branch; one extra argument emits an aligned stack frame, STR X1,[SP],
+MOV W1,#2 and BL. Thus blindly dropping the variadic refusal would be wrong on
+Darwin; the unnamed-argument stack convention is separate from normal GP calls.
+
+The shim already records `FnAbi.c_variadic`, `fixed_count`, and per-call argument
+ABI (including any extras). The narrow gate is in ordinary direct call lowering
+only: Apple AArch64, C convention, `fixed_count == args.len`, <=8 named GP
+register args (direct scalar 32/64-bit integer or default-space pointer), direct
+scalar or ignored result. No variadic definitions, indirect calls, additional
+arguments, FP/aggregate/stack passing, or non-Darwin hosts are selected. Existing
+normal argument/result validation remains. Other variadic calls preserve the
+existing refusal and fallback exactly.
+
+Prepared strict fixture exercises fcntl(F_GETFD) on newly created process-local
+pipe descriptors. Independent tiny C oracle checks mixed i32/u64/pointer fixed
+arguments and u64 return, plus genuine extra argument read using C va_list;
+indirect fixed-only and nonempty vararg calls must still strictly refuse and
+mixed mode match stock. Full compiler, provider fixtures and real Tokio
+measurement remain pending; do not claim the estimated five CGUs were removed.

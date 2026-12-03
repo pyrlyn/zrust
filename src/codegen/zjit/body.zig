@@ -823,6 +823,32 @@ const Body = struct {
         }
     }
 
+    /// A named fixed argument in one general-purpose register, using only the scalar widths
+    /// exercised by this Darwin variadic-call slice. Avoid aggregates, FP registers and stack slots.
+    fn fixedCRegister(b: *const Body, arg: *const schema.ArgAbi) bool {
+        const layout = b.u.layoutOf(arg.layout);
+        if (arg.mode != .direct or layout.repr != .scalar) return false;
+        return switch (layout.repr.scalar.scalar.primitive) {
+            .int => |int| (int.bits == 32 or int.bits == 64) and layout.size == int.bits / 8,
+            .pointer => |ptr| ptr.address_space == 0 and layout.size == word,
+            else => false,
+        };
+    }
+
+    /// A direct Apple AArch64 C variadic call with *no unnamed arguments* uses the normal
+    /// GP calling convention. This is not variadic definition support, an indirect call,
+    /// or the Darwin unnamed-argument stack convention.
+    fn fixedOnlyDarwinVariadic(b: *const Body, fn_abi: *const schema.FnAbi) bool {
+        if (!fn_abi.c_variadic or fn_abi.conv != .c or b.u.module.target.arch != .aarch64 or
+            b.u.module.target.format != .macho or fn_abi.fixed_count != fn_abi.args.len or
+            fn_abi.args.len > gp_arg_regs_aarch64) return false;
+        if (fn_abi.ret.mode != .ignore and !b.fixedCRegister(&fn_abi.ret)) return false;
+        for (fn_abi.args) |*arg| {
+            if (!b.fixedCRegister(arg)) return false;
+        }
+        return true;
+    }
+
     /// Checks that zjit can make or take calls of this ABI.
     fn callable(b: *const Body, fn_abi: *const schema.FnAbi, defining: bool) codegen.Error!void {
         if (fn_abi.c_variadic) return b.unsupported("a C-variadic function", .{});
@@ -2872,7 +2898,11 @@ const Body = struct {
             .llvm_intrinsic => |intrinsic| return b.lowerLlvmIntrinsic(call, intrinsic.name),
             else => return b.malformed("a call without an ABI", .{}),
         };
-        try b.callable(fn_abi, false);
+        // Only the ordinary direct-call entry may use the narrow fixed-only variadic exception.
+        // Definitions, compiler-generated scalar calls and all other ABIs retain callable's refusal.
+        if (call.callee != .direct or !b.fixedOnlyDarwinVariadic(fn_abi)) {
+            try b.callable(fn_abi, false);
+        }
 
         var passing: std.ArrayList(Passing) = .empty;
         if (call.rust_call and call.args.len == 0) return b.malformed("a `rust-call` call without the tuple of its arguments", .{});

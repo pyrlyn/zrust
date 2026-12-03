@@ -263,6 +263,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const va_fixed = b.addSystemCommand(&.{"sh"});
+        va_fixed.addFileArg(b.path("tests/support/darwin-fixed-variadic.sh"));
+        va_fixed.addFileArg(b.graph.path(.install_bin, "zrust"));
+        va_fixed.addFileArg(b.path("tests/support/darwin_fixed_variadic.c"));
+        va_fixed.addFileArg(b.path("tests/support/darwin_fixed_variadic.rs"));
+        va_fixed.addArg(llvm_bin_dir);
+        va_fixed.step.dependOn(b.getInstallStep());
+        va_fixed.has_side_effects = true;
+        va_fixed.expectStdOutMatch("darwin fixed variadic ABI ok");
+        va_fixed.expectExitCode(0);
+        b.step("test-darwin-fixed-variadic", "Check fixed-only direct C variadic call ABI and refusal controls").dependOn(&va_fixed.step);
+        test_step.dependOn(&va_fixed.step);
+
         const rmw = b.addSystemCommand(&.{"sh"});
         rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
         rmw.addFileArg(b.graph.path(.install_bin, "zrust"));
