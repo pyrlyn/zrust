@@ -56,6 +56,8 @@ Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before i
 
 Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again (see [how the shim reuses objects](docs/ZRMIR.md#9-writing-the-shim)). ZRust compiles a crate incrementally only if it is large enough to gain from it: a small crate, and one it has not compiled before, is compiled without rustc's incremental data, which would cost disk space and time and save none ([`docs/perf/2026-12-incremental-choice.md`](docs/perf/2026-12-incremental-choice.md)).
 
+On macOS an executable is linked without exported symbols, which the linker there writes for every global symbol unasked; backtraces and debuggers do not use them. A program that looks its own symbols up at run time, or loads plug-ins that link back to it, asks for them with rustc's `-Zexport-executable-symbols` ([`docs/perf/2026-12-executable-exports.md`](docs/perf/2026-12-executable-exports.md)).
+
 ## Tests
 
 `mise run test` (`zig build test`) runs the unit tests, dumps the ZRMIR of every program in `tests/run-pass/` and of the shim crate, and runs `test-run-pass`. Each program in `tests/run-pass/` says in its first comment lines what it must do:

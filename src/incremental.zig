@@ -9,6 +9,10 @@
 //! rules can be tested on their own.
 
 const std = @import("std");
+const rustc_args = @import("rustc_args.zig");
+
+const optionAt = rustc_args.optionAt;
+const codegenValue = rustc_args.namedValue;
 
 /// `auto`, `always` or `never`: see `Mode`.
 pub const mode_env = "ZRUST_INCREMENTAL";
@@ -65,7 +69,7 @@ pub const Command = struct {
         var index: usize = 0;
         while (index < args.len) {
             const option = optionAt(args, index) orelse {
-                if (std.mem.startsWith(u8, args[index], response_file_prefix)) command.response_file = true;
+                if (rustc_args.isResponseFile(args[index])) command.response_file = true;
                 index += 1;
                 continue;
             };
@@ -78,6 +82,7 @@ pub const Command = struct {
                     emits = true;
                     if (emitsCode(option.value)) emits_code = true;
                 },
+                else => {},
             }
             index += option.args;
         }
@@ -147,57 +152,9 @@ pub fn keeps(size: ?u64) bool {
     return (size orelse return false) >= min_size;
 }
 
-const response_file_prefix = "@";
 const incremental_option = "incremental";
 const metadata_option = "metadata";
 const name_separator = '-';
-
-const OptionName = enum { codegen, crate_name, emit };
-
-const Spelling = struct {
-    name: OptionName,
-    /// The option as an argument of its own, its value in the next one.
-    separate: []const u8,
-    /// What an argument that holds both the option and its value starts with.
-    joined: []const u8,
-};
-
-const spellings = [_]Spelling{
-    .{ .name = .codegen, .separate = "-C", .joined = "-C" },
-    .{ .name = .codegen, .separate = "--codegen", .joined = "--codegen=" },
-    .{ .name = .crate_name, .separate = "--crate-name", .joined = "--crate-name=" },
-    .{ .name = .emit, .separate = "--emit", .joined = "--emit=" },
-};
-
-const Option = struct {
-    name: OptionName,
-    value: []const u8,
-    /// How many arguments the option and its value take.
-    args: usize,
-};
-
-/// The option that starts at `args[index]`, if it is one of `spellings`.
-fn optionAt(args: []const []const u8, index: usize) ?Option {
-    const arg = args[index];
-    for (spellings) |spelling| {
-        if (std.mem.eql(u8, arg, spelling.separate)) {
-            if (index + 1 == args.len) return null;
-            return .{ .name = spelling.name, .value = args[index + 1], .args = 2 };
-        }
-        if (std.mem.startsWith(u8, arg, spelling.joined)) {
-            return .{ .name = spelling.name, .value = arg[spelling.joined.len..], .args = 1 };
-        }
-    }
-    return null;
-}
-
-/// The value of the codegen option `name` in `option` (`name=value`), or `null` if `option` is another one.
-fn codegenValue(option: []const u8, name: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, option, name)) return null;
-    const rest = option[name.len..];
-    if (rest.len == 0 or rest[0] != '=') return null;
-    return rest[1..];
-}
 
 /// The kinds of output that need no code: rustc does not run its code generator for a compilation that asks for
 /// nothing else.
