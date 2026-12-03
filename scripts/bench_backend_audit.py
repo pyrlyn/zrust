@@ -50,6 +50,8 @@ CASES = (
          "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
     Case("atomic-cas-leaf", "tests/run-pass/atomic_cas_leaf.rs", "zjit", "0",
          "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
+    Case("atomic-bitwise-leaf", "tests/run-pass/atomic_bitwise_leaf.rs", "zjit", "0",
+         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
 )
 
 

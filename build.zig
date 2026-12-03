@@ -291,6 +291,21 @@ pub fn build(b: *std.Build) void {
         cas.expectExitCode(0);
         b.step("test-native-atomic-cas", "Run native CAS helper contention fixture").dependOn(&cas.step);
         test_step.dependOn(&cas.step);
+
+        const bitwise = b.addSystemCommand(&.{"sh"});
+        bitwise.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        bitwise.addFileArg(b.graph.path(.install_bin, "zrust"));
+        bitwise.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        bitwise.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
+        bitwise.addFileArg(b.path("tests/support/native_atomic_bitwise_contention.rs"));
+        bitwise.addArg("atomic_nand");
+        bitwise.step.dependOn(b.getInstallStep());
+        bitwise.has_side_effects = true;
+        bitwise.expectStdErrMatch(dump_warning);
+        bitwise.expectStdOutMatch("native atomic bitwise contention ok");
+        bitwise.expectExitCode(0);
+        b.step("test-native-atomic-bitwise", "Run native exchange and bitwise helper contention fixture").dependOn(&bitwise.step);
+        test_step.dependOn(&bitwise.step);
     }
 
 

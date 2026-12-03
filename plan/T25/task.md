@@ -332,3 +332,25 @@ native-only observed processes 47→48/84, unchanged 825/891 native CGUs. Full c
 remains pending. The whole-set fallback still applies.
 Other RMWs (exchange, bitwise, signed/unsigned min/max and NAND) and native helper-object inspection
 remain separate work.
+
+### Native exchange and bitwise RMW slice (Apple AArch64; verified encoding, runtime pending)
+
+The retained CAS-stage Tokio helper objects show eleven helper sets still requiring at least
+one unsupported operation. Their symbols use exchange and/or AND/OR/XOR, in addition to
+already-native operations; no signed/unsigned min/max symbols were observed in those sets.
+Thus exchange and bitwise RMW are the next bounded set (including NAND), while min/max,
+other targets, and helper-object inspection remain separate.
+
+Reuse the existing exclusive loop and ABI: X0 address, X1 operand, X2 old (zero-extended
+for sub-word loads), X3 new, W4 status, old value returned X0. MOV selects exchange; AND,
+ORR, EOR select bitwise ops; NAND is AND then MVN, with one extra instruction and corrected
+retry displacement. Narrow stores take their low bits; no sign-sensitive interpretation
+is required. The same acquire/load and release/store pair mapping as add/sub applies.
+Independent llvm-mc confirmed the operation words. The 100-combination
+(width × order × operation) encoding matrix and fallback checks passed (9 tests total),
+as did the standalone writer and full 28-byte NAND object-code expectation.
+The pinned stock fixture passed all widths, signed/narrow bit patterns, all memory orders
+and pointer exchange; the previous ZRust binary also ran it with two native CGUs but one
+LLVM load and helper-generation request. The stock direct contention harness compiled to
+an object, but execution against the new generated helper object, strict audit and fresh
+Tokio remain pending. The whole-set LLVM fallback remains for min/max and other targets.
