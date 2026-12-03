@@ -1,5 +1,6 @@
 use std::any::Any;
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{binary, deferred_names, encode, zrmir};
+use crate::{binary, deferred_names, encode, stale_objects, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -33,6 +34,8 @@ const KEEP_ENV: &str = "ZRUST_KEEP_ZRMIR";
 const ZRMIR_ONLY_ENV: &str = "ZRUST_ZRMIR_ONLY";
 /// The codegen unit of the atomic helpers `zrust-codegen --helpers` writes (`src/codegen/atomics.zig`).
 const HELPERS_UNIT: &str = "zrust_atomics";
+/// Cargo sets it for every rustc it runs to compile a crate, to the crate's name.
+const CARGO_CRATE_ENV: &str = "CARGO_CRATE_NAME";
 /// When set, the number of threads `zrust-codegen` gets, instead of what the jobserver lets the crate have.
 const THREADS_ENV: &str = "ZRUST_CODEGEN_THREADS";
 /// `1`: every compilation says on stderr how many of its codegen units came out of rustc's incremental cache, and
@@ -390,7 +393,44 @@ impl CodegenBackend for ZrustBackend {
         if is_set(ZRMIR_ONLY_ENV) {
             return;
         }
+        let objects: Vec<PathBuf> = compiled_modules.modules.iter().filter_map(|module| module.object.clone()).collect();
+        let crate_name = crate_info.local_crate_name;
         link_binary(sess, &ArArchiveBuilderBuilder, compiled_modules, crate_info, metadata, outputs, self.name());
+        remove_stale_objects(sess, outputs, crate_name.as_str(), &objects);
+    }
+}
+
+/// After a link: removes the objects earlier compilations of the crate left beside its output (`stale_objects`),
+/// where this compilation leaves its own, `objects`, there too. A file that cannot be removed is a warning: it costs
+/// disk space, not the build.
+fn remove_stale_objects(sess: &Session, outputs: &OutputFilenames, crate_name: &str, objects: &[PathBuf]) {
+    // Cargo gives every unit it compiles file names of its own and compiles one unit at a time. Outside of it two
+    // compilations may share a stem (a program and its tests, built by hand into one directory), and then the
+    // objects of one are not the leftovers of the other.
+    if !is_set(CARGO_CRATE_ENV) || sess.opts.cg.save_temps || sess.dcx().has_errors().is_some() {
+        return;
+    }
+    // rustc keeps the objects of a linked crate only where the debug information stays in them. Where it has removed
+    // these, it removed those of every compilation before this one as well.
+    let current: HashSet<OsString> =
+        objects.iter().filter(|object| object.exists()).filter_map(|object| object.file_name()).map(OsStr::to_owned).collect();
+    if current.is_empty() {
+        return;
+    }
+    let helpers = outputs.temp_path_for_cgu(OutputType::Object, HELPERS_UNIT);
+    let Some((directory, stem)) = stale_objects::stem_of(&helpers, HELPERS_UNIT) else { return };
+    match stale_objects::remove(directory, stem, crate_name, HELPERS_UNIT, &current) {
+        Ok(removed) => {
+            if removed.count > 0 {
+                report_cache(&format!("zrust: {crate_name}: removed {} object files of earlier compilations", removed.count));
+            }
+            if let Some((path, error)) = removed.failure {
+                sess.dcx().warn(format!("zrust: cannot remove {}, an object file of an earlier compilation: {error}", path.display()));
+            }
+        }
+        Err(error) => {
+            sess.dcx().warn(format!("zrust: cannot look for object files of earlier compilations in {}: {error}", directory.display()));
+        }
     }
 }
 

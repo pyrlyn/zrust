@@ -228,6 +228,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addIncrementalChoiceTest(b));
     // Only an Apple linker exports an executable's symbols unasked (src/executable_exports.zig).
     if (target.result.os.tag.isDarwin()) test_step.dependOn(addExecutableExportsTest(b));
+    // Only there do the objects of a linked crate stay beside it, for their debug information.
+    if (target.result.os.tag.isDarwin()) test_step.dependOn(addStaleObjectsTest(b));
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addOptimizedObjectCacheTest(b));
     addLlvmOnDemandTests(b, test_step, codegen, target);
@@ -564,6 +566,83 @@ fn addExportsCheck(b: *std.Build, name: []const u8, rustc_args: []const []const 
     run.addArgs(&.{ "sh", "-c", check, "sh" });
     run.addFileArg(executable);
     run.expectStdOutEqual(named_export_output);
+    return &run.step;
+}
+
+/// Cargo sets it for the rustc it runs; the shim removes the objects of earlier compilations only then.
+const cargo_crate_env = "CARGO_CRATE_NAME";
+
+/// File names for the output directory of `hello`. `gone` are objects rustc would have named so in an earlier
+/// compilation of the crate: a unit and the helpers unit under `-C incremental`, with the suffix of that compilation,
+/// and a numbered unit of a compilation without it. `kept` look like them and are not: another crate's output, an
+/// output whose stem only starts with `hello`, a unit of a crate with another name.
+const stale_objects = struct {
+    const unit = "acpu702ax74fdyvz5szig29fq";
+    const suffix = "13v6fpm";
+    const gone = [_][]const u8{
+        "hello." ++ unit ++ "." ++ suffix ++ ".rcgu.o",
+        "hello.zrust_atomics." ++ suffix ++ ".rcgu.o",
+        "hello.hello.0123456789abcdef-cgu.7.rcgu.o",
+    };
+    const kept = [_][]const u8{
+        "other." ++ unit ++ "." ++ suffix ++ ".rcgu.o",
+        "hello.v2." ++ unit ++ "." ++ suffix ++ ".rcgu.o",
+        "hello.other.0123456789abcdef-cgu.0.rcgu.o",
+    };
+    /// Runs in the directory, with the names of the files as its arguments.
+    const plant = "mkdir -p \"$1\" && cd \"$1\" && shift && touch \"$@\"";
+    const all_there = "cd \"$1\" && shift && ls \"$@\" > /dev/null";
+    const none_there = "cd \"$1\" && shift && for name in \"$@\"; do test ! -e \"$name\" || exit 1; done";
+};
+
+/// `hello.rs` compiled into `dir` as Cargo's `dev` profile compiles a crate on macOS: with debug information that
+/// stays in the object files, which therefore stay beside the executable.
+fn addCompileIntoDirectory(b: *std.Build, name: []const u8, dir: std.Build.LazyPath) *std.Build.Step.Run {
+    const zrust = addZrustRustc(b, name, b.path("tests/run-pass/hello.rs"), &.{ "--crate-name", "hello", "-g", "-Csplit-debuginfo=unpacked" });
+    zrust.addPrefixedDirectoryArg("--out-dir=", dir);
+    zrust.expectExitCode(0);
+    return zrust;
+}
+
+/// `script` run on `dir` and `names` after `after`.
+fn addDirectoryCheck(b: *std.Build, name: []const u8, script: []const u8, dir: std.Build.LazyPath, names: []const []const u8, after: *std.Build.Step) *std.Build.Step.Run {
+    const check = std.Build.Step.Run.create(b, name);
+    check.has_side_effects = true;
+    check.addArgs(&.{ "sh", "-c", script, "sh" });
+    check.addDirectoryArg(dir);
+    check.addArgs(names);
+    check.expectExitCode(0);
+    check.step.dependOn(after);
+    return check;
+}
+
+/// A compilation Cargo runs removes the objects earlier compilations of the crate left in its output directory, and
+/// no other file; a compilation nobody says Cargo runs removes nothing (`shim/src/stale_objects.rs`). The program
+/// still runs afterwards.
+fn addStaleObjectsTest(b: *std.Build) *std.Build.Step {
+    const names = stale_objects.gone ++ stale_objects.kept;
+    const plant = std.Build.Step.Run.create(b, "plant object files of earlier compilations of hello");
+    plant.has_side_effects = true;
+    plant.addArgs(&.{ "sh", "-c", stale_objects.plant, "sh" });
+    const dir = plant.addOutputDirectoryArg("out");
+    plant.addArgs(&names);
+    plant.expectExitCode(0);
+
+    const alone = addCompileIntoDirectory(b, "zrust hello.rs outside of Cargo, beside objects of earlier compilations", dir);
+    alone.removeEnvironmentVariable(cargo_crate_env);
+    alone.step.dependOn(&plant.step);
+    const untouched = addDirectoryCheck(b, "a compilation outside of Cargo removes no object file", stale_objects.all_there, dir, &names, &alone.step);
+
+    const cargo = addCompileIntoDirectory(b, "zrust hello.rs as Cargo runs it, beside objects of earlier compilations", dir);
+    cargo.setEnvironmentVariable(cargo_crate_env, "hello");
+    cargo.setEnvironmentVariable(cache_verbose_env, "1");
+    cargo.expectStdErrMatch(b.fmt("zrust: hello: removed {d} object files of earlier compilations", .{stale_objects.gone.len}));
+    cargo.step.dependOn(&untouched.step);
+    const kept = addDirectoryCheck(b, "files that are no objects of hello stay", stale_objects.all_there, dir, &stale_objects.kept, &cargo.step);
+    const gone = addDirectoryCheck(b, "the objects of earlier compilations of hello are gone", stale_objects.none_there, dir, &stale_objects.gone, &kept.step);
+
+    const run = addDirectoryCheck(b, "run hello after its old objects were removed", "\"$1/hello\"", dir, &.{}, &gone.step);
+    run.expectStdOutEqual("hello\n");
     return &run.step;
 }
 
