@@ -1,6 +1,6 @@
 //! A cache of the object files ZRust writes, keyed by what they are made from: the bytes of a ZRMIR module and
-//! everything outside of it that decides the object (this program and its LLVM half, the LLVM that half loads, the
-//! code generator and the kind of output asked for). A module that comes again, in another compilation, another target directory or another
+//! everything outside of it that decides the object (the executable, backend and output capability, plus the LLVM
+//! half and its version for LLVM-capable modes). A module that comes again, in another compilation, another target directory or another
 //! checkout, is copied out of the cache instead of being compiled. `docs/ZRMIR.md` §8 describes it.
 //!
 //! The cache is off unless `ZRUST_OBJECT_CACHE` names its directory. Any number of `zrust-codegen` processes may use

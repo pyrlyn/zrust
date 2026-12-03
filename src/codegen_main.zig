@@ -658,9 +658,8 @@ test goesToLlvm {
     try std.testing.expect(goesToLlvm(arena, .{ .backend = .llvm }, zrmir.binary.magic));
 }
 
-/// What every object of this process depends on besides its module: this very program and its LLVM half, the LLVM
-/// that half loaded, the code generator asked for and the kind of output. Null when there is no LLVM half to load
-/// (`llvm_library.whyUnavailable` says why): nothing then says which LLVM the objects of the cache would be from.
+/// The identity outside each module. Strict native objects depend on the executable and output capability.
+/// Mixed/LLVM objects additionally depend on the LLVM half and its loaded version; null if that provider is absent.
 fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !?object_cache.Digest {
     // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
     const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
