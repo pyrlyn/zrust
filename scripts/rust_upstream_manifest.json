@@ -1,0 +1,17 @@
+{
+  "revision": "20fe935d50367c0ff8872c2ebfa050c5c99d9201",
+  "nightly": "nightly-2026-11-24",
+  "cases": [
+    {"path":"tests/ui/array-slice-vec/fixed_length_copy.rs","blob":"64f8480f8af3a7c7575ed049fd19d9273fd0574f","mode":"run-pass","smoke":true},
+    {"path":"tests/ui/closures/basic-closure-syntax.rs","blob":"1d968f8cf4af74f496f6df30a4f30c176ce58201","mode":"run-pass","smoke":true},
+    {"path":"tests/ui/enum-discriminant/repr-u64-enum-discriminant-cast.rs","blob":"c9f6d6a65ea355107bde98cfcf6a5239fca48e66","mode":"run-pass","smoke":true},
+    {"path":"tests/ui/array-slice-vec/slice_is_sorted_by_borrow.rs","blob":"6ac90953a059fa73929b9c507136b92ec96ef64c","mode":"check-pass","smoke":true},
+    {"path":"tests/ui/binop/binop-mul-bool.rs","blob":"706195d215ccce79bc983a19e9124e46b6aff7a4","mode":"compile-fail","pattern":"cannot multiply `bool` by `bool`","smoke":true},
+    {"path":"tests/ui/closures/closure_no_cap_coerce_many_run_pass.rs","blob":"a5fe83a22dcbfca3ae4b4add600f51dfdddf7158","mode":"run-pass"},
+    {"path":"tests/ui/closures/closure_no_cap_coerce_many_check_pass.rs","blob":"75197bfc67f484acfe3cfd1cd7e715f7b52655e4","mode":"check-pass"},
+    {"path":"tests/ui/array-slice-vec/slice_binary_search.rs","blob":"1981afa7f059037fed3c7e5a522665dbb81e6967","mode":"run-pass"},
+    {"path":"tests/ui/enum-discriminant/discriminant_size.rs","blob":"537940cfb7ee3cd6481dd2b9e4eeeb8f1b2689c4","mode":"run-pass"},
+    {"path":"tests/ui/binop/binop-panic.rs","blob":"8173eb0d6898f9b5066932c58540245f3fe1e52e","mode":"run-fail","pattern":"quux"},
+    {"path":"tests/ui/array-slice-vec/eval-array-expr.rs","blob":"1238ffe696e9631577e3f5fac3eb4178e36fb4ab","mode":"run-fail","pattern":"panic evaluated"}
+  ]
+}

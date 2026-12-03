@@ -31,7 +31,7 @@ python3 tests/support/docs.py
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-native-atomic-encoding" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
+run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-rust-upstream-suite" }, { task = "test-native-atomic-encoding" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
@@ -83,6 +83,15 @@ run = "python3 -m unittest discover -s scripts -p test_bench_backend_audit.py"
 [tasks.backend-audit]
 description = "Summarize ZRUST_BACKEND_AUDIT codegen-process summaries"
 run = "python3 scripts/backend_audit.py"
+
+[tasks.rust-upstream-suite]
+description = "Run reviewed pinned Rust UI tests against stock and ZRust"
+usage = "mise run rust-upstream-suite -- --checkout <new-or-owned-dir> --out <new-dir> [--suite smoke|reviewed|all-inventory]"
+run = "python3 scripts/rust_upstream_suite.py"
+
+[tasks.test-rust-upstream-suite]
+description = "Test upstream runner accounting and manifest safety without fetching or building Rust"
+run = "python3 -m unittest discover -s scripts -p test_rust_upstream_suite.py"
 
 [tasks.test-native-atomic-encoding]
 description = "Test AArch64 atomic instruction and supported-set matrix without LLVM"

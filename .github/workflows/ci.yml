@@ -42,6 +42,32 @@ jobs:
           fi
           exit "$status"
 
+      # Temporary measured upstream baseline on the native-backend draft only.
+      # Hosted Linux runner, no user-machine workload and no unreviewed source execution.
+      - name: Pinned reviewed upstream Rust UI baseline
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.number == 52
+        timeout-minutes: 8
+        run: |
+          report_dir="$RUNNER_TEMP/zrust-rust-ui-report"
+          checkout_dir="$RUNNER_TEMP/zrust-rust-ui-pinned"
+          status=0
+          # Hosted runners are separate, small ephemeral disks; sparse checkout is bounded.
+          mise run rust-upstream-suite -- --checkout "$checkout_dir" --out "$report_dir" --suite reviewed --mode both --min-free-gib 4 || status=$?
+          if [ -f "$report_dir/report.json" ]; then cat "$report_dir/report.json"; fi
+          if [ "$status" -eq 1 ] && [ -f "$report_dir/report.json" ]; then
+            # Native is still incomplete. Preserve strict-refused FAIL rows in the report,
+            # but gate the CI on stock/auto compatibility and any unexpected strict failure.
+            python3 - "$report_dir/report.json" <<'PY_GATE'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert len(report['rows']) == report['selected_cases'] == 11
+          assert all(row['stock']['status'] == row['auto']['status'] == 'PASS' for row in report['rows'])
+          assert all(row['zjit']['status'] == 'PASS' or (row['zjit']['status'] == 'FAIL' and row['zjit']['provider'] == 'strict-refused') for row in report['rows'])
+          PY_GATE
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+
   build-macos:
     name: build (macos-latest)
     runs-on: macos-latest
