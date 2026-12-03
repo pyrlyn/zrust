@@ -449,3 +449,31 @@ Fresh same pinned Tokio subset: 149/149, native CGUs 825→826/891, LLVM compile
 66→65, ptr_mask refusals 2→0 (823→821 total); no change to helper/inspection/version
 requests (all zero), LLVM loads 32 or fully native processes 52/84. Full CI pending. ISB remains separate
 because it needs a target-specific side-effecting instruction/barrier contract.
+
+### Native AArch64 ISB SY (bounded implementation, verification pending)
+
+The ptr_mask-stage refusal inventory records six `llvm.aarch64.isb` refusals in six
+CGUs, five sole blockers. Pinned stdarch passes one literal i32 SY=15 argument;
+ISB is an instruction synchronization barrier, not a DMB or no-op. The pinned
+ZJIT v0.4 assembler has the correct ISA encoding but its IR has no side-effecting
+ISB operation. The narrow implementation therefore keeps an actual `ISB SY; RET`
+leaf local to each CGU, with a frameless unwind entry and an opaque, side-effecting
+call in the ZJIT IR (DCE retains calls, LICM treats them as fixed, GVN invalidates
+memory across them). It is not an external runtime or atomic helper; no extra
+helper object is needed. A synthetic name that collides with a source or existing
+object symbol makes the native unit refuse; the helper is defined only once per
+unit. Restrict to AArch64, literal 32-bit SY=15, zero-sized result and a return
+edge. Other immediates, dynamic arguments and architectures remain on existing
+refusal/fallback path.
+
+Independent llvm-mc confirmed instruction words 0xd5033fdf, 0xd65f03c0.
+Focused object tests are prepared for both Mach-O and ELF, verify local binding,
+real ZJIT caller relocation to the leaf despite unused call result, exact bytes
+and compact-unwind or .eh_frame. The strict AArch64 fixture calls the standard
+library barrier before continuing ordinary arithmetic, no code or privileged
+state modification. Additional end-to-end check inspects the actual ZRMIR
+literal, real local symbol, relocation and unwind (with LLVM tools as independent
+reader), rejects an altered non-SY immediate and source symbol collision, and
+checks mixed fallback preserves the user's colliding function. Full local build,
+stock fixture runtime, disassembly, strict audit and same fresh Tokio subset
+are pending shared-machine scheduling. No improvement numbers claimed yet.

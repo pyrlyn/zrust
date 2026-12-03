@@ -322,6 +322,24 @@ pub fn build(b: *std.Build) void {
     }
 
 
+    if (target.result.cpu.arch == .aarch64) {
+        const isb = b.addSystemCommand(&.{"sh"});
+        isb.addFileArg(b.path("tests/support/native-isb.sh"));
+        isb.addFileArg(b.graph.path(.install_bin, "zrust"));
+        isb.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        isb.addFileArg(b.path("tests/run-pass/aarch64_isb.rs"));
+        isb.addFileArg(b.path("tests/zjit-refusals/isb_collision.rs"));
+        isb.addArg(llvm_bin_dir);
+        isb.addArg(if (target.result.os.tag.isDarwin()) "macho" else "elf");
+        isb.step.dependOn(b.getInstallStep());
+        isb.has_side_effects = true;
+        isb.expectStdErrMatch(dump_warning);
+        isb.expectStdOutMatch("native ISB object ok");
+        isb.expectExitCode(0);
+        b.step("test-native-isb", "Check native AArch64 ISB object, refusal and symbol collision").dependOn(&isb.step);
+        test_step.dependOn(&isb.step);
+    }
+
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
 }

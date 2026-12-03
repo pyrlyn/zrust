@@ -16,6 +16,7 @@ const function = @import("../function.zig");
 const consts = @import("../consts.zig");
 const zjit = @import("../zjit.zig");
 const atomics = @import("../atomics.zig");
+const native_barrier = @import("../native_barrier.zig");
 const ir = @import("pyrlyn_jit").ir;
 
 const Unit = zjit.Unit;
@@ -2868,7 +2869,7 @@ const Body = struct {
         const u = b.u;
         const fn_abi = function.calledThrough(u.source, call) orelse switch (call.callee) {
             .intrinsic => |*intrinsic| return b.lowerIntrinsic(call, intrinsic),
-            .llvm_intrinsic => |intrinsic| return b.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
+            .llvm_intrinsic => |intrinsic| return b.lowerLlvmIntrinsic(call, intrinsic.name),
             else => return b.malformed("a call without an ABI", .{}),
         };
         try b.callable(fn_abi, false);
@@ -3337,6 +3338,31 @@ const Body = struct {
             else => try b.write(destination, .{ .scalar = .{ .v = result, .kind = try b.scalarAt(destination, "the result of an atomic access") } }),
         }
         const target = call.target orelse return b.deadEnd();
+        try b.jump(target);
+    }
+
+    /// Only the measured AArch64 full-system instruction synchronization barrier is selected.
+    /// Do not replace ISB with DMB, a compiler fence or a no-op. The local leaf executes real ISB;
+    /// the opaque call remains a side-effecting IR operation and prevents memory-motion across it.
+    fn lowerLlvmIntrinsic(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        if (!std.mem.eql(u8, name, "llvm.aarch64.isb") or b.u.module.target.arch != .aarch64) {
+            return b.unsupported("the LLVM intrinsic `{s}`", .{name});
+        }
+        if (call.args.len != 1) return b.malformed("`llvm.aarch64.isb` requires one immediate", .{});
+        const argument = &call.args[0];
+        if (argument.* != .constant) return b.unsupported("a nonconstant LLVM AArch64 ISB immediate", .{});
+        const c = &argument.constant;
+        const layout = try b.sized(c.ty, "an ISB immediate");
+        if (layout.size != 4 or layout.repr != .scalar or layout.repr.scalar.scalar.primitive != .int or c.value != .memory) {
+            return b.malformed("`llvm.aarch64.isb` requires an i32 constant", .{});
+        }
+        if (!native_barrier.supportsImmediate(layout.repr.scalar.scalar.primitive.int.bits, c.value.memory.bytes, c.value.memory.relocs.len)) {
+            return b.unsupported("an LLVM AArch64 ISB immediate other than SY (15)", .{});
+        }
+        const destination = try b.placeOf(&call.destination);
+        if (destination.layout.size != 0) return b.malformed("`llvm.aarch64.isb` returns a value", .{});
+        const target = call.target orelse return b.malformed("`llvm.aarch64.isb` has no return edge", .{});
+        _ = try b.callNamed(try b.u.isbSy(), &.{}, .i64);
         try b.jump(target);
     }
 

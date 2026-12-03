@@ -18,6 +18,7 @@ const consts = @import("consts.zig");
 const body = @import("zjit/body.zig");
 
 const object = zjit.object;
+const native_barrier = @import("native_barrier.zig");
 
 /// The pointer width zjit generates code for.
 pub const pointer_bytes = 8;
@@ -162,6 +163,8 @@ pub const Unit = struct {
     internal: []bool,
     /// How many constants have been given memory of their own, to name the next one.
     constants: u32 = 0,
+    /// Whether the local ISB SY leaf has already been defined in this codegen unit.
+    isb_sy: bool = false,
     /// Every refusal of the unit, when all of them are reported (`ZRUST_ZJIT_VERBOSE=2`). Null stops at the first.
     refusals: ?*std.ArrayList(Refusal) = null,
 
@@ -250,6 +253,22 @@ pub const Unit = struct {
         // built without that text, but the shims are written in it, and so is the IR a failure quotes.
         if (std.mem.findAny(u8, name, " \t\r\n#") != null) return u.unsupported("the symbol name `{s}`", .{name});
         return u.module.symbol(name) catch |err| u.objectFailed(err);
+    }
+
+    /// The local native barrier leaf is reusable only inside this unit. Never alias a user symbol
+    /// (including one that has not yet been lowered); on collision preserve the ordinary fallback.
+    pub fn isbSy(u: *Unit) codegen.Error![]const u8 {
+        const name = native_barrier.symbol_name;
+        if (u.isb_sy) return name;
+        for (u.source.symbols) |item| {
+            if (std.mem.eql(u8, item.name, name)) return u.unsupported("the local ISB helper name colliding with a source symbol", .{});
+        }
+        for (u.module.symbols.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) return u.unsupported("the local ISB helper name already in use", .{});
+        }
+        _ = native_barrier.define(u.module) catch |err| return u.objectFailed(err);
+        u.isb_sy = true;
+        return name;
     }
 
     pub fn objectFailed(u: *const Unit, err: anyerror) codegen.Error {
