@@ -359,3 +359,31 @@ The fresh same Tokio subset ran 149/149 tests; helper requests 11→0 (31→0 ac
 helper increments), LLVM loads 36→32, native-only processes 48→52/84; CGU coverage remained
 825/891 (66 LLVM compilation). The whole-set fallback remains for min/max and other
 targets, as does LLVM helper-object inspection in warm/reuse workflows. Full CI remains pending.
+
+### Native helper-symbol inspection for reused Mach-O objects
+
+An actual strict bitwise fixture compiled cold/warm/edit/revert with -Cincremental: cold,
+edit and revert used two native units with zero LLVM, but exact warm reuse used one
+native allocator unit and requested LLVM once for helper-symbol inspection/load. A
+separate native-only ZRMIR object-cache hit similarly requested inspection (in
+addition to LLVM cache identity/version). These are real provider calls, not inferred
+from a static source search.
+
+The bounded inspector handles thin little-endian ARM64 MH_OBJECT symbol tables, using
+std.macho sizes/constants, checked load-command and symbol/string ranges, terminated
+names, and an all-or-nothing helper set. Unsupported formats and empty or absent symbol
+tables retain the existing LLVM reader. The read-only preflight reads only the header
+for unsupported files, caps native inspection at 64 MiB and rejects malformed recognized
+tables rather than silently dropping a required helper. Both definitions and references
+are scanned; the same exact helper-name parser is used as before. No object/cache format
+changes, no data deletion, and no claim of LLVM cache identity removal.
+
+The initial rebuilt inspector passed actual incremental cold/warm/edit/revert and cache
+fixture: warm incremental inspection/load 1→0, all outputs ran; cache hit inspection 1→0
+while version/load remained 1. Exact same old/new cached CGU and regenerated helper bytes
+matched. Retained older LLVM and native futures-executor helper objects yielded identical
+regenerated 130-symbol union and bytes, both zero LLVM requests. Malformed truncated
+Mach-O returned failure instead of a partial set. The subsequent header-only preflight
+refinement and empty-table fallback passed 31 focused tests (including file inspection
+and no registry mutation); final full-rebuild verification for that refinement and
+fresh warm/edit Tokio audit are pending shared-machine scheduling.

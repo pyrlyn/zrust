@@ -6,6 +6,7 @@ const object_cache = @import("object_cache.zig");
 const zjit = @import("codegen/zjit.zig");
 const atomics = @import("codegen/atomics.zig");
 const atomics_native = @import("codegen/atomics_native.zig");
+const atomic_symbols_macho = @import("codegen/atomic_symbols_macho.zig");
 const compile = @import("codegen/compile.zig");
 const llvm_library = @import("codegen/llvm_library.zig");
 const backend_audit = @import("codegen/backend_audit.zig");
@@ -316,7 +317,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var failed = false;
     if (helpers) |path| if (helpers_from) |previous| {
-        _ = llvm_library.addHelpersOf(io, &atomics.registry, previous) catch |err| switch (err) {
+        _ = addHelpersOf(io, previous) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Unavailable => {
                 std.debug.print("zrust-codegen: {s}\n", .{llvm_library.whyUnavailable()});
@@ -580,6 +581,13 @@ fn process(
     return result;
 }
 
+/// Keep the existing object reader for unsupported formats. Malformed recognized Mach-O tables fail
+/// closed; never merge an incomplete result into the process registry.
+fn addHelpersOf(io: std.Io, path: []const u8) error{ OutOfMemory, Unreadable, Unavailable }!usize {
+    if (try atomic_symbols_macho.add(io, &atomics.registry, path)) |found| return found;
+    return llvm_library.addHelpersOf(io, &atomics.registry, path);
+}
+
 /// What an object from the cache means for the helpers of the crate (`--helpers`): those it calls are written as if
 /// its module had been compiled now, for the target its module names.
 fn fetchedHelpers(
@@ -589,7 +597,7 @@ fn fetchedHelpers(
     out_path: []const u8,
 ) error{ OutOfMemory, Unavailable }!void {
     if (!atomics.enabled) return;
-    const found = llvm_library.addHelpersOf(io, &atomics.registry, out_path) catch |err| switch (err) {
+    const found = addHelpersOf(io, out_path) catch |err| switch (err) {
         error.OutOfMemory, error.Unavailable => |passed| return passed,
         // An object the cache gave must be one this program wrote; the linker will say what is wrong with it.
         error.Unreadable => return,

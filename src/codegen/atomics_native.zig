@@ -91,6 +91,9 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     atomics.mark(&used, .{ .op = .cxchgweak, .bits = 8, .ordering = .relaxed, .failure = .seq_cst });
     atomics.mark(&used, .{ .op = .nand, .bits = 16, .ordering = .seq_cst });
     const bytes = (try objectBytes(arena, &target, &used, &diagnostic)).?;
+    const inspected = (try @import("atomic_symbols_macho.zig").inspect(bytes)).?;
+    try std.testing.expectEqual(@as(usize, 6), inspected.count);
+    try std.testing.expectEqual(used, inspected.used);
     try std.testing.expectEqualSlices(u8, &.{ 0xcf, 0xfa, 0xed, 0xfe }, bytes[0..4]);
     try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_load_64_acquire") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_store_16_release") != null);

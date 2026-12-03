@@ -306,6 +306,19 @@ pub fn build(b: *std.Build) void {
         bitwise.expectExitCode(0);
         b.step("test-native-atomic-bitwise", "Run native exchange and bitwise helper contention fixture").dependOn(&bitwise.step);
         test_step.dependOn(&bitwise.step);
+
+        const symbols = b.addSystemCommand(&.{"sh"});
+        symbols.addFileArg(b.path("tests/support/native-atomic-symbols.sh"));
+        symbols.addFileArg(b.graph.path(.install_bin, "zrust"));
+        symbols.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        symbols.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
+        symbols.step.dependOn(b.getInstallStep());
+        symbols.has_side_effects = true;
+        symbols.expectStdErrMatch(dump_warning);
+        symbols.expectStdOutMatch("native atomic symbols ok");
+        symbols.expectExitCode(0);
+        b.step("test-native-atomic-symbols", "Check native helper symbol inspection with reused objects").dependOn(&symbols.step);
+        test_step.dependOn(&symbols.step);
     }
 
 
