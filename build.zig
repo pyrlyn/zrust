@@ -1407,7 +1407,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
     // Once blamed on the ZRMIR ("a value that is not a scalar where one belongs").
-    report.expectStdErrMatch("the intrinsic `ctpop` of a 128-bit integer is not supported by zjit");
+    report.expectStdErrMatch("the intrinsic `cttz` of a 128-bit integer is not supported by zjit");
     report.expectExitCode(0);
     const log = report.captureStdErr(.{});
     const coverage = b.addSystemCommand(&.{"python3"});

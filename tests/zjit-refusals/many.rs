@@ -35,15 +35,15 @@ fn swapped(a: u32) -> u32 {
     a.swap_bytes()
 }
 
-/// The bits of a 128-bit integer counted: the intrinsic `ctpop`, which zjit builds for 64 bits at most.
+/// Trailing zeros of a 128-bit integer: `cttz` is still limited to 64 bits (unlike `ctpop`).
 #[inline(never)]
-fn ones(x: u128) -> u32 {
-    x.count_ones()
+fn zeros(x: u128) -> u32 {
+    x.trailing_zeros()
 }
 
 fn main() {
     let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
     let sum = swapped(black_box(0x0102_0304));
-    let bits = ones(black_box(u128::MAX - 1));
+    let bits = zeros(black_box(u128::MAX - 1));
     println!("{} {} {} {} {} {}", printed(black_box(-12)), black_box(SECTIONED), sum, signed, unsigned, bits);
 }
