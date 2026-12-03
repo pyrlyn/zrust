@@ -777,10 +777,25 @@ fn addLlvmOnDemandTests(
         object_cache: bool = false,
         /// What the standard error must say; nothing is expected of it otherwise.
         stderr: ?[]const u8 = null,
+        /// Exact versioned per-process summary for the single-unit audit fixture.
+        audit: ?[]const u8 = null,
         exit_code: u8,
     };
     for ([_]Case{
         .{ .name = "compile an unoptimized build without loading LLVM", .exit_code = 0 },
+        .{
+            .name = "audit strict native compilation without LLVM library",
+            .backend = "zjit",
+            .audit = "zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0",
+            .exit_code = 0,
+        },
+        .{
+            .name = "audit LLVM provider request even when its library is missing",
+            .backend = "llvm",
+            .stderr = ".zrmir: cannot load ",
+            .audit = "zrust-backend-audit-v1: success=0 units=1 native=0 cache=0 llvm_load=1 llvm_compile=1 llvm_helpers=0 llvm_inspect=0 llvm_version=0",
+            .exit_code = 1,
+        },
         .{
             .name = "name the missing LLVM half when a module needs LLVM",
             .backend = "llvm",
@@ -809,8 +824,14 @@ fn addLlvmOnDemandTests(
         if (case.stderr) |text| {
             run.expectStdErrMatch(text);
             run.expectStdErrMatch(llvm_half);
-        } else {
+        } else if (case.audit == null) {
             run.expectStdErrEqual("");
+        }
+        if (case.audit) |report| {
+            run.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
+            run.expectStdErrMatch(report);
+        } else {
+            run.removeEnvironmentVariable("ZRUST_BACKEND_AUDIT");
         }
         run.expectExitCode(case.exit_code);
         step.dependOn(&run.step);

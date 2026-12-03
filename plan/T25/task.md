@@ -199,3 +199,14 @@ concatenated logs, excludes incomplete sequences from fix projections, and provi
 to reject untrustworthy level-2 inventories. `mise run test-zjit-coverage` runs focused fixture tests without
 compiling Rust or Zig. This is not the native-only provider gate: direct LLVM and cached/reused units can be
 absent from the verbose log. Provider/helper accounting and a fresh real-workload inventory remain N0 work.
+
+### Provider service audit
+
+An opt-in per-process accounting implementation now records native objects, object-cache hits, LLVM load
+attempts, direct/fallback/optimized compile requests, atomic helper generation, helper inspection and version
+requests. The versioned summary plus `mise run backend-audit -- --require-native` rejects failed, cached,
+check-only, partial or LLVM-dependent reported invocations. `mise run test-backend-audit` tests counters and
+log validation without building ZRust. The full CI suite now also has positive/negative missing-LLVM audit
+fixtures and an atomic helper accounting assertion; these need an actual compiler build. A cold full compiler
+integration run, real strict/mixed/optimized
+fixture comparison and fresh Tokio refusal/provider inventory remain required before claiming N0 complete.

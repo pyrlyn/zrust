@@ -61,6 +61,29 @@ ZRUST_ZJIT_VERBOSE=2 cargo test -p tokio --features full --lib --tests --no-run 
 scripts/zjit_coverage.py < build.log
 ```
 
+## Provider accounting (T25)
+
+`ZRUST_BACKEND_AUDIT=1` prints one versioned summary per `zrust-codegen` process on stderr. `units` counts
+input modules; `native` counts successful native object emission; `cache` counts object-cache hits.
+`llvm_load` counts provider load attempts, `llvm_compile` requests (including optimized builds, direct
+LLVM and fallback), `llvm_helpers` object-generation requests, `llvm_inspect` calls to inspect old/cached
+helpers, and `llvm_version` version requests. These count attempts, not only successes. `success=1` is set
+only at normal successful codegen completion; failed or check-only invocations cannot pass the native gate.
+
+```sh
+# For a direct, known-size scratch fixture: save the complete stderr log and require the original command to exit zero.
+ZRUST_BACKEND=zjit ZRUST_BACKEND_AUDIT=1 zig-out/bin/zrust build tests/run-pass/hello.rs 2> build.log
+mise run backend-audit -- --require-native < build.log
+```
+
+When independently known, pass `--expected-processes` and `--expected-units` to catch missing summaries.
+For Cargo use a new isolated target, no `ZRUST_OBJECT_CACHE`, `-vv` for compiler stderr, and verify the build
+exit status. This gate does not cover CGUs rustc reuses without starting `zrust-codegen`, JIT runner or linker
+work; it is not a whole-build proof. Current cache identity and atomic helper services may still load LLVM
+in strict native mode. Treat that as measured evidence of an unmet requirement, not an expected success.
+Keep real incremental parity tests separate from this cold audit. For a decisive negative test, run the isolated
+`zrust-codegen` executable copied without its LLVM library (as in `addLlvmOnDemandTests` in `build.zig`).
+
 ## How a body is lowered
 
 As in `function.zig`, but on zjit's IR: every local lives in a frame slot, every use loads it into a virtual register

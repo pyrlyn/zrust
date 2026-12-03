@@ -7,6 +7,7 @@ const zjit = @import("codegen/zjit.zig");
 const atomics = @import("codegen/atomics.zig");
 const compile = @import("codegen/compile.zig");
 const llvm_library = @import("codegen/llvm_library.zig");
+const backend_audit = @import("codegen/backend_audit.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>] [--stdin]
@@ -37,6 +38,7 @@ const usage =
     \\                                 `zjit` makes that refusal an error
     \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
     \\  ZRUST_ZJIT_VERBOSE=2           also list every refusal of a module zjit refused, with its place and ZRMIR
+    \\  ZRUST_BACKEND_AUDIT=1         report native/cache and LLVM provider requests for each codegen process
     \\  ZRUST_OBJECT_CACHE=<dir>       keep the object files written in <dir>, keyed by the module's bytes, and copy
     \\                                 them from there instead of compiling a module again (off when unset): what
     \\                                 zjit writes and what LLVM writes alike, except under ZRUST_ZJIT_VERBOSE,
@@ -163,6 +165,8 @@ pub const panic = std.debug.FullPanic(codegen.panicNamingModule);
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    backend_audit.current.enabled = std.mem.eql(u8, init.environ_map.get("ZRUST_BACKEND_AUDIT") orelse "", "1");
+    defer backend_audit.current.report();
 
     var buffer: [4096]u8 = undefined;
     var stdout: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
@@ -284,6 +288,7 @@ pub fn main(init: std.process.Init) !u8 {
     // What the units have to say outlives them, in the arena of the process, which any thread may allocate from.
     const results = init.arena.allocator();
     const units = try results.alloc(Unit, inputs.len);
+    backend_audit.current.units = units.len;
     for (units, inputs, 0..) |*unit, in, index| unit.* = .{ .in = in, .out = if (check) null else outputs[index] };
 
     // LLVM is not loaded yet, and may never be. An LLVM built without threads compiles its modules one at a time all
@@ -363,6 +368,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
     try out.flush();
+    backend_audit.current.success = !failed;
     return @intFromBool(failed);
 }
 
@@ -497,6 +503,7 @@ fn process(
         if (!cache_everything and !straight_to_llvm) break :lookup null;
         const module_key = object_cache.key(&open.salt, input);
         if (open.fetch(io, &module_key, out_path)) {
+            backend_audit.current.record(.cache);
             fetchedHelpers(arena, io, input, out_path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Unavailable => return .{ .failed = try std.fmt.allocPrint(results, "{s}: {s}", .{ unit.in, llvm_library.whyUnavailable() }) },
@@ -540,6 +547,7 @@ fn process(
         };
         switch (attempt) {
             .compiled => {
+                backend_audit.current.record(.native);
                 if (cache_everything) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);
                 return .zjit;
             },

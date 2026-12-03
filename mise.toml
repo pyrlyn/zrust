@@ -31,7 +31,7 @@ python3 tests/support/docs.py
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-run = [{ task = "test-zjit-coverage" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
+run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
@@ -71,6 +71,17 @@ run = "python3 scripts/zjit_coverage.py"
 [tasks.test-zjit-coverage]
 description = "Test refusal inventory accounting without compiling Rust or Zig"
 run = "python3 -m unittest discover -s scripts -p test_zjit_coverage.py"
+
+[tasks.backend-audit]
+description = "Summarize ZRUST_BACKEND_AUDIT codegen-process summaries"
+run = "python3 scripts/backend_audit.py"
+
+[tasks.test-backend-audit]
+description = "Test provider audit accounting without building ZRust"
+run = """
+zig test src/codegen/backend_audit.zig
+python3 -m unittest discover -s scripts -p test_backend_audit.py
+"""
 
 # zbmk + pyrlyn-charts. The pinned tool revisions live in scripts/zbmk_bench.py.
 [tasks.bench]

@@ -16,7 +16,9 @@ unit=$(grep -l atomic_xadd "$work"/*.zrmir)
 # rustc may have hard-linked the previous output into its incremental directory.
 echo original > "$work/retained.o"
 ln "$work/retained.o" "$work/helpers.o"
-"$codegen" --in "$unit" --out "$work/unit.o" --helpers "$work/helpers.o"
+ZRUST_BACKEND_AUDIT=1 "$codegen" --in "$unit" --out "$work/unit.o" --helpers "$work/helpers.o" 2>"$work/audit"
+# Strict native unit lowering still needs LLVM for the cache identity and for the helper object itself.
+grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=1 llvm_compile=0 llvm_helpers=1 llvm_inspect=0 llvm_version=1' "$work/audit"
 test -s "$work/helpers.o"
 echo original | cmp - "$work/retained.o"
 
