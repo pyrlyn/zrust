@@ -32,6 +32,7 @@ mod backend;
 mod binary;
 mod deferred_names;
 mod encode;
+mod stale_objects;
 mod zrmir;
 
 use rustc_codegen_ssa::traits::CodegenBackend;

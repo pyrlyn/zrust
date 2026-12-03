@@ -151,8 +151,9 @@ After the rebuilds of all targets the baseline has 2,483 object files (389.5 MB)
   that was reused is one file under all of them; a unit that was compiled again is a new file, and the old one stays.
 - Together that is 118 MB after three rebuilds and 120 MB after six, in the output directories of the crates that
   are compiled incrementally.
-- In the nightly Cargo's build each output directory holds the objects of the last compilation only. What removes
-  the others was not looked into.
+- In the nightly Cargo's build each output directory holds the objects of the last compilation only: that Cargo
+  removes a unit's output directory before it compiles the unit. Since T22.12 ZRust removes the objects of earlier
+  compilations itself, with either Cargo ([`2026-12-stale-objects.md`](2026-12-stale-objects.md)).
 
 ## Checks
 

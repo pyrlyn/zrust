@@ -7,7 +7,7 @@ each saves and what each costs. The figures are the tokio test build (194 test e
 
 | Build | After a clean build, MB | After rebuilds of all tests, MB |
 | --- | ---: | ---: |
-| ZRust as it is | 1,088 | 1,525 |
+| ZRust as it is | 1,088 | 1,406 |
 | With the three settings of the environment | 793 | 1,104 |
 | And the library under test as a shared library | 531 | 820 |
 
@@ -31,7 +31,7 @@ crate-type = ["dylib"]
 
 | Setting | Saves, MB | What it does | What it costs |
 | --- | ---: | --- | --- |
-| The Cargo of the nightly toolchain | 59, and 172 after rebuilds | An `.rlib` no longer holds a copy of the metadata that is in the `.rmeta` beside it, and no object files of a crate's earlier compilations stay behind | A Cargo newer than the stable one |
+| The Cargo of the nightly toolchain | 59 | An `.rlib` no longer holds a copy of the metadata that is in the `.rmeta` beside it | A Cargo newer than the stable one |
 | `-C symbol-mangling-version=legacy` | 132 | A symbol's name is its path and a hash, without its generic arguments | Needs `-Zunstable-options`. A backtrace shows `FnOnce::call_once` where it showed `<fn() as FnOnce<()>>::call_once`. lldb shows the hash and escapes: `app::outer::hdf1a7d7bcac76ee1` |
 | `-C prefer-dynamic` | 104 | Executables use the toolchain's shared standard library and do not each hold a copy | An executable started by hand needs the toolchain's library directory in the dynamic linker's search path; `cargo test` and `cargo run` set it |
 | The library under test as a `dylib` | 262 | The tests share one copy of the library | A line in the library's manifest, and it needs `-C prefer-dynamic`. A rebuild of the library and one test takes 0.3 to 0.5 s more. A test executable names the library by its path in the target directory |
@@ -47,6 +47,9 @@ the number of test executables and the size of the library.
   without the settings of this page).
 - On macOS it links executables without exported symbols
   ([`perf/2026-12-executable-exports.md`](perf/2026-12-executable-exports.md)).
+- After it has linked a crate it removes the object files the crate's earlier compilations left in the directory:
+  118 MB after rebuilds of all of tokio's tests with the stable Cargo. The nightly Cargo removes them itself
+  ([`perf/2026-12-stale-objects.md`](perf/2026-12-stale-objects.md)).
 
 ## Settings that do not pay
 
