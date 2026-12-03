@@ -580,7 +580,12 @@ fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !ob
     var patch: c_uint = 0;
     llvm.LLVMGetVersion(&major, &minor, &patch);
     const llvm_version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ major, minor, patch });
-    return object_cache.salt(program, llvm_version, @tagName(options.backend), @tagName(options.output));
+    // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
+    const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
+        "obj+helpers"
+    else
+        @tagName(options.output);
+    return object_cache.salt(program, llvm_version, @tagName(options.backend), output);
 }
 
 test {
