@@ -526,3 +526,32 @@ provider contracts passed. Fresh same Tokio subset: 149/149, native CGUs
 831→836/891, LLVM compilation60→55, native-only observed processes55→59/84,
 LLVM loads29→25, C variadic refusals54→35, total815→796. Helper/inspection/version/
 cache remained zero. Cross-platform CI remains pending.
+
+### Native Mach-O linker-kept statics (focused verification; full provider pending)
+
+Five remaining sole-blocker CGUs are proc-macro registration statics
+(futures-macro, tokio-macros, pin-project-internal, async-stream-impl,
+mockall_derive). Actual retained LLVM tokio_macros Mach-O object reports
+external N_SECT registration symbol and n_desc=0x20 NoDeadStrip. ZJIT's pinned
+writer already emits MH_SUBSECTIONS_VIA_SYMBOLS but not per-symbol retention.
+Do not approximate it as global/weak linkage or an entire retained section.
+
+The bounded Apple ARM64 Mach-O path collects source `used(linker)` static names
+only after successful ordinary definition, then applies N_NO_DEAD_STRIP to
+the generated object's exact prefixed, defined N_SECT entries. Reuse the
+checked Mach-O symbol-table parser from atomic inspection, validate every
+symbol string index, required subsection flag, segment section ordinals and
+selected symbol values; reject malformed, unsupported, missing, undefined
+or duplicate names before any writes. Only OR the n_desc retention bit,
+preserving every other byte/flag. TLS, custom sections, undefined definitions,
+ELF and non-ARM64 Mach-O retain conservative refusal. No dependency bump.
+
+Synthetic transactional tests and generated object tests passed, including
+local/global/weak flags and untouched ordinary symbols; all 33 focused
+atomic/reader/ZRMIR tests passed after refactoring the shared parser.
+Pinned stock object marks only linker-used statics; actual dead_strip link
+with restricted exports retains linker static and transitive function pointer,
+drops compiler-used/ordinary controls. Stock proc macro + consumer ran.
+Previous mixed compiler refused both linker-used statics in the fixture's sole
+CGU. Full native compiler rebuild, exact linker and strict proc-macro consumer
+test, and fresh bounded Tokio audit remain pending; no new measured coverage yet.

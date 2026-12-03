@@ -5,10 +5,11 @@ const std = @import("std");
 const atomics = @import("atomics.zig");
 const macho = std.macho;
 
-const header_size = @sizeOf(macho.mach_header_64);
-const command_size = @sizeOf(macho.load_command);
-const symtab_size = @sizeOf(macho.symtab_command);
-const symbol_size = @sizeOf(macho.nlist_64);
+const symbols = @import("macho_symbols.zig");
+const header_size = symbols.header_size;
+const symtab_size = symbols.symtab_size;
+const symbol_size = symbols.symbol_size;
+const word = symbols.word;
 // Avoid allocating arbitrarily large object files merely to inspect their symbols. Larger objects fall back.
 const file_limit = 64 * 1024 * 1024;
 
@@ -16,59 +17,14 @@ const Found = struct {
     used: atomics.Used = @splat(0),
     count: usize = 0,
 };
-const Table = struct { symoff: usize, nsyms: usize, stroff: usize, strsize: usize };
-
-fn word(bytes: []const u8, offset: usize) u32 {
-    return std.mem.readInt(u32, bytes[offset..][0..4], .little);
-}
-
-fn range(bytes: []const u8, start: usize, size: usize) error{Malformed}![]const u8 {
-    if (start > bytes.len or size > bytes.len - start) return error.Malformed;
-    return bytes[start..][0..size];
-}
 
 /// Null means unsupported. Never publish a partial set if a later symbol or load command is malformed.
 pub fn inspect(bytes: []const u8) error{Malformed}!?Found {
-    if (bytes.len < 4 or word(bytes, 0) != macho.MH_MAGIC_64) return null;
-    if (bytes.len < header_size) return error.Malformed;
-    if (word(bytes, 4) != macho.CPU_TYPE_ARM64 or word(bytes, 12) != macho.MH_OBJECT) return null;
-
-    const commands = try range(bytes, header_size, word(bytes, 20));
-    const ncmds: usize = word(bytes, 16);
-    if (ncmds > commands.len / command_size) return error.Malformed;
-    var offset: usize = 0;
-    var table: ?Table = null;
-    for (0..ncmds) |_| {
-        const header = try range(commands, offset, command_size);
-        const length: usize = word(header, 4);
-        if (length < command_size or length % 8 != 0) return error.Malformed;
-        const command = try range(commands, offset, length);
-        if (word(header, 0) == @intFromEnum(macho.LC.SYMTAB)) {
-            if (length != symtab_size or table != null) return error.Malformed;
-            table = .{ .symoff = word(command, 8), .nsyms = word(command, 12),
-                .stroff = word(command, 16), .strsize = word(command, 20) };
-        }
-        offset += length;
-    }
-    if (offset != commands.len) return error.Malformed;
-    const t = table orelse return null; // An object without a symbol table remains on the existing provider.
-    if (t.nsyms == 0) return null; // Empty/stripped table conventions vary; delegate rather than assume.
-    const symbytes = std.math.mul(usize, t.nsyms, symbol_size) catch return error.Malformed;
-    const after_commands = header_size + commands.len;
-    if (t.symoff < after_commands or t.stroff < after_commands) return error.Malformed;
-    const symbols = try range(bytes, t.symoff, symbytes);
-    const strings = try range(bytes, t.stroff, t.strsize);
-    if (t.symoff < t.stroff + strings.len and t.stroff < t.symoff + symbols.len) return error.Malformed;
-    if (strings.len == 0 or strings[0] != 0 or strings[strings.len - 1] != 0) return error.Malformed;
-
+    const table = (try symbols.parse(bytes)) orelse return null;
     var found: Found = .{};
-    for (0..t.nsyms) |i| {
-        const index: usize = word(symbols, i * symbol_size);
-        if (index >= strings.len) return error.Malformed;
-        // The final NUL was checked above; each suffix necessarily terminates. The LLVM reader also
-        // counts both definitions and references and may count duplicate names, so keep the count.
-        const name = strings[index..std.mem.indexOfScalarPos(u8, strings, index, 0).?];
-        const helper = atomics.parseName(name) orelse continue;
+    for (0..table.nsyms) |i| {
+        // The LLVM reader also counts both definitions and references and may count duplicate names.
+        const helper = atomics.parseName(try table.name(i)) orelse continue;
         atomics.mark(&found.used, helper);
         found.count += 1;
     }

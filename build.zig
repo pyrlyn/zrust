@@ -263,6 +263,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const retention = b.addSystemCommand(&.{"sh"});
+        retention.addFileArg(b.path("tests/support/macho-linker-retention.sh"));
+        retention.addFileArg(b.graph.path(.install_bin, "zrust"));
+        retention.addFileArg(b.path("tests/support/macho_linker_keep.rs"));
+        retention.addFileArg(b.path("tests/support/macho_keep_macro.rs"));
+        retention.addFileArg(b.path("tests/support/macho_keep_consumer.rs"));
+        retention.addArg(llvm_bin_dir);
+        retention.step.dependOn(b.getInstallStep());
+        retention.has_side_effects = true;
+        retention.expectStdOutMatch("native Mach-O linker retention ok");
+        retention.expectExitCode(0);
+        b.step("test-macho-linker-retention", "Check native Mach-O used/linker retention and real proc macro").dependOn(&retention.step);
+        test_step.dependOn(&retention.step);
+
         const va_fixed = b.addSystemCommand(&.{"sh"});
         va_fixed.addFileArg(b.path("tests/support/darwin-fixed-variadic.sh"));
         va_fixed.addFileArg(b.graph.path(.install_bin, "zrust"));
