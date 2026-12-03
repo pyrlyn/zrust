@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const incremental = @import("incremental.zig");
 
 const usage =
     \\usage: zrust rustc <rustc arguments>
@@ -16,6 +17,8 @@ const usage =
     \\
     \\Environment:
     \\  ZRUST_RUSTC=<path>   the rustc of the pinned nightly to run, instead of the one found when zrust was built
+    \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
+    \\                       from it), always (all, as the command line says) or never
     \\
 ;
 
@@ -114,10 +117,14 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     // The pinned nightly's own rustc, not whatever `rustc` the directory or the environment selects: the shim is
     // built against that nightly's unstable compiler crates and loads into no other.
     const rustc = try pinnedRustc(init, arena);
+    const mode = incremental.Mode.parse(environ.get(incremental.mode_env)) orelse {
+        std.debug.print("zrust: {s} is `{s}`; set it to auto, always or never\n", .{ incremental.mode_env, environ.get(incremental.mode_env).? });
+        return 2;
+    };
     const argv = try std.mem.concat(arena, []const u8, &.{
         rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
-        rustc_args,
+        try chooseIncremental(init.io, arena, rustc_args, mode, &environ),
     });
     const shown = try std.mem.join(arena, " ", rustc);
 
@@ -137,6 +144,31 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
             return 1;
         },
     };
+}
+
+/// The arguments rustc gets: `rustc_args`, without `-C incremental` if the crate is not to be compiled incrementally
+/// (`incremental.zig`). Under `auto` the shim is told where to record the crate's size for the next compilation.
+fn chooseIncremental(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    rustc_args: []const []const u8,
+    mode: incremental.Mode,
+    environ: *std.process.Environ.Map,
+) ![]const []const u8 {
+    // The variable is the driver's own: one inherited from elsewhere would have the shim write to a file of another
+    // crate.
+    _ = environ.swapRemove(incremental.size_file_env);
+    switch (mode) {
+        .always => return rustc_args,
+        .never => return incremental.without(arena, rustc_args),
+        .auto => {},
+    }
+    const size_file = try incremental.sizeFile(arena, rustc_args, .read(rustc_args)) orelse return rustc_args;
+    try environ.put(incremental.size_file_env, size_file);
+    // A file that is missing, longer than a size or not a size is a crate of unknown size.
+    const recorded = std.Io.Dir.cwd().readFileAlloc(io, size_file, arena, .limited(incremental.size_read_limit)) catch null;
+    const size = if (recorded) |text| incremental.parseSize(text) else null;
+    return if (incremental.keeps(size)) rustc_args else incremental.without(arena, rustc_args);
 }
 
 /// The command that starts the pinned nightly's rustc: `ZRUST_RUSTC` if set, else the rustc `zig build` found for the

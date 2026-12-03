@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const version = @import("build.zig.zon").version;
+const incremental_choice = @import("src/incremental.zig");
 
 /// The LLVM major version Zig 0.17.1 is built against. `zrust-codegen` must not drift from it.
 const llvm_major = "22";
@@ -118,6 +119,16 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
+    // The driver's choice of the crates rustc compiles incrementally.
+    const incremental_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/incremental.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(incremental_tests).step);
+
     // The code generator's own unit tests, linked against LLVM like the program.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
@@ -177,6 +188,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addUnverifiedBuildTest(b));
     test_step.dependOn(addIncrementalReuseTest(b));
     test_step.dependOn(addIncrementalEditTest(b));
+    test_step.dependOn(addIncrementalChoiceTest(b));
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
@@ -433,6 +445,51 @@ fn addIncrementalReuseTest(b: *std.Build) *std.Build.Step {
     other.expectExitCode(0);
     other.step.dependOn(&run.step);
     return &other.step;
+}
+
+/// `hello.rs` compiled under `-C incremental` as the crate `hello`, which is what lets the driver choose
+/// (`src/incremental.zig`); `expected` is what the compilation says of it.
+fn addNamedIncremental(b: *std.Build, name: []const u8, incremental_dir: std.Build.LazyPath, expected: []const u8) *std.Build.Step.Run {
+    const zrust = addZrustRustc(b, name, b.path("tests/run-pass/hello.rs"), &.{ "--crate-name", "hello" });
+    zrust.setEnvironmentVariable(cache_verbose_env, "1");
+    zrust.addPrefixedDirectoryArg("-Cincremental=", incremental_dir);
+    zrust.addArg("-o");
+    _ = zrust.addOutputFileArg("hello");
+    zrust.expectStdErrMatch(expected);
+    zrust.expectExitCode(0);
+    return zrust;
+}
+
+/// A crate the command line names is compiled incrementally only if it was large when it was last compiled. `hello`
+/// is, once, with a recorded size that no crate is under; that compilation records its real size, and the next one is
+/// not incremental. `ZRUST_INCREMENTAL` overrides the choice both ways and takes nothing but the names of its modes.
+/// Not incremental, `hello.rs` is one unit instead of six.
+fn addIncrementalChoiceTest(b: *std.Build) *std.Build.Step {
+    // The directory outlives the test, and the first compilation replaces the size: every run writes it again.
+    const seed = std.Build.Step.Run.create(b, "record a size for hello that no crate is under");
+    seed.has_side_effects = true;
+    const record = b.fmt("mkdir -p \"$1/{0s}\" && echo {1d} > \"$1/{0s}/hello\"", .{ incremental_choice.sizes_dir, std.math.maxInt(u64) });
+    seed.addArgs(&.{ "sh", "-c", record, "sh" });
+    const dir = seed.addOutputDirectoryArg("incremental");
+    seed.expectExitCode(0);
+
+    const large = addNamedIncremental(b, "zrust hello.rs under -C incremental, recorded as large", dir, "incremental compilation on");
+    const small = addNamedIncremental(b, "zrust hello.rs under -C incremental, recorded as small", dir, "incremental compilation off");
+    small.step.dependOn(&large.step);
+
+    const always = addNamedIncremental(b, "zrust hello.rs under -C incremental with ZRUST_INCREMENTAL=always", dir, "zrust: hello: reused 6 of 6 codegen units");
+    always.setEnvironmentVariable(incremental_choice.mode_env, "always");
+    always.step.dependOn(&small.step);
+    const never = addNamedIncremental(b, "zrust hello.rs under -C incremental with ZRUST_INCREMENTAL=never", dir, "zrust: hello: reused 0 of 1 codegen units");
+    never.setEnvironmentVariable(incremental_choice.mode_env, "never");
+    never.step.dependOn(&always.step);
+
+    const refused = addZrustRustc(b, "refuse a ZRUST_INCREMENTAL that is not a mode", b.path("tests/run-pass/hello.rs"), &.{});
+    refused.setEnvironmentVariable(incremental_choice.mode_env, "yes");
+    refused.expectStdErrMatch("zrust: ZRUST_INCREMENTAL is `yes`; set it to auto, always or never");
+    refused.expectExitCode(2);
+    refused.step.dependOn(&never.step);
+    return &refused.step;
 }
 
 /// An edit that changes how the crate is split into codegen units (here, a function gains a call, so its unit gains
