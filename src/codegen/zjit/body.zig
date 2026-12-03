@@ -3277,7 +3277,7 @@ const Body = struct {
     }
 
     /// An atomic intrinsic: a call of the helper that does the access (`atomics.zig`), which `zrust-codegen` writes
-    /// for the crate with LLVM.
+    /// for the crate using the native supported set or the LLVM helper provider.
     fn lowerAtomic(
         b: *Body,
         call: *const @FieldType(schema.TerminatorKind, "call"),

@@ -1,0 +1,4 @@
+//! Test root for the ZJIT object-writer integration, separately from the full compiler build.
+test {
+    _ = @import("codegen/atomics_native.zig");
+}

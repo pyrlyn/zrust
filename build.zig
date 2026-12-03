@@ -164,6 +164,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(executable_exports_tests).step);
 
+    // The native atomic writer can be compiled and tested independently of the compiler or LLVM provider.
+    const atomic_object_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/atomics_native_object_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    atomic_object_tests.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    const atomic_object_run = b.addRunArtifact(atomic_object_tests);
+    b.step("test-native-atomic-object", "Test the native atomic helper object writer").dependOn(&atomic_object_run.step);
+    test_step.dependOn(&atomic_object_run.step);
+
     // The code generator's own unit tests, and those of its LLVM half, linked against LLVM like the library.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);

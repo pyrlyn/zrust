@@ -85,7 +85,7 @@ Keep real incremental parity tests separate from this cold audit. For a decisive
 `zrust-codegen` executable copied without its LLVM library (as in `addLlvmOnDemandTests` in `build.zig`).
 
 For a bounded first baseline after building the checkout, run
-`mise run bench-backend-audit -- --out /path/to/new/scratch-directory`. It compares six small native,
+`mise run bench-backend-audit -- --out /path/to/new/scratch-directory`. It compares seven small native,
 mixed, optimized, strict-refusal and atomic-helper cases; successful candidates execute and compare with
 pinned stock rustc. Raw build/run logs and per-case accounting are retained. An expected refusal is not
 native parity; no Tokio or full compiler workload runs in this fixture harness.
@@ -193,9 +193,14 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 
 - **Atomics.** zjit has no atomic instructions: an atomic intrinsic becomes a call of a helper that does that one
   access, named for what it does (`__zrust_atomic_xadd_32_acquire`, `__zrust_atomic_cxchg_64_acq_rel_acquire`, ...).
-  `zrust-codegen --helpers <file>` writes the helpers the units of the crate called with LLVM into one more object of
-  the crate (`src/codegen/atomics.zig`), `linkonce_odr` and hidden, so that the crates of a program may each have the
-  same one. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
+  `zrust-codegen --helpers <file>` writes the helpers the units of the crate called into one more object of
+  the crate (`src/codegen/atomics.zig`), weak/`linkonce_odr` and hidden, so that the crates of a program may each have
+  the same one. On Apple AArch64, `atomics_native.zig` writes complete sets containing only aligned 8/16/32/64-bit
+  loads/stores or fences without LLVM, using baseline Armv8 LDR/STR, LDAR/STLR, full DMB ISH and leaf compact unwind.
+  The existing external helper call is a compiler barrier; the single-thread fence is a leaf return. Acquire loads
+  and fences may be stronger than LLVM's target-specific LDAPR / DMB ISHLD. If *any* helper is unsupported (e.g. CAS or
+  another RMW, or another target), the entire helper object still goes to LLVM. Cached/reused object inspection may
+  still load LLVM; this is not complete provider independence. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
   returns what was in memory and the caller compares it with what it expected (a weak one is the strong one).
   Loads, stores, exchanges, the arithmetic and bitwise read-modify-writes, `max`/`min` in both signednesses, both
   compare-exchanges and both fences are covered, for 8-, 16-, 32- and 64-bit accesses, volatile loads and stores

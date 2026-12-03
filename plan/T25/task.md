@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 5
-readiness: 10%
+readiness: 15%
 agent: OpenAI / Pickme
 ---
 
@@ -262,3 +262,22 @@ CGUs (67 LLVM compile requests), 31 LLVM-generated helper objects and 47 provide
 removed four refusal occurrences; the identical fresh Tokio subset still passed 149/149, with 825 native CGUs
 and 66 LLVM compile requests. Native helper and optimized backend work remain separate; full-workload and
 cross-platform verification are not claimed.
+
+### Native leaf atomic helper service (Apple AArch64)
+
+The native atomic migration begins with a source- and measurement-backed homogeneous helper set: aligned
+8/16/32/64-bit loads and stores (including pointers and volatile operations), legal hardware and compiler fences,
+unchanged 64-bit C helper ABI, weak-hidden Mach-O symbols and frameless compact unwind. `atomics_a64.zig` encodes
+baseline Armv8 instructions; `atomics_native.zig` uses ZJIT's relocatable object writer. Unsupported operations,
+other targets and mixed sets retain the existing whole-object LLVM path; native errors cannot silently fall back.
+
+Focused encoding/selection and object-writer tests passed. The new strict leaf fixture executes exactly like stock
+rustc with zero LLVM provider calls, whereas the previous binary generated one LLVM helper object. The same
+Tokio sync subset again passed 149/149 tests; LLVM helper requests fell 31→24 and provider loads 47→44 with
+unchanged CGU counts. See [the measured report](../../docs/perf/2026-12-t25-native-baseline.md).
+
+Next: establish an explicit native RMW/CAS contract (including successful/failed compare-exchange orderings,
+weak/strong semantics, zero extension, signed/unsigned min/max, alignment, and contention). Prefer an isolated
+baseline Armv8 LL/SC or verified ZJIT native atomic primitive, avoiding CPU-feature-dependent LSE unless gated.
+Add real cross-thread handoff and contention tests and retained helper/cache inspection coverage before expanding
+selection. Existing LLVM inspection and cache identity remain separate N1/N5 blockers; do not claim them removed.

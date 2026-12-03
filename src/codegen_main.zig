@@ -5,6 +5,7 @@ const zrmir = @import("zrmir.zig");
 const object_cache = @import("object_cache.zig");
 const zjit = @import("codegen/zjit.zig");
 const atomics = @import("codegen/atomics.zig");
+const atomics_native = @import("codegen/atomics_native.zig");
 const compile = @import("codegen/compile.zig");
 const llvm_library = @import("codegen/llvm_library.zig");
 const backend_audit = @import("codegen/backend_audit.zig");
@@ -156,6 +157,7 @@ test {
     // The tests of the zjit lowering's own helpers.
     _ = zjit;
     _ = atomics;
+    _ = atomics_native;
     // The program's side of the LLVM half; the half itself has its own tests (`codegen_llvm.zig`).
     _ = llvm_library;
     _ = @import("codegen/llvm_abi.zig");
@@ -334,7 +336,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
         var diagnostic: zrmir.Diagnostic = .{};
         object_cache.unlinkOutput(io, path);
-        llvm_library.writeHelpers(results, io, &atomics.registry, path, &diagnostic) catch |err| switch (err) {
+        writeAtomicHelpers(results, io, path, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.CodegenFailed => {
                 std.debug.print("zrust-codegen: {s}: {s}\n", .{ path, diagnostic.message });
@@ -370,6 +372,13 @@ pub fn main(init: std.process.Init) !u8 {
     try out.flush();
     backend_audit.current.success = !failed;
     return @intFromBool(failed);
+}
+
+/// Prefer native leaf helper object emission for a supported whole set; otherwise retain the existing LLVM path.
+fn writeAtomicHelpers(arena: std.mem.Allocator, io: std.Io, path: []const u8, diagnostic: *zrmir.Diagnostic) codegen.Error!void {
+    const used = atomics.registry.snapshot();
+    if (try atomics_native.write(arena, io, &atomics.registry.target, &used, path, diagnostic)) return;
+    return llvm_library.writeHelpers(arena, io, &atomics.registry, path, diagnostic);
 }
 
 /// The file names that follow the option at `at.*`, up to the next option. Leaves `at.*` on the last of them.

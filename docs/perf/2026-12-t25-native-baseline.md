@@ -132,3 +132,61 @@ CPU 28.80 s, maximum resident set size reported by `/usr/bin/time` 519,684,096 b
 per case does not support a speed/RSS claim. Both retained target roots are about 278 MiB allocated. This small
 increment does not remove LLVM provider loads or prove native-only Tokio; the higher-impact ABI/variadic/atomic
 helper tasks remain. The full cross-platform CI suite is required before merge.
+
+## Native leaf atomic helper service (Apple AArch64)
+
+The `a11df51` byte-swap baseline passed the full Linux/macOS CI, including all six provider fixtures, and the
+Windows subset ([run 47121571532](https://github.com/pyrlyn/zrust/actions/runs/47121571532)). The remaining cost of
+31 LLVM helper-generation requests justified a targeted provider migration rather than a new backend rewrite.
+A read-only inventory of the retained baseline found 32 helper-object paths, 26 unique filesystem inodes;
+`llvm-nm --defined-only` counted 66 load, 30 store and 64 fence symbol definitions across those retained objects,
+and 180 strong/60 weak compare-exchange, 74 xadd, 36 xsub, 55 xchg definitions. Four retained objects were
+load-only and one used only fence/load/store. The retained object inventory is incomplete relative to the 31
+provider requests (archives/links may change retention), so it is not an exact prediction of the improvement.
+
+The first native service supports Apple AArch64, only when the complete set can use aligned 8/16/32/64-bit
+load/store/fence leaf helpers. These preserve the existing pointer-in-X0/store-value-in-X1/zero-extended-load-in-X0
+C ABI and weak/hidden symbols. `llvm-mc --triple=aarch64-apple-darwin --show-encoding` independently verified
+the baseline Armv8 instruction words. The old LLVM-generated objects showed LDR/STR, LDAR for SC load, STLR for
+release/SC store, and either LDAPR for acquire load or DMB ISHLD for acquire fence on this CPU; the new LDAR and
+full DMB ISH mappings are conservative. No change to the Rust source memory order or helper call ABI. A native
+leaf never touches SP or LR and gets a frameless compact unwind entry from the existing ZJIT object writer.
+
+The prior binary compiled the new `atomic_leaf.rs` fixture with 2 native CGUs but 1 LLVM helper-generation
+request and 1 provider load. After rebuilding with the native emitter, the same fixture compiled with 2 native
+CGUs and **zero LLVM requests of every kind**, then ran with exit zero and `atomic leaf ok`, exactly matching
+both the prior executable and pinned stock rustc. It includes all widths, signed negative values, pointer
+load/store, volatile atomics and the permitted load/store/fence orderings. Unsupported RMW/CAS and the complete
+existing atomics fixture still use the old whole-object provider. All seven direct provider fixtures passed.
+`mise run test-native-atomic-encoding` passed six focused tests; `zig build test-native-atomic-object -j1`
+passed independently of the full compiler build. The latter inspects Mach-O bytes/symbol names, leaf unwind,
+selection and rejection. The full local build was also successful.
+
+The retained new `socket2` helper object was independently disassembled and inspected with `llvm-objdump`:
+three weak/hidden load symbols, relaxed `ldr x0,[x0]`, acquire and SC `ldar x0,[x0]`, each followed by `ret`.
+Each function has an 8-byte compact unwind entry (`0x02000000`, frameless). New codegen binary SHA-256:
+`176e567799df9cf4c9f010a05ac59d3cdf981e336d77ee9fbf98c92b97f4b1fe`.
+
+The identical three-target Tokio diagnostic was run in another fresh scratch target (same pinned source/lock,
+Cargo and two jobs, full debug request, incremental=always, no object cache). Results:
+
+| Metric | Byte-swap baseline | Native leaf helper emitter |
+|---|---:|---:|
+| Passed runtime tests | 149 | 149 |
+| Codegen process summaries | 84 | 84 |
+| Native-only process summaries | 37 | 40 |
+| Native CGUs | 825 / 891 | 825 / 891 |
+| LLVM compile requests | 66 | 66 |
+| LLVM helper-generation requests | 31 | 24 |
+| LLVM provider loads | 47 | 44 |
+| Refusal occurrences | 823 | 823 |
+| Cache hits / inspection / version requests | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Seven fewer LLVM helper requests (22.6% of the prior helper service count), three fewer LLVM loads and three
+additional completely native observed processes. Both accounting scripts exited zero and the refusal inventory
+has no incomplete or orphan records. Wall 16.83 s, CPU 30.34 s, maximum resident set size 520,306,688 bytes;
+this single shared-machine run does not establish a speed regression or improvement. Full suite and
+cross-platform CI for this increment remain pending. This does not remove LLVM inspection for cached/reused
+objects, prove all atomic operations native, or establish full memory-model parity under contention. RMW/CAS
+and other targets remain explicit fallback, and the next standalone memory-order/threaded tests are necessary
+before broadening selection.

@@ -31,7 +31,7 @@ python3 tests/support/docs.py
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
+run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-native-atomic-encoding" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
@@ -83,6 +83,10 @@ run = "python3 -m unittest discover -s scripts -p test_bench_backend_audit.py"
 [tasks.backend-audit]
 description = "Summarize ZRUST_BACKEND_AUDIT codegen-process summaries"
 run = "python3 scripts/backend_audit.py"
+
+[tasks.test-native-atomic-encoding]
+description = "Test AArch64 atomic instruction and supported-set matrix without LLVM"
+run = "zig test src/atomics_native_test.zig"
 
 [tasks.test-backend-audit]
 description = "Test provider audit accounting without building ZRust"
