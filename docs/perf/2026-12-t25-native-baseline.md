@@ -787,3 +787,47 @@ sample, no speed claim. Exact retained log SHA-256
 codegen SHA-256
 `73127fb941e932fbb9962bf15f055fd5d4b2e2223d79056a878ef16c6719b427`.
 Cross-platform CI pending.
+
+## Memory-only native byte SIMD splat
+
+One exact sole SIMD-intrinsic fallback remains in mockall_derive CGU
+`mockall_derive.b4bceb25c5957637-cgu.07`: two `simd_splat` calls in core's
+`str::pattern::simd_contains` create local first/second `u8x16` probes. A
+frontend-only direct intrinsic fixture confirms `Simd<u8,16>` repr.vector,
+size16, align16, unsigned eight-bit element, 16 lanes, full byte value range.
+No vector ABI crosses the fixture function boundary. The narrow lowering
+checks that shape and exact scalar lane type, masks one byte, multiplies by
+`0x0101010101010101` and writes identical 64-bit words at offsets0 and8. No
+new ZJIT vector operation, vector call/parameter/return support or additional
+shape is implied. Existing unsupported SIMD widths/lanes still refuse.
+
+The old strict compiler reproduced only the named splat refusal. Stock and
+rebuilt strict fixture `07a61311d3bf31e490082bb633c7799682940471` passed all
+256 byte values, all 16 lanes and adjacent memory sentinels; 2/2 native CGUs,
+all LLVM counters zero. Actual Apple ARM64 disassembly shows AND #0xff,
+MUL by the replicated-byte constant, then two STR of the same word at offsets
+0 and8 (memory-only operation). Separate local u16x8 splat refuses strict and
+mixed runtime matches stock. All eighteen provider contracts pass locally.
+
+Same fresh pinned Tokio subset, original flags, two low-priority jobs:
+
+| Metric | GP-only Darwin ellipsis | Native local byte splat |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 68 | 68 |
+| Native CGUs | 854 / 891 | 855 / 891 |
+| LLVM compile requests | 37 | 36 |
+| LLVM provider loads | 16 | 16 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 737 | 721 |
+| SIMD intrinsic refusals | 205 | 189 |
+
+Exact mockall_derive CGU07 now native. No sole SIMD intrinsic refusal remains;
+remaining SIMD ABI and mixed units require distinct vector support. Both
+accounting scripts pass, zero incomplete/orphan records. Coverage95.96%
+for this bounded subset, not full Rust parity. Wall14.52s, CPU26.53s, maximum
+RSS520,716,288 bytes; single sample, no speed claim. Exact retained log
+SHA-256 `f512b43249b314299cd1d64b870c1861e1ac53d3911f8bd11e764685f020b595`,
+codegen SHA-256 `700226b5c511609dabad9a2faaad9d7f91bbc73a71291c0be2374491a931efdb`.
+Cross-platform native fixture CI pending.

@@ -634,3 +634,27 @@ loads19→16, fully-native65→68/84, refusals772→737 and C-variadic35→0.
 Remaining 37 units: nonscalar direct 521 occurrences(20 sole), SIMD205(1 sole),
 packed named stack7(3 sole), wide integer4(no sole). All other LLVM counters
 zero, no incomplete/orphans. Other targets unchanged. Cross-platform CI pending.
+
+### Local memory-only SIMD byte splat
+
+Exact sole SIMD intrinsic CGU mockall_derive07 contains two u8x16 splats in
+core::str::pattern::simd_contains. Frontend confirms repr.vector size16
+align16 sixteen unsigned 8-bit lanes; direct local memory-only lowering
+validates shape and lane type and writes repeated-byte words at offsets0/8.
+Stock/strict positive all256 values×16 lanes and adjacent sentinels passed;
+actual machine code confirms mask/multiply/two stores. Other u16x8 strict
+refusal and mixed parity preserved. All18 provider contracts passed. Same
+fresh pinned Tokio 149/149; native854→855/891, LLVM37→36, loads16 unchanged,
+68/84 fully-native unchanged, total737→721, SIMD205→189, exact
+mockall_derive07 now native. No sole SIMD instruction refusal remains;
+remaining 36 CGUs require vector ABI and/or packed stack, or mixed fixes.
+
+Pinned ZJIT validator explicitly rejects vector params/returns/call args and
+its shared ABI places only scalar f32/f64 in FP registers; current vector IR
+contains v4i32,v2i64,v4f32,v2f64 only. Correct future dependency support needs
+64/128-bit vector types for 8/16/32/64-bit lanes, ABI SIMD register and precise
+stack width/alignment classification, call/return/parameter register moves
+and spills, preserved lane semantics, independent stock mixed interop checks.
+Do not remove ZRust's nonscalar ABI refusal or reinterpret vectors as GP
+registers. Packed Darwin narrow named stack similarly requires independent ABI
+width metadata and width-correct incoming/outgoing loads, as above.
