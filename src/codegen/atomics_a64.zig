@@ -7,7 +7,7 @@ const atomics = @import("atomics.zig");
 pub const ret: u32 = 0xd65f03c0;
 const dmb_ish: u32 = 0xd5033bbf;
 
-pub const max_words = 6;
+pub const max_words = 9;
 pub const Code = struct {
     words: [max_words]u32 = @splat(0),
     len: usize = 0,
@@ -50,9 +50,42 @@ fn rmw(h: atomics.Helper) ?Code {
     });
 }
 
+/// Strong comparison (also valid for the weak helper ABI): return the observed old bits, including on failure.
+/// X1 is expected and X2 replacement; X3 holds the zero-extended exclusive load. Use an extended-register
+/// compare for narrow expected values so upper ABI bits cannot produce false failures. Mismatch clears the
+/// reservation without modifying memory. Failed exclusive stores retry from the load.
+fn cas(h: atomics.Helper) ?Code {
+    if (h.@"volatile") return null;
+    const width = widthField(h.bits) orelse return null;
+    if (h.failure == .release or h.failure == .acq_rel) return null;
+    const acquire = h.ordering == .acquire or h.ordering == .acq_rel or h.ordering == .seq_cst or
+        h.failure == .acquire or h.failure == .seq_cst;
+    const release = h.ordering == .release or h.ordering == .acq_rel or h.ordering == .seq_cst or h.failure == .seq_cst;
+    const load: u32 = (if (acquire) @as(u32, 0x085ffc03) else 0x085f7c03) | width;
+    const store: u32 = (if (release) @as(u32, 0x0804fc02) else 0x08047c02) | width;
+    const compare: u32 = switch (h.bits) {
+        8 => 0x6b21007f, // CMP W3,W1,UXTB
+        16 => 0x6b21207f, // CMP W3,W1,UXTH
+        32 => 0x6b01007f, // CMP W3,W1
+        64 => 0xeb01007f, // CMP X3,X1
+        else => unreachable,
+    };
+    return Code.of(&.{
+        load, compare,
+        0x54000081, // B.NE +16 (CLREX)
+        store,
+        0x35ffff84, // CBNZ W4,-16 (retry load)
+        0x14000002, // B +8 (return old value)
+        0xd5033f5f, // CLREX: comparison failed, no store
+        0xaa0303e0, // MOV X0,X3
+        ret,
+    });
+}
+
 /// Null means the existing LLVM helper object must handle the set. Do not approximate unsupported widths,
 /// ordering combinations or other RMW operations: they retain the existing fallback.
 pub fn encode(h: atomics.Helper) ?Code {
+    if (h.op == .cxchg or h.op == .cxchgweak) return cas(h);
     if (h.failure != .relaxed) return null;
     const word: u32 = switch (h.op) {
         .load, .store => access: {
@@ -112,6 +145,8 @@ test "the whole helper set must be native-supported" {
     atomics.mark(&used, .{ .op = .xsub, .bits = 16, .ordering = .seq_cst });
     try std.testing.expect(supports(&used));
     atomics.mark(&used, .{ .op = .cxchg, .bits = 64, .ordering = .seq_cst });
+    try std.testing.expect(supports(&used));
+    atomics.mark(&used, .{ .op = .nand, .bits = 64, .ordering = .seq_cst });
     try std.testing.expect(!supports(&used));
 }
 
@@ -146,7 +181,7 @@ test "fences and refused requests" {
     try std.testing.expectEqual(null, encode(.{ .op = .singlethreadfence, .ordering = .seq_cst, .@"volatile" = true }));
     try std.testing.expectEqual(null, encode(.{ .op = .load, .bits = 128, .ordering = .relaxed }));
     try std.testing.expectEqual(null, encode(.{ .op = .xadd, .bits = 64, .ordering = .seq_cst, .@"volatile" = true }));
-    try std.testing.expectEqual(null, encode(.{ .op = .cxchg, .bits = 64, .ordering = .acq_rel, .failure = .acquire }));
+    try std.testing.expectEqual(null, encode(.{ .op = .cxchg, .bits = 64, .ordering = .acq_rel, .failure = .release }));
 }
 
 test "exclusive RMW encodings for every width, operation and ordering" {
@@ -178,4 +213,32 @@ test "exclusive RMW encodings for every width, operation and ordering" {
         };
     }
     try std.testing.expectEqual(null, encode(.{ .op = .xsub, .bits = 128, .ordering = .relaxed }));
+}
+
+test "exclusive CAS widths and all success/failure order pairs" {
+    // Fixed-register independent llvm-mc encodings; failure may be stronger than the success ordering in Rust.
+    const orders = [_]atomics.Ordering{ .relaxed, .acquire, .release, .acq_rel, .seq_cst };
+    const failures = [_]atomics.Ordering{ .relaxed, .acquire, .seq_cst };
+    const loads = [_]u32{ 0x085f7c03, 0x485f7c03, 0x885f7c03, 0xc85f7c03 };
+    const stores = [_]u32{ 0x08047c02, 0x48047c02, 0x88047c02, 0xc8047c02 };
+    const compares = [_]u32{ 0x6b21007f, 0x6b21207f, 0x6b01007f, 0xeb01007f };
+    for (atomics.widths, 0..) |bits, i| {
+        for (orders, 0..) |success, si| for (failures, 0..) |failure, fi| {
+            const acquire = si == 1 or si >= 3 or fi != 0;
+            const release = si >= 2 or fi == 2;
+            for ([_]atomics.Op{ .cxchg, .cxchgweak }) |op| {
+                const code = encode(.{ .op = op, .bits = bits, .ordering = success, .failure = failure }).?;
+                try std.testing.expectEqualSlices(u32, &.{
+                    loads[i] | (if (acquire) @as(u32, 0x8000) else 0), compares[i],
+                    0x54000081, stores[i] | (if (release) @as(u32, 0x8000) else 0),
+                    0x35ffff84, 0x14000002, 0xd5033f5f, 0xaa0303e0, ret,
+                }, code.words[0..code.len]);
+                for ([_]atomics.Ordering{ .release, .acq_rel }) |invalid| {
+                    try std.testing.expectEqual(null, encode(.{ .op = op, .bits = bits, .ordering = success, .failure = invalid }));
+                }
+            }
+        };
+    }
+    try std.testing.expectEqual(null, encode(.{ .op = .cxchgweak, .bits = 128, .ordering = .relaxed }));
+    try std.testing.expectEqual(null, encode(.{ .op = .cxchgweak, .bits = 64, .ordering = .relaxed, .@"volatile" = true }));
 }

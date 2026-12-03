@@ -298,7 +298,7 @@ helper/load and matched stock rustc. A standalone native object linked into a *s
 Same fresh Tokio selection: 149/149 runtime tests, helper requests 24→13, loads 44→37, fully native processes
 40→47/84, unchanged 825 native CGUs. This is stress/differential evidence, not a formal memory-model proof.
 
-### CAS contract to implement next (not yet selected natively)
+### Native CAS slice (Apple AArch64; full-provider verification pending)
 
 The pinned nightly's `core/src/sync/atomic.rs::atomic_compare_exchange{,_weak}` actually enumerates all 15
 combinations of five success orders with failure Relaxed, Acquire or SeqCst, including failure stronger than
@@ -317,5 +317,16 @@ not add a failure flag or alter helper-name ABI in this slice. Validate branch d
 constraints, target width/sign, pointer CAS, weak/strong results, and compact unwind. Tests must include both
 success and mismatch for the legal pairs, old-value uniqueness/retry under contention and native/stock
 release/acquire handoff; retain the whole-set LLVM fallback until the separate implementation and CI pass.
-Other RMWs (exchange, bitwise, signed/unsigned min/max and NAND) and native helper-object inspection remain
-separate work.
+The narrow native implementation now emits a nine-instruction exclusive loop for both strong and weak
+helpers. Independent llvm-mc encodings confirm the extended-register comparisons (UXTB/UXTH),
+branch offsets, CLREX and retry. The focused encoding suite checks 120 combinations of width,
+success/failure ordering and strong/weak kind, including rejection of invalid failure orders; the
+standalone Mach-O test checks symbol names and all 36 code bytes. All eight encoding tests and the
+standalone writer test passed locally. The pinned stock Rust fixture (all legal order pairs, signed
+and unsigned widths, pointer CAS) passed. The direct contention/handoff harness compiled to an
+object but has not yet run against rebuilt ZRust; it checks 40k strong + 40k weak updates, exact old
+values, upper ABI bits, and both success-release and mismatch-acquire handoffs. Full strict
+fixture, runtime contention and fresh Tokio histogram remain pending until the shared machine is
+available; do not infer removal of any LLVM requests yet. The whole-set fallback still applies.
+Other RMWs (exchange, bitwise, signed/unsigned min/max and NAND) and native helper-object inspection
+remain separate work.

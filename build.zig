@@ -276,6 +276,21 @@ pub fn build(b: *std.Build) void {
         rmw.expectExitCode(0);
         b.step("test-native-atomic-rmw", "Run native RMW helper contention fixture").dependOn(&rmw.step);
         test_step.dependOn(&rmw.step);
+
+        const cas = b.addSystemCommand(&.{"sh"});
+        cas.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        cas.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cas.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        cas.addFileArg(b.path("tests/run-pass/atomic_cas_leaf.rs"));
+        cas.addFileArg(b.path("tests/support/native_atomic_cas_contention.rs"));
+        cas.addArg("atomic_cxchg");
+        cas.step.dependOn(b.getInstallStep());
+        cas.has_side_effects = true;
+        cas.expectStdErrMatch(dump_warning);
+        cas.expectStdOutMatch("native atomic cas contention ok");
+        cas.expectExitCode(0);
+        b.step("test-native-atomic-cas", "Run native CAS helper contention fixture").dependOn(&cas.step);
+        test_step.dependOn(&cas.step);
     }
 
 

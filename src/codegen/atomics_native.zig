@@ -88,6 +88,7 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     atomics.mark(&used, .{ .op = .store, .bits = 16, .ordering = .release });
     atomics.mark(&used, .{ .op = .fence, .ordering = .seq_cst });
     atomics.mark(&used, .{ .op = .xadd, .bits = 64, .ordering = .acq_rel });
+    atomics.mark(&used, .{ .op = .cxchgweak, .bits = 8, .ordering = .relaxed, .failure = .seq_cst });
     const bytes = (try objectBytes(arena, &target, &used, &diagnostic)).?;
     try std.testing.expectEqualSlices(u8, &.{ 0xcf, 0xfa, 0xed, 0xfe }, bytes[0..4]);
     try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_load_64_acquire") != null);
@@ -98,10 +99,13 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     // Six instructions must be retained, not truncated to the original two-word leaf buffer.
     try std.testing.expect(std.mem.find(u8, bytes, &.{ 0x02, 0xfc, 0x5f, 0xc8, 0x43, 0x00, 0x01, 0x8b, 0x03, 0xfc, 0x04, 0xc8, 0xa4, 0xff, 0xff, 0x35, 0xe0, 0x03, 0x02, 0xaa, 0xc0, 0x03, 0x5f, 0xd6 }) != null);
     try std.testing.expect(std.mem.find(u8, bytes, &.{ 0x00, 0xfc, 0xdf, 0xc8, 0xc0, 0x03, 0x5f, 0xd6 }) != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "___zrust_atomic_cxchgweak_8_relaxed_seq_cst") != null);
+    // Nine words, including mismatch CLREX and old-value return; no truncation in the object.
+    try std.testing.expect(std.mem.find(u8, bytes, &.{ 0x03, 0xfc, 0x5f, 0x08, 0x7f, 0x00, 0x21, 0x6b, 0x81, 0x00, 0x00, 0x54, 0x02, 0xfc, 0x04, 0x08, 0x84, 0xff, 0xff, 0x35, 0x02, 0x00, 0x00, 0x14, 0x5f, 0x3f, 0x03, 0xd5, 0xe0, 0x03, 0x03, 0xaa, 0xc0, 0x03, 0x5f, 0xd6 }) != null);
     target.triple = "aarch64-unknown-linux-gnu";
     target.is_like_darwin = false;
     try std.testing.expectEqual(null, try objectBytes(arena, &target, &used, &diagnostic));
     target = fixtureTarget();
-    atomics.mark(&used, .{ .op = .cxchg, .bits = 64, .ordering = .seq_cst });
+    atomics.mark(&used, .{ .op = .nand, .bits = 64, .ordering = .seq_cst });
     try std.testing.expectEqual(null, try objectBytes(arena, &target, &used, &diagnostic));
 }
