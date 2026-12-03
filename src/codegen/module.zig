@@ -41,6 +41,11 @@ pub const Lowering = struct {
         return &l.source.types[id.index()];
     }
 
+    /// The type as a message names it, for `{f}`.
+    pub fn typeLabel(l: *const Lowering, id: schema.TypeId) zrmir.TypeLabel {
+        return .of(l.source, id);
+    }
+
     pub fn layoutOf(l: *const Lowering, id: schema.LayoutId) *const schema.Layout {
         return &l.source.layouts[id.index()];
     }
