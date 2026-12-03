@@ -45,6 +45,9 @@ CASES = (
     *((Case("wide-rust-pair-arg-native", "tests/run-pass/wide_pair_arg.rs", "zjit", "0", "native"),)
       if ((platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64")) or
           (platform.system() == "Linux" and platform.machine() == "x86_64")) else ()),
+    Case("simd-splat-other-mixed", "tests/zjit-refusals/simd_splat_other.rs", "auto", "0", "fallback"),
+    Case("simd-splat-other-strict", "tests/zjit-refusals/simd_splat_other.rs", "zjit", "0", "refuse"),
+    Case("simd-byte-splat-memory-native", "tests/run-pass/simd_byte_splat_memory.rs", "zjit", "0", "native"),
     Case("wide-tag-popcount-native", "tests/run-pass/wide_tag_popcount.rs", "zjit", "0", "native"),
     Case("ptr-mask-native", "tests/run-pass/ptr_mask.rs", "zjit", "0", "native"),
     *((Case("aarch64-isb-native", "tests/run-pass/aarch64_isb.rs", "zjit", "0", "native"),)

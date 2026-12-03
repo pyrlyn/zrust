@@ -3488,14 +3488,14 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
+            .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .size_of_val, .align_of_val => 1,
             .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
@@ -3632,6 +3632,25 @@ const Body = struct {
                     };
                 };
                 try b.write(destination, .{ .scalar = .{ .v = counted, .kind = try b.scalarAt(destination, "a bit count") } });
+            },
+            .simd_splat => {
+                // Only the measured memory-resident u8x16 result, not vector parameters/returns
+                // or vector IR. Two word stores write exactly sixteen copies of the lane byte.
+                const vector = switch (destination.layout.repr) {
+                    .vector => |repr| repr,
+                    else => return b.unsupported("the intrinsic `{s}`", .{name}),
+                };
+                if (destination.layout.size != 16 or destination.layout.@"align" != 16 or destination.layout.uninhabited or
+                    vector.count != 16 or vector.element.primitive != .int or vector.element.primitive.int.bits != 8 or
+                    vector.element.primitive.int.signed) return b.unsupported("the intrinsic `{s}`", .{name});
+                if (vector.element.valid_range) |range| {
+                    if (range.start != 0 or range.end != 255) return b.unsupported("the intrinsic `{s}`", .{name});
+                }
+                const lane = try b.scalarOf(&args[0], .int);
+                if (!std.meta.eql(lane.kind.primitive, vector.element.primitive)) return b.malformed("`simd_splat` changes the lane type", .{});
+                const byte = try b.arithImm(.@"and", lane.v, 0xff);
+                const word_value = try b.arithImm(.mul, byte, 0x0101010101010101);
+                try b.storeHalves(destination.addr, .{ word_value, word_value });
             },
             // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
             .black_box => try b.write(destination, try b.read(&args[0])),
