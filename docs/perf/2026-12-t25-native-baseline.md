@@ -290,3 +290,52 @@ helper set. No change to native CGU coverage. Wall 18.30 s, CPU 31.10 s, maximum
 size 519,684,096 bytes. A single shared-machine diagnostic does not establish performance change.
 New codegen SHA-256: `dcc22b9e545800af697f1cec8f2ab3a1e76a8b646b8709454c4c279285ea5c73`.
 Full cross-platform CI remains pending.
+
+
+## Native exchange and bitwise RMW: zero helper generation in this fresh Tokio subset
+
+The retained previous Tokio helper symbol inventory found eleven remaining helper sets containing
+exchange and/or AND/OR/XOR; no min/max. The Apple AArch64 implementation adds five operations
+(exchange, AND, OR, XOR, NAND) for 8/16/32/64 bits and all five RMW memory orders. The existing
+exclusive loop returns the original zero-extended value and truncates the replacement at its
+store width. MOV/AND/ORR/EOR construct the updated value; NAND uses AND followed by MVN, with
+an adjusted retry branch. Independent llvm-mc verified exact operation words and displacement.
+All nine encoding tests, including the new 100-case width/order/operation matrix, and the
+standalone object writer tests passed. Retained futures-executor Mach-O showed weak/private
+exchange symbols with the exclusive loop; linked fixture disassembly confirmed the narrow
+NAND seven-instruction loop. No optional LSE instructions are required.
+
+Local two-job compiler rebuild from `157d444b32426cd34c136bbf7f5379eea6f2f946` passed.
+The old compiler ran the new strict fixture with two native CGUs, one LLVM helper request
+and one LLVM load. Rebuilt compiler: 2/2 native, zero LLVM requests of every kind, exact
+runtime status/stdout/stderr match to pinned stock Rust. Fixture covers signed/unsigned
+widths, negative masks, pointer exchange, all five orders and old/result values. All ten
+provider contracts passed. The generated native-only object linked directly to stock Rust
+and passed 40,000 exchange updates (permutation of all old values + final value), 40,000
+NAND toggles (old-value counts), 96 independently contended AND/OR/XOR bit updates,
+raw upper-bit ABI truncation and 128 each native release→stock acquire and stock
+release→native acquire handoffs. These are stress/differential tests, not a formal proof.
+
+Same compile selection/flags/pinned Tokio revision, new fresh scratch target:
+
+| Metric | Native CAS | Native exchange/bitwise |
+|---|---:|---:|
+| Passed runtime tests | 149 | 149 |
+| Complete codegen process summaries | 84 | 84 |
+| Fully native observed processes | 48 | 52 |
+| Native CGUs | 825 / 891 | 825 / 891 |
+| LLVM compile requests | 66 | 66 |
+| LLVM helper-generation requests | 11 | 0 |
+| LLVM provider loads | 36 | 32 |
+| Refusal occurrences | 823 | 823 |
+| Cache / inspection / version requests | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Across the four helper increments, LLVM helper-generation requests fell 31→24→13→11→0
+and provider loads 47→44→37→36→32. **This removes helper generation via LLVM from the
+measured fresh Apple AArch64 Tokio subset only**, not LLVM compilation or helpers for all
+targets/programs (min/max remain fallback), warm/reuse inspection, object-cache identity,
+optimized code generation, debug parity, or the broader backend dependency. Both accounting
+scripts passed with zero incomplete/orphan refusals. Wall 16.06 s, CPU 28.14 s, maximum
+resident set size 520,093,696 bytes; no speed claim from one shared-machine diagnostic.
+New codegen SHA-256: `ab0f410857469cba2f25c41a5062abbd84d578c3f967b0c0f0dc25b76de5170e`.
+Full CI pending.

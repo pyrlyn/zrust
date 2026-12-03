@@ -333,7 +333,7 @@ remains pending. The whole-set fallback still applies.
 Other RMWs (exchange, bitwise, signed/unsigned min/max and NAND) and native helper-object inspection
 remain separate work.
 
-### Native exchange and bitwise RMW slice (Apple AArch64; verified encoding, runtime pending)
+### Native exchange and bitwise RMW slice (Apple AArch64)
 
 The retained CAS-stage Tokio helper objects show eleven helper sets still requiring at least
 one unsupported operation. Their symbols use exchange and/or AND/OR/XOR, in addition to
@@ -351,6 +351,11 @@ Independent llvm-mc confirmed the operation words. The 100-combination
 as did the standalone writer and full 28-byte NAND object-code expectation.
 The pinned stock fixture passed all widths, signed/narrow bit patterns, all memory orders
 and pointer exchange; the previous ZRust binary also ran it with two native CGUs but one
-LLVM load and helper-generation request. The stock direct contention harness compiled to
-an object, but execution against the new generated helper object, strict audit and fresh
-Tokio remain pending. The whole-set LLVM fallback remains for min/max and other targets.
+LLVM load and helper-generation request. The rebuilt ZRust ran the strict fixture with exact pinned stock parity, two native CGUs
+and zero LLVM requests. The stock direct contention harness linked the native-only helper
+object and passed 40k exchanges, 40k NANDs, 96 concurrent independent bit updates, raw
+upper-bit truncation and 256 memory-order handoffs. All ten provider contracts passed.
+The fresh same Tokio subset ran 149/149 tests; helper requests 11→0 (31→0 across native
+helper increments), LLVM loads 36→32, native-only processes 48→52/84; CGU coverage remained
+825/891 (66 LLVM compilation). The whole-set fallback remains for min/max and other
+targets, as does LLVM helper-object inspection in warm/reuse workflows. Full CI remains pending.
