@@ -28,9 +28,10 @@ mise run rust-upstream-suite -- \
 * `smoke` runs five representative files covering array copies, simple
   closures, an enum discriminant, successful frontend checking, and a genuine
   expected type error.
-* `reviewed` runs all eleven currently reviewed sources, extending the smoke
-  with closure coercions, binary search, wide discriminants and expected
-  panic tests. Both ordinary and strict providers are tested by default.
+* `reviewed` runs all 24 currently reviewed sources, extending the smoke
+  with closure coercions/captures, binary search, wide signed/unsigned
+  discriminants, byte literals, array copies/destructuring/patterns, type
+  diagnostics and expected panic tests. Both ordinary and strict providers are tested by default.
 * `all-inventory` runs all reviewed sources and emits the complete pinned
   `tests/ui` **Rust source-file** inventory with the rest marked SKIP, not
   executed. Auxiliary sources and revisions mean this is NOT a test count.
@@ -106,7 +107,7 @@ or linker. It is not a proof of eliminating LLVM from the entire Rust build.
    Revisions and auxiliary inputs must be counted as test instances by that
    harness, not guessed from the number of `.rs` source files.
 
-The native-backend draft runs an eleven-case hosted Linux reviewed baseline
+The native-backend draft runs a 24-case hosted Linux reviewed baseline with the complete UI source inventory
 as an evidence stage. Hosted scratch uses a 4 GiB floor, distinct from the
 25 GiB local guard. All stock/auto tests must pass; genuine strict capability
 refusals remain FAIL in the report rather than falsely gating all compatibility

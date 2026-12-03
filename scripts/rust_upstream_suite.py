@@ -160,7 +160,7 @@ def unsupported_directive(text, case):
             continue
         return f"unsupported compiletest directive: {directive}"
     if case["mode"] == "compile-fail":
-        if case["pattern"] not in text or "//~ ERROR" not in text:
+        if not re.search(r"//~(?:\^+)?\s+ERROR\s+" + re.escape(case["pattern"]), text):
             return "missing reviewed inline error annotation"
     elif not any(line.strip() == f"//@ {case['mode']}" for line in text.splitlines()):
         return "missing explicit reviewed test mode"

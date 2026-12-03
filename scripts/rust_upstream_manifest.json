@@ -12,6 +12,19 @@
     {"path":"tests/ui/array-slice-vec/slice_binary_search.rs","blob":"1981afa7f059037fed3c7e5a522665dbb81e6967","mode":"run-pass"},
     {"path":"tests/ui/enum-discriminant/discriminant_size.rs","blob":"537940cfb7ee3cd6481dd2b9e4eeeb8f1b2689c4","mode":"run-pass"},
     {"path":"tests/ui/binop/binop-panic.rs","blob":"8173eb0d6898f9b5066932c58540245f3fe1e52e","mode":"run-fail","pattern":"quux"},
-    {"path":"tests/ui/array-slice-vec/eval-array-expr.rs","blob":"1238ffe696e9631577e3f5fac3eb4178e36fb4ab","mode":"run-fail","pattern":"panic evaluated"}
+    {"path":"tests/ui/array-slice-vec/eval-array-expr.rs","blob":"1238ffe696e9631577e3f5fac3eb4178e36fb4ab","mode":"run-fail","pattern":"panic evaluated"},
+    {"path":"tests/ui/closures/call-boxed-closure-no-args.rs","blob":"bf6b73ee6fd575f8b56af8ae8cdd76da2357188f","mode":"run-pass"},
+    {"path":"tests/ui/closures/closure-mut-argument-6153.rs","blob":"ac19c2bd15fcfc47a1274604ef256e458fc347fd","mode":"run-pass"},
+    {"path":"tests/ui/closures/closure-with-fixed-size-array-param.rs","blob":"f12df2e5f628a72d220822d86b49ed75baf6ec02","mode":"run-pass"},
+    {"path":"tests/ui/closures/closure-capture-after-clone.rs","blob":"29fba147909b4ab7e52f190d8cb2014b690bd201","mode":"run-pass"},
+    {"path":"tests/ui/enum-discriminant/const-implicit-enum-discriminant.rs","blob":"4eb14db09c0135fc1b544145d835e6fa5a14d3f1","mode":"run-pass"},
+    {"path":"tests/ui/enum-discriminant/repr128.rs","blob":"d59a5b3e256d290e7e3f1848205604135be476b6","mode":"run-pass"},
+    {"path":"tests/ui/enum-discriminant/repr128-get-discriminant-issue-43398.rs","blob":"2bb9725fb77d1bb6a5b60d0ea77759afe8d60428","mode":"run-pass"},
+    {"path":"tests/ui/array-slice-vec/byte-literals.rs","blob":"950c118c07f612031de4b3af969e977b693c75e8","mode":"run-pass"},
+    {"path":"tests/ui/array-slice-vec/copy-out-of-array-1.rs","blob":"894ca2f930277652f8fff3d27ea9bcf3bbeadb07","mode":"run-pass"},
+    {"path":"tests/ui/array-slice-vec/destructure-array-1.rs","blob":"09eef1dc67fcdc990b3ce63704a845ae34c26f53","mode":"run-pass"},
+    {"path":"tests/ui/array-slice-vec/fixed-length-vector-pattern-matching-7784.rs","blob":"7d987e92b63aada3818cd4e1f4c583e54c85f08f","mode":"run-pass"},
+    {"path":"tests/ui/array-slice-vec/repeated-vector-syntax.rs","blob":"ee6114e0dc79202e1d31e3ba24acc853e39d4cbb","mode":"run-pass"},
+    {"path":"tests/ui/array-slice-vec/slice-to-vec-comparison.rs","blob":"7026a49000c55d349766a586936fa0014f033656","mode":"compile-fail","pattern":"mismatched types"}
   ]
 }

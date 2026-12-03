@@ -31,7 +31,7 @@ class UpstreamRunnerTests(unittest.TestCase):
     def test_manifest_real_pin_and_unique_reviewed_paths(self):
         manifest = suite.load_manifest()
         self.assertEqual(manifest["revision"], "20fe935d50367c0ff8872c2ebfa050c5c99d9201")
-        self.assertEqual(len(manifest["cases"]), 11)
+        self.assertEqual(len(manifest["cases"]), 24)
         self.assertEqual(sum(bool(c.get("smoke")) for c in manifest["cases"]), 5)
 
     def test_reviewed_hash_mismatch_and_symlink_rejected(self):
@@ -64,6 +64,9 @@ class UpstreamRunnerTests(unittest.TestCase):
         self.assertIsNone(suite.unsupported_directive("//@ run-fail\n//@ needs-subprocess\n//@ error-pattern: expected panic", PANIC))
         self.assertIsNotNone(suite.unsupported_directive("//@ run-fail\n//@ error-pattern: wrong", PANIC))
         self.assertIsNone(suite.unsupported_directive("fn main(){} //~ ERROR cannot multiply", FAIL))
+        self.assertIsNone(suite.unsupported_directive("fn main(){}\n//~^ ERROR cannot multiply", FAIL))
+        self.assertIsNotNone(suite.unsupported_directive("//~^ ERROR different\n// cannot multiply", FAIL))
+        self.assertIsNotNone(suite.unsupported_directive("//~| ERROR cannot multiply", FAIL))
         self.assertIsNotNone(suite.unsupported_directive("// no expected test mode", RUN))
 
     def test_frontend_only_never_native(self):
