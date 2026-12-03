@@ -227,3 +227,28 @@ several historical blockers changed since the T21 table in `docs/BENCH_TOKIO.md`
 
 `mise run bench-backend-audit` provides six small strict/mixed/optimized/atomic fixtures compared with pinned
 stock rustc. It is a prerequisite to a new real-workload provider/refusal histogram, not a substitute for it.
+
+For the real-workload follow-up, use a fresh detached scratch checkout of Tokio at the pinned revision
+`0dfdc6ac20029a0c0271626379504318d4f1c7f2`; preserve and record the exact dependency lockfile (do not resolve
+new dependencies during the benchmark). First run the small matrix above. Then record the command, toolchain,
+source/lockfile/binary hashes and full log for one bounded diagnostic build (not a timing comparison):
+
+```sh
+# TOKIO and TARGET denote separate scratch directories; TARGET must not exist.
+cd "$TOKIO"
+unset ZRUST_OBJECT_CACHE ZRUST_ZRMIR_ONLY ZRUST_KEEP_ZRMIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+export CARGO_TARGET_DIR="$TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS=2 CARGO_TERM_COLOR=never
+export RUSTC="$ZRUST/zig-out/bin/zrust-rustc" ZRUST_CODEGEN_THREADS=2
+export ZRUST_BACKEND=auto ZRUST_BACKEND_AUDIT=1 ZRUST_ZJIT_VERBOSE=2
+nice -n 15 cargo +nightly-2026-11-24 test --offline --locked -vv -p tokio --features full --lib --tests --no-run > build.log 2>&1
+# Only after recording the Cargo status and complete log:
+cd "$ZRUST"
+mise run backend-audit < "$TOKIO/build.log"
+mise run zjit-coverage -- --json --require-full-refusals < "$TOKIO/build.log"
+```
+
+This is a cold diagnostic despite enabling incremental compilation. The audit denominator must be the provider
+accounting, including optimized/direct LLVM units and cache requests, not the narrower refusal histogram. Retain
+and report the failed build/reasons if it stops; compile-only success is not runtime parity. Run the same test
+selection for stock and mixed backends, then a separate strict attempt and optimized profile only after the cold
+mixed baseline is validated and there is enough workstation time and disk; do not run competing heavy builds.
