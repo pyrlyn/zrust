@@ -86,7 +86,6 @@ run = "python3 scripts/backend_audit.py"
 
 [tasks.rust-upstream-suite]
 description = "Run reviewed pinned Rust UI tests against stock and ZRust"
-usage = "mise run rust-upstream-suite -- --checkout <new-or-owned-dir> --out <new-dir> [--suite smoke|reviewed|all-inventory]"
 run = "python3 scripts/rust_upstream_suite.py"
 
 [tasks.test-rust-upstream-suite]
