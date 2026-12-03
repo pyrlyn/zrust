@@ -30,6 +30,18 @@ jobs:
       - name: Build, test and smoke-check
         run: mise run ci
 
+      # The existing build supplies the provider under test; don't rebuild it merely to measure the six tiny fixtures.
+      - name: Native provider fixture baseline
+        run: |
+          report_dir="$RUNNER_TEMP/zrust-backend-audit"
+          status=0
+          mise run bench-backend-audit -- --out "$report_dir" || status=$?
+          if [ -f "$report_dir/report.json" ]; then cat "$report_dir/report.json"; fi
+          if [ "$status" -ne 0 ] && [ -d "$report_dir" ]; then
+            find "$report_dir" -name candidate-build.stderr -exec tail -80 {} \;
+          fi
+          exit "$status"
+
   build-macos:
     name: build (macos-latest)
     runs-on: macos-latest
