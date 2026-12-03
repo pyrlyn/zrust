@@ -57,7 +57,7 @@ fn direct(l: *const Lowering, arg: *const schema.ArgAbi, primitive: std.meta.Tag
         .direct => |kind| if (kind.primitive == primitive) return kind,
         else => {},
     }
-    return l.malformed("the `start` function passes `{s}` where a `{s}` belongs", .{ l.typeOf(arg.ty).name, @tagName(primitive) });
+    return l.malformed("the `start` function passes `{f}` where a `{s}` belongs", .{ l.typeLabel(arg.ty), @tagName(primitive) });
 }
 
 /// Defines one function the allocator is called through. It passes the call on to the allocator that is linked in,

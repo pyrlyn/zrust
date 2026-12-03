@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 10**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 11**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -187,12 +187,24 @@ A span that is nowhere in the source has `0` in all four and the file `<unknown>
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `name` | string | The name in the source, with the generic arguments of the instance: `generic<core::option::Option<u8>>`. |
-| `linkage_name` | string | The mangled symbol. A code generator leaves it out where it is `name` itself (`#[no_mangle]`). |
+| `linkage_name` | LinkageName | The mangled symbol. A code generator leaves it out where it is `name` itself (`#[no_mangle]`). |
 | `namespace` | NamespaceId | What the function is in: the type, for a method of an inherent impl of a struct, an enum or a union, and otherwise what the function is written in. |
 | `span` | SpanId | The definition without its body (rustc's `def_span`). It starts on the line the function is said to be at. |
 | `local_to_unit` | bool | No other crate reaches the function by its symbol: it is generic, or not exported. |
 | `no_return` | bool | The return type has no values. |
 | `main` | bool | The function the program starts in. |
+
+**LinkageName** — the mangled symbol of a subprogram. The names are long (270 bytes on average in tokio's test build) and
+most subprograms are of a function the module defines or calls, so the module holds such a name once, in `symbols`.
+
+| Tag | Payload | Meaning |
+| --- | --- | --- |
+| `symbol` | `id`: SymbolId | The name of that symbol. The shim writes this form wherever the module has a function symbol of the subprogram's instance. |
+| `text` | `name`: string | The name itself: the function was inlined, and nothing in the module calls it or takes its address. |
+
+A reader takes either form for the same name, and nothing else follows from which one it is. `zig build test` builds
+`tests/run-pass/linkage_names.rs`, which has a function of each kind, and reads back the dump and the debug info LLVM
+writes: every function with code has to be at the symbol its debug info names.
 
 ## 3. Types and layouts
 
@@ -202,7 +214,7 @@ Every type is monomorphic. A type says what a value *is*; how it is stored is th
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `name` | string | The type as rustc prints it, with full paths: `core::option::Option<u32>`. For people, not an identity: `zrust-codegen` only puts it into its messages. In a build the shim writes a placeholder instead, `<<zrust-type <id>>>` with the type's own id, and prints the names of only those types its messages mention (§9, "Type names"). |
+| `name` | string? | The type as rustc prints it, with full paths: `core::option::Option<u32>`. For people, not an identity: `zrust-codegen` only puts it into its messages. `null` in a build: there a message has `<<zrust-type <id>>>` with the type's own id in place of the name, and the shim prints the names of only those types the messages mention (§9, "Type names"). |
 | `layout` | LayoutId? | `null` only when rustc refuses to compute a layout (a type too large to exist). No value of such a type is ever created. |
 | `kind` | TypeKind | |
 
@@ -632,7 +644,7 @@ Both forms take any number of modules and deal with them in parallel, on `--thre
 
 The first form reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
-1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":10,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
+1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":11,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
    - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, of an `abort` and of a `terminate` action, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
@@ -701,10 +713,10 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **Threads.** The shim passes `--threads <n>`: one for the token the rustc process holds anyway, and one for each token it takes from rustc's jobserver without waiting, up to the number of units and to `-j` (all the cores by default). Under Cargo that jobserver is Cargo's, so the crates compiled at the same time share the cores instead of each starting a thread per core; a rustc run on its own owns a jobserver with a token per core. The tokens go back when `zrust-codegen` exits. A jobserver whose pipe cannot be read without blocking (Cargo's on macOS) is asked how many tokens it has free, and those are taken, which may wait for one if another process takes it first. Tokens that come free while the crate compiles are not picked up.
 - **Incremental compilation.** Under `-C incremental` (Cargo's default for the packages of a workspace in the `dev` profile) the shim does what rustc's own code generators do. It asks rustc which codegen units nothing they are made of has changed in since the last compilation (`determine_cgu_reuse`), takes the object file of each of those from the previous session's incremental directory and neither encodes nor compiles it. Every other unit is encoded inside the unit's dependency-graph task (`CompileCodegenUnit`), so that rustc records what it was made from, and gets a cache of type names and ABIs of its own, since a cache shared between units would hide from rustc what the second unit read. After the build every regular unit's object goes into the new session's incremental directory as its work product. rustc cannot see what ZRust makes an object with, so the shim records an identity in the session directory (`zrust-backend-identity`: a hash of the shim, of `zrust-codegen` and of `ZRUST_BACKEND`) and reuses objects only from a session that recorded the same one; after rebuilding ZRust or switching the code generator, the first compilation reuses nothing. The allocator module is made again every time. Under LTO rustc would reuse a unit before optimization, which needs bitcode ZRust does not keep, so such units are compiled again. `ZRUST_ZRMIR_ONLY` writes every unit.
 - **A build.** The shim runs `zrust-codegen --in <units>.zrmir --out <units>.o` once, for all units of the crate that were not reused (not at all when every unit was), and hands the objects to rustc, which links them like those of its own backend. When a unit is refused the compilation fails with that program's output, which names every unit it refused. The ZRMIR files are deleted in either case unless `ZRUST_KEEP_ZRMIR` is set.
-- **Type names.** Printing a type's name was about a quarter of what encoding a unit cost, and `zrust-codegen` only needs names for what it says about a unit it fails on or that zjit refuses. So in a build (the binary form over a pipe) every type's `name` is a placeholder, `<<zrust-type <id>>>`, and the shim keeps the type. When `zrust-codegen` exits, the shim replaces each placeholder in its standard error with the name of that type in the unit the line is about: the unit whose `--in` follows `zrust-codegen: ` on that line, or on the closest such line before it for a message of several lines (`shim/src/deferred_names.rs`). A placeholder of no unit it knows is left as it is. The files of `ZRUST_KEEP_ZRMIR` and `ZRUST_ZRMIR_ONLY` are for people and for `zrust-codegen` run on its own, so they have the printed names. The objects are the same either way.
+- **Type names.** Printing a type's name was about a quarter of what encoding a unit cost, and `zrust-codegen` only needs names for what it says about a unit it fails on or that zjit refuses. So in a build (the binary form over a pipe) every type's `name` is `null`, and the shim keeps the type. `zrust-codegen` then writes a placeholder where a message names such a type, `<<zrust-type <id>>>` with the id of the type in its module. When `zrust-codegen` exits, the shim replaces each placeholder in its standard error with the name of that type in the unit the line is about: the unit whose `--in` follows `zrust-codegen: ` on that line, or on the closest such line before it for a message of several lines (`shim/src/deferred_names.rs`). A placeholder of no unit it knows is left as it is. The files of `ZRUST_KEEP_ZRMIR` and `ZRUST_ZRMIR_ONLY` are for people and for `zrust-codegen` run on its own, so they have the printed names. The objects are the same either way, which `zig build test` checks by building one program both ways.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 10 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
+The shim stops with an error, prefixed `zrust:`, for what version 11 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
 
 ## 10. Versioning and known gaps
 
@@ -727,7 +739,9 @@ Versions so far:
 
 - **10** (T22.4): the binary form (§1.3) numbers the variants of an enum where a module first uses them, in place of writing the name of the variant at every use, which was a third of the bytes a build handed over. The data model and the JSON form are those of version 9.
 
-What version 10 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **11** (T22.5): two names leave the module. A subprogram's `linkage_name` is a `LinkageName`, which refers to the symbol of the same name where the module has one: the mangled names were over a third of what a build handed over, and most were there twice. A type's `name` may be `null`, which it is in a build, where it was a placeholder of about 20 bytes for each type; `zrust-codegen` writes the placeholder itself where a message names the type.
+
+What version 11 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.

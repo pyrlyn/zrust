@@ -78,7 +78,7 @@ pub const Passed = union(enum) {
 
 pub fn classify(l: *const Lowering, arg: *const schema.ArgAbi) codegen.Error!Passed {
     const layout = l.layoutOf(arg.layout);
-    const name = l.typeOf(arg.ty).name;
+    const name = l.typeLabel(arg.ty);
     switch (arg.mode) {
         .ignore => return .ignore,
         .direct => return switch (layout.repr) {
@@ -86,19 +86,19 @@ pub fn classify(l: *const Lowering, arg: *const schema.ArgAbi) codegen.Error!Pas
             // A SIMD value travels as one LLVM vector, which is moved through memory like the registers of a
             // `cast` pass mode.
             .vector => .{ .cast = try types.vector(l, layout) },
-            else => l.unsupported("passing `{s}`, which is not a scalar, directly", .{name}),
+            else => l.unsupported("passing `{f}`, which is not a scalar, directly", .{name}),
         },
         .pair => return switch (layout.repr) {
             .scalar_pair => |pair| .{ .pair = pair },
-            else => l.malformed("`{s}` is passed as a pair of scalars and is not one", .{name}),
+            else => l.malformed("`{f}` is passed as a pair of scalars and is not one", .{name}),
         },
         .cast => |cast| return .{ .cast = try types.cast(l, cast) },
         .indirect => |indirect| {
-            if (indirect.address_space orelse 0 != 0) return l.unsupported("passing `{s}` in another address space", .{name});
-            if (indirect.mode == .amdgpu_kernel_arg) return l.unsupported("passing `{s}` as a GPU kernel argument", .{name});
+            if (indirect.address_space orelse 0 != 0) return l.unsupported("passing `{f}` in another address space", .{name});
+            if (indirect.mode == .amdgpu_kernel_arg) return l.unsupported("passing `{f}` as a GPU kernel argument", .{name});
             return .{ .indirect = .{ .alignment = indirect.attrs.pointee_align orelse layout.@"align" } };
         },
-        .indirect_unsized => return l.unsupported("passing `{s}`, which has no size known when compiling", .{name}),
+        .indirect_unsized => return l.unsupported("passing `{f}`, which has no size known when compiling", .{name}),
     }
 }
 

@@ -9,7 +9,8 @@ const std = @import("std");
 const llvm = @import("llvm_c");
 
 const codegen = @import("../codegen.zig");
-const schema = @import("../zrmir/schema.zig");
+const zrmir = @import("../zrmir.zig");
+const schema = zrmir.schema;
 const Lowering = @import("module.zig").Lowering;
 
 /// The debug info of a module. A module without debug info has none of this.
@@ -136,7 +137,8 @@ pub const Unit = struct {
         const item = &l.source.subprograms[id.index()];
         const span = &l.source.spans[item.span.index()];
         // The name a linker knows the function by says nothing new where it is the name the source has for it.
-        const linkage_name = if (std.mem.eql(u8, item.name, item.linkage_name)) "" else item.linkage_name;
+        const mangled = zrmir.linkageName(l.source, item);
+        const linkage_name = if (std.mem.eql(u8, item.name, mangled)) "" else mangled;
         const flags = llvm.LLVMDIFlagPrototyped | if (item.no_return) llvm.LLVMDIFlagNoReturn else llvm.LLVMDIFlagZero;
         const built = llvm.LLVMDIBuilderCreateFunction(
             u.builder,
