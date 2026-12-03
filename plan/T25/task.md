@@ -450,7 +450,7 @@ Fresh same pinned Tokio subset: 149/149, native CGUs 825→826/891, LLVM compile
 requests (all zero), LLVM loads 32 or fully native processes 52/84. Full CI pending. ISB remains separate
 because it needs a target-specific side-effecting instruction/barrier contract.
 
-### Native AArch64 ISB SY (bounded implementation, verification pending)
+### Native AArch64 ISB SY
 
 The ptr_mask-stage refusal inventory records six `llvm.aarch64.isb` refusals in six
 CGUs, five sole blockers. Pinned stdarch passes one literal i32 SY=15 argument;
@@ -474,6 +474,13 @@ library barrier before continuing ordinary arithmetic, no code or privileged
 state modification. Additional end-to-end check inspects the actual ZRMIR
 literal, real local symbol, relocation and unwind (with LLVM tools as independent
 reader), rejects an altered non-SY immediate and source symbol collision, and
-checks mixed fallback preserves the user's colliding function. Full local build,
-stock fixture runtime, disassembly, strict audit and same fresh Tokio subset
-are pending shared-machine scheduling. No improvement numbers claimed yet.
+checks mixed fallback preserves the user's colliding function. Full local build passed; pinned stock fixture and optimized stock assembly
+passed, old mixed fixture used 1/2 native CGUs and only one ISB refusal.
+Rebuilt strict fixture passed exact stock runtime, 2/2 native, no LLVM requests.
+Actual Mach-O/ELF independent writer/relocation tests and full
+`test-native-isb` passed, including non-SY refusal and collision mixed fallback.
+All twelve provider contracts passed. Same fresh pinned Tokio subset:
+149/149, native CGUs 826→831/891, LLVM compilation 65→60, native-only observed
+processes 52→55/84, provider loads 32→29, ISB refusals 6→0, total 821→815.
+All helper/inspection/version/cache counters stayed zero. Cross-platform CI
+remains pending.

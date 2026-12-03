@@ -466,3 +466,52 @@ CPU31.37s, maximum resident set 519,323,648 bytes; no speed claim from one sampl
 New codegen SHA-256 `716f5d6f4a98ad792c859f06a6e26961bcba11d75d4ac243d2c915cbfdaf3849`.
 ISB remains a separate target-specific side-effecting instruction/barrier gap.
 Cross-platform CI for this increment pending.
+
+
+## Native AArch64 ISB SY (five real sole-blocker CGUs removed)
+
+The ptr_mask-stage full refusal inventory had six LLVM ISB occurrences in six CGUs,
+five sole blockers. Pinned stdarch passes the literal i32 immediate 15 (SY). The
+existing ZJIT assembler supports the ISA instruction but its IR lacks a side-effecting
+ISB operation. The new lowering defines an 8-byte local leaf per CGU and issues an
+opaque side-effecting call; no new runtime dependency, atomic helper or exported symbol.
+It is not replaced by DMB or a no-op. Strictly require AArch64, literal i32 SY=15 and
+unit return with normal edge. All other immediates/targets remain refused. The helper
+name is checked against source and existing object symbols to prevent collision;
+a colliding source forces existing whole-unit fallback. Independent llvm-mc confirmed
+`ISB SY; RET` (0xd5033fdf, 0xd65f03c0). DCE retains opaque calls, LICM keeps them
+fixed and GVN invalidates memory across them.
+
+Pinned stock fixture ran successfully; optimized stock exported function disassembled
+to ISB/RET. Old mixed ZRust ran the same fixture with 1/2 native CGUs, exactly one
+ISB refusal and one LLVM compilation/load. Rebuilt compiler from
+`c187a9a8f85c4d2631bb602b5db44a3e8d7cabb4` passed. Strict fixture runtime matched
+stock exactly, 2/2 native CGUs, all LLVM counters and cache zero. All twelve provider
+contracts passed. Independent object-writer tests for both Mach-O and ELF verified
+local helper binding, exact bytes, real ZJIT-generated caller relocation despite
+unused result, and compact unwind or .eh_frame. Actual `test-native-isb` target
+verified real ZRMIR literal, native Mach-O local symbol, branch relocation and 8-byte
+frameless unwind; mutated non-SY immediate and colliding user symbol strictly refused,
+and mixed fallback kept the user's original function working. Linked executable
+disassembly independently confirmed non-external helper with exact ISB/RET.
+
+Same fresh pinned Tokio test subset and original flags:
+
+| Metric | Native ptr_mask | Native ISB |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 52 | 55 |
+| Native CGUs | 826 / 891 | 831 / 891 |
+| LLVM compile requests | 65 | 60 |
+| LLVM provider loads | 32 | 29 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 821 | 815 |
+| ISB refusals | 6 | 0 |
+
+Native CGU coverage is 93.27% for this bounded subset, not whole-Rust coverage.
+Both accounting scripts passed, no incomplete/orphan refusal records. Wall 17.26s,
+CPU30.24s, maximum resident set 520,830,976 bytes; one shared-machine run is not a
+performance claim. Codegen SHA-256
+`5d5be2b59109d3b8e2d992d724274417f6fd50597007deadc71a734bbcf1f55c`.
+Cross-platform CI remains pending.
