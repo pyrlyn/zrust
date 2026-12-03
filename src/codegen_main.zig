@@ -1,11 +1,12 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const llvm = @import("llvm_c");
 const codegen = @import("codegen.zig");
 const zrmir = @import("zrmir.zig");
 const object_cache = @import("object_cache.zig");
 const zjit = @import("codegen/zjit.zig");
 const atomics = @import("codegen/atomics.zig");
+const compile = @import("codegen/compile.zig");
+const llvm_library = @import("codegen/llvm_library.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>] [--stdin]
@@ -153,18 +154,12 @@ test {
     // The tests of the zjit lowering's own helpers.
     _ = zjit;
     _ = atomics;
+    // The program's side of the LLVM half; the half itself has its own tests (`codegen_llvm.zig`).
+    _ = llvm_library;
+    _ = @import("codegen/llvm_abi.zig");
 }
 
-/// The module this thread is compiling, for a panic to name: a crash takes every module of the process with it, and
-/// its stack trace does not say which one was at fault.
-threadlocal var compiling: ?[]const u8 = null;
-
-pub const panic = std.debug.FullPanic(panicNamingModule);
-
-fn panicNamingModule(message: []const u8, first_trace_addr: ?usize) noreturn {
-    if (compiling) |path| std.debug.print("zrust-codegen: {s}: the code generator crashed\n", .{path});
-    std.debug.defaultPanic(message, first_trace_addr);
-}
+pub const panic = std.debug.FullPanic(codegen.panicNamingModule);
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -186,14 +181,15 @@ pub fn main(init: std.process.Init) !u8 {
     while (at < args.len) : (at += 1) {
         const arg = args[at];
         if (std.mem.eql(u8, arg, "--version")) {
-            var major: c_uint = 0;
-            var minor: c_uint = 0;
-            var patch: c_uint = 0;
-            // Asked of the loaded library, not of the headers: this is the LLVM that will actually generate code.
-            llvm.LLVMGetVersion(&major, &minor, &patch);
+            // Asked of the LLVM that is loaded, not of the headers: this is the LLVM that will actually generate code.
+            // A `zrust-codegen` whose LLVM half is missing has no version to print, and says what is missing.
+            const llvm_version = llvm_library.llvmVersion(init.io) catch {
+                std.debug.print("zrust-codegen: {s}\n", .{llvm_library.whyUnavailable()});
+                return 1;
+            };
             try out.print(
                 "zrust-codegen {s} (LLVM {d}.{d}.{d})\n",
-                .{ build_options.version, major, minor, patch },
+                .{ build_options.version, llvm_version.major, llvm_version.minor, llvm_version.patch },
             );
             try out.flush();
             return 0;
@@ -266,7 +262,13 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });
             return 2;
         };
-        cache = object_cache.Cache.open(init.io, cache_path, try cacheSalt(init.arena.allocator(), init.io, options), max_bytes);
+        // The keys of the cache name the LLVM that would compile a module, so the cache loads it whatever the build
+        // goes on to need; without it the build goes on without the cache.
+        if (try cacheSalt(init.arena.allocator(), init.io, options)) |process_salt| {
+            cache = object_cache.Cache.open(init.io, cache_path, process_salt, max_bytes);
+        } else {
+            std.debug.print("zrust-codegen: warning: {s} is not used: {s}\n", .{ object_cache.dir_env, llvm_library.whyUnavailable() });
+        }
     };
     defer if (cache) |*open| open.close(init.io);
 
@@ -284,11 +286,10 @@ pub fn main(init: std.process.Init) !u8 {
     const units = try results.alloc(Unit, inputs.len);
     for (units, inputs, 0..) |*unit, in, index| unit.* = .{ .in = in, .out = if (check) null else outputs[index] };
 
-    codegen.registerBackends();
-    // An LLVM built without threads leaves its shared state unguarded, so its modules are compiled one at a time.
-    const parallel = llvm.LLVMIsMultithreaded() != 0;
+    // LLVM is not loaded yet, and may never be. An LLVM built without threads compiles its modules one at a time all
+    // the same: `llvm_library` lets one thread into it at a time.
     const wanted = threads orelse std.Thread.getCpuCount() catch 1;
-    const workers = if (parallel) @min(wanted, units.len) else 1;
+    const workers = @min(wanted, units.len);
     // The pool of the standard library has a thread for each core but this one; `--threads` makes one of its size.
     var limited: ?std.Io.Threaded = if (threads) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
     defer if (limited) |*pool| pool.deinit();
@@ -308,8 +309,12 @@ pub fn main(init: std.process.Init) !u8 {
 
     var failed = false;
     if (helpers) |path| if (helpers_from) |previous| {
-        _ = atomics.registry.addFromObject(results, previous) catch |err| switch (err) {
+        _ = llvm_library.addHelpersOf(io, &atomics.registry, previous) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.Unavailable => {
+                std.debug.print("zrust-codegen: {s}\n", .{llvm_library.whyUnavailable()});
+                return 1;
+            },
             error.Unreadable => {
                 std.debug.print("zrust-codegen: cannot read the helpers in {s}\n", .{previous});
                 return 1;
@@ -324,7 +329,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
         var diagnostic: zrmir.Diagnostic = .{};
         object_cache.unlinkOutput(io, path);
-        atomics.registry.write(results, path, &diagnostic) catch |err| switch (err) {
+        llvm_library.writeHelpers(results, io, &atomics.registry, path, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.CodegenFailed => {
                 std.debug.print("zrust-codegen: {s}: {s}\n", .{ path, diagnostic.message });
@@ -471,8 +476,8 @@ fn process(
     unit: *const Unit,
     options: codegen.Options,
 ) error{OutOfMemory}!Unit.Result {
-    compiling = unit.in;
-    defer compiling = null;
+    codegen.compiling = unit.in;
+    defer codegen.compiling = null;
     // A module and its source are dead weight once it is dealt with, and a crate has many of them.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -482,61 +487,93 @@ fn process(
         return .{ .failed = try std.fmt.allocPrint(results, "cannot read {s}: {s}", .{ unit.in, @errorName(err) }) };
     };
 
-    // The object of a module LLVM compiled before is copied from the cache, before the module is even decoded.
+    // A module that is LLVM's from the start is decoded by the LLVM half alone, not here as well.
+    const straight_to_llvm = unit.out != null and goesToLlvm(arena, options, input);
+
+    // The object of a module compiled before is copied from the cache, before the module is even decoded.
     const cache_key: ?object_cache.Key = lookup: {
         const out_path = unit.out orelse break :lookup null;
         const open = if (cache) |*open| open else break :lookup null;
-        if (!cache_everything and !goesToLlvm(options, input)) break :lookup null;
+        if (!cache_everything and !straight_to_llvm) break :lookup null;
         const module_key = object_cache.key(&open.salt, input);
         if (open.fetch(io, &module_key, out_path)) {
-            try fetchedHelpers(arena, input, out_path);
+            fetchedHelpers(arena, io, input, out_path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unavailable => return .{ .failed = try std.fmt.allocPrint(results, "{s}: {s}", .{ unit.in, llvm_library.whyUnavailable() }) },
+            };
             return .compiled;
         }
         break :lookup module_key;
     };
 
     var diagnostic: zrmir.Diagnostic = .{};
-    // Only a check proves the file canonical; a build needs the module, not that proof.
-    const read = if (unit.out == null) &zrmir.check else &zrmir.load;
-    const module = read(arena, input, &diagnostic) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Malformed => return .{ .failed = try describe(results, unit, &diagnostic) },
+    const result: Unit.Result = if (straight_to_llvm) .compiled else zjit_turn: {
+        // The decoded module and what zjit makes of it are freed before LLVM starts on a module zjit left or refused:
+        // the LLVM half decodes the module for itself.
+        var decoded_state: std.heap.ArenaAllocator = .init(gpa);
+        defer decoded_state.deinit();
+        const decoded = decoded_state.allocator();
+
+        // Only a check proves the file canonical; a build needs the module, not that proof.
+        const read = if (unit.out == null) &zrmir.check else &zrmir.load;
+        const module = read(decoded, input, &diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Malformed => return .{ .failed = try describe(results, unit, &diagnostic) },
+        };
+        // The helpers are compiled for the crate's target, which neither a module whose object comes from the cache
+        // nor one that is LLVM's from the start is decoded here to tell. Neither needs a helper: only what zjit
+        // compiles calls them, and zjit compiles what is decoded here.
+        if (atomics.enabled and !atomics.registry.hasTarget()) try atomics.registry.noteTarget(&module);
+        const out_path = unit.out orelse return .{
+            .checked = try std.fmt.allocPrint(results, "ok {s}: {d} functions, {d} statics, {d} types, {d} allocs", .{
+                unit.in,
+                module.functions.len,
+                module.statics.len,
+                module.types.len,
+                module.allocs.len,
+            }),
+        };
+        object_cache.unlinkOutput(io, out_path);
+        const attempt = compile.withZjit(decoded, io, &module, out_path, options, &diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
+        };
+        switch (attempt) {
+            .compiled => {
+                if (cache_everything) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);
+                return .zjit;
+            },
+            .left => break :zjit_turn .compiled,
+            .refused => |refusal| break :zjit_turn .{ .fallback = .{
+                .reason = try results.dupe(u8, refusal.reason),
+                .details = try zjit.describeRefusals(results, refusal.refusals),
+            } },
+        }
     };
-    // The helpers are compiled for the crate's target, which a module whose object comes from the cache does not decode.
-    if (atomics.enabled and !atomics.registry.hasTarget()) try atomics.registry.noteTarget(&module);
-    const out_path = unit.out orelse return .{
-        .checked = try std.fmt.allocPrint(results, "ok {s}: {d} functions, {d} statics, {d} types, {d} allocs", .{
-            unit.in,
-            module.functions.len,
-            module.statics.len,
-            module.types.len,
-            module.allocs.len,
-        }),
-    };
+
+    const out_path = unit.out.?;
     object_cache.unlinkOutput(io, out_path);
-    const compiled = codegen.compile(arena, io, &module, out_path, options, &diagnostic) catch |err| switch (err) {
+    llvm_library.compile(arena, io, unit.in, input, out_path, options, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
     };
-    // Under ZRUST_ZJIT_VERBOSE, only what LLVM compiled on the way `goesToLlvm` foresaw: a module zjit compiled or
-    // refused would not be reported on when it comes from the cache.
-    if (compiled == .llvm or cache_everything) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);
-    return switch (compiled) {
-        .llvm => .compiled,
-        .zjit => .zjit,
-        .fallback => |fallback| .{ .fallback = .{
-            .reason = try results.dupe(u8, fallback.reason),
-            .details = try zjit.describeRefusals(results, fallback.refusals),
-        } },
-    };
+    // Under ZRUST_ZJIT_VERBOSE, only what LLVM compiled without zjit's refusal: a module zjit compiled or refused
+    // would not be reported on when it comes from the cache.
+    if (result == .compiled or cache_everything) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);
+    return result;
 }
 
 /// What an object from the cache means for the helpers of the crate (`--helpers`): those it calls are written as if
 /// its module had been compiled now, for the target its module names.
-fn fetchedHelpers(arena: std.mem.Allocator, input: []const u8, out_path: []const u8) error{OutOfMemory}!void {
+fn fetchedHelpers(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    input: []const u8,
+    out_path: []const u8,
+) error{ OutOfMemory, Unavailable }!void {
     if (!atomics.enabled) return;
-    const found = atomics.registry.addFromObject(arena, out_path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+    const found = llvm_library.addHelpersOf(io, &atomics.registry, out_path) catch |err| switch (err) {
+        error.OutOfMemory, error.Unavailable => |passed| return passed,
         // An object the cache gave must be one this program wrote; the linker will say what is wrong with it.
         error.Unreadable => return,
     };
@@ -549,45 +586,62 @@ fn fetchedHelpers(arena: std.mem.Allocator, input: []const u8, out_path: []const
     try atomics.registry.noteTarget(&module);
 }
 
-/// Whether `codegen.compile` gives the module straight to LLVM, as far as can be told without decoding it. The object
+/// Whether the module is LLVM's from the start, with no turn for zjit (`compile.withZjit`), as far as can be told
+/// without decoding it. Such a module is handed to the LLVM half as it came, and under `ZRUST_ZJIT_VERBOSE` the object
 /// cache is used for those modules alone, so that what zjit compiles is decided exactly as without the cache. A module
-/// whose optimization level cannot be read is not cached.
-fn goesToLlvm(options: codegen.Options, input: []const u8) bool {
+/// whose optimization level cannot be read is decoded, and not cached then.
+fn goesToLlvm(arena: std.mem.Allocator, options: codegen.Options, input: []const u8) bool {
     return switch (options.backend) {
         .llvm => true,
         .zjit => false,
-        .auto => options.output != .obj or
-            !std.mem.eql(u8, object_cache.peekOptLevel(input) orelse return false, "none"),
+        .auto => options.output != .obj or (optLevelOf(arena, input) orelse return false) != .none,
     };
 }
 
-test goesToLlvm {
-    const unoptimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"none\"}";
-    const optimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"more\"}";
-    try std.testing.expect(goesToLlvm(.{ .backend = .llvm }, unoptimized));
-    try std.testing.expect(!goesToLlvm(.{ .backend = .zjit }, optimized));
-    try std.testing.expect(!goesToLlvm(.{ .backend = .auto }, unoptimized));
-    try std.testing.expect(goesToLlvm(.{ .backend = .auto }, optimized));
-    try std.testing.expect(goesToLlvm(.{ .backend = .auto, .output = .@"llvm-ir" }, unoptimized));
-    try std.testing.expect(!goesToLlvm(.{ .backend = .auto }, "{\"magic\":\"ZRMIR\"}"));
+/// The optimization level a module names, read from its start in either form. Null when it is not found there, or is
+/// none this program knows: decoding the module says what is wrong with it.
+fn optLevelOf(arena: std.mem.Allocator, input: []const u8) ?zrmir.schema.OptLevel {
+    if (zrmir.binary.isBinary(input)) return zrmir.binary.optLevel(arena, input);
+    return std.meta.stringToEnum(zrmir.schema.OptLevel, object_cache.peekOptLevel(input) orelse return null);
 }
 
-/// What every object of this process depends on besides its module: this very program, the LLVM it loaded, the code
-/// generator asked for and the kind of output.
-fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !object_cache.Digest {
+test goesToLlvm {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const unoptimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"none\"}";
+    const optimized = "{\"magic\":\"ZRMIR\",\"opt_level\":\"more\"}";
+    try std.testing.expect(goesToLlvm(arena, .{ .backend = .llvm }, unoptimized));
+    try std.testing.expect(!goesToLlvm(arena, .{ .backend = .zjit }, optimized));
+    try std.testing.expect(!goesToLlvm(arena, .{ .backend = .auto }, unoptimized));
+    try std.testing.expect(goesToLlvm(arena, .{ .backend = .auto }, optimized));
+    try std.testing.expect(goesToLlvm(arena, .{ .backend = .auto, .output = .@"llvm-ir" }, unoptimized));
+    try std.testing.expect(!goesToLlvm(arena, .{ .backend = .auto }, "{\"magic\":\"ZRMIR\"}"));
+    // A level nobody knows is for the decoder to refuse, here, where the refusal is reported as before.
+    try std.testing.expect(!goesToLlvm(arena, .{ .backend = .auto }, "{\"magic\":\"ZRMIR\",\"opt_level\":\"most\"}"));
+    // The binary form of a build is read too; `zrmir/tests.zig` proves `binary.optLevel` on whole modules.
+    try std.testing.expect(!goesToLlvm(arena, .{ .backend = .auto }, zrmir.binary.magic));
+    try std.testing.expect(goesToLlvm(arena, .{ .backend = .llvm }, zrmir.binary.magic));
+}
+
+/// What every object of this process depends on besides its module: this very program and its LLVM half, the LLVM
+/// that half loaded, the code generator asked for and the kind of output. Null when there is no LLVM half to load
+/// (`llvm_library.whyUnavailable` says why): nothing then says which LLVM the objects of the cache would be from.
+fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !?object_cache.Digest {
+    const loaded = llvm_library.get(io) catch return null;
+    const llvm_version = llvm_library.llvmVersion(io) catch return null;
     const path = try std.process.executablePathAlloc(io, arena);
-    const program = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
-    var major: c_uint = 0;
-    var minor: c_uint = 0;
-    var patch: c_uint = 0;
-    llvm.LLVMGetVersion(&major, &minor, &patch);
-    const llvm_version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ major, minor, patch });
+    const cwd = std.Io.Dir.cwd();
+    const program = try cwd.readFileAlloc(io, path, arena, .unlimited);
+    const library = try cwd.readFileAlloc(io, loaded.path, arena, .unlimited);
+    const version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ llvm_version.major, llvm_version.minor, llvm_version.patch });
     // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
     const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
         "obj+helpers"
     else
         @tagName(options.output);
-    return object_cache.salt(program, llvm_version, @tagName(options.backend), output);
+    return object_cache.salt(program, library, version, @tagName(options.backend), output);
 }
 
 test {

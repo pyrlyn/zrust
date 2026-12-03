@@ -156,6 +156,18 @@ pub fn decode(arena: Allocator, input: []const u8, diagnostic: *Diagnostic) Diag
     return module;
 }
 
+/// The optimization level of a binary module, read from its first fields without decoding the rest: what tells which
+/// code generator the module goes to. Null for whatever `decode` would refuse before it gets that far, and for a module
+/// that is not binary.
+pub fn optLevel(arena: Allocator, input: []const u8) ?schema.OptLevel {
+    if (!isBinary(input)) return null;
+    var reader: Reader = .{ .input = input, .at = magic.len, .arena = arena };
+    const fields = @typeInfo(schema.Module).@"struct";
+    const opt_level = comptime std.meta.fieldIndex(schema.Module, "opt_level").?;
+    inline for (fields.field_types[0..opt_level]) |Field| _ = reader.value(Field) catch return null;
+    return reader.value(fields.field_types[opt_level]) catch null;
+}
+
 const ReadError = error{
     OutOfMemory,
     Truncated,

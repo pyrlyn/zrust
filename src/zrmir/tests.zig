@@ -272,6 +272,32 @@ test "the binary form gives back the module the JSON has" {
     try testing.expectEqualStrings(minimal, try zrmir.codec.encode(arena, &decoded));
 }
 
+test "the optimization level of a binary module is read from its start" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diagnostic: zrmir.Diagnostic = .{};
+    const module = try zrmir.check(arena, minimal, &diagnostic);
+    const bin = try zrmir.binary.encode(arena, &module);
+    try testing.expectEqual(zrmir.schema.OptLevel.none, zrmir.binary.optLevel(arena, bin).?);
+
+    var optimized = module;
+    optimized.opt_level = .aggressive;
+    const optimized_bin = try zrmir.binary.encode(arena, &optimized);
+    try testing.expectEqual(zrmir.schema.OptLevel.aggressive, zrmir.binary.optLevel(arena, optimized_bin).?);
+    // Nothing after the level is read: what follows it may be anything, and decoding the module says so.
+    const level_end = std.mem.find(u8, optimized_bin, "aggressive").? + "aggressive".len;
+    try testing.expectEqual(zrmir.schema.OptLevel.aggressive, zrmir.binary.optLevel(arena, optimized_bin[0..level_end]).?);
+
+    // Whatever the reader refuses before the level has none: cut short, a level nobody knows, JSON.
+    try testing.expectEqual(null, zrmir.binary.optLevel(arena, optimized_bin[0 .. level_end - 1]));
+    try testing.expectEqual(null, zrmir.binary.optLevel(arena, zrmir.binary.magic));
+    const renamed = try std.mem.replaceOwned(u8, arena, optimized_bin, "aggressive", "aggressivf");
+    try testing.expectEqual(null, zrmir.binary.optLevel(arena, renamed));
+    try testing.expectEqual(null, zrmir.binary.optLevel(arena, minimal));
+}
+
 test "a malformed binary module is an error with its place" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

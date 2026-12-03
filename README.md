@@ -20,7 +20,7 @@ mise run build     # zig build
 mise run test      # zig build test
 ```
 
-`mise exec -- zig build` is the same build with the same tools on `PATH`. This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen` and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools, versions and `mise run` tasks are listed in [`toolchain.md`](toolchain.md).
+`mise exec -- zig build` is the same build with the same tools on `PATH`. This produces `zig-out/bin/zrust`, `zig-out/bin/zrust-codegen`, `zig-out/lib/libzrust_codegen_llvm.{dylib,so}` (the half of `zrust-codegen` that calls LLVM, which it loads from `../lib` when a build needs LLVM: [`docs/ZRMIR.md`](docs/ZRMIR.md) §8.2) and `zig-out/lib/libzrust_shim.{dylib,so}`. The binaries are optimized and keep their safety checks; `-Doptimize=debug` builds them for a debugger, and compiles a crate several times slower. To use another LLVM 22 install, pass `-Dllvm-config=<path to llvm-config>`. Tools, versions and `mise run` tasks are listed in [`toolchain.md`](toolchain.md).
 
 CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, and only if it is green do the macOS and Windows jobs start, in parallel. Linux and macOS run `mise run build`, `mise run test` and `mise run smoke`. Windows runs `mise run ci-windows`.
 
@@ -56,6 +56,10 @@ The driver starts the pinned nightly's rustc by the path `rustup which` gave whe
 Environment: `ZRUST_VERIFY_IR=1` has LLVM verify the IR of every module before it is compiled (the tests set it; builds leave it off); `ZRUST_KEEP_ZRMIR=1` keeps the ZRMIR files of a build; `ZRUST_CODEGEN_THREADS=<n>` gives the code generator `n` threads instead of what rustc's jobserver (Cargo's under Cargo) has free; `ZRUST_RUSTC=<path>` runs that rustc instead of the pinned nightly's (it must be that nightly's: the shim loads into no other); `ZRUST_OBJECT_CACHE=<dir>` keeps the object files LLVM writes in `<dir>`, keyed by a hash of the unit's ZRMIR, and reuses them instead of compiling an unchanged unit again (bounded by `ZRUST_OBJECT_CACHE_MAX_MB`, 10 GiB by default); `ZRUST_CACHE_VERBOSE=1` reports how many units came from rustc's incremental cache and from the object cache; `ZRUST_INCREMENTAL` says which crates `-C incremental` holds for (`auto`, the default: those large enough to gain from it; `always`; `never`). [`docs/ZRMIR.md`](docs/ZRMIR.md) §8–9 lists every variable.
 
 Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profile) works as with rustc's own backend: units rustc finds unchanged keep their object files and are neither encoded nor compiled again (see [how the shim reuses objects](docs/ZRMIR.md#9-writing-the-shim)). ZRust compiles a crate incrementally only if it is large enough to gain from it: a small crate, and one it has not compiled before, is compiled without rustc's incremental data, which would cost disk space and time and save none ([`docs/perf/2026-12-incremental-choice.md`](docs/perf/2026-12-incremental-choice.md)).
+
+On macOS an executable is linked without exported symbols, which the linker there writes for every global symbol unasked; backtraces and debuggers do not use them. A program that looks its own symbols up at run time, or loads plug-ins that link back to it, asks for them with rustc's `-Zexport-executable-symbols` ([`docs/perf/2026-12-executable-exports.md`](docs/perf/2026-12-executable-exports.md)).
+
+Most of a `target` directory follows from settings of Cargo and rustc, not from the code generator. [`docs/SMALL_TARGET.md`](docs/SMALL_TARGET.md) lists the ones that make it smaller, with what each saves and costs: on the tokio test build they take it from 1,088 MB to 531 MB.
 
 ## Tests
 
