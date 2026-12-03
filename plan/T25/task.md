@@ -420,7 +420,7 @@ cache using a copy of codegen with no LLVM half; cold native=1 and warm cache=1,
 both zero LLVM service requests, byte-identical CGU/helper to the original old-cache
 baseline. No change to mixed/LLVM cache identity or the whole-backend fallback.
 
-### Native ptr_mask lowering (focused fixture; full native verification pending)
+### Native ptr_mask lowering
 
 Fresh bitwise-stage Tokio reported two `ptr_mask` refusals in two CGUs, one a sole
 blocker (the std rwlock queue read_unlock closure in tokio itself; the other is in
@@ -441,6 +441,11 @@ mutable pointer APIs are exercised. Pinned stock Rust ran it successfully; optim
 stock ARM64 assembly is AND X0,X0,X1 / RET, independently confirmed by llvm-mc
 (0x8a010000, 0xd65f03c0). The previous mixed ZRust ran the fixture with 1 native and
 1 LLVM CGU; precisely two refusals, both ptr_mask. Added strict provider contract.
-The native implementation and fixture await the coordinated compiler rebuild and
-actual strict audit; no new real-workload coverage number yet. ISB remains separate
+The rebuilt strict fixture passed with two native CGUs and zero LLVM requests;
+all eleven provider contracts passed, exact runtime parity with pinned stock.
+Actual native disassembly of both const and mutable core mask functions confirmed
+AND X0,X0,X1 (0x8a010000) and RET.
+Fresh same pinned Tokio subset: 149/149, native CGUs 825→826/891, LLVM compiles
+66→65, ptr_mask refusals 2→0 (823→821 total); no change to helper/inspection/version
+requests (all zero), LLVM loads 32 or fully native processes 52/84. Full CI pending. ISB remains separate
 because it needs a target-specific side-effecting instruction/barrier contract.

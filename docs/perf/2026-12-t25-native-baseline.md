@@ -422,3 +422,47 @@ New codegen SHA-256 `c3544ec58177a8fe579451be9fec5b8f389502b240b22a5e3b3aca45818
 This proves strict native-cache reuse for the supported fixture, not for mixed mode
 or all targets/helper sets. No real incremental Tokio or performance result in this
 slice; that and cross-platform CI remain pending.
+
+
+## Native ptr_mask (one real sole-blocker CGU removed)
+
+The previous full refusal inventory identified two ptr_mask occurrences in two
+CGUs, one sole blocker: the std rwlock queue read_unlock closure emitted for tokio.
+The pinned intrinsic signature is `ptr_mask<T>(*const T, usize) -> *const T`.
+The thin default-address-space pointer bits and unsigned pointer-width mask are
+lowered directly through ZJIT's full-register AND; the result remains pointer-typed.
+The public const/mut wrapper casts the data pointer and restores metadata itself.
+No dereference, alignment assumption or integer-address exposure is introduced.
+Non-default address spaces remain refused.
+
+The fixture covers every tag in a 16-byte aligned allocation, valid recovered
+read/write, const/mut pointer APIs, zero/all-one/high/alternating masks compared
+only as addresses. Pinned stock ran successfully; optimized stock assembly and
+independent llvm-mc both showed AND X0,X0,X1 (0x8a010000), RET. The old mixed
+ZRust ran the same fixture with 1/2 native CGUs, one LLVM compilation/load, and
+exactly two ptr_mask refusals (no others). Full compiler rebuild from
+`57bb6eacdecdd6842a343dd1bbae48910bc3ead8` passed. Strict fixture then ran
+with two native CGUs, zero LLVM/cache requests, exact runtime parity to stock.
+All eleven provider fixtures passed. Independent disassembly of both actual
+native const/mut core mask functions confirmed the same full-width AND opcode.
+
+Same fresh pinned Tokio test selection and flags:
+
+| Metric | Native bitwise baseline | Native ptr_mask |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 52 | 52 |
+| Native CGUs | 825 / 891 | 826 / 891 |
+| LLVM compile requests | 66 | 65 |
+| LLVM provider loads | 32 | 32 |
+| LLVM helpers / inspect / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 823 | 821 |
+| ptr_mask refusals | 2 | 0 |
+
+Native CGU coverage is 92.70% for this bounded subset, not whole-Rust parity.
+Both accounting scripts passed, no incomplete or orphan refusals. Wall 17.74s,
+CPU31.37s, maximum resident set 519,323,648 bytes; no speed claim from one sample.
+New codegen SHA-256 `716f5d6f4a98ad792c859f06a6e26961bcba11d75d4ac243d2c915cbfdaf3849`.
+ISB remains a separate target-specific side-effecting instruction/barrier gap.
+Cross-platform CI for this increment pending.
