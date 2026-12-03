@@ -40,6 +40,7 @@ RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (toki
 mise run bench-tokio -- --tokio <tokio> --out <dir>     # clean-build benchmark against stock rustc
 mise run bench                                          # same comparison through zbmk (needs ZBMK_TOKIO); see docs/benchmarks/ZBMK.md
 mise run bench-tokio-incremental -- --tokio <tokio> --out <dir>  # incremental rebuilds against stock rustc
+mise run target-size -- kinds <target dir>              # what a target directory is made of (docs/BENCH_TOKIO.md)
 mise run test                                           # everything below (`zig build test`)
 zig build test-run-pass                                 # build and run tests/run-pass with zrust and with stock rustc
 ZRUST_BACKEND=llvm zig-out/bin/zrust build hello.rs     # code generator: auto (default), llvm or zjit (docs/ZJIT.md)

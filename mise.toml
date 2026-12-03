@@ -84,3 +84,8 @@ run = "python3 scripts/zbmk_bench.py validate"
 [tasks.bench-smoke]
 description = "Short zbmk + pyrlyn-charts wiring check (one tiny workload)"
 run = "python3 scripts/zbmk_bench.py smoke"
+
+[tasks.target-size]
+description = "What a Cargo target directory is made of (macOS)"
+usage = "mise run target-size -- kinds <target dir>"
+run = "python3 scripts/target_size.py"

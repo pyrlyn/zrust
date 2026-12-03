@@ -577,6 +577,30 @@ a build from a warm object cache, which loads LLVM at startup for the keys of th
 To see it: `docs/ZRMIR.md` §8.2, "To see it". The count of launches comes from replaying the captured launches with
 `DYLD_PRINT_LIBRARIES=1` and counting those that name `libLLVM`.
 
+## Size of the target directory (T22.7)
+
+`scripts/target_size.py` says what a target directory is made of: bytes by kind of file, by section and link-edit
+table of the executables, object files or `.rlib` files, by kind of symbol name, and an estimate of what a
+compressing file system would store.
+
+    mise run target-size -- kinds <target dir>
+    mise run target-size -- sections <target dir> executables   # or objects, rlibs
+    mise run target-size -- names <target dir>
+    mise run target-size -- compressible <target dir>
+
+It reads Mach-O, so it is for macOS. With incremental compilation on, the tokio test build takes 1,896 MB with zrust
+and 2,272 MB with stock rustc:
+
+| Kind of file | zrust, MB | Stock rustc, MB |
+| --- | ---: | ---: |
+| rustc's incremental data | 723.9 | 715.4 |
+| Executables (199) | 709.5 | 586.4 |
+| Object files | 285.7 | 773.6 |
+| `.rlib`, `.rmeta`, `.dylib`, the rest | 177.0 | 196.3 |
+
+[`docs/perf/2026-12-target-size.md`](perf/2026-12-target-size.md) has the breakdown inside each kind, every setting
+tried (1,207 MB with flags and tokio as a shared library, 518 MB with incremental compilation off as well), and what
+stands between that and 200 MB.
 
 ## Profiling the code generator
 
