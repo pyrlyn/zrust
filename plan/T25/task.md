@@ -298,7 +298,7 @@ helper/load and matched stock rustc. A standalone native object linked into a *s
 Same fresh Tokio selection: 149/149 runtime tests, helper requests 24→13, loads 44→37, fully native processes
 40→47/84, unchanged 825 native CGUs. This is stress/differential evidence, not a formal memory-model proof.
 
-### Native CAS slice (Apple AArch64; full-provider verification pending)
+### Native CAS slice (Apple AArch64)
 
 The pinned nightly's `core/src/sync/atomic.rs::atomic_compare_exchange{,_weak}` actually enumerates all 15
 combinations of five success orders with failure Relaxed, Acquire or SeqCst, including failure stronger than
@@ -323,10 +323,12 @@ branch offsets, CLREX and retry. The focused encoding suite checks 120 combinati
 success/failure ordering and strong/weak kind, including rejection of invalid failure orders; the
 standalone Mach-O test checks symbol names and all 36 code bytes. All eight encoding tests and the
 standalone writer test passed locally. The pinned stock Rust fixture (all legal order pairs, signed
-and unsigned widths, pointer CAS) passed. The direct contention/handoff harness compiled to an
-object but has not yet run against rebuilt ZRust; it checks 40k strong + 40k weak updates, exact old
-values, upper ABI bits, and both success-release and mismatch-acquire handoffs. Full strict
-fixture, runtime contention and fresh Tokio histogram remain pending until the shared machine is
-available; do not infer removal of any LLVM requests yet. The whole-set fallback still applies.
+and unsigned widths, pointer CAS) and rebuilt strict ZRust both passed with identical output,
+2/2 native CGUs and zero LLVM requests. All nine provider fixtures passed. The direct
+contention/handoff harness linked the generated native-only object into stock Rust and passed
+40k strong + 40k weak updates, exact old values, upper ABI bits, and 128 each success-release
+and mismatch-acquire handoffs. Fresh Tokio: 149/149, helper requests 13→11, LLVM loads 37→36,
+native-only observed processes 47→48/84, unchanged 825/891 native CGUs. Full cross-platform CI
+remains pending. The whole-set fallback still applies.
 Other RMWs (exchange, bitwise, signed/unsigned min/max and NAND) and native helper-object inspection
 remain separate work.

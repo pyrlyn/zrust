@@ -242,3 +242,51 @@ helper generation. Both accounting scripts passed with zero incomplete/orphan re
 maximum resident set size 518,701,056 bytes; single shared-machine samples do not establish speed/RSS change.
 The full latest cross-platform CI remains pending, as do native CAS/other RMW operations, broader memory-order
 verification, LLVM-independent helper inspection and cache identity. See T25 for the explicit CAS contract.
+
+
+## Native strong/weak compare-exchange (CAS)
+
+The Apple AArch64 helper emitter now supports both strong and weak CAS across the four
+supported widths and all 15 valid success/failure ordering combinations. A weak helper may
+perform strong semantics, preserving the existing ABI: return old memory bits, caller compares
+with expected. The native exclusive loop normalizes narrow expected values with CMP UXTB/UXTH,
+uses LDAXR if either order has acquire semantics and STLXR if success requires release or the
+failure order is SeqCst. A mismatch executes CLREX with no store; failed store-exclusive
+retries. The independent assembler verified the nine instruction words and branch
+displacements. The new encoding suite (8 tests total) verifies 120 width/order/kind combinations,
+refuses release/acq-rel failures, unsupported width and volatile CAS. The Mach-O writer
+independently passed symbol, full 36-byte code, unwind and fallback tests.
+
+Full local compiler build from `adc2ea826d098a665e76cdf633071fef76c55180` passed.
+The strict `atomic_cas_leaf.rs` fixture ran with identical stdout/stderr/status to pinned stock Rust.
+It tested all legal orderings, success and mismatch, narrow signed values, strong/weak, and
+pointer CAS. Audit: one native process, 2/2 native CGUs, zero LLVM load/compile/helper/inspection/
+version requests, zero cache hits. All nine provider contracts passed. The standalone
+`test-native-atomic-cas` target linked the exact native-only helper object into stock Rust, verified
+raw upper-bit truncation, 40,000 strong + 40,000 weak contended updates with unique old values,
+128 native-success-release→stock-acquire handoffs and 128 stock-release→native-mismatch-acquire
+handoffs. This is real-machine stress evidence, not an exhaustive memory-model proof.
+Independent disassembly of the retained `wait-timeout` helper object showed weak private
+external CAS symbols, exclusive loop, CLREX and 36-byte frameless compact unwind (0x02000000).
+
+Same pinned fresh Tokio subset, same flags and low-priority two-job workload:
+
+| Metric | Native add/sub | Native CAS |
+|---|---:|---:|
+| Passed runtime tests | 149 | 149 |
+| Complete codegen process summaries | 84 | 84 |
+| Fully native observed processes | 47 | 48 |
+| Native CGUs | 825 / 891 | 825 / 891 |
+| LLVM compile requests | 66 | 66 |
+| LLVM helper-generation requests | 13 | 11 |
+| LLVM provider loads | 37 | 36 |
+| Refusal occurrences | 823 | 823 |
+| Cache / inspection / version requests | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Native helper generation across all three increments reduced 31→24→13→11 (64.5% fewer);
+provider loads 47→44→37→36. Whole-set selection still applies; `tokio` and other objects
+requiring unsupported exchange/bitwise/min/max helpers may still use LLVM for their complete
+helper set. No change to native CGU coverage. Wall 18.30 s, CPU 31.10 s, maximum resident set
+size 519,684,096 bytes. A single shared-machine diagnostic does not establish performance change.
+New codegen SHA-256: `dcc22b9e545800af697f1cec8f2ab3a1e76a8b646b8709454c4c279285ea5c73`.
+Full cross-platform CI remains pending.
