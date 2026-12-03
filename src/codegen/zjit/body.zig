@@ -3401,6 +3401,9 @@ const Body = struct {
                 if (kind.primitive != .pointer or mask.kind.primitive.int.bits != word * 8 or mask.kind.primitive.int.signed) {
                     return b.malformed("`ptr_mask` requires a thin pointer and an unsigned pointer-width mask", .{});
                 }
+                if (pointer.kind.primitive.pointer.address_space != 0 or kind.primitive.pointer.address_space != 0) {
+                    return b.unsupported("a pointer mask in a non-default address space", .{});
+                }
                 try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"and", pointer.v, mask.v), .kind = kind } });
             },
             .saturating_add, .saturating_sub => {

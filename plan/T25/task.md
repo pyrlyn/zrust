@@ -429,7 +429,8 @@ barrier. The pinned core intrinsic signature is `ptr_mask<T>(*const T, usize) ->
 `ptr::mask` for mutable or const thin pointers masks the address while retaining
 provenance. ZJIT represents supported pointers as full 64-bit general-purpose values,
 so lowering is an ordinary pointer-width AND and write to a pointer-typed result,
-with explicit thin pointer and unsigned pointer-width mask validation. No dereference,
+with explicit thin pointer and unsigned pointer-width mask validation; non-default address
+spaces remain refused. No dereference,
 alignment assertion, metadata or integer-address exposure is introduced by lowering.
 
 The dedicated fixture iterates all low four tag bits inside a 16-byte aligned
