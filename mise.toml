@@ -3,6 +3,8 @@
 # only distributed that way. rust-toolchain.toml keeps the same pin so rustup
 # and cargo pick it when walking up from a crate.
 
+min_version = "2026.11.14"
+
 [tools]
 zig = "0.17.1"
 # Headers, llvm-config and libLLVM-22. The major version must match the LLVM Zig itself is built against.
