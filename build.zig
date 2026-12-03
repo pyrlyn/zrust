@@ -564,7 +564,6 @@ fn addIncrementalEditTest(b: *std.Build) *std.Build.Step {
     run.expectStdOutEqual("15\n");
     return &run.step;
 }
-
 /// The object cache of the test below, relative to the repository the compilations run in. It outlives the test, so
 /// only the second compilation's hits are certain; a new `zrust-codegen` makes new keys, and the size limit keeps the
 /// directory small.
