@@ -234,7 +234,9 @@ pub const Graph = struct {
                         try component.append(gpa, w);
                         if (w == v) break;
                     }
-                    try members.append(gpa, try component.toOwnedSlice(gpa));
+                    const nodes = try component.toOwnedSlice(gpa);
+                    errdefer gpa.free(nodes);
+                    try members.append(gpa, nodes);
                 }
             }
         }
@@ -489,4 +491,16 @@ test "a deep chain needs no deep recursion" {
     const d = try g.dirty(&.{0});
     defer testing.allocator.free(d);
     for (d) |x| try testing.expect(x);
+}
+
+test "component construction releases every allocation on failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn build(gpa: std.mem.Allocator) !void {
+            var g = Graph.init(gpa);
+            defer g.deinit();
+            _ = try tokioLike(&g, "mio");
+            var comps = try g.components();
+            defer comps.deinit(gpa);
+        }
+    }.build, .{});
 }
