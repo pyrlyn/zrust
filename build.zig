@@ -95,6 +95,10 @@ pub fn build(b: *std.Build) void {
     const run_pass_step = b.step("test-run-pass", "Build and run the programs in tests/run-pass");
     test_step.dependOn(run_pass_step);
 
+    const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = zrust.root_module }));
+    test_step.dependOn(&driver_tests.step);
+    b.step("test-driver", "Run driver argument tests").dependOn(&driver_tests.step);
+
     const zrmir_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zrmir.zig"),

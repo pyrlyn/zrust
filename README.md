@@ -26,6 +26,8 @@ CI runs on Ubuntu, macOS and Windows. The Linux job is the gate: it runs first, 
 
 ## Usage
 
+`zrust build` writes to `target/` by default. Use `-o <file>`, `-o<file>` or `--out-dir <dir>` to choose another destination.
+
 ```sh
 zig-out/bin/zrust build tests/run-pass/exit42.rs -C panic=abort -C default-linker-libraries -o a.out
 ./a.out; echo $?                                        # 42
