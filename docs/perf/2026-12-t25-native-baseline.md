@@ -877,3 +877,57 @@ No incomplete or orphan details. Wall 17.23s, user24.53s/sys4.32s, max RSS
 SHA-256 `689096068fbae685a3ccb39dfbf020bf04e22ce6e2daaaf016a220817dd66da0`,
 codegen SHA-256 `c8df2d389daa3e93b140d94b4eed63cbcbda513af77dabda226bd04f16bbad43`.
 Cross-platform CI pending for this ZRust dependency/integration commit.
+
+## Existing 128-bit vector ABI transport on Apple ARM64
+
+Exact ZJIT #108 merged commit `448cd09dd13515ac76454102f88615574d8b3604`
+was green on Linux/macOS/Windows with actual Apple ARM64 object/C oracle.
+ZRust now pins its Zig package hash
+`zjit-0.4.0-thJb0UGVIwEVhS4vnrhjXY0DE5HKKHaLabFcGxnCeu4h`.
+Select only rustc's direct `repr.vector` layout with size16/align16, exact
+full-bit 4×32 or 2×64 integer/float elements, direct C/Rust single-result
+ABI and extension none. The actual lane primitive is retained and matched
+against source/destination memory. Loads/stores are full typed Q vectors;
+no GP reinterpretation or new vector operations. Pair/sret-vector signatures
+or calls, other vector widths/lanes, and other targets remain unsupported.
+
+Independent stock Rust and Clang `vector_size(16)` oracle confirms real
+native vector parameters, returns, direct and indirect calls, each of
+u32x4/u64x2/f32x4/f64x2, high-bit/wrapping integer values, ninth vector after
+spilled f32 and independent GP argument. Old strict refused; rebuilt strict
+and auto 2/2 native CGUs (zero LLVM services), explicit LLVM and stock runtime
+parity. Negative u8x16 and vector+sret strict refuse, auto 1 native/1 LLVM
+CGU and runtime parity. Previous packed and variadic contracts still pass.
+
+Same fresh pinned Tokio subset, code commit
+`73a4d75cd35e57a0061fe46ed6063257ba037ec1` (two jobs, original flags):
+
+| Metric | Packed named stack | Existing vector ABI |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 70 | 70 |
+| Native CGUs | 858 / 891 | 858 / 891 |
+| LLVM compile requests | 33 | 33 |
+| LLVM provider loads | 14 | 14 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 714 | 598 |
+| Direct non-scalar ABI refusals | 521 | 390 |
+| SIMD intrinsic refusals | 189 | 204 |
+
+No new complete CGU became native: 131 direct ABI refusals disappeared, and
+more intrinsic refusals became observable. The direct ABI-only units went
+20→17; 16 units now have multiple reasons. Remaining direct occurrences are
+8-lane u8 (138), hashbrown NEON Group (106), 16-lane u8 (86), i8x16 masks
+(14), u64x1 (13), u16x8 (8), i8x8 Simd (12), i8x16 Simd (7), i8x8 native
+(6). Remaining intrinsic calls include eq70, splat57, or29, reduce_all28,
+and7 and other primitives13. Next stages require 64-bit vector transport,
+8/16-bit lanes and independent operation semantics. Do not add enum tags to
+an existing exhaustive public Zig type without a compatibility design.
+
+No incomplete/orphan details; coverage96.30% in this workload only. Wall15.21s,
+user22.61s/sys4.09s, max RSS519,372,800 bytes (single sample/no speed claim).
+Exact retained log SHA-256
+`fbc3c0c752ef2d48e2cd2025606d22134fec1bc6ef8b3a7aa720edf1a5b3a689`,
+codegen SHA-256 `d6d0c7b1417b185b7bce731b617e85b00c64d1c8a48dbd5db368de218d021d1c`.
+Cross-platform CI pending for this ZRust vector integration.

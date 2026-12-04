@@ -677,3 +677,21 @@ simd189, int1284. All other service counters zero, no incomplete/orphans.
 Separate ZJIT vector draft #108 handles only existing 128-bit vector types;
 no ZRust vector ABI pin or enablement is implied. Full compiler parity and
 LLVM removal remain pending.
+
+### Existing 128-bit Apple ARM64 vector call transport after ZJIT #108
+
+ZJIT #108 merged `448cd09` with additive `vector_abi` flag, existing four
+128-bit types, real independent C ABI object checks and unchanged old enum
+tags/API. ZRust pin and direct exact full-bit `repr.vector` 16-byte layout
+selection enable 4×32/2×64 integer/float, C/Rust single result, typed Q memory
+loads/stores and calls; reject unsupported widths/lanes and pair/sret-vector.
+Stock/C oracles cover all four types, high bits, indirect and 9th stack
+vector aligned after f32; strict2/2 native, explicit LLVM parity; negative
+u8x16/vector-sret strict refusal/mixed parity preserved. Packed/variadic
+previous contracts still pass. Same pinned Tokio149/149 native858/891 unchanged,
+LLVM33, loads14, fully native70/84, total refusals714→598, direct non-scalar
+521→390, SIMD189→204 newly visible, sole direct CGUs20→17. All other services
+zero, no incomplete/orphans. Remaining measured shapes are 64-bit u8x8/i8x8/
+u64x1, 128-bit u8x16/i8x16/u16x8/NEON Group and masks. More types/operations
+require separate additive dependency design; current enum tags must remain
+compatible with existing exhaustive Zig callers. No whole-backend claim.
