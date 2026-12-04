@@ -1,0 +1,32 @@
+#!/bin/sh
+# A cached auto fallback object must never turn an unsupported strict input into a hit.
+set -eu
+driver=$1
+codegen=$2
+source=$3
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export ZRUST_CODEGEN_THREADS=1 ZRUST_BACKEND_AUDIT=1
+unset ZRUST_ZJIT_VERBOSE ZRUST_OBJECT_CACHE ZRUST_BACKEND ZRUST_ZRMIR_ONLY
+ZRUST_ZRMIR_ONLY=1 "$driver" rustc "$source" --edition=2024 -Ccodegen-units=1 --out-dir "$work"
+export ZRUST_OBJECT_CACHE="$work/cache"
+fallback=
+for module in "$work"/*.zrmir; do
+    ZRUST_BACKEND=auto "$codegen" --in "$module" --out "$work/auto.o" 2>"$work/auto.log"
+    if grep -q 'llvm_compile=1' "$work/auto.log"; then
+        fallback=$module
+        break
+    fi
+done
+test -n "$fallback"
+ZRUST_BACKEND=auto "$codegen" --in "$fallback" --out "$work/auto-warm.o" 2>"$work/auto-warm.log"
+grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 llvm_load=1 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=1' "$work/auto-warm.log"
+cmp "$work/auto.o" "$work/auto-warm.o"
+if ZRUST_BACKEND=zjit "$codegen" --in "$fallback" --out "$work/strict.o" 2>"$work/strict.log"; then
+    echo 'strict backend accepted a cached auto fallback' >&2
+    exit 1
+fi
+grep -q 'not supported by zjit' "$work/strict.log"
+grep -Fxq 'zrust-backend-audit-v1: success=0 units=1 native=0 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/strict.log"
+test ! -s "$work/strict.o"
+printf '%s\n' 'cache provider segregation ok'

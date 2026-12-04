@@ -18,6 +18,8 @@ const consts = @import("consts.zig");
 const body = @import("zjit/body.zig");
 
 const object = zjit.object;
+const native_barrier = @import("native_barrier.zig");
+const macho_symbols = @import("macho_symbols.zig");
 
 /// The pointer width zjit generates code for.
 pub const pointer_bytes = 8;
@@ -162,6 +164,10 @@ pub const Unit = struct {
     internal: []bool,
     /// How many constants have been given memory of their own, to name the next one.
     constants: u32 = 0,
+    /// Whether the local ISB SY leaf has already been defined in this codegen unit.
+    isb_sy: bool = false,
+    /// Mach-O source statics that need exact symbol-level linker retention.
+    kept_by_linker: std.ArrayList([]const u8) = .empty,
     /// Every refusal of the unit, when all of them are reported (`ZRUST_ZJIT_VERBOSE=2`). Null stops at the first.
     refusals: ?*std.ArrayList(Refusal) = null,
 
@@ -250,6 +256,22 @@ pub const Unit = struct {
         // built without that text, but the shims are written in it, and so is the IR a failure quotes.
         if (std.mem.findAny(u8, name, " \t\r\n#") != null) return u.unsupported("the symbol name `{s}`", .{name});
         return u.module.symbol(name) catch |err| u.objectFailed(err);
+    }
+
+    /// The local native barrier leaf is reusable only inside this unit. Never alias a user symbol
+    /// (including one that has not yet been lowered); on collision preserve the ordinary fallback.
+    pub fn isbSy(u: *Unit) codegen.Error![]const u8 {
+        const name = native_barrier.symbol_name;
+        if (u.isb_sy) return name;
+        for (u.source.symbols) |item| {
+            if (std.mem.eql(u8, item.name, name)) return u.unsupported("the local ISB helper name colliding with a source symbol", .{});
+        }
+        for (u.module.symbols.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) return u.unsupported("the local ISB helper name already in use", .{});
+        }
+        _ = native_barrier.define(u.module) catch |err| return u.objectFailed(err);
+        u.isb_sy = true;
+        return name;
     }
 
     pub fn objectFailed(u: *const Unit, err: anyerror) codegen.Error {
@@ -444,6 +466,15 @@ pub fn compile(
     if (unit.refusals) |list| if (list.items.len != 0) return refuseFirst(&unit, list.items[0]);
 
     const bytes = module.write(arena) catch |err| return unit.objectFailed(err);
+    macho_symbols.retainDefined(arena, bytes, unit.kept_by_linker.items) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const message = try std.fmt.allocPrint(arena, "cannot mark linker-kept Mach-O definitions: {s}", .{@errorName(err)});
+        if (unit.reporting()) {
+            try unit.record(.{ .reason = message });
+            return refuseFirst(&unit, unit.refusals.?.items[0]);
+        }
+        return codegen.fail(diagnostic, arena, "{s}", .{message});
+    };
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| {
         return codegen.fail(diagnostic, arena, "cannot write {s}: {s}", .{ path, @errorName(err) });
     };
@@ -534,9 +565,16 @@ fn static(u: *Unit, item: *const schema.Static) codegen.Error!void {
     if (symbol.kind != .static) return u.malformed("the function `{s}` is defined as a static", .{symbol.name});
     if (symbol.kind.static.thread_local) try u.dynamicTls();
     if (item.link_section) |section| return u.unsupported("the static `{s}` in the section `{s}`", .{ symbol.name, section });
-    // The linker could drop it: everything zjit defines shares a section, which `used` cannot keep apart.
-    if (item.used == .linker) return u.unsupported("the static `{s}` that the linker must keep", .{symbol.name});
-    const binding = try bindingOf(u, item.linkage, symbol.name) orelse return;
+    // Only thin Apple ARM64 Mach-O has a proven symbol-level retention contract here.
+    // ELF section-wide retention, TLS and missing definitions remain refused.
+    const keep = item.used == .linker;
+    if (keep and (u.module.target.arch != .aarch64 or u.module.target.format != .macho or symbol.kind.static.thread_local)) {
+        return u.unsupported("the static `{s}` that the linker must keep", .{symbol.name});
+    }
+    const binding = try bindingOf(u, item.linkage, symbol.name) orelse {
+        if (keep) return u.unsupported("the static `{s}` that the linker must keep without a definition", .{symbol.name});
+        return;
+    };
     const sym = try u.symbolOf(item.symbol);
     if (symbol.kind.static.thread_local) {
         try u.threadLocal(sym, binding, &item.init.memory, item.init.@"align");
@@ -544,6 +582,7 @@ fn static(u: *Unit, item: *const schema.Static) codegen.Error!void {
         try u.data(sym, binding, item.init.mutable, &item.init.memory, item.init.@"align");
     }
     try visibility(u, sym, binding, item.visibility, symbol.name);
+    if (keep) try u.kept_by_linker.append(u.keep, symbol.name);
 }
 
 fn function(u: *Unit, item: *const schema.Function) codegen.Error!void {

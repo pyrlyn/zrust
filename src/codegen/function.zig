@@ -10,6 +10,7 @@ const llvm = @import("llvm_c");
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
 const abi = @import("abi.zig");
+const array_subslice = @import("array_subslice.zig");
 const attributes = @import("attributes.zig");
 const consts = @import("consts.zig");
 const debuginfo = @import("debuginfo.zig");
@@ -1587,8 +1588,13 @@ pub const Function = struct {
                 const array = try f.arrayOf(current);
                 const len = switch (array.count) {
                     .carried => |len| len,
-                    // A part of an array is an array of another length, a type the projection does not name.
-                    .fixed => return l.unsupported("a place that is a part of an array", .{}),
+                    .fixed => {
+                        const sub = array_subslice.resolve(l.source.types, l.source.layouts, current.ty, part.from, part.to, part.from_end) catch |err| return switch (err) {
+                            error.Malformed => l.malformed("invalid fixed-array subslice bounds or layout", .{}),
+                            error.Unsupported => l.unsupported("a fixed-array subslice without an exact result type", .{}),
+                        };
+                        break :kept .{ .address = current.address.offset(l, sub.offset), .ty = sub.ty, .layout = sub.layout };
+                    },
                 };
                 if (!part.from_end) return l.malformed("a part of a slice whose end is counted from its start", .{});
                 const dropped = std.math.add(u64, part.from, part.to) catch return l.malformed("a part of a slice without {d} and {d} elements", .{ part.from, part.to });

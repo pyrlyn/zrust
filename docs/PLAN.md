@@ -21,6 +21,13 @@ There are two ways to get there. Both keep the Zig requirement: Zig owns the dri
 
 Track A is the recommended path. Track B stays documented as the long-term option: Track A's Zig backend is reused unchanged by Track B, so nothing built in A is wasted. Full Track A instructions for an implementing agent are in [`docs/AGENT_PROMPT.md`](AGENT_PROMPT.md).
 
+### Approved Track A continuation (T25)
+
+The next direction is to own the complete native backend in Zig (using the existing ZJIT engine), retaining rustc
+for semantic analysis and monomorphic MIR/ABI export. The LLVM pipeline below remains the existing migration
+reference, not the intended final backend. See [T25](../plan/T25/task.md) for phases, correctness gates, the
+explicit native-only build/link boundary, and the separation from Cargo Slim's incremental-storage work.
+
 ## 1. What to study
 
 ### 1.1 Zig

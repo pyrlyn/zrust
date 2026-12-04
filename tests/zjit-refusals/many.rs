@@ -11,7 +11,7 @@ unsafe extern "C" {
 #[inline(never)]
 fn printed(x: i32) -> i32 {
     let mut buffer = [0u8; 8];
-    unsafe { snprintf(buffer.as_mut_ptr(), buffer.len(), b"%d\0".as_ptr(), abs(x)) }
+    unsafe { snprintf(buffer.as_mut_ptr(), buffer.len(), b"%.0f\0".as_ptr(), abs(x) as f64) }
 }
 
 /// A static in a section of its own, which zjit does not place.
@@ -29,21 +29,21 @@ fn two_refusals(x: f64, y: f64) -> (i128, u128) {
     (x as i128, y as u128)
 }
 
-/// The intrinsic `bswap`, in `core`'s `u32::swap_bytes`.
+/// The now-supported intrinsic `bswap`, in `core`'s `u32::swap_bytes`, alongside the refusals.
 #[inline(never)]
 fn swapped(a: u32) -> u32 {
     a.swap_bytes()
 }
 
-/// The bits of a 128-bit integer counted: the intrinsic `ctpop`, which zjit builds for 64 bits at most.
+/// Trailing zeros of a 128-bit integer: `cttz` is still limited to 64 bits (unlike `ctpop`).
 #[inline(never)]
-fn ones(x: u128) -> u32 {
-    x.count_ones()
+fn zeros(x: u128) -> u32 {
+    x.trailing_zeros()
 }
 
 fn main() {
     let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
     let sum = swapped(black_box(0x0102_0304));
-    let bits = ones(black_box(u128::MAX - 1));
+    let bits = zeros(black_box(u128::MAX - 1));
     println!("{} {} {} {} {} {}", printed(black_box(-12)), black_box(SECTIONED), sum, signed, unsigned, bits);
 }

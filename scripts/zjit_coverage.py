@@ -20,11 +20,18 @@ Usage:
     scripts/zjit_coverage.py --fixed 'registers of mixed kinds' --fixed 'atomic_' < build.log
 
 The log comes on standard input; several logs go in with `cat a.log b.log | scripts/zjit_coverage.py`.
+Each observed compilation is counted, including repeated CGU names. Coverage is only of units reported by the
+compiler; optimized/LLVM-only paths and reused objects can be absent from the verbose log. It does not establish
+that a build is native-only.
 
 `--fixed <text>` (repeatable, level 2) counts as zjit's every unit whose reasons all contain one of the texts: the
 share zjit would have with those reasons fixed together.
 
-Exit code 1 when `--min-coverage` is given and the share of zjit is below it, or when the log has no unit at all.
+`--require-full-refusals` rejects a log missing the full numbered level-2 refusal sequence for any reported
+fallback, including orphan or malformed sequences. Use this for a refusal inventory before ranking fixes. An
+absent fallback is not proof that no LLVM work occurred; check the build exit status and provider independently.
+
+Exit code 1 when a requested gate fails or when the log has no unit at all.
 """
 
 from __future__ import annotations
@@ -79,17 +86,34 @@ def reason_of(text: str, families: bool) -> str:
 
 
 def read(lines: typing.Iterable[str], families: bool) -> dict:
-    zjit_units: set[str] = set()
-    first: dict[str, str] = {}
-    refusals: dict[str, list[dict]] = collections.defaultdict(list)
+    zjit_count = 0
+    first: dict[int, str] = {}
+    # Each fallback line starts a new observation; identical unit names can recur across builds. Details follow
+    # their most recent fallback. Do not merge different attempts or treat a partial sequence as a complete one.
+    last_fallback: dict[str, int] = {}
+    refusals: dict[int, list[dict]] = collections.defaultdict(list)
+    totals: dict[int, int] = {}
+    invalid: set[int] = set()
+    orphan_details = 0
     for line in lines:
-        line = line.rstrip("\n")
+        line = line.rstrip("\r\n")
         if match := UNIT_ZJIT.match(line):
-            zjit_units.add(match["unit"])
+            zjit_count += 1
+            last_fallback.pop(match["unit"], None)
         elif match := UNIT_LLVM.match(line):
-            first[match["unit"]] = reason_of(match["reason"], families)
+            observation = len(first)
+            first[observation] = reason_of(match["reason"], families)
+            last_fallback[match["unit"]] = observation
         elif match := REFUSAL.match(line):
-            refusals[match["unit"]].append(
+            observation = last_fallback.get(match["unit"])
+            if observation is None:
+                orphan_details += 1
+                continue
+            number, total = int(match["number"]), int(match["total"])
+            items = refusals[observation]
+            if total < 1 or number != len(items) + 1 or number > total or totals.setdefault(observation, total) != total:
+                invalid.add(observation)
+            items.append(
                 {
                     "item": match["item"] or "",
                     "at": match["at"],
@@ -97,11 +121,22 @@ def read(lines: typing.Iterable[str], families: bool) -> dict:
                     "reason": reason_of(match["reason"], families),
                 }
             )
-    return {"zjit": zjit_units, "first": first, "refusals": refusals}
+    complete = {
+        observation: items
+        for observation, items in refusals.items()
+        if observation not in invalid and len(items) == totals.get(observation, 0)
+    }
+    return {
+        "zjit": zjit_count,
+        "first": first,
+        "refusals": complete,
+        "incomplete_refusals": len(first) - len(complete),
+        "orphan_details": orphan_details,
+    }
 
 
 def summarize(log: dict, top: int, fixed: list[str]) -> dict:
-    zjit_count = len(log["zjit"])
+    zjit_count = log["zjit"]
     llvm_count = len(log["first"])
     total = zjit_count + llvm_count
     summary = {
@@ -110,6 +145,8 @@ def summarize(log: dict, top: int, fixed: list[str]) -> dict:
         "llvm": llvm_count,
         "coverage": PERCENT * zjit_count / total if total else 0.0,
         "first_reasons": collections.Counter(log["first"].values()).most_common(top),
+        "incomplete_refusal_units": log["incomplete_refusals"],
+        "orphan_details": log["orphan_details"],
     }
     refusals = log["refusals"]
     if not refusals:
@@ -162,6 +199,12 @@ def report(summary: dict) -> str:
         freed = summary["freed_by_fixed"]
         share = PERCENT * (summary["zjit"] + freed) / summary["units"] if summary["units"] else 0.0
         out += ["", f"with {', '.join(summary['fixed'])} fixed: {freed} more units on zjit, zjit share {share:.1f}%"]
+    if summary["incomplete_refusal_units"] or summary["orphan_details"]:
+        out += [
+            "",
+            f"incomplete refusal units: {summary['incomplete_refusal_units']}; orphan details: {summary['orphan_details']}",
+            "fix estimates use only complete refusal sequences",
+        ]
     if "refusals" in summary:
         out += [
             "",
@@ -184,6 +227,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     parser.add_argument("--no-families", action="store_true", help="keep every atomic and SIMD intrinsic apart")
     parser.add_argument("--min-coverage", type=float, help="fail when zjit's share, in percent, is below this")
+    parser.add_argument("--require-full-refusals", action="store_true", help="fail unless every reported fallback has its full level-2 refusal sequence")
     parser.add_argument("--fixed", action="append", default=[], help="count the units refused only for reasons with this text as zjit's")
     args = parser.parse_args()
 
@@ -193,6 +237,9 @@ def main() -> int:
     print(json.dumps(summary, indent=2) if args.json else report(summary))
     if summary["units"] == 0:
         print("zjit_coverage: no unit in the log; was ZRUST_ZJIT_VERBOSE set?", file=sys.stderr)
+        return 1
+    if args.require_full_refusals and (summary["incomplete_refusal_units"] or summary["orphan_details"]):
+        print("zjit_coverage: incomplete level-2 refusal inventory", file=sys.stderr)
         return 1
     if args.min_coverage is not None and summary["coverage"] < args.min_coverage:
         print(f"zjit_coverage: zjit's share {summary['coverage']:.1f}% is below {args.min_coverage}%", file=sys.stderr)

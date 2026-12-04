@@ -1,0 +1,44 @@
+use std::hint::black_box;
+#[repr(C)]
+pub struct Big { a: i64, b: i64, c: i64 }
+#[cfg(with_cast)]
+#[repr(C)]
+struct Tiny { a: u8, b: u8, c: u8 }
+
+type PackedFn = unsafe extern "C" fn(i64,i64,i64,i64,i64,i64,i64,i64,i8,u8,i16,u16,i32,u32) -> Big;
+unsafe extern "C" {
+    fn c_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i8,j:u8,k:i16,l:u16,m:i32,n:u32) -> Big;
+    fn c_bool(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:bool,j:u8,k:u64) -> u64;
+    fn c_check_rust() -> i32;
+    #[cfg(with_cast)]
+    fn c_cast(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,t:Tiny,i:i8) -> i64;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i8,j:u8,k:i16,l:u16,m:i32,n:u32) -> Big {
+    Big { a:a+2*b+3*c+4*d+5*e+6*f+7*g+8*h, b:i as i64*1000000000+j as i64*1000000+k as i64*1000+l as i64, c:m as i64*3+n as i64*5 }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_bool(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:bool,j:u8,k:u64) -> u64 {
+    (a+b+c+d+e+f+g+h) as u64 + if i {1000} else {0} + j as u64*7+k
+}
+#[inline(never)]
+fn indirect(f:PackedFn) -> Big {
+    unsafe { f(1,2,3,4,5,6,7,8,-73,243,-32767,65534,-2147483647,4275878553) }
+}
+fn same(a:&Big,b:&Big) -> bool { a.a==b.a && a.b==b.b && a.c==b.c }
+fn main() {
+    let one=black_box(1);
+    let expected=rust_packed(one,2,3,4,5,6,7,8,-73,243,-32767,65534,-2147483647,4275878553);
+    let direct=unsafe { c_packed(one,2,3,4,5,6,7,8,-73,243,-32767,65534,-2147483647,4275878553) };
+    assert!(same(&expected,&direct));
+    assert!(same(&expected,&indirect(black_box(c_packed))));
+    assert!(same(&expected,&indirect(black_box(rust_packed))));
+    for b in [false,true] {
+        let x=unsafe { c_bool(one,2,3,4,5,6,7,8,b,201,0xFEDCBA9876543210) };
+        assert!(x==rust_bool(one,2,3,4,5,6,7,8,b,201,0xFEDCBA9876543210));
+    }
+    assert!(unsafe { c_check_rust() }==0);
+    #[cfg(with_cast)]
+    assert!(unsafe { c_cast(one,2,3,4,5,6,7,8,Tiny{a:11,b:22,c:33},-5) }==11284);
+    println!("packed named stack ABI ok");
+}

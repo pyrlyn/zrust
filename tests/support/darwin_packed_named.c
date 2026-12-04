@@ -1,0 +1,24 @@
+#include <stdint.h>
+#include <stdbool.h>
+struct big { int64_t a, b, c; };
+struct tiny { uint8_t a, b, c; };
+typedef struct big (*packed_fn)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int8_t,uint8_t,int16_t,uint16_t,int32_t,uint32_t);
+extern struct big rust_packed(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int8_t,uint8_t,int16_t,uint16_t,int32_t,uint32_t);
+extern uint64_t rust_bool(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,bool,uint8_t,uint64_t);
+struct big c_packed(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int8_t i,uint8_t j,int16_t k,uint16_t l,int32_t m,uint32_t n) {
+    return (struct big){a+2*b+3*c+4*d+5*e+6*f+7*g+8*h, (int64_t)i*1000000000+(int64_t)j*1000000+(int64_t)k*1000+l, (int64_t)m*3+(int64_t)n*5};
+}
+uint64_t c_bool(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,bool i,uint8_t j,uint64_t k) {
+    return (uint64_t)(a+b+c+d+e+f+g+h)+(i?1000:0)+(uint64_t)j*7+k;
+}
+int c_check_rust(void) {
+    struct big x = c_packed(1,2,3,4,5,6,7,8,-73,243,-32767,65534,-2147483647,4275878553U);
+    struct big y = rust_packed(1,2,3,4,5,6,7,8,-73,243,-32767,65534,-2147483647,4275878553U);
+    if (x.a!=y.a || x.b!=y.b || x.c!=y.c) return 1;
+    if (rust_bool(1,2,3,4,5,6,7,8,true,201,UINT64_C(0xFEDCBA9876543210)) != c_bool(1,2,3,4,5,6,7,8,true,201,UINT64_C(0xFEDCBA9876543210))) return 2;
+    if (rust_bool(1,2,3,4,5,6,7,8,false,201,UINT64_C(0xFEDCBA9876543210)) != c_bool(1,2,3,4,5,6,7,8,false,201,UINT64_C(0xFEDCBA9876543210))) return 3;
+    return 0;
+}
+int64_t c_cast(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,struct tiny t,int8_t i) {
+    return a+b+c+d+e+f+g+h+t.a*1000+t.b*10+t.c+i;
+}

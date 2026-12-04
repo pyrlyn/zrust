@@ -8,6 +8,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 
 const abi = @import("llvm_abi.zig");
+const backend_audit = @import("backend_audit.zig");
 const atomics = @import("atomics.zig");
 const codegen = @import("../codegen.zig");
 const zrmir = @import("../zrmir.zig");
@@ -80,6 +81,7 @@ pub fn whyUnavailable() []const u8 {
 }
 
 fn load(io: std.Io, reason: *[]const u8) error{ OutOfMemory, Unavailable }!Library {
+    backend_audit.current.record(.llvm_load);
     const program = std.process.executablePathAlloc(io, forever) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(reason, "cannot tell where zrust-codegen is, to find its LLVM half: {s}", .{@errorName(err)}),
@@ -176,6 +178,7 @@ pub fn compile(
     options: codegen.Options,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!void {
+    backend_audit.current.record(.llvm_compile);
     const loaded = try need(io, arena, diagnostic);
     const turn: Turn = .take(io, loaded);
     defer turn.give(io);
@@ -198,6 +201,7 @@ pub fn writeHelpers(
     path: []const u8,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!void {
+    backend_audit.current.record(.llvm_helpers);
     if (!registry.hasTarget()) return codegen.fail(diagnostic, arena, "atomic helpers without a target", .{});
     const loaded = try need(io, arena, diagnostic);
     const turn: Turn = .take(io, loaded);
@@ -215,6 +219,7 @@ pub fn addHelpersOf(
     registry: *atomics.Registry,
     path: []const u8,
 ) error{ OutOfMemory, Unreadable, Unavailable }!usize {
+    backend_audit.current.record(.llvm_inspect);
     const loaded = try get(io);
     const turn: Turn = .take(io, loaded);
     defer turn.give(io);
@@ -231,6 +236,7 @@ pub fn addHelpersOf(
 
 /// The version of the LLVM that is loaded.
 pub fn llvmVersion(io: std.Io) error{Unavailable}!abi.LlvmVersion {
+    backend_audit.current.record(.llvm_version);
     const loaded = try get(io);
     var version: abi.LlvmVersion = .{};
     loaded.api.llvm_version(&version);
