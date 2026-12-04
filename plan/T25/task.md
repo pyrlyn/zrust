@@ -695,3 +695,18 @@ zero, no incomplete/orphans. Remaining measured shapes are 64-bit u8x8/i8x8/
 u64x1, 128-bit u8x16/i8x16/u16x8/NEON Group and masks. More types/operations
 require separate additive dependency design; current enum tags must remain
 compatible with existing exhaustive Zig callers. No whole-backend claim.
+
+### Apple ARM64 opaque D/Q vector transport after ZJIT #109
+
+Merged ZJIT exact `063af6f` supports explicit optional shapes separate
+from old public enum/union cases; ZRust exact pin and four full-bit natural
+width/align forms 8×8, 1×64, 16×8, 8×16, same primitive/lane layout only.
+Real C↔Rust NEON direct/indirect and mixed stack, signed byte + high bits,
+stock/strict/auto/LLVM parity. Strict2/2 native; unsupported u16x4 and
+vector+sret controls preserve strict refusal/mixed parity. Same pinned
+Tokio149/149, native858→864/891, LLVM33→27, loads14 unchanged, native70/84
+processes, total598→469, direct non-scalar390→0, SIMD204→415 more visible.
+Remaining 21 sole / 6 mixed units, 16 SIMD-only and 4 opaque+indirect/pair
+result-only, 1 i128-only. All other service counters zero, no incomplete/
+orphans. No SIMD arithmetic or complete backend claim. Next evaluate
+measured splat/eq/or/reduction with independent exact lane semantics.

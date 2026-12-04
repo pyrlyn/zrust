@@ -931,3 +931,53 @@ Exact retained log SHA-256
 `fbc3c0c752ef2d48e2cd2025606d22134fec1bc6ef8b3a7aa720edf1a5b3a689`,
 codegen SHA-256 `d6d0c7b1417b185b7bce731b617e85b00c64d1c8a48dbd5db368de218d021d1c`.
 Cross-platform CI pending for this ZRust vector integration.
+
+### Opaque D/Q transport after merged ZJIT #109
+
+Pinned exact ZJIT main merge `063af6f636450b51bd9febec63e118d06e49583c`.
+Additive VReg-indexed shape metadata (no new legacy Type/Op enum/union tags)
+carries four exact full-bit integer vector payloads on Apple ARM64:
+D 8×8 and 1×64, Q 16×8 and 8×16, signed/unsigned through identical bits.
+Only direct vector ABI for exact `repr.vector`, width, natural alignment and
+primitive layout. ZRust marks parameters, returns, call arguments/results and
+exact load/store carrier VRegs; ZJIT uses exact 8/16-byte memory and stack
+boundaries. Existing four typed Q vectors remain unchanged. No operation
+lowering added; indirect/pair function results containing opaque shape,
+other lane counts/targets and unsupported ops retain fallback.
+
+Independent stock Rust NEON types and Clang C vector ABI: identities both
+directions including signed i8x8, high-bit lane values, indirect D1 calls
+and mixed spilled f32/D/Q/f32 (separate GP), stock/strict/auto/LLVM parity.
+Strict and auto 2/2 native CGUs, all LLVM work zero. Unsupported u16x4 and
+vector+sret preserve strict refusal, auto fallback and stock parity.
+Named-refusal fixture uses still unsupported `Simd<u16,4>` in both modes,
+checks exact type and no raw placeholder; former u8x16 case now positive.
+
+Same pinned fresh Tokio subset, code commit
+`e658e37a3cf23c042b65c43c41446033fa01b611`, same two jobs/flags:
+
+| Metric | Existing typed vector ABI | Opaque D/Q transport |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete summaries | 84 | 84 |
+| Fully native observed processes | 70 | 70 |
+| Native CGUs | 858 / 891 | 864 / 891 |
+| LLVM compile requests | 33 | 27 |
+| LLVM provider loads | 14 | 14 |
+| LLVM helper / inspect / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 598 | 469 |
+| Direct non-scalar vector ABI refusals | 390 | 0 |
+| SIMD intrinsic refusals | 204 | 415 |
+
+Six more complete CGUs native (96.97% of this subset, not a full compiler
+claim). Remaining 27 LLVM units: 21 sole reasons (16 SIMD, 4 opaque+indirect/
+pair function result, 1 int128), 6 multi-reason. Refusals: SIMD415 (splat120,
+eq105, or50, reduce_all42, shuffle32, bitmask28, and8, extract7, ge6, lt6,
+add4, shr3, shl2, cast1, xor1); opaque+indirect/pair result48; int1284;
+NEON tbl1 and umaxp one each. No incomplete/orphan details. More SIMD
+refusals now visible because direct ABI no longer masks them.
+Wall15.15/user22.06/sys3.88s, maxRSS519,553,024 bytes (single sample).
+Raw retained log 1,254,991 bytes SHA-256
+`6a09230637d27826b4a3f1fe5e43c46a9690b4b5a23159574aec60a372cc7bd0`;
+codegen SHA-256 `5e95d5a5643323d78873f26f3e2e68a919edceb404e40ea4645cc741d676d738`.
+Hosted exact-head ZRust CI remains required.
