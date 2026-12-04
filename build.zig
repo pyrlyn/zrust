@@ -313,6 +313,19 @@ pub fn build(b: *std.Build) void {
         b.step("test-darwin-packed-named", "Check direct packed named scalar ABI and refusal controls").dependOn(&packed_named.step);
         test_step.dependOn(&packed_named.step);
 
+        const vector_abi = b.addSystemCommand(&.{"sh"});
+        vector_abi.addFileArg(b.path("tests/support/darwin-vector-abi.sh"));
+        vector_abi.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_abi.addFileArg(b.path("tests/support/darwin_vector_abi.c"));
+        vector_abi.addFileArg(b.path("tests/support/darwin_vector_abi.rs"));
+        vector_abi.addArg(llvm_bin_dir);
+        vector_abi.step.dependOn(b.getInstallStep());
+        vector_abi.has_side_effects = true;
+        vector_abi.expectStdOutMatch("darwin vector ABI ok");
+        vector_abi.expectExitCode(0);
+        b.step("test-darwin-vector-abi", "Check exact 128-bit native vector C ABI and refusal controls").dependOn(&vector_abi.step);
+        test_step.dependOn(&vector_abi.step);
+
         const rmw = b.addSystemCommand(&.{"sh"});
         rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
         rmw.addFileArg(b.graph.path(.install_bin, "zrust"));

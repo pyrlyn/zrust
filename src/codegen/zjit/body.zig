@@ -80,13 +80,25 @@ const Ty = enum {
     i64,
     f32,
     f64,
+    v4i32,
+    v2i64,
+    v4f32,
+    v2f64,
 
     fn asIr(t: Ty) ir.Type {
         return switch (t) {
             .i64 => .i64,
             .f32 => .f32,
             .f64 => .f64,
+            .v4i32 => .v4i32,
+            .v2i64 => .v2i64,
+            .v4f32 => .v4f32,
+            .v2f64 => .v2f64,
         };
+    }
+
+    fn isVector(t: Ty) bool {
+        return t.asIr().isVector();
     }
 };
 
@@ -229,10 +241,15 @@ fn personalityFirst(f: *ir.Func, name: []const u8) error{OutOfMemory}![]const u3
     return map;
 }
 
+/// Exact vector layout crossing the ABI, retaining the real lane primitive.
+/// The IR type is the existing same-width/lane-count vector type, never GP words.
+const Vector = struct { ty: Ty, element: schema.Scalar, count: u64 };
+
 /// How a value travels between a caller and a callee, as `abi.Passed`.
 const Passed = union(enum) {
     ignore,
     direct: schema.Scalar,
+    vector: Vector,
     pair: Pair,
     /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
     /// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
@@ -811,6 +828,10 @@ const Body = struct {
             .ignore => return .ignore,
             .direct => return switch (layout.repr) {
                 .scalar => |repr| if (isWide(repr.scalar)) .wide else .{ .direct = repr.scalar },
+                .vector => if (arg.mode.direct.attrs.ext == .none) vector: {
+                    if (b.vectorShape(layout)) |v| break :vector .{ .vector = v };
+                    break :vector b.unsupported("passing `{f}`, which is not a scalar, directly", .{name});
+                } else b.unsupported("passing `{f}`, which is not a scalar, directly", .{name}),
                 else => b.unsupported("passing `{f}`, which is not a scalar, directly", .{name}),
             },
             .pair => return switch (layout.repr) {
@@ -843,6 +864,54 @@ const Body = struct {
             },
             .indirect_unsized => return b.unsupported("passing `{f}`, which has no size known when compiling", .{name}),
         }
+    }
+
+    /// Only the four existing, independently tested 128-bit SIMD types on Apple ARM64.
+    /// Other widths, lane counts and targets retain the direct non-scalar refusal.
+    fn vectorShape(b: *const Body, layout: *const schema.Layout) ?Vector {
+        const target = b.u.module.target;
+        if (target.arch != .aarch64 or target.format != .macho or layout.size != 16 or layout.@"align" != 16 or layout.uninhabited) return null;
+        const vector = switch (layout.repr) {
+            .vector => |v| v,
+            else => return null,
+        };
+        const ty: Ty = switch (vector.element.primitive) {
+            .int => |i| if (i.bits == 32 and vector.count == 4) .v4i32 else if (i.bits == 64 and vector.count == 2) .v2i64 else return null,
+            .float => |f| if (f.format == .f32 and vector.count == 4) .v4f32 else if (f.format == .f64 and vector.count == 2) .v2f64 else return null,
+            else => return null,
+        };
+        if (vector.element.valid_range) |range| {
+            const bits: u64 = switch (vector.element.primitive) {
+                .int => |i| i.bits,
+                .float => |f| switch (f.format) {
+                    .f32 => 32,
+                    .f64 => 64,
+                    else => return null,
+                },
+                else => return null,
+            };
+            if (range.start != 0 or range.end != (@as(u128, 1) << @as(u7, @intCast(bits))) - 1) return null;
+        }
+        return .{ .ty = ty, .element = vector.element, .count = vector.count };
+    }
+
+    fn vectorMatches(b: *const Body, place: Place, vector: Vector) bool {
+        const actual = b.vectorShape(place.layout) orelse return false;
+        return actual.ty == vector.ty and actual.count == vector.count and std.meta.eql(actual.element.primitive, vector.element.primitive);
+    }
+
+    fn loadVector(b: *Body, place: Place, vector: Vector) codegen.Error!VReg {
+        if (!b.vectorMatches(place, vector)) return b.unsupported("a vector ABI value with a different lane layout", .{});
+        const base, const disp = try b.based(place.addr);
+        const v = b.vreg();
+        try b.load(v, .{ .ty = vector.ty.asIr() }, base, disp);
+        return v;
+    }
+
+    fn storeVector(b: *Body, place: Place, vector: Vector, v: VReg) codegen.Error!void {
+        if (!b.vectorMatches(place, vector)) return b.unsupported("a vector ABI value with a different lane layout", .{});
+        const base, const disp = try b.based(place.addr);
+        try b.store(.{ .ty = vector.ty.asIr() }, base, disp, v);
     }
 
     /// A named fixed argument in one general-purpose register, using only the scalar widths
@@ -1047,6 +1116,7 @@ const Body = struct {
                 else => return b.malformed("a value returned in {d} registers", .{cast.count}),
             },
             .direct => |kind| b.ret_ty = try b.tyOf(kind),
+            .vector => |v| b.ret_ty = v.ty,
             .wide => b.ret_ty2 = .i64,
             .ignore => {},
         }
@@ -1058,6 +1128,7 @@ const Body = struct {
             switch (passed) {
                 .ignore => {},
                 .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), b.directShape(arg, kind)),
+                .vector => |v| _ = try b.param(v.ty),
                 .pair => |pair| {
                     if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
                         const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
@@ -1085,6 +1156,13 @@ const Body = struct {
                     _ = try b.param(.i64);
                 },
             }
+        }
+        const vector_signature = b.ret_ty.isVector() or for (b.params.items) |t| {
+            if (t.isVector()) break true;
+        } else false;
+        if (vector_signature) {
+            if (b.ret_pointer != null or b.ret_ty2 != null or (b.fn_abi.conv != .rust and b.fn_abi.conv != .c)) return b.unsupported("combining a vector ABI signature with an indirect or pair result or other calling convention", .{});
+            b.func.vector_abi = true;
         }
         b.func.param_abi = try b.stackMetas(b.params.items, b.param_shapes.items, b.ret_pointer != null);
 
@@ -1199,6 +1277,7 @@ const Body = struct {
         switch (passed) {
             .ignore => {},
             .direct => |kind| try b.storeScalar(.{ .v = first, .kind = kind }, place.addr, kind),
+            .vector => |v| try b.storeVector(place, v, first),
             .wide => try b.storeHalves(place.addr, .{ first, first + 1 }),
             .pair => |pair| {
                 if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
@@ -1922,7 +2001,7 @@ const Body = struct {
                 const name: []const u8 = switch (t) {
                     .f32 => if (wide.signed) "__floattisf" else "__floatuntisf",
                     .f64 => if (wide.signed) "__floattidf" else "__floatuntidf",
-                    .i64 => return b.malformed("the cast `int_to_float` to an integer", .{}),
+                    else => return b.malformed("the cast `int_to_float` to a value that is not a scalar float", .{}),
                 };
                 return b.write(into, .{ .scalar = .{ .v = try b.callC(name, &.{ lo, hi }, t), .kind = to } });
             },
@@ -2870,6 +2949,7 @@ const Body = struct {
                 }
                 try b.emit(.{ .ret = value.v });
             },
+            .vector => |v| try b.emit(.{ .ret = try b.loadVector(result, v) }),
             .cast => |cast| {
                 const regs = try b.toCast(result.addr, cast.unit, cast.count, result.layout.size);
                 if (regs.len == 2) try b.emit(.{ .ret2 = .{ .a = regs[0], .b = regs[1] } }) else try b.emit(.{ .ret = regs[0] });
@@ -2922,7 +3002,7 @@ const Body = struct {
             .ignore => 0,
             .direct => |kind| if (isFloat(kind)) return b.malformed("a function the compiler calls takes a float", .{}) else 1,
             .pair => |pair| if (isFloat(pair.a) or isFloat(pair.b)) return b.malformed("a function the compiler calls takes a float", .{}) else 2,
-            .cast, .indirect, .wide => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
+            .cast, .indirect, .wide, .vector => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return b.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
         const pad = try b.padFor(fn_abi, unwind);
@@ -3061,6 +3141,7 @@ const Body = struct {
         switch (returned) {
             .ignore => {},
             .direct => |kind| options.ret = try b.tyOf(kind),
+            .vector => |v| options.ret = v.ty,
             .wide => options.ret2 = .i64,
             .indirect => {
                 const memory = if (call.target != null) destination.addr else try b.slot(destination.layout.size, destination.layout.@"align");
@@ -3146,6 +3227,13 @@ const Body = struct {
             if (passed != .direct or passed.direct.primitive != .pointer) return b.malformed("the location of a caller is not passed as a pointer", .{});
             try args.add(u.arena, try b.locationOf(location), .i64);
         }
+        const vector_call = options.ret.isVector() or for (args.tys.items) |t| {
+            if (t.isVector()) break true;
+        } else false;
+        if (vector_call) {
+            if (options.sret != null or options.ret2 != null or (fn_abi.conv != .rust and fn_abi.conv != .c)) return b.unsupported("combining a vector ABI call with an indirect or pair result or other calling convention", .{});
+            b.func.vector_abi = true;
+        }
         options.arg_abi = try b.stackMetas(args.tys.items, args.shapes.items, false);
 
         options.pad = try b.padFor(fn_abi, call.unwind);
@@ -3157,6 +3245,7 @@ const Body = struct {
         switch (returned) {
             .ignore => {},
             .direct => |kind| try b.write(destination, .{ .scalar = .{ .v = result[0], .kind = kind } }),
+            .vector => |v| try b.storeVector(destination, v, result[0]),
             .pair => |pair| try b.storePair(destination.addr, pair, .{ .v = result[0], .kind = pair.a }, .{ .v = result[1], .kind = pair.b }),
             .cast => |cast| try b.fromCast(result[0], cast.unit, cast.count, destination.addr, destination.layout.size),
             .wide => try b.storeHalves(destination.addr, result),
@@ -3216,6 +3305,10 @@ const Body = struct {
                     return b.malformed("a call passes a value of another kind than its ABI names", .{});
                 }
                 try args.addOf(arena, passed.v, try b.tyOf(kind), b.directShape(arg, kind));
+            },
+            .vector => |v| {
+                const place = try b.inMemory(passing.value, arg, layout.@"align");
+                try args.add(arena, try b.loadVector(place, v), v.ty);
             },
             .pair => |pair| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");

@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 500b922](https://github.com/pyrlyn/zjit/commit/500b922d15c62d23d6b408e393c36dd21da16cc0)
-(the merge of pyrlyn/zjit#107, additive packed narrow argument ABI); no zjit code lives in this repository.
+[pyrlyn/zjit merge 448cd09](https://github.com/pyrlyn/zjit/commit/448cd09dd13515ac76454102f88615574d8b3604)
+(the merge of pyrlyn/zjit#108, opt-in 128-bit vector ABI, including #107 packed narrow argument ABI);
+no zjit code lives in this repository.
 
 ## Which code generator runs
 
@@ -151,8 +152,10 @@ smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md
 
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
-- Atomics and fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
-  inline assembly and LLVM intrinsics.
+- Atomics and fences (zjit has no atomic instructions), `f16` and `f128` (no instructions and no ABI for them),
+  inline assembly and LLVM intrinsics. Direct SIMD ABI is supported only on Apple ARM64 for exact 16-byte 4×32 and
+  2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector layouts, sret/pair-vector
+  combinations and unimplemented SIMD operations are refused.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.

@@ -1,0 +1,37 @@
+#include <stdint.h>
+#define Q(T) T __attribute__((vector_size(16)))
+typedef Q(uint32_t) U32;
+typedef Q(uint64_t) U64;
+typedef Q(float) F32;
+typedef Q(double) F64;
+typedef Q(uint8_t) U8;
+struct big { uint64_t a,b,c; };
+extern U32 rust_u32(U32 a,U32 b);
+extern U64 rust_u64(U64 a,U64 b);
+extern F32 rust_f32(F32 a,F32 b);
+extern F64 rust_f64(F64 a,F64 b);
+extern U64 rust_stack(U64 a,U64 b,U64 c,U64 d,U64 e,U64 f,U64 g,U64 h,float x,U64 i,uint64_t k);
+U32 c_u32(U32 a,U32 b) { return a+b; }
+U64 c_u64(U64 a,U64 b) { return a+b; }
+F32 c_f32(F32 a,F32 b) { return a+b; }
+F64 c_f64(F64 a,F64 b) { return a+b; }
+U64 c_stack(U64 a,U64 b,U64 c,U64 d,U64 e,U64 f,U64 g,U64 h,float x,U64 i,uint64_t k) {
+    uint64_t v=(uint64_t)x+k;
+    return a+b+c+d+e+f+g+h+i+(U64){v,v};
+}
+U8 c_u8(U8 v) { return v; }
+struct big c_vector_sret(U64 v) { return (struct big){v[0],v[1],v[0]+v[1]}; }
+int c_check_rust(void) {
+    U32 a={UINT32_C(0xFFFFFFFF),7,UINT32_C(0x87654321),11},b={2,13,17,19},x=rust_u32(a,b),y=c_u32(a,b);
+    for (unsigned i=0;i<4;i++) if(x[i]!=y[i]) return 1;
+    U64 q={UINT64_C(0xFEDCBA9876543210),3},r={2,UINT64_C(0xABCD0123456789EF)},p=rust_u64(q,r),s=c_u64(q,r);
+    if(p[0]!=s[0]||p[1]!=s[1]) return 2;
+    F32 f={1.25f,-2.5f,3.75f,12},g={7.5f,10,-0.75f,0.25f},h=rust_f32(f,g),j=c_f32(f,g);
+    for (unsigned i=0;i<4;i++) if(h[i]!=j[i]) return 3;
+    F64 d={1.25,-3.5},e={7.75,-10.25},k=rust_f64(d,e),l=c_f64(d,e);
+    if(k[0]!=l[0]||k[1]!=l[1]) return 4;
+    p=rust_stack(q,r,(U64){5,7},(U64){11,13},(U64){17,19},(U64){23,29},(U64){31,37},(U64){41,43},9.5f,(U64){47,UINT64_C(0x8765432101234567)},53);
+    s=c_stack(q,r,(U64){5,7},(U64){11,13},(U64){17,19},(U64){23,29},(U64){31,37},(U64){41,43},9.5f,(U64){47,UINT64_C(0x8765432101234567)},53);
+    if(p[0]!=s[0]||p[1]!=s[1]) return 5;
+    return 0;
+}
