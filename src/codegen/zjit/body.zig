@@ -242,8 +242,8 @@ fn personalityFirst(f: *ir.Func, name: []const u8) error{OutOfMemory}![]const u3
 }
 
 /// Exact vector layout crossing the ABI, retaining the real lane primitive.
-/// The IR type is the existing same-width/lane-count vector type, never GP words.
-const Vector = struct { ty: Ty, element: schema.Scalar, count: u64 };
+/// Existing typed vectors or opt-in opaque vector carriers, never GP words.
+const Vector = struct { ty: Ty, element: schema.Scalar, count: u64, shape: ?ir.VectorShape = null };
 
 /// How a value travels between a caller and a callee, as `abi.Passed`.
 const Passed = union(enum) {
@@ -330,6 +330,7 @@ const Body = struct {
     params: std.ArrayList(Ty) = .empty,
     /// By parameter: checked direct scalar stack layout, or a legacy ABI shape.
     param_shapes: std.ArrayList(ArgShape) = .empty,
+    vector_shapes: std.ArrayList(?ir.VectorShape) = .empty,
     ret_ty: Ty = .i64,
     /// The type of the second register of a pair the function returns (`ret2`).
     ret_ty2: ?Ty = null,
@@ -499,6 +500,10 @@ const Body = struct {
             if (b.ret_ty2) |t| f.ret2_ty = t.asIr();
         }
         f.sret_param = b.ret_pointer_slot != null;
+        if (b.vector_shapes.items.len != 0 or f.ret_shape != null) {
+            if (f.sret_param or f.ret2_ty != null) return b.unsupported("combining opaque vector transport with an indirect or pair function result", .{});
+            f.vector_shapes = b.vector_shapes.items;
+        }
         var symbols: ?[]const u32 = null;
         if (b.pads.items.len != 0) {
             const personality = b.u.source.eh_personality orelse return b.malformed("landing pads without a personality", .{});
@@ -866,18 +871,26 @@ const Body = struct {
         }
     }
 
-    /// Only the four existing, independently tested 128-bit SIMD types on Apple ARM64.
-    /// Other widths, lane counts and targets retain the direct non-scalar refusal.
+    /// Exact Apple ARM64 typed Q or four independently tested opaque D/Q shapes.
+    /// No arithmetic or other target/lane-count/layout enablement.
     fn vectorShape(b: *const Body, layout: *const schema.Layout) ?Vector {
         const target = b.u.module.target;
-        if (target.arch != .aarch64 or target.format != .macho or layout.size != 16 or layout.@"align" != 16 or layout.uninhabited) return null;
+        if (target.arch != .aarch64 or target.format != .macho or (layout.size != 8 and layout.size != 16) or layout.@"align" != layout.size or layout.uninhabited) return null;
         const vector = switch (layout.repr) {
             .vector => |v| v,
             else => return null,
         };
-        const ty: Ty = switch (vector.element.primitive) {
-            .int => |i| if (i.bits == 32 and vector.count == 4) .v4i32 else if (i.bits == 64 and vector.count == 2) .v2i64 else return null,
-            .float => |f| if (f.format == .f32 and vector.count == 4) .v4f32 else if (f.format == .f64 and vector.count == 2) .v2f64 else return null,
+        const ty: Ty, const shape: ?ir.VectorShape = switch (vector.element.primitive) {
+            .int => |i| ints: {
+                if (i.bits == 32 and vector.count == 4 and layout.size == 16) break :ints .{ .v4i32, null };
+                if (i.bits == 64 and vector.count == 2 and layout.size == 16) break :ints .{ .v2i64, null };
+                if (i.bits == 8 and vector.count == 8 and layout.size == 8) break :ints .{ .v2i64, .i8x8 };
+                if (i.bits == 64 and vector.count == 1 and layout.size == 8) break :ints .{ .v2i64, .i64x1 };
+                if (i.bits == 8 and vector.count == 16 and layout.size == 16) break :ints .{ .v2i64, .i8x16 };
+                if (i.bits == 16 and vector.count == 8 and layout.size == 16) break :ints .{ .v2i64, .i16x8 };
+                return null;
+            },
+            .float => |f| if (f.format == .f32 and vector.count == 4 and layout.size == 16) .{ .v4f32, null } else if (f.format == .f64 and vector.count == 2 and layout.size == 16) .{ .v2f64, null } else return null,
             else => return null,
         };
         if (vector.element.valid_range) |range| {
@@ -892,18 +905,33 @@ const Body = struct {
             };
             if (range.start != 0 or range.end != (@as(u128, 1) << @as(u7, @intCast(bits))) - 1) return null;
         }
-        return .{ .ty = ty, .element = vector.element, .count = vector.count };
+        return .{ .ty = ty, .element = vector.element, .count = vector.count, .shape = shape };
     }
 
     fn vectorMatches(b: *const Body, place: Place, vector: Vector) bool {
         const actual = b.vectorShape(place.layout) orelse return false;
-        return actual.ty == vector.ty and actual.count == vector.count and std.meta.eql(actual.element.primitive, vector.element.primitive);
+        return actual.ty == vector.ty and actual.count == vector.count and actual.shape == vector.shape and std.meta.eql(actual.element.primitive, vector.element.primitive);
+    }
+
+    fn markVector(b: *Body, v: VReg, shape: ?ir.VectorShape) codegen.Error!void {
+        if (v < b.vector_shapes.items.len and b.vector_shapes.items[v] != null) {
+            if (b.vector_shapes.items[v] != shape) return b.malformed("a virtual register changed its vector ABI shape", .{});
+            return;
+        }
+        if (shape == null) return;
+        if (v >= b.vector_shapes.items.len) {
+            const old = b.vector_shapes.items.len;
+            try b.vector_shapes.resize(b.func.alloc(), @as(usize, v) + 1);
+            @memset(b.vector_shapes.items[old..], null);
+        }
+        b.vector_shapes.items[v] = shape;
     }
 
     fn loadVector(b: *Body, place: Place, vector: Vector) codegen.Error!VReg {
         if (!b.vectorMatches(place, vector)) return b.unsupported("a vector ABI value with a different lane layout", .{});
         const base, const disp = try b.based(place.addr);
         const v = b.vreg();
+        try b.markVector(v, vector.shape);
         try b.load(v, .{ .ty = vector.ty.asIr() }, base, disp);
         return v;
     }
@@ -911,6 +939,7 @@ const Body = struct {
     fn storeVector(b: *Body, place: Place, vector: Vector, v: VReg) codegen.Error!void {
         if (!b.vectorMatches(place, vector)) return b.unsupported("a vector ABI value with a different lane layout", .{});
         const base, const disp = try b.based(place.addr);
+        try b.markVector(v, vector.shape);
         try b.store(.{ .ty = vector.ty.asIr() }, base, disp, v);
     }
 
@@ -1116,7 +1145,10 @@ const Body = struct {
                 else => return b.malformed("a value returned in {d} registers", .{cast.count}),
             },
             .direct => |kind| b.ret_ty = try b.tyOf(kind),
-            .vector => |v| b.ret_ty = v.ty,
+            .vector => |v| {
+                b.ret_ty = v.ty;
+                b.func.ret_shape = v.shape;
+            },
             .wide => b.ret_ty2 = .i64,
             .ignore => {},
         }
@@ -1128,7 +1160,7 @@ const Body = struct {
             switch (passed) {
                 .ignore => {},
                 .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), b.directShape(arg, kind)),
-                .vector => |v| _ = try b.param(v.ty),
+                .vector => |v| try b.markVector(try b.param(v.ty), v.shape),
                 .pair => |pair| {
                     if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
                         const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;

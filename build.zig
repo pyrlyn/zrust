@@ -1401,7 +1401,7 @@ fn linkageNameForm(b: *std.Build, function: []const u8, form: LinkageNameForm) [
 /// build and in that of one zjit refuses.
 fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     const simd = b.path("tests/zjit-refusals/simd_by_value.rs");
-    const simd_refusal = "passing `std::simd::Simd<u8, 16>`, which is not a scalar, directly is not supported by zjit";
+    const simd_refusal = "passing `std::simd::Simd<u16, 4>`, which is not a scalar, directly is not supported by zjit";
     const named_strict = addZrustRustc(b, "name the type of a refusal that fails the build", simd, &.{});
     named_strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     named_strict.addArg("-o");

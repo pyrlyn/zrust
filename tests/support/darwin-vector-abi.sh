@@ -17,7 +17,7 @@ ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units
 grep -Fxq 'zrust-backend-audit-v1: success=1 units=2 native=2 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/native.log"
 "$work/native" >"$work/native.stdout"
 cmp "$work/stock.stdout" "$work/native.stdout"
-for mode in with_u8 with_sret; do
+for mode in with_u16x4 with_sret; do
     rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-stock"
     "$work/$mode-stock" >"$work/$mode-stock.stdout"
     if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-native" 2>"$work/$mode.log"; then
