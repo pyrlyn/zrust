@@ -3686,7 +3686,7 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -3694,7 +3694,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .size_of_val, .align_of_val => 1,
-            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
+            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -3832,23 +3832,57 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = counted, .kind = try b.scalarAt(destination, "a bit count") } });
             },
             .simd_splat => {
-                // Only the measured memory-resident u8x16 result, not vector parameters/returns
-                // or vector IR. Two word stores write exactly sixteen copies of the lane byte.
+                // Keep the already-tested cross-target u8x16 scalarized memory path.
+                // Other exact integer D/Q shapes are Apple ARM64 only.
                 const vector = switch (destination.layout.repr) {
                     .vector => |repr| repr,
                     else => return b.unsupported("the intrinsic `{s}`", .{name}),
                 };
-                if (destination.layout.size != 16 or destination.layout.@"align" != 16 or destination.layout.uninhabited or
-                    vector.count != 16 or vector.element.primitive != .int or vector.element.primitive.int.bits != 8 or
-                    vector.element.primitive.int.signed) return b.unsupported("the intrinsic `{s}`", .{name});
-                if (vector.element.valid_range) |range| {
-                    if (range.start != 0 or range.end != 255) return b.unsupported("the intrinsic `{s}`", .{name});
+                const byte_path = destination.layout.size == 16 and destination.layout.@"align" == 16 and !destination.layout.uninhabited and
+                    vector.count == 16 and vector.element.primitive == .int and vector.element.primitive.int.bits == 8 and
+                    !vector.element.primitive.int.signed;
+                if (byte_path) {
+                    if (vector.element.valid_range) |range| {
+                        if (range.start != 0 or range.end != 255) return b.unsupported("the intrinsic `{s}`", .{name});
+                    }
+                    const lane = try b.scalarOf(&args[0], .int);
+                    if (!std.meta.eql(lane.kind.primitive, vector.element.primitive)) return b.malformed("`simd_splat` changes the lane type", .{});
+                    const byte = try b.arithImm(.@"and", lane.v, 0xff);
+                    const word_value = try b.arithImm(.mul, byte, 0x0101010101010101);
+                    try b.storeHalves(destination.addr, .{ word_value, word_value });
+                } else {
+                    const shape = b.vectorShape(destination.layout) orelse return b.unsupported("the intrinsic `{s}`", .{name});
+                    if (shape.element.primitive != .int) return b.unsupported("the intrinsic `{s}`", .{name});
+                    const lane = try b.scalarOf(&args[0], .int);
+                    if (!std.meta.eql(lane.kind.primitive, shape.element.primitive)) return b.malformed("`simd_splat` changes the lane type", .{});
+                    const v = b.vreg();
+                    b.func.vector_abi = true;
+                    try b.emit(.{ .splat = .{ .ty = shape.ty.asIr(), .dst = v, .src = lane.v } });
+                    try b.storeVector(destination, shape, v);
                 }
-                const lane = try b.scalarOf(&args[0], .int);
-                if (!std.meta.eql(lane.kind.primitive, vector.element.primitive)) return b.malformed("`simd_splat` changes the lane type", .{});
-                const byte = try b.arithImm(.@"and", lane.v, 0xff);
-                const word_value = try b.arithImm(.mul, byte, 0x0101010101010101);
-                try b.storeHalves(destination.addr, .{ word_value, word_value });
+            },
+            .simd_and, .simd_or, .simd_xor => {
+                const shape = b.vectorShape(destination.layout) orelse return b.unsupported("the intrinsic `{s}`", .{name});
+                if (shape.element.primitive != .int) return b.unsupported("the intrinsic `{s}`", .{name});
+                // Both source values must have the exact same full-bit primitive and lane layout.
+                // Read both before writing the destination (which may also be a source).
+                const a = switch (try b.read(&args[0])) {
+                    .memory => |place| try b.loadVector(place, shape),
+                    else => return b.unsupported("the intrinsic `{s}`", .{name}),
+                };
+                const c = switch (try b.read(&args[1])) {
+                    .memory => |place| try b.loadVector(place, shape),
+                    else => return b.unsupported("the intrinsic `{s}`", .{name}),
+                };
+                const v = b.vreg();
+                b.func.vector_abi = true;
+                try b.emit(.{ .typed = .{ .op = switch (known) {
+                    .simd_and => .@"and",
+                    .simd_or => .@"or",
+                    .simd_xor => .xor,
+                    else => unreachable,
+                }, .ty = shape.ty.asIr(), .dst = v, .a = a, .b = c } });
+                try b.storeVector(destination, shape, v);
             },
             // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
             .black_box => try b.write(destination, try b.read(&args[0])),

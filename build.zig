@@ -326,6 +326,18 @@ pub fn build(b: *std.Build) void {
         b.step("test-darwin-vector-abi", "Check exact 128-bit native vector C ABI and refusal controls").dependOn(&vector_abi.step);
         test_step.dependOn(&vector_abi.step);
 
+        const vector_ops = b.addSystemCommand(&.{"sh"});
+        vector_ops.addFileArg(b.path("tests/support/darwin-vector-ops.sh"));
+        vector_ops.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_ops.addFileArg(b.path("tests/support/darwin_vector_ops.rs"));
+        vector_ops.addFileArg(b.path("tests/zjit-refusals/simd_splat_other.rs"));
+        vector_ops.step.dependOn(b.getInstallStep());
+        vector_ops.has_side_effects = true;
+        vector_ops.expectStdOutMatch("darwin vector ops ok");
+        vector_ops.expectExitCode(0);
+        b.step("test-darwin-vector-ops", "Check exact integer SIMD splat/bitwise and refusal controls").dependOn(&vector_ops.step);
+        test_step.dependOn(&vector_ops.step);
+
         const rmw = b.addSystemCommand(&.{"sh"});
         rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
         rmw.addFileArg(b.graph.path(.install_bin, "zrust"));
