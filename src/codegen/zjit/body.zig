@@ -3686,7 +3686,7 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -3694,7 +3694,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .size_of_val, .align_of_val => 1,
-            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor => 2,
+            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -3883,6 +3883,31 @@ const Body = struct {
                     else => unreachable,
                 }, .ty = shape.ty.asIr(), .dst = v, .a = a, .b = c } });
                 try b.storeVector(destination, shape, v);
+            },
+            .simd_eq => {
+                // The result is a same-width integer mask, not a scalar bool. Only
+                // explicitly proven opaque shapes are supported; legacy typed Q
+                // comparisons, other predicates and float lanes remain refused.
+                const to = b.vectorShape(destination.layout) orelse return b.unsupported("the intrinsic `{s}`", .{name});
+                if (to.shape == null or to.element.primitive != .int or !to.element.primitive.int.signed)
+                    return b.unsupported("the intrinsic `{s}`", .{name});
+                const left = switch (try b.read(&args[0])) {
+                    .memory => |place| place,
+                    else => return b.unsupported("the intrinsic `{s}`", .{name}),
+                };
+                const from = b.vectorShape(left.layout) orelse return b.unsupported("the intrinsic `{s}`", .{name});
+                if (from.shape != to.shape or from.element.primitive != .int or from.count != to.count or
+                    from.element.primitive.int.bits != to.element.primitive.int.bits)
+                    return b.unsupported("the intrinsic `{s}`", .{name});
+                const a = try b.loadVector(left, from);
+                const c = switch (try b.read(&args[1])) {
+                    .memory => |place| try b.loadVector(place, from),
+                    else => return b.unsupported("the intrinsic `{s}`", .{name}),
+                };
+                const v = b.vreg();
+                b.func.vector_abi = true;
+                try b.emit(.{ .fcmp = .{ .cond = .eq, .ty = .v2i64, .dst = v, .a = a, .b = c } });
+                try b.storeVector(destination, to, v);
             },
             // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
             .black_box => try b.write(destination, try b.read(&args[0])),

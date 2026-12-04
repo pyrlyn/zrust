@@ -47,18 +47,65 @@ shape!(i16, check_i16, i8, 16);
 shape!(q32, check_q32, u32, 4);
 shape!(q64, check_q64, u64, 2);
 
+// Compare raw integer lanes; true is all one bits in the signed result lane,
+// false is zero. No reduction/bitmask or extraction is used by this oracle.
+macro_rules! eq_shape {
+    ($name:ident, $check:ident, $lane:ty, $mask:ty, $n:literal) => {
+        #[inline(never)]
+        fn $name(a: &[$lane;$n], b: &[$lane;$n], out: &mut [$mask;$n]) {
+            let a: Simd<$lane,$n> = unsafe { transmute(*a) };
+            let b: Simd<$lane,$n> = unsafe { transmute(*b) };
+            let mask: Simd<$mask,$n> = unsafe { core::intrinsics::simd::simd_eq(a,b) };
+            *out=unsafe{transmute(mask)};
+        }
+        fn $check() {
+            #[repr(C)] struct Buffer { before:u64, mask:[$mask;$n], after:u64 }
+            let mut buf=Buffer{before:0x123456789abcdef0,mask:[0;$n],after:0xfedcba9876543210};
+            for pos in 0..($n+2) {
+                let mut a=[0 as $lane;$n]; let mut b=[0 as $lane;$n];
+                for i in 0..$n {
+                    a[i]=black_box((0xfedcba9876543210u64.wrapping_sub(i as u64*13)) as $lane);
+                    b[i]=if pos==$n { !a[i] } else if i==pos { a[i]^((1u64<<(core::mem::size_of::<$lane>()*8-1)) as $lane) } else { a[i] };
+                }
+                $name(&a,&b,&mut buf.mask);
+                for i in 0..$n {assert!(buf.mask[i]==if a[i]==b[i] {-1} else {0});}
+                assert!(buf.before==0x123456789abcdef0&&buf.after==0xfedcba9876543210);
+            }
+        }
+    }
+}
+eq_shape!(eq_d8, check_eq_d8, u8, i8, 8);
+eq_shape!(eq_d1, check_eq_d1, u64, i64, 1);
+eq_shape!(eq_q8, check_eq_q8, u8, i8, 16);
+eq_shape!(eq_q16, check_eq_q16, u16, i16, 8);
+eq_shape!(eq_sd8, check_eq_sd8, i8, i8, 8);
+eq_shape!(eq_sq8, check_eq_sq8, i8, i8, 16);
+eq_shape!(eq_sq16, check_eq_sq16, i16, i16, 8);
+eq_shape!(eq_sd1, check_eq_sd1, i64, i64, 1);
+
 #[cfg(with_eq)]
 #[inline(never)]
-fn unsupported_eq(a: [u8;8], b: [u8;8]) -> [i8;8] {
+fn unsupported_eq(a: [u32;4], b: [u32;4]) -> [i32;4] {
+    let a: Simd<u32,4> = unsafe{transmute(a)};
+    let b: Simd<u32,4> = unsafe{transmute(b)};
+    let out: Simd<i32,4> = unsafe{core::intrinsics::simd::simd_eq(a,b)};
+    unsafe{transmute(out)}
+}
+#[cfg(with_ne)]
+#[inline(never)]
+fn unsupported_ne(a: [u8;8], b: [u8;8]) -> [i8;8] {
     let a: Simd<u8,8> = unsafe{transmute(a)};
     let b: Simd<u8,8> = unsafe{transmute(b)};
-    let out: Simd<i8,8> = unsafe{core::intrinsics::simd::simd_eq(a,b)};
+    let out: Simd<i8,8> = unsafe{core::intrinsics::simd::simd_ne(a,b)};
     unsafe{transmute(out)}
 }
 
 fn main() {
     check_d8(); check_d1(); check_q8(); check_q16();
     check_i8(); check_i16(); check_q32(); check_q64();
-    #[cfg(with_eq)] assert!(unsupported_eq([1,2,3,4,5,6,7,8],[1,0,3,0,5,0,7,0])==[-1,0,-1,0,-1,0,-1,0]);
+    check_eq_d8();check_eq_d1();check_eq_q8();check_eq_q16();
+    check_eq_sd8();check_eq_sq8();check_eq_sq16();check_eq_sd1();
+    #[cfg(with_eq)] assert!(unsupported_eq([1,2,3,4],[1,0,3,0])==[-1,0,-1,0]);
+    #[cfg(with_ne)] assert!(unsupported_ne([1,2,3,4,5,6,7,8],[1,0,3,0,5,0,7,0])==[0,-1,0,-1,0,-1,0,-1]);
     println!("darwin vector ops ok");
 }
