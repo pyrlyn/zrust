@@ -710,3 +710,17 @@ Remaining 21 sole / 6 mixed units, 16 SIMD-only and 4 opaque+indirect/pair
 result-only, 1 i128-only. All other service counters zero, no incomplete/
 orphans. No SIMD arithmetic or complete backend claim. Next evaluate
 measured splat/eq/or/reduction with independent exact lane semantics.
+
+### Apple ARM64 exact integer splat/bitwise after ZJIT #110
+
+Merged ZJIT exact `3e7bdc3`, same-shape D/Q integer splat, AND/OR/XOR
+without changing legacy API. ZRust exact full-bit natural-layout integer
+intrinsics, prior cross-target unsigned u8x16 path retained; unsupported
+shapes, floats and other intrinsics refused. Independent stock portable-SIMD
+8 configurations, high bits/intermediates/sentinel, strict+auto2/2 native,
+LLVM parity; eq/u16x4 negatives preserve fallback. Prior C vector ABI and
+byte splat pass. Same pinned Tokio149/149, 864/891 native unchanged, LLVM27,
+loads14, all other services zero, no incomplete/orphans. Refusals469→332
+(SIMD415→278), splat120→28, or50→14, and8→0, xor1→0; no wholly native CGU
+gained. Next exact eq/reduce_all/bitmask or opaque indirect/pair return
+requires separate correctness proof; not full backend parity.

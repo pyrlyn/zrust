@@ -981,3 +981,51 @@ Raw retained log 1,254,991 bytes SHA-256
 `6a09230637d27826b4a3f1fe5e43c46a9690b4b5a23159574aec60a372cc7bd0`;
 codegen SHA-256 `5e95d5a5643323d78873f26f3e2e68a919edceb404e40ea4645cc741d676d738`.
 Hosted exact-head ZRust CI remains required.
+
+### Integer SIMD splat/bitwise after merged ZJIT #110
+
+Pinned exact ZJIT main merge `3e7bdc35a09be1d865b60e1623f78f1247d1f1b9`.
+For the measured Apple ARM64 integer D/Q shapes (8×8, 1×64, 16×8,
+8×16 plus existing typed 4×32/2×64), lower `simd_splat` and
+`simd_and/or/xor` only with exact full-bit layout, natural alignment,
+the same signed/unsigned primitive and lane count, and same-shape
+operands/destination. Read both sources before storing; no operation
+change in floating, wider/larger or other target forms. The former
+cross-target memory-only unsigned u8x16 splat remains unchanged.
+The independent stock Rust portable-SIMD fixture covers 8 concrete
+signed/unsigned configurations, high-bit inputs and all intermediates,
+sentinel memory, strict/auto 2/2 native zero LLVM, explicit LLVM parity.
+Strict refuses `simd_eq` and still unsupported 4×16-bit D splat;
+auto+stock parity. Previous vector C ABI oracle and all-byte memory
+splat fixture still pass.
+
+Same pinned fresh Tokio subset exact code
+`89e97d95c9ea283b25c62294f504ce211e673043`:
+
+| Metric | Opaque D/Q transport | Splat/bitwise |
+|---|---:|---:|
+| Tests passed | 149 | 149 |
+| Complete summaries | 84 | 84 |
+| Fully native processes | 70 | 70 |
+| Native CGUs | 864 / 891 | 864 / 891 |
+| LLVM compile requests | 27 | 27 |
+| LLVM provider loads | 14 | 14 |
+| LLVM helpers / inspect / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 469 | 332 |
+| SIMD refusals | 415 | 278 |
+| simd_splat | 120 | 28 |
+| simd_or | 50 | 14 |
+| simd_and | 8 | 0 |
+| simd_xor | 1 | 0 |
+
+137 refusal occurrences removed, no new wholly native unit. Remaining
+27 LLVM units, same 21 sole / 6 mixed reasons. Next measured operations:
+eq105, reduce_all42, shuffle32, bitmask28, splat28, or14, extract7,
+ge6, lt6, add4, shr3, shl2, cast1. Other refusals: opaque+indirect/
+pair function result48, int1284, tbl1/umaxp one each. No incomplete
+or orphan details. Coverage remains 96.97% of this subset only.
+Wall17.24/user24.99/sys4.45s, max RSS522,158,080 bytes (single sample,
+other host load; no speed claim). Retained log 1,125,482 bytes SHA-256
+`76ec9521044b0b16b504d5663f1a7075f12aa1b33535fa9c5679cf0c2474d188`;
+codegen SHA-256 `44aa6dfb0e82fc2e84fe255579deb6914da8443e82352e4eaeda9b6606df3d12`.
+Hosted exact-head ZRust regression required.
