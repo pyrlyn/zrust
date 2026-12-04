@@ -724,3 +724,22 @@ loads14, all other services zero, no incomplete/orphans. Refusals469→332
 (SIMD415→278), splat120→28, or50→14, and8→0, xor1→0; no wholly native CGU
 gained. Next exact eq/reduce_all/bitmask or opaque indirect/pair return
 requires separate correctness proof; not full backend parity.
+
+### Apple ARM64 exact opaque integer equality selection after ZJIT #111
+
+Merged ZJIT exact `31248b2` supports opt-in identical opaque shapes
+(8×8,1×64,16×8,8×16) with true all-one/false zero lane masks, no old API
+changes, independent ABI/C oracle and full hosted CI. ZRust source
+`47cd1f8888070af9b2e5ff3f50382bba869999b8` pins this merge and selects
+only exact full-bit integer layout, both operands same primitive and
+same shape, signed result lane of equal width/count, read both before
+writing destination. Other predicates, floats, legacy Q4×32/Q2×64
+comparison and unsupported shapes remain refused. Actual stock Rust
+test fixture passes all eight signed/unsigned configurations (each
+high-bit lane difference, all equal/different and sentinel), plus
+negative cfg stock reference cases for eq Q4×32 and ne. The existing
+host-gated `test-darwin-vector-ops` step requires actual strict/auto
+2/2 native, zero LLVM, explicit LLVM parity and strict/refusal controls.
+**Local ZRust rebuild/runtime and same Tokio not yet measured**: Mac
+is at 26 GiB available near the 25 GiB guard. Hosted CI required;
+no new coverage/timing claim. Last measured baseline remains 864/891.
