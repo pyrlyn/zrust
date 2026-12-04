@@ -771,3 +771,19 @@ not with invalid Rust intrinsic inputs.
 **Source-only ZRust checkpoint:** disk at the 25 GiB guard, no local
 compiler/fixture/Tokio run. Actual hosted full regression required;
 last measured workload remains 864/891 native before equality/reduction.
+
+
+### N1 follow-up: opaque local transport in scalar-only result functions (source/hosted gate)
+
+Pin ZJIT merge `a974fc334b3713c2df236b4073735ed8f494cdb8` (#113). Its exact three-host
+CI run 47335076418 passed; macOS 102/102 steps, 906/951 tests with 45 skips, real linked
+Mach-O C object and register/forced-spill JIT oracle for GP pair and x8 sret. This removes
+only the blanket local-opaque-vector refusal for scalar-only i64+i64 or i64 indirect
+result boundaries. The existing vector signature/call pair and indirect-result guards
+remain intact; all other shape, target, CFG and operation checks remain intact.
+The existing Darwin vector C ABI test gains 17 direct D8 and indirect Q8 call cases
+inside external scalar-only result functions, exact payload and tail comparisons, stock,
+strict, auto and LLVM positive output checks, and retained unsupported shape/vector-sret
+controls. Consumer tests are pending hosted CI: no local Rust/Zig compile at 19 GiB free.
+Do not report a new Tokio coverage figure; the earlier measured 48 blanket refusals in
+8 CGUs (4 sole) are prioritization evidence, not predicted coverage gain.

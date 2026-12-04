@@ -5,10 +5,10 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         // The code generator of unoptimized builds (`src/codegen/zjit.zig`, docs/ZJIT.md):
-        // exact merge of pyrlyn/zjit#112, exact opaque Apple ARM64 sign-bit reduction (includes #107–#111).
+        // exact merge of pyrlyn/zjit#113, opaque locals with scalar-only pair/sret (includes #107–#112).
         .zjit = .{
-            .url = "git+https://github.com/pyrlyn/zjit#6c3c5c08065127fdf76128f4c3320d6d737fe86f",
-            .hash = "zjit-0.4.0-thJb0VuOJAGBEF5ENcOagEzHJwo_Ql46ZB6Jpl8Sqcko",
+            .url = "git+https://github.com/pyrlyn/zjit#a974fc334b3713c2df236b4073735ed8f494cdb8",
+            .hash = "zjit-0.4.0-thJb0cq0JAH0adaB2Hu7fu5dP62Qu3nLOMivnoNrRkaD",
         },
     },
     .paths = .{

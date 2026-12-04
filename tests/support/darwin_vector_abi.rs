@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn c_f64(a:F64,b:F64)->F64;
     fn c_stack(a:U64,b:U64,c:U64,d:U64,e:U64,f:U64,g:U64,h:U64,x:f32,i:U64,k:u64)->U64;
     fn c_check_rust()->i32;
+    fn c_flip_d8(v:D8)->D8;
     fn c_d8(v:D8)->D8;
     fn c_d1(v:D1)->D1;
     fn c_q8(v:Q8)->Q8;
@@ -64,6 +65,23 @@ pub extern "C" fn rust_opaque_stack(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:
     let raw:[u64;1]=unsafe{transmute(y)};
     let q:[u8;16]=unsafe{transmute(z)};
     unsafe{transmute([raw[0].wrapping_add((a+b+c+d+e+f+g+h+x+zz) as u64).wrapping_add(q[0] as u64).wrapping_add(q[15] as u64).wrapping_add(k)])}
+}
+// The external signatures are scalar-only; opaque locals cross a normal
+// vector call, not the scalar result boundary.
+#[repr(C)]
+pub struct ScalarPair { lo:u64, tail:u64 }
+#[repr(C)]
+pub struct ScalarIndirect { lo:u64, hi:u64, tail:u64 }
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_local_pair(raw:&[u8;8], tail:u64)->ScalarPair {
+    let v:D8=unsafe{c_flip_d8(transmute(*raw))};
+    ScalarPair{lo:unsafe{transmute(v)},tail}
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_local_indirect(raw:&[u8;16], tail:u64, flip:unsafe extern "C" fn(Q8)->Q8)->ScalarIndirect {
+    let v:Q8=unsafe{flip(transmute(*raw))};
+    let a:[u64;2]=unsafe{transmute(v)};
+    ScalarIndirect{lo:a[0],hi:a[1],tail}
 }
 #[inline(never)]
 fn indirect_d1(f:unsafe extern "C" fn(D1)->D1,v:D1)->D1 { unsafe{f(v)} }

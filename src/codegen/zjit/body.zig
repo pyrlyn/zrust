@@ -501,7 +501,17 @@ const Body = struct {
         }
         f.sret_param = b.ret_pointer_slot != null;
         if (b.vector_shapes.items.len != 0 or f.ret_shape != null) {
-            if (f.sret_param or f.ret2_ty != null) return b.unsupported("combining opaque vector transport with an indirect or pair function result", .{});
+            if (f.sret_param or f.ret2_ty != null) {
+                // The external boundary remains scalar-only. Only local opaque
+                // values and normal shaped calls compose with the proven GP
+                // pair or x8 indirect-result transport.
+                const scalar_params = for (b.params.items, 0..) |t, i| {
+                    if (t.isVector() or (i < b.vector_shapes.items.len and b.vector_shapes.items[i] != null)) break false;
+                } else true;
+                if (f.ret_ty != .i64 or (f.ret2_ty orelse ir.Type.i64) != .i64 or
+                    (f.sret_param and f.ret2_ty != null) or f.ret_shape != null or !scalar_params)
+                    return b.unsupported("combining opaque vector transport with an indirect or pair function result", .{});
+            }
             f.vector_shapes = b.vector_shapes.items;
         }
         var symbols: ?[]const u32 = null;

@@ -40,6 +40,28 @@ D1 c_opaque_stack(float a,float b,float c,float d,float e,float f,float g,float 
     return y+(D1){(uint64_t)(a+b+c+d+e+f+g+h+x+zz)+z[0]+z[15]+k};
 }
 struct big c_vector_sret(U64 v) { return (struct big){v[0],v[1],v[0]+v[1]}; }
+D8 c_flip_d8(D8 v) { return v ^ (D8){0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80}; }
+Q8 c_flip_q8(Q8 v) { return v ^ (Q8){0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80}; }
+struct scalar_pair { uint64_t lo,tail; };
+struct scalar_indirect { uint64_t lo,hi,tail; };
+extern struct scalar_pair rust_local_pair(const uint8_t *,uint64_t);
+extern struct scalar_indirect rust_local_indirect(const uint8_t *,uint64_t,Q8 (*)(Q8));
+static int check_local_results(void) {
+    const uint64_t tail=UINT64_C(0xfedcba9876543210);
+    for (unsigned pos=0;pos<=16;pos++) {
+        uint8_t raw[16];
+        uint64_t expected[2]={0,0};
+        for (unsigned i=0;i<16;i++) {
+            raw[i]=(uint8_t)(i*13)^(pos==i?0x80:0);
+            expected[i/8]|=(uint64_t)(raw[i]^0x80)<<(8*(i%8));
+        }
+        struct scalar_pair p=rust_local_pair(raw,tail);
+        struct scalar_indirect q=rust_local_indirect(raw,tail,c_flip_q8);
+        if (p.lo!=expected[0]||p.tail!=tail) return 12;
+        if (q.lo!=expected[0]||q.hi!=expected[1]||q.tail!=tail) return 13;
+    }
+    return 0;
+}
 int c_check_rust(void) {
     U32 a={UINT32_C(0xFFFFFFFF),7,UINT32_C(0x87654321),11},b={2,13,17,19},x=rust_u32(a,b),y=c_u32(a,b);
     for (unsigned i=0;i<4;i++) if(x[i]!=y[i]) return 1;
@@ -65,5 +87,5 @@ int c_check_rust(void) {
     D1 got=rust_opaque_stack(0,1,2,3,4,5,6,7,8.25f,d1,q8,9.5f,53);
     D1 want=c_opaque_stack(0,1,2,3,4,5,6,7,8.25f,d1,q8,9.5f,53);
     if(got[0]!=want[0]) return 11;
-    return 0;
+    return check_local_results();
 }
