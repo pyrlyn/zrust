@@ -300,6 +300,19 @@ pub fn build(b: *std.Build) void {
         b.step("test-darwin-fixed-variadic", "Check fixed-only direct C variadic call ABI and refusal controls").dependOn(&va_fixed.step);
         test_step.dependOn(&va_fixed.step);
 
+        const packed_named = b.addSystemCommand(&.{"sh"});
+        packed_named.addFileArg(b.path("tests/support/darwin-packed-named.sh"));
+        packed_named.addFileArg(b.graph.path(.install_bin, "zrust"));
+        packed_named.addFileArg(b.path("tests/support/darwin_packed_named.c"));
+        packed_named.addFileArg(b.path("tests/support/darwin_packed_named.rs"));
+        packed_named.addArg(llvm_bin_dir);
+        packed_named.step.dependOn(b.getInstallStep());
+        packed_named.has_side_effects = true;
+        packed_named.expectStdOutMatch("darwin packed named ABI ok");
+        packed_named.expectExitCode(0);
+        b.step("test-darwin-packed-named", "Check direct packed named scalar ABI and refusal controls").dependOn(&packed_named.step);
+        test_step.dependOn(&packed_named.step);
+
         const rmw = b.addSystemCommand(&.{"sh"});
         rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
         rmw.addFileArg(b.graph.path(.install_bin, "zrust"));

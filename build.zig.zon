@@ -4,11 +4,11 @@
     .fingerprint = 0xb53652cf69d6b6c7,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // The code generator of unoptimized builds (`src/codegen/zjit.zig`, docs/ZJIT.md): pyrlyn/zjit v0.4.0
-        // (the merge of pyrlyn/zjit#96, faster text IR parsing and line-row building).
+        // The code generator of unoptimized builds (`src/codegen/zjit.zig`, docs/ZJIT.md):
+        // exact merge of pyrlyn/zjit#107, opt-in Apple ARM64 packed argument ABI.
         .zjit = .{
-            .url = "git+https://github.com/pyrlyn/zjit?ref=v0.4.0#e47aa8939e46e3b160226f9c00c4cfc8d0fdd282",
-            .hash = "zjit-0.4.0-thJb0YFbIQHAjRyxPuEefZKRyxC7A7yuqucnxxpjyAHy",
+            .url = "git+https://github.com/pyrlyn/zjit#500b922d15c62d23d6b408e393c36dd21da16cc0",
+            .hash = "zjit-0.4.0-thJb0V9YIwEjP0u-lT0Wh5bJVGyqitTAOvi8DlOcsz38",
         },
     },
     .paths = .{

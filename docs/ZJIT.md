@@ -3,8 +3,8 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit v0.4.0](https://github.com/pyrlyn/zjit/releases/tag/v0.4.0) (the merge of pyrlyn/zjit#96, faster text IR
-parsing and line-row building); no zjit code lives in this repository.
+[pyrlyn/zjit merge 500b922](https://github.com/pyrlyn/zjit/commit/500b922d15c62d23d6b408e393c36dd21da16cc0)
+(the merge of pyrlyn/zjit#107, additive packed narrow argument ABI); no zjit code lives in this repository.
 
 ## Which code generator runs
 
@@ -158,8 +158,9 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
-- On Apple's AArch64, an integer narrower than 64 bits passed on the stack (Apple packs those; zjit gives every stack
-  argument 8 bytes). A 128-bit integer that would go on the stack.
+- On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
+  size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
+  mixed shapes are still refused. A 128-bit integer that would go on the stack.
 - Casts between floats and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,

@@ -90,6 +90,19 @@ const Ty = enum {
     }
 };
 
+/// Layout evidence for each ABI register. Only exact direct scalar stack values
+/// participate in the new packed path; existing cast/pair paths retain their refusal
+/// when narrow, and cannot mix with a new packed stack argument.
+const ArgShape = struct {
+    narrow: bool = false,
+    stack_known: bool = true,
+    meta: ir.ArgAbi = .{},
+
+    fn legacy(narrow: bool) ArgShape {
+        return .{ .narrow = narrow, .stack_known = false };
+    }
+};
+
 /// How a `load` or a `store` moves a value: the type of the register, and for an integer the width it has in memory
 /// and whether a load extends it with its sign.
 const Access = struct {
@@ -298,8 +311,8 @@ const Body = struct {
     /// when the text was only read afterwards: a refusal of the body itself comes first.
     rejected: ?Rejection = null,
     params: std.ArrayList(Ty) = .empty,
-    /// By parameter: whether it is an integer narrower than a register (`stackFits`).
-    params_narrow: std.ArrayList(bool) = .empty,
+    /// By parameter: checked direct scalar stack layout, or a legacy ABI shape.
+    param_shapes: std.ArrayList(ArgShape) = .empty,
     ret_ty: Ty = .i64,
     /// The type of the second register of a pair the function returns (`ret2`).
     ret_ty2: ?Ty = null,
@@ -657,6 +670,8 @@ const Body = struct {
         sret: ?VReg = null,
         /// The landing pad of what the callee throws.
         pad: ?u32 = null,
+        /// Only for verified named packed stack scalars; excludes sret and indirect target.
+        arg_abi: []const ir.ArgAbi = &.{},
     };
 
     /// Emits a call and returns its result registers (two consecutive ones for a pair).
@@ -676,6 +691,12 @@ const Body = struct {
             taken += 1;
         }
         @memcpy(all[taken..], args);
+        const metas = if (o.arg_abi.len != 0 and o.sret != null) metas: {
+            const with_sret = try b.func.alloc().alloc(ir.ArgAbi, o.arg_abi.len + 1);
+            with_sret[0] = .{};
+            @memcpy(with_sret[1..], o.arg_abi);
+            break :metas with_sret;
+        } else o.arg_abi;
         try b.emit(.{
             .call = .{
                 .dst = first,
@@ -683,6 +704,7 @@ const Body = struct {
                 // Every call is to a symbol or through a register.
                 .addr = 0,
                 .args = all,
+                .arg_abi = metas,
                 .sym = switch (target) {
                     .name => |name| try b.symbolRef(name, false),
                     .address => ir.no_sym,
@@ -868,16 +890,61 @@ const Body = struct {
         }
     }
 
-    /// Checks that zjit passes these values where the other side looks for them. Arguments past the registers go on
-    /// the stack, in 8-byte slots, except on Apple's AArch64, where a stack argument takes its own size: zjit passes
-    /// an `f32` so, but an integer narrower than a register is a 64-bit value to it, so none may go on the stack there.
-    fn stackFits(b: *const Body, tys: []const Ty, narrow: []const bool) codegen.Error!void {
-        if (b.u.module.target.arch != .aarch64 or b.u.module.target.format != .macho) return;
-        var gp: u32 = 0;
-        for (tys, narrow) |t, n| if (t == .i64) {
-            gp += 1;
-            if (gp > gp_arg_regs_aarch64 and n) return b.unsupported("passing an integer narrower than 64 bits on the stack (Apple's AArch64 packs it)", .{});
+    /// Apple ARM64 stack placement is now available for exact named direct
+    /// scalars. Leave all other targets and register-only signatures unchanged.
+    /// Do not infer a packed width from a cast or a scalar pair's components.
+    fn stackMetas(b: *Body, tys: []const Ty, shapes: []const ArgShape, sret_apart: bool) codegen.Error![]const ir.ArgAbi {
+        if (b.u.module.target.arch != .aarch64 or b.u.module.target.format != .macho) return &.{};
+        var gp: usize = 0;
+        var fp: usize = 0;
+        var legacy_spill = false;
+        var metas: ?[]ir.ArgAbi = null;
+        for (tys, shapes, 0..) |t, shape, i| {
+            // The hidden result pointer is x8, not an x0..x7 argument.
+            if (sret_apart and i == 0) continue;
+            const spilling = if (t == .i64) spill: {
+                gp += 1;
+                break :spill gp > gp_arg_regs_aarch64;
+            } else spill: {
+                fp += 1;
+                break :spill fp > 8;
+            };
+            if (!spilling) continue;
+            legacy_spill = legacy_spill or !shape.stack_known;
+            if (!shape.narrow) continue;
+            if (!shape.stack_known or !shape.meta.narrow()) return b.unsupported("passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)", .{});
+            if (metas == null) {
+                metas = try b.func.alloc().alloc(ir.ArgAbi, tys.len);
+                @memset(metas.?, .{});
+            }
+            metas.?[i] = shape.meta;
+        }
+        if (metas != null and legacy_spill) return b.unsupported("mixing packed named stack arguments with an unproven cast or pair layout", .{});
+        return metas orelse &.{};
+    }
+
+    /// The exact natural size/alignment of a direct scalar, not the Rust value's
+    /// outer type or a rounded integer register used for an aggregate cast.
+    fn directShape(b: *const Body, arg: *const schema.ArgAbi, kind: schema.Scalar) ArgShape {
+        const layout = b.u.layoutOf(arg.layout);
+        const bytes: u64, const meta: ir.ArgAbi = switch (kind.primitive) {
+            .bool => .{ 1, .{ .width = .w8 } },
+            .int => |int| switch (int.bits) {
+                8 => .{ 1, .{ .width = .w8, .signed = int.signed } },
+                16 => .{ 2, .{ .width = .w16, .signed = int.signed } },
+                32 => .{ 4, .{ .width = .w32, .signed = int.signed } },
+                64 => .{ 8, .{} },
+                else => return .legacy(narrowInt(kind)),
+            },
+            .pointer => |ptr| if (ptr.address_space == 0) .{ word, .{} } else return .legacy(false),
+            .float => |float| switch (float.format) {
+                .f32 => .{ 4, .{} },
+                .f64 => .{ 8, .{} },
+                else => return .legacy(false),
+            },
         };
+        if (layout.size != bytes or layout.@"align" != bytes) return .legacy(narrowInt(kind));
+        return .{ .narrow = meta.narrow(), .meta = meta };
     }
 
     /// Whether a scalar is a 128-bit integer, which lives in memory as two halves.
@@ -936,12 +1003,12 @@ const Body = struct {
     // ---- The body -------------------------------------------------------------------------------------------------
 
     fn param(b: *Body, ty: Ty) codegen.Error!VReg {
-        return b.paramOf(ty, false);
+        return b.paramOf(ty, .{});
     }
 
-    fn paramOf(b: *Body, ty: Ty, narrow: bool) codegen.Error!VReg {
+    fn paramOf(b: *Body, ty: Ty, shape: ArgShape) codegen.Error!VReg {
         try b.params.append(b.u.arena, ty);
-        try b.params_narrow.append(b.u.arena, narrow);
+        try b.param_shapes.append(b.u.arena, shape);
         return b.vreg();
     }
 
@@ -990,21 +1057,21 @@ const Body = struct {
             in.* = .{ .arg = arg, .passed = passed, .first = b.next };
             switch (passed) {
                 .ignore => {},
-                .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), narrowInt(kind)),
+                .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), b.directShape(arg, kind)),
                 .pair => |pair| {
                     if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
                         const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
                         try b.wideRustPairFits(gpCount(b.params.items) - @intFromBool(sret_apart));
                         _ = try b.param(.i64);
                         _ = try b.param(.i64);
-                        _ = try b.paramOf(.i64, true);
+                        _ = try b.paramOf(.i64, .legacy(true));
                     } else {
-                        _ = try b.paramOf(try b.tyOf(pair.a), narrowInt(pair.a));
-                        _ = try b.paramOf(try b.tyOf(pair.b), narrowInt(pair.b));
+                        _ = try b.paramOf(try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
+                        _ = try b.paramOf(try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
                     }
                 },
                 .cast => |cast| for (0..cast.count) |_| {
-                    _ = try b.paramOf(.i64, cast.unit < word);
+                    _ = try b.paramOf(.i64, .legacy(cast.unit < word));
                 },
                 .indirect => _ = try b.param(.i64),
                 .wide => {
@@ -1019,7 +1086,7 @@ const Body = struct {
                 },
             }
         }
-        try b.stackFits(b.params.items, b.params_narrow.items);
+        b.func.param_abi = try b.stackMetas(b.params.items, b.param_shapes.items, b.ret_pointer != null);
 
         b.cur = try b.func.addBlock(entry_name);
         // After the parameters, which are the first registers.
@@ -2938,19 +3005,19 @@ const Body = struct {
     const Args = struct {
         regs: std.ArrayList(VReg) = .empty,
         tys: std.ArrayList(Ty) = .empty,
-        /// Whether each is an integer narrower than a register (`stackFits`).
-        narrow: std.ArrayList(bool) = .empty,
+        /// Exact direct scalar stack layout, or a legacy ABI shape.
+        shapes: std.ArrayList(ArgShape) = .empty,
         /// Integer argument registers taken before the first of `regs`: the result pointer on x86-64.
         gp_before: usize = 0,
 
         fn add(a: *Args, arena: std.mem.Allocator, v: VReg, t: Ty) codegen.Error!void {
-            return a.addOf(arena, v, t, false);
+            return a.addOf(arena, v, t, .{});
         }
 
-        fn addOf(a: *Args, arena: std.mem.Allocator, v: VReg, t: Ty, narrow: bool) codegen.Error!void {
+        fn addOf(a: *Args, arena: std.mem.Allocator, v: VReg, t: Ty, shape: ArgShape) codegen.Error!void {
             try a.regs.append(arena, v);
             try a.tys.append(arena, t);
-            try a.narrow.append(arena, narrow);
+            try a.shapes.append(arena, shape);
         }
     };
 
@@ -3066,7 +3133,7 @@ const Body = struct {
             if (unnamed_stack and index >= fn_abi.fixed_count) {
                 // Each promoted unnamed scalar has an eight-byte stack slot even for i32. Its
                 // lower 32 bits are what va_arg(int/unsigned int) reads. This special case does
-                // not relax stackFits for ordinary named narrow arguments.
+                // never emits the named packed metadata for these slots.
                 const kind = b.u.layoutOf(arg.layout).repr.scalar.scalar;
                 const passed = try b.scalarIn(value.value, null);
                 if (!std.meta.eql(passed.kind.primitive, kind.primitive)) return b.malformed("a variadic argument of another kind than its ABI names", .{});
@@ -3079,7 +3146,7 @@ const Body = struct {
             if (passed != .direct or passed.direct.primitive != .pointer) return b.malformed("the location of a caller is not passed as a pointer", .{});
             try args.add(u.arena, try b.locationOf(location), .i64);
         }
-        try b.stackFits(args.tys.items, args.narrow.items);
+        options.arg_abi = try b.stackMetas(args.tys.items, args.shapes.items, false);
 
         options.pad = try b.padFor(fn_abi, call.unwind);
         // The call is on the line that names the callee, which need not be the line a chain of method calls begins
@@ -3148,7 +3215,7 @@ const Body = struct {
                 if (!std.meta.eql(passed.kind.primitive, kind.primitive)) {
                     return b.malformed("a call passes a value of another kind than its ABI names", .{});
                 }
-                try args.addOf(arena, passed.v, try b.tyOf(kind), narrowInt(kind));
+                try args.addOf(arena, passed.v, try b.tyOf(kind), b.directShape(arg, kind));
             },
             .pair => |pair| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
@@ -3158,16 +3225,16 @@ const Body = struct {
                     const second = try b.loadScalar(place.addr.offset(pair.b_offset), pair.b);
                     try args.add(arena, lo, .i64);
                     try args.add(arena, hi, .i64);
-                    try args.addOf(arena, second.v, .i64, true);
+                    try args.addOf(arena, second.v, .i64, .legacy(true));
                 } else {
                     const first, const second = try b.loadPair(place.addr, pair);
-                    try args.addOf(arena, first.v, try b.tyOf(pair.a), narrowInt(pair.a));
-                    try args.addOf(arena, second.v, try b.tyOf(pair.b), narrowInt(pair.b));
+                    try args.addOf(arena, first.v, try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
+                    try args.addOf(arena, second.v, try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
                 }
             },
             .cast => |cast| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, cast.unit < word);
+                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, .legacy(cast.unit < word));
             },
             .wide => {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
