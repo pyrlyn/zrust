@@ -45,6 +45,8 @@ def load_manifest():
             raise ValueError(f"invalid or duplicate reviewed case: {path}")
         if case["mode"] in {"run-fail", "compile-fail"} and not case.get("pattern"):
             raise ValueError(f"negative case lacks expected diagnostic: {path}")
+        if "debug_info" in case and not isinstance(case["debug_info"], bool):
+            raise ValueError(f"invalid reviewed debug flag: {path}")
         seen.add(path)
     return data
 
@@ -149,6 +151,7 @@ def verify_case(root, case):
 def unsupported_directive(text, case):
     """Only explicitly checked standalone compiletest directives are supported."""
     allowed = {case["mode"], "needs-subprocess"}
+    saw_debug = False
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("//@"):
@@ -156,9 +159,14 @@ def unsupported_directive(text, case):
         directive = line[3:].strip()
         if directive in allowed:
             continue
+        if re.fullmatch(r"compile-flags:\s*-g", directive) and case.get("debug_info") is True and not saw_debug:
+            saw_debug = True
+            continue
         if case["mode"] == "run-fail" and directive.startswith("error-pattern:") and directive.split(":",1)[1].strip() == case["pattern"]:
             continue
         return f"unsupported compiletest directive: {directive}"
+    if case.get("debug_info") is True and not saw_debug:
+        return "missing reviewed -g compile directive"
     if case["mode"] == "compile-fail":
         if not re.search(r"//~(?:\^+)?\s+ERROR\s+" + re.escape(case["pattern"]), text):
             return "missing reviewed inline error annotation"
@@ -255,6 +263,8 @@ def accounting(case, backend, build):
 
 def case_flags(case, source, output):
     flags = [str(source), "-Ccodegen-units=1", "-Copt-level=0", "--error-format=json"]
+    if case.get("debug_info") is True:
+        flags.append("-g")
     if case["mode"] in {"check-pass", "compile-fail"}:
         flags += ["--emit=metadata"]
     return [*flags, "-o", str(output)]

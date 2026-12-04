@@ -78,7 +78,7 @@ jobs:
             python3 - "$report_dir/report.json" <<'PY_GATE'
           import json, sys
           report = json.load(open(sys.argv[1]))
-          assert len(report['rows']) == report['selected_cases'] == 24
+          assert len(report['rows']) == report['selected_cases'] == 46
           assert report['inventory']['unreviewed_executed'] == 0
           assert report['inventory']['not_a_test_count']
           assert all(row['stock']['status'] == row['auto']['status'] == 'PASS' for row in report['rows'])

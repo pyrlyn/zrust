@@ -28,10 +28,11 @@ mise run rust-upstream-suite -- \
 * `smoke` runs five representative files covering array copies, simple
   closures, an enum discriminant, successful frontend checking, and a genuine
   expected type error.
-* `reviewed` runs all 24 currently reviewed sources, extending the smoke
+* `reviewed` runs all 46 currently reviewed sources, extending the smoke
   with closure coercions/captures, binary search, wide signed/unsigned
   discriminants, byte literals, array copies/destructuring/patterns, type
-  diagnostics and expected panic tests. Both ordinary and strict providers are tested by default.
+  diagnostics, function-item/closure coercion and clone/copy, match guards,
+  a debug-info guard case and expected panic tests. Both ordinary and strict providers are tested by default.
 * `all-inventory` runs all reviewed sources and emits the complete pinned
   `tests/ui` **Rust source-file** inventory with the rest marked SKIP, not
   executed. Auxiliary sources and revisions mean this is NOT a test count.
@@ -74,7 +75,9 @@ expected pattern, `check-pass`, `build-pass`, and a reviewed single diagnostic
 run-fail needs a real nonzero exit and expected message from both compilers;
 compile-fail needs the expected diagnostic and matching stock error messages
 and codes, not an arbitrary compiler failure. Unexpected compiletest
-directives fail closed as SKIP. Check-pass and compile-fail use metadata-only
+directives fail closed as SKIP. A single explicitly reviewed manifest flag
+permits exactly `//@ compile-flags: -g` for a debug-info fixture; arbitrary
+flags, revisions or auxiliary inputs are not passed through. Check-pass and compile-fail use metadata-only
 emission and are **frontend-only**; they cannot demonstrate backend coverage.
 
 For real codegen, every PASS requires accounted provider telemetry. Labels:
@@ -135,7 +138,7 @@ inventory remains 21,868 source files with zero executed.
    Revisions and auxiliary inputs must be counted as test instances by that
    harness, not guessed from the number of `.rs` source files.
 
-The native-backend draft runs a 24-case hosted Linux reviewed baseline with the complete UI source inventory
+The native-backend draft runs a 46-case hosted Linux reviewed baseline with the complete UI source inventory
 as an evidence stage. Hosted scratch uses a 4 GiB floor, distinct from the
 25 GiB local guard. All stock/auto tests must pass; genuine strict capability
 refusals remain FAIL in the report rather than falsely gating all compatibility

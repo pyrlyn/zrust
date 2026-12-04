@@ -31,7 +31,7 @@ class UpstreamRunnerTests(unittest.TestCase):
     def test_manifest_real_pin_and_unique_reviewed_paths(self):
         manifest = suite.load_manifest()
         self.assertEqual(manifest["revision"], "20fe935d50367c0ff8872c2ebfa050c5c99d9201")
-        self.assertEqual(len(manifest["cases"]), 24)
+        self.assertEqual(len(manifest["cases"]), 46)
         self.assertEqual(sum(bool(c.get("smoke")) for c in manifest["cases"]), 5)
 
     def test_reviewed_hash_mismatch_and_symlink_rejected(self):
@@ -68,6 +68,17 @@ class UpstreamRunnerTests(unittest.TestCase):
         self.assertIsNotNone(suite.unsupported_directive("//~^ ERROR different\n// cannot multiply", FAIL))
         self.assertIsNotNone(suite.unsupported_directive("//~| ERROR cannot multiply", FAIL))
         self.assertIsNotNone(suite.unsupported_directive("// no expected test mode", RUN))
+
+    def test_debug_directive_is_explicit_and_not_arbitrary_flags(self):
+        debug = {**RUN, "debug_info": True}
+        source = "//@ run-pass\n//@ compile-flags:-g\nfn main() {}"
+        self.assertIsNone(suite.unsupported_directive(source, debug))
+        self.assertIn("unsupported", suite.unsupported_directive(source, RUN))
+        self.assertIn("unsupported", suite.unsupported_directive(source.replace("-g", "-g -O"), debug))
+        self.assertIn("missing reviewed", suite.unsupported_directive("//@ run-pass", debug))
+        self.assertIn("unsupported", suite.unsupported_directive(source + "\n//@ compile-flags: -g", debug))
+        self.assertIn("-g", suite.case_flags(debug, Path("x.rs"), Path("output")))
+        self.assertNotIn("-g", suite.case_flags(RUN, Path("x.rs"), Path("output")))
 
     def test_frontend_only_never_native(self):
         self.assertEqual(suite.accounting(CHECK, "auto", result())[0], "frontend-only")
