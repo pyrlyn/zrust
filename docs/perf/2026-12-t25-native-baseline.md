@@ -831,3 +831,49 @@ RSS520,716,288 bytes; single sample, no speed claim. Exact retained log
 SHA-256 `f512b43249b314299cd1d64b870c1861e1ac53d3911f8bd11e764685f020b595`,
 codegen SHA-256 `700226b5c511609dabad9a2faaad9d7f91bbc73a71291c0be2374491a931efdb`.
 Cross-platform native fixture CI pending.
+
+## Packed Apple ARM64 named scalar stack ABI
+
+ZJIT #107 merged as `500b922d15c62d23d6b408e393c36dd21da16cc0`
+(all Linux/macOS/Windows tests passed on its exact PR head), with additive
+argument metadata and unchanged legacy API. ZRust pins that exact commit and
+package hash `zjit-0.4.0-thJb0V9YIwEjP0u-lT0Wh5bJVGyqitTAOvi8DlOcsz38`.
+Only named direct scalars with matching natural size/alignment select the
+metadata after the eight GP registers; bool plus signed/unsigned 8/16/32-bit
+width and signedness are explicit. x8 sret is not a GP argument, indirect
+call targets do not enter metadata, and promoted unnamed Darwin variadic
+slots remain eight bytes. Unproven narrow casts/pairs and mixing a new packed
+scalar with an unproven spilled cast/pair still refuse; no wider ABI claim.
+
+Independent Clang C + pinned stock Rust oracle: old strict rejected; rebuilt
+strict/auto 2/2 native CGUs, all LLVM service counters zero, native and explicit
+LLVM executions agree with stock. Six adjacent signed/unsigned stack widths,
+C↔Rust and indirect/sret calls, bool true/false, and a trailing aligned u64
+passed. Mixed cast+narrow control refused strict (no LLVM), while auto used
+1 native and 1 LLVM CGU and ran with stock parity. The previous Darwin C
+variadic fixture and all eight negative controls passed unchanged.
+
+Same fresh pinned Tokio subset (code commit
+`3006af779d37f0449fef36e20797db38423e367f`, two jobs and original flags):
+
+| Metric | Memory-only byte splat | Packed named stack |
+|---|---:|---:|
+| Runtime tests passed | 149 | 149 |
+| Complete codegen summaries | 84 | 84 |
+| Fully native observed processes | 68 | 70 |
+| Native CGUs | 855 / 891 | 858 / 891 |
+| LLVM compile requests | 36 | 33 |
+| LLVM provider loads | 16 | 14 |
+| LLVM helper / inspection / version / cache | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Total refusals | 721 | 714 |
+| Packed named stack refusals | 7 | 0 |
+
+All three prior sole syn units now native (syn cgu00/cgu07 of one invocation,
+cgu12 of the other). Coverage 96.30% of the bounded CGUs, not full Rust parity.
+Remaining 33 CGUs: non-scalar direct ABI 521 refusal occurrences (20 sole),
+SIMD intrinsics 189, other 128-bit integer four; neither latter reason sole.
+No incomplete or orphan details. Wall 17.23s, user24.53s/sys4.32s, max RSS
+519,421,952 bytes, single sample/no speed claim. Exact retained log
+SHA-256 `689096068fbae685a3ccb39dfbf020bf04e22ce6e2daaaf016a220817dd66da0`,
+codegen SHA-256 `c8df2d389daa3e93b140d94b4eed63cbcbda513af77dabda226bd04f16bbad43`.
+Cross-platform CI pending for this ZRust dependency/integration commit.

@@ -658,3 +658,22 @@ and spills, preserved lane semantics, independent stock mixed interop checks.
 Do not remove ZRust's nonscalar ABI refusal or reinterpret vectors as GP
 registers. Packed Darwin narrow named stack similarly requires independent ABI
 width metadata and width-correct incoming/outgoing loads, as above.
+
+### Packed Apple ARM64 named scalar stack after ZJIT #107
+
+Merged ZJIT exact `500b922` now handles additive narrow width/signed metadata
+with independently verified C and existing API compatibility. ZRust pinned
+that commit; metadata only on named direct scalar GP stack spills with exact
+size/alignment, ignores x8 sret for GP count, excludes indirect target,
+leaves original named register and promoted unnamed variadic slots unchanged.
+Unproven cast/pair mixed spills remain refused. Stock/C↔Rust direct/indirect
+and sret, all signed/unsigned narrow widths, bool, trailing u64 passed strict
+2/2 native, explicit LLVM parity; negative cast strict refusal/mixed parity.
+Previous variadic fixture and eight refusal controls also pass. Same pinned
+Tokio runtime149/149 native855→858/891, LLVM36→33, loads16→14, fully native
+68→70/84, refusals721→714, packed7→0. Three previous sole syn CGUs now native.
+Remaining33 CGUs: 20 sole direct vector ABI and13 mixed, non-scalar521,
+simd189, int1284. All other service counters zero, no incomplete/orphans.
+Separate ZJIT vector draft #108 handles only existing 128-bit vector types;
+no ZRust vector ABI pin or enablement is implied. Full compiler parity and
+LLVM removal remain pending.

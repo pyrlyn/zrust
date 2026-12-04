@@ -112,7 +112,12 @@ compile and run that exact reviewed file on Apple ARM64; the strict audit
 has 2/2 native CGUs and zero LLVM services. A standalone fixture additionally
 checks copied and borrowed middle elements, mutation boundaries and empty
 subslice; unit tests check zero-sized elements, overflow and malformed layouts.
-These are local results; the expanded hosted baseline is verified separately.
+The follow-up exact hosted Linux run 47228936350 at `78ac487` passed all
+24 stock and auto cases (17 native, four frontend-only, three mixed), and
+strict passed 21 (17 native, four frontend-only) with three genuine native
+capability refusals. The formerly failing array pattern is now strict-native
+there as well. Full Linux/macOS and Windows subset CI succeeded; unreviewed
+inventory remains 21,868 source files with zero executed.
 
 ## Roadmap to broader compiler testing
 
