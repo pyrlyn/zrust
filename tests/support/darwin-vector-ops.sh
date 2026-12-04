@@ -17,8 +17,8 @@ for mode in zjit auto llvm; do
     "$work/$mode" >"$work/$mode.stdout"
     cmp "$work/stock.stdout" "$work/$mode.stdout"
 done
-for kind in eq ne shape; do
-    if [ "$kind" = eq ] || [ "$kind" = ne ]; then input=$source; set -- --cfg "with_$kind"; else input=$unsupported; set --; fi
+for kind in eq ne reduce_shape reduce_any shape; do
+    if [ "$kind" = shape ]; then input=$unsupported; set --; else input=$source; set -- --cfg "with_$kind"; fi
     rustup run nightly-2026-11-24 rustc "$input" --edition=2024 -Ccodegen-units=1 -Copt-level=0 "$@" -o "$work/$kind-stock"
     "$work/$kind-stock" >"$work/$kind-stock.stdout"
     if ZRUST_BACKEND=zjit "$driver" rustc "$input" --edition=2024 -Ccodegen-units=1 -Copt-level=0 "$@" -o "$work/$kind-native" 2>"$work/$kind.log"; then
@@ -28,6 +28,10 @@ for kind in eq ne shape; do
         grep -Fq 'the intrinsic `simd_eq` is not supported by zjit' "$work/$kind.log"
     elif [ "$kind" = ne ]; then
         grep -Fq 'the intrinsic `simd_ne` is not supported by zjit' "$work/$kind.log"
+    elif [ "$kind" = reduce_shape ]; then
+        grep -Fq 'the intrinsic `simd_reduce_all` is not supported by zjit' "$work/$kind.log"
+    elif [ "$kind" = reduce_any ]; then
+        grep -Fq 'the intrinsic `simd_reduce_any` is not supported by zjit' "$work/$kind.log"
     else
         grep -Fq 'the intrinsic `simd_splat` is not supported by zjit' "$work/$kind.log"
     fi

@@ -83,6 +83,43 @@ eq_shape!(eq_sq8, check_eq_sq8, i8, i8, 16);
 eq_shape!(eq_sq16, check_eq_sq16, i16, i16, 8);
 eq_shape!(eq_sd1, check_eq_sd1, i64, i64, 1);
 
+// Rust's intrinsic requires valid masks (0 or -1). Noncanonical sign-bit
+// truth is independently tested in ZJIT's C oracle, not through Rust UB.
+macro_rules! reduction_shape {
+    ($name:ident, $check:ident, $lane:ty, $n:literal) => {
+        #[inline(never)]
+        fn $name(a: &[$lane;$n]) -> bool {
+            let mask: Simd<$lane,$n> = unsafe{transmute(*a)};
+            unsafe{core::intrinsics::simd::simd_reduce_all(mask)}
+        }
+        fn $check() {
+            for i in 0..($n+2) {
+                let mut a=[-1 as $lane;$n];
+                if i<$n {a[i]=0;} else if i==$n {a=[0;$n];}
+                let a=black_box(a);
+                assert!($name(&a)==(i==$n+1));
+            }
+        }
+    }
+}
+reduction_shape!(reduce_d8, check_reduce_d8, i8, 8);
+reduction_shape!(reduce_d1, check_reduce_d1, i64, 1);
+reduction_shape!(reduce_q8, check_reduce_q8, i8, 16);
+reduction_shape!(reduce_q16, check_reduce_q16, i16, 8);
+
+#[cfg(with_reduce_shape)]
+#[inline(never)]
+fn unsupported_reduce_shape(a: [i32;4]) -> bool {
+    let mask: Simd<i32,4> = unsafe{transmute(a)};
+    unsafe{core::intrinsics::simd::simd_reduce_all(mask)}
+}
+#[cfg(with_reduce_any)]
+#[inline(never)]
+fn unsupported_reduce_any(a: [i8;8]) -> bool {
+    let mask: Simd<i8,8> = unsafe{transmute(a)};
+    unsafe{core::intrinsics::simd::simd_reduce_any(mask)}
+}
+
 #[cfg(with_eq)]
 #[inline(never)]
 fn unsupported_eq(a: [u32;4], b: [u32;4]) -> [i32;4] {
@@ -105,6 +142,9 @@ fn main() {
     check_i8(); check_i16(); check_q32(); check_q64();
     check_eq_d8();check_eq_d1();check_eq_q8();check_eq_q16();
     check_eq_sd8();check_eq_sq8();check_eq_sq16();check_eq_sd1();
+    check_reduce_d8();check_reduce_d1();check_reduce_q8();check_reduce_q16();
+    #[cfg(with_reduce_shape)] assert!(!unsupported_reduce_shape([-1,0,-1,-1]));
+    #[cfg(with_reduce_any)] assert!(unsupported_reduce_any([0,0,-1,0,0,0,0,0]));
     #[cfg(with_eq)] assert!(unsupported_eq([1,2,3,4],[1,0,3,0])==[-1,0,-1,0]);
     #[cfg(with_ne)] assert!(unsupported_ne([1,2,3,4,5,6,7,8],[1,0,3,0,5,0,7,0])==[0,-1,0,-1,0,-1,0,-1]);
     println!("darwin vector ops ok");

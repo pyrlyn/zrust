@@ -3686,14 +3686,14 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .size_of_val, .align_of_val => 1,
+            .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val => 1,
             .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
@@ -3908,6 +3908,24 @@ const Body = struct {
                 b.func.vector_abi = true;
                 try b.emit(.{ .fcmp = .{ .cond = .eq, .ty = .v2i64, .dst = v, .a = a, .b = c } });
                 try b.storeVector(destination, to, v);
+            },
+            .simd_reduce_all => {
+                // Rust reads the lane sign bits, not whether the entire lane is
+                // all ones. Only the independently verified signed opaque shapes.
+                const source = switch (try b.read(&args[0])) {
+                    .memory => |place| place,
+                    else => return b.unsupported("the intrinsic `{s}`", .{name}),
+                };
+                const shape = b.vectorShape(source.layout) orelse return b.unsupported("the intrinsic `{s}`", .{name});
+                if (shape.shape == null or shape.element.primitive != .int or !shape.element.primitive.int.signed)
+                    return b.unsupported("the intrinsic `{s}`", .{name});
+                const result = try b.scalarAt(destination, "a SIMD mask reduction result");
+                if (result.primitive != .bool) return b.malformed("`simd_reduce_all` returns a non-boolean", .{});
+                const input = try b.loadVector(source, shape);
+                const v = b.vreg();
+                b.func.vector_abi = true;
+                try b.emit(.{ .extract = .{ .ty = .v2i64, .dst = v, .src = input, .lane = 0, .all_sign_bits = true } });
+                try b.write(destination, .{ .scalar = .{ .v = v, .kind = result } });
             },
             // The value is all a caller may rely on; hiding where it came from is a hint for an optimizer.
             .black_box => try b.write(destination, try b.read(&args[0])),
