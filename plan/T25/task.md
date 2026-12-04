@@ -743,3 +743,31 @@ host-gated `test-darwin-vector-ops` step requires actual strict/auto
 **Local ZRust rebuild/runtime and same Tokio not yet measured**: Mac
 is at 26 GiB available near the 25 GiB guard. Hosted CI required;
 no new coverage/timing claim. Last measured baseline remains 864/891.
+
+Equality integration exact c7d6ed6 then passed hosted CI
+https://github.com/pyrlyn/zrust/actions/runs/47316789006 all three
+platforms, including actual macOS zig build test (the host-gated equality
+oracle), smoke and provider fixture checks. Linux reviewed original
+upstream stock46/46, auto46/46 (38 native,5 frontend,3 mixed), strict43/46
+(38 native,5 frontend), 0 unreviewed executed. Same Tokio remains
+unmeasured after equality; do not extrapolate.
+
+### Apple ARM64 exact signed opaque SIMD reduction after ZJIT #112
+
+ZJIT #112 exact ccc9226 passed hosted CI
+https://github.com/pyrlyn/zjit/actions/runs/47317266657 all three, real
+macOS 903/948 (45 skip), 102/102 steps including native Mach-O C-linked
+executable and sign-bit oracle. Merged 6c3c5c0.
+ZRust source 39e4dab792a3a626a609615be7f9c81e58768701 pins it and selects
+simd_reduce_all only for exact full-bit signed opaque 8×8,1×64,16×8,8×16
+lanes and boolean scalar result. Lowerer follows the lane sign bit, not
+all-one equality, as the existing LLVM path does. Other shapes and
+simd_reduce_any remain refused.
+The Apple host-gated stock/strict/auto/LLVM parity fixture now includes
+all four canonical mask shapes, one false lane per position, all
+false/true; unproven Q4×32 reduction and reduce_any negative controls.
+Noncanonical sign-bit semantics are tested in independent ZJIT C,
+not with invalid Rust intrinsic inputs.
+**Source-only ZRust checkpoint:** disk at the 25 GiB guard, no local
+compiler/fixture/Tokio run. Actual hosted full regression required;
+last measured workload remains 864/891 native before equality/reduction.
