@@ -1,7 +1,26 @@
 """Builds cgu_bench.rs in each configuration (interleaved compiles, then interleaved runs): wall, CPU, peak RSS, size."""
 import json, os, statistics, subprocess, sys, time
-S = os.path.dirname(os.path.abspath(__file__)); W, runs, OUT = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-os.makedirs(OUT, exist_ok=True)
+S = os.path.dirname(os.path.abspath(__file__))
+
+
+def checkout(name):
+    """A zrust checkout with a build in it: the directory holding zig-out/bin/zrust."""
+    path = os.path.realpath(os.path.expanduser(name))
+    if not os.path.isfile(os.path.join(path, "zig-out", "bin", "zrust")):
+        sys.exit(f"measure: no zig-out/bin/zrust in {path}; run `mise run build` there")
+    return path
+
+
+def output_dir(name):
+    """A directory to write into, made if missing; never an existing file or symlink."""
+    path = os.path.abspath(os.path.expanduser(name))
+    if os.path.islink(path) or (os.path.exists(path) and not os.path.isdir(path)):
+        sys.exit(f"measure: {path} is not a directory")
+    os.makedirs(path, exist_ok=True)
+    return os.path.realpath(path)
+
+
+W, runs, OUT = checkout(sys.argv[1]), int(sys.argv[2]), output_dir(sys.argv[3])
 ZR = [f"{W}/zig-out/bin/zrust", "rustc"]; ST = ["rustc", "+nightly-2026-11-24"]
 configs = {"stock -O": ST + ["-O"], "stock -O cgu=1": ST + ["-O", "-Ccodegen-units=1"],
            "zrust -O": ZR + ["-O"], "zrust -O cgu=1": ZR + ["-O", "-Ccodegen-units=1"],
