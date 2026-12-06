@@ -76,7 +76,7 @@ fn compileUnit(arena: std.mem.Allocator, request: *const abi.Compile, diagnostic
 
     const module = try lowerModule(arena, &source, context, machine, diagnostic);
     if (request.verify) try emit.verify(arena, module, diagnostic);
-    try emit.optimize(arena, module, machine, source.opt_level, diagnostic);
+    try emit.optimize(arena, module, machine, source.opt_level, request.verify_each, diagnostic);
     try emit.write(arena, module, machine, request.out_path.slice(), output, diagnostic);
 }
 

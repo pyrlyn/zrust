@@ -27,6 +27,8 @@ zig-out/bin/zrust --version
 zig-out/bin/zrust-codegen --version
 ls -l zig-out/lib
 python3 tests/support/docs.py
+python3 scripts/test_difftest.py
+python3 scripts/difftest.py --seed 1 --count 12 --jobs 4
 """
 
 [tasks.ci]
@@ -63,6 +65,11 @@ run = "python3 scripts/bench_tokio_incremental.py"
 description = "Generate the opt-in single-harness tokio benchmark crate"
 usage = "mise run single-harness -- --tokio <clone> --out <dir>"
 run = "python3 scripts/single_harness.py"
+
+[tasks.difftest]
+description = "Differential tests of the code generators on generated programs (docs/DIFFTEST.md)"
+usage = "mise run difftest -- --seed 1 --count 20"
+run = "python3 scripts/difftest.py"
 
 [tasks.zjit-coverage]
 description = "Summarize a ZRUST_ZJIT_VERBOSE build log"

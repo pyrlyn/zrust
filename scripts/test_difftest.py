@@ -1,0 +1,114 @@
+"""Tests of scripts/difftest.py that need no compiler: the generator, the parsing and the summary."""
+
+import hashlib
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import difftest  # noqa: E402
+
+
+class Generator(unittest.TestCase):
+    def test_splitmix64_reference_values(self):
+        # The first outputs of splitmix64 from state 0, as in its reference implementation.
+        rng = difftest.Rng(0)
+        self.assertEqual(rng.next(), 0xE220A8397B1DCDAF)
+        self.assertEqual(rng.next(), 0x6E789E6AA1B965F4)
+
+    def test_a_seed_and_an_index_always_make_the_same_program(self):
+        for index in range(12):
+            with self.subTest(index=index):
+                self.assertEqual(difftest.generate(7, index).text(), difftest.generate(7, index).text())
+
+    def test_programs_of_seed_1_are_unchanged(self):
+        # A seed names the same programs in every report and every issue: a change to the generator that changes
+        # them has to change this digest on purpose, and say so.
+        digest = hashlib.sha256()
+        for index in range(8):
+            digest.update(difftest.generate(1, index).text().encode())
+        self.assertEqual(digest.hexdigest(), GOLDEN_SEED_1)
+
+    def test_programs_differ_by_index_and_seed(self):
+        texts = {difftest.generate(seed, index).text() for seed in (1, 2) for index in range(6)}
+        self.assertEqual(len(texts), 12)
+
+    def test_each_function_has_a_module_and_a_line_in_main(self):
+        program = difftest.generate(1, 3)
+        text = program.text()
+        for index in program.funcs:
+            self.assertIn(f"mod m{index} {{", text)
+            self.assertIn(f'println!("f{index} = {{}}", o)', text)
+
+    def test_calls_only_go_backwards(self):
+        for index in range(20):
+            program = difftest.generate(3, index)
+            for f in program.funcs.values():
+                self.assertTrue(all(d < f.index for d in f.deps), (index, f.index, f.deps))
+
+    def test_c_abi_functions_never_panic(self):
+        # A panic cannot leave an `extern "C"` function: it would abort the program instead of being caught.
+        seen = 0
+        for index in range(40):
+            for f in difftest.generate(4, index).funcs.values():
+                if f.abi == "C":
+                    seen += 1
+                    self.assertFalse(f.may_panic)
+        self.assertGreater(seen, 0)
+
+    def test_closure_keeps_what_a_function_calls(self):
+        program = difftest.generate(1, 5)
+        for index, f in program.funcs.items():
+            kept = program.closure([index])
+            self.assertIn(index, kept)
+            self.assertTrue(f.deps <= kept)
+
+    def test_simd_programs_enable_the_feature(self):
+        for index in range(40):
+            program = difftest.generate(5, index)
+            self.assertEqual("#![feature(portable_simd)]" in program.text(), program.features.simd)
+
+
+class Parsing(unittest.TestCase):
+    def test_units_of_an_auto_build(self):
+        log = "\n".join([
+            "zrust-codegen: p.p.abc-cgu.0.rcgu.zrmir: zjit",
+            "zrust-codegen: p.p.abc-cgu.1.rcgu.zrmir: LLVM, zjit refused it: `f`: bb0[1]: the intrinsic `bswap` is not supported by zjit",
+            "zrust-codegen: p.p.abc-cgu.2.rcgu.zrmir: zjit",
+        ])
+        self.assertEqual(len(difftest.UNIT_ZJIT.findall(log)), 2)
+        self.assertEqual(difftest.UNIT_LLVM.findall(log), ["`f`: bb0[1]: the intrinsic `bswap` is not supported by zjit"])
+
+    def test_refusals_are_told_from_errors(self):
+        self.assertTrue(difftest.REFUSAL.search("`f`: an integer of 128 bits is not supported by zjit"))
+        self.assertTrue(difftest.REFUSAL.search("the rvalue `aggregate` is not supported yet"))
+        self.assertIsNone(difftest.REFUSAL.search("the ZRMIR is inconsistent: element 3 of an array of 2"))
+
+    def test_a_zjit_failure_that_is_no_refusal_is_an_error_even_in_auto(self):
+        reason = "`f`: bb0[0]: the ZRMIR is inconsistent: a value that is not a scalar where one belongs"
+        self.assertIsNone(difftest.REFUSAL.search(reason))
+
+    def test_first_difference_names_the_function(self):
+        detail = difftest.first_difference("f0 = 1 \nf1 = 2 \nexit 0\n", "f0 = 1 \nf1 = 3 \nexit 0\n")
+        self.assertEqual(detail, "expected `f1 = 2 `, got `f1 = 3 `")
+        record = {"outcomes": {"zjit-O0": {"detail": detail}}}
+        self.assertEqual(difftest.mismatched_function(record, "zjit-O0"), 1)
+        self.assertEqual(difftest.first_difference("a\nb\n", "a\n"), "expected 2 lines, got 1")
+
+    def test_summary_counts_only_valid_programs(self):
+        records = [
+            {"status": "ok", "outcomes": {"zjit-O0": {"result": "match"}, "auto-O0": {"result": "match", "zjit_units": 2, "llvm_units": 1}}},
+            {"status": "ok", "outcomes": {"zjit-O0": {"result": "refused"}, "auto-O0": {"result": "match", "zjit_units": 0, "llvm_units": 3}}},
+            {"status": "invalid", "outcomes": {}},
+        ]
+        summary = difftest.summarize(records, ["zjit-O0", "auto-O0"])
+        self.assertEqual(summary["status"], {"ok": 2, "invalid": 1})
+        self.assertEqual(summary["configs"]["zjit-O0"]["results"], {"match": 1, "refused": 1})
+        self.assertEqual(summary["configs"]["auto-O0"]["units"], {"zjit": 2, "llvm": 4})
+
+
+GOLDEN_SEED_1 = "1cf32bd5774809230fde875ee1e7648a2a9642b11139e755282f0c5e6eb76b76"
+
+if __name__ == "__main__":
+    unittest.main()

@@ -186,6 +186,7 @@ pub fn compile(
         .out_path = .of(path),
         .output = @intFromEnum(options.output),
         .verify = options.verify,
+        .verify_each = options.verify_each,
     }, &message);
     return finish(loaded, arena, status, &message, diagnostic);
 }
