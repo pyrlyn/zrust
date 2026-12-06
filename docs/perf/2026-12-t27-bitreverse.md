@@ -100,5 +100,5 @@ cargo +1.100.0 test -p tokio --features full --lib --tests --no-run   # in tokio
 #   RUSTC=<zrust>/zig-out/bin/zrust-rustc ZRUST_ZJIT_VERBOSE=2 CARGO_TARGET_DIR=<new dir>, output saved to build.log
 scripts/zjit_coverage.py < build.log
 python3 scripts/difftest.py --seed 3 --count 400 --jobs 8 --verify 1 --configs zjit-O0,auto-O0,llvm-O0 --json after.json  # with #58
-python3 docs/perf/data/t27/measure.py tests/run-pass/bit_reverse.rs 15 <out dir> before=<main's zig-out> after=zig-out
+python3 docs/perf/data/t27/measure.py 15   # builds main at 688bacc in a temporary directory, then 15 runs each
 ```
