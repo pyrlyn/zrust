@@ -59,6 +59,8 @@ Incremental compilation (`-C incremental`, on by default for Cargo's `dev` profi
 
 On macOS an executable is linked without exported symbols, which the linker there writes for every global symbol unasked; backtraces and debuggers do not use them. A program that looks its own symbols up at run time, or loads plug-ins that link back to it, asks for them with rustc's `-Zexport-executable-symbols` ([`docs/perf/2026-12-executable-exports.md`](docs/perf/2026-12-executable-exports.md)).
 
+zrust optimizes each codegen unit on its own and runs no LTO: `-C lto=thin` and `-C lto=fat` are refused for a crate that links, and `-C codegen-units=1` is the way to optimize a crate as one module ([`docs/CROSS_CGU.md`](docs/CROSS_CGU.md)).
+
 Most of a `target` directory follows from settings of Cargo and rustc, not from the code generator. [`docs/SMALL_TARGET.md`](docs/SMALL_TARGET.md) lists the ones that make it smaller, with what each saves and costs: on the tokio test build they take it from 1,088 MB to 531 MB.
 
 ## Tests
