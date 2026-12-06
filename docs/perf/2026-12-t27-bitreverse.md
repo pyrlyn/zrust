@@ -89,6 +89,8 @@ bit-reverse instruction in zjit would remove that, and would be a change to pyrl
 
 The same build after the change: 1,031 units, 932 on zjit, unchanged ([`tokio-coverage-after.txt`](data/t27/tokio-coverage-after.txt)),
 as tokio and its dependencies reverse no bits; 13.0 s wall, 82.4 s user, peak RSS of one process 626 MiB.
+`cargo test` of that build (`--no-fail-fast`, same target directory, nothing rebuilt): 190 test binaries, 1,607
+tests passed, none failed.
 
 ## Reproduce
 
