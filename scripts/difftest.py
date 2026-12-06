@@ -215,13 +215,13 @@ class Generator:
             choices += list(FLOATS) * 2
         return self.rng.pick(choices)
 
-    def value_type(self, c_abi: bool = False):
+    def value_type(self, c_abi: bool = False):  # NOSONAR: a type is a tagged tuple whose length depends on its tag
         rng = self.rng
         k = rng.below(10)
         if k < 6 or (c_abi and not (self.features.structs and self.c_structs())):
             return self.scalar() if not c_abi else self.c_scalar()
         if c_abi:
-            return ("st", rng.pick(self.c_structs()))  # NOSONAR: types are tagged tuples whose length depends on the tag
+            return ("st", rng.pick(self.c_structs()))
         if k == 6 and self.features.structs and self.structs:
             return ("st", rng.below(len(self.structs)))
         if k == 7:
