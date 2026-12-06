@@ -68,5 +68,5 @@ Not covered by this pull request: incremental edit and revert across crates (sin
 ```sh
 mise run build
 zig build test --summary all 2>&1 | grep -E "multi-crate|lto"
-python3 docs/perf/data/t28/measure.py "$PWD" 7 /tmp/t28-bench   # builds, runs, writes cgu_bench.json there
+python3 docs/perf/data/t28/measure.py 7   # 7 runs each; builds in a new temporary directory and writes cgu_bench.json there
 ```

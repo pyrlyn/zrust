@@ -1,26 +1,14 @@
 """Builds cgu_bench.rs in each configuration (interleaved compiles, then interleaved runs): wall, CPU, peak RSS, size."""
-import json, os, statistics, subprocess, sys, time
+import json, os, statistics, subprocess, sys, tempfile, time
+# Everything is found from where this file is: the zrust checkout it belongs to (built with `mise run build`) and
+# the program beside it. The builds go to a new temporary directory, so nothing given on the command line names a path.
 S = os.path.dirname(os.path.abspath(__file__))
-
-
-def checkout(name):
-    """A zrust checkout with a build in it: the directory holding zig-out/bin/zrust."""
-    path = os.path.realpath(os.path.expanduser(name))
-    if not os.path.isfile(os.path.join(path, "zig-out", "bin", "zrust")):
-        sys.exit(f"measure: no zig-out/bin/zrust in {path}; run `mise run build` there")
-    return path
-
-
-def output_dir(name):
-    """A directory to write into, made if missing; never an existing file or symlink."""
-    path = os.path.abspath(os.path.expanduser(name))
-    if os.path.islink(path) or (os.path.exists(path) and not os.path.isdir(path)):
-        sys.exit(f"measure: {path} is not a directory")
-    os.makedirs(path, exist_ok=True)
-    return os.path.realpath(path)
-
-
-W, runs, OUT = checkout(sys.argv[1]), int(sys.argv[2]), output_dir(sys.argv[3])
+W = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(S))))
+if not os.path.isfile(os.path.join(W, "zig-out", "bin", "zrust")):
+    sys.exit(f"measure: no zig-out/bin/zrust in {W}; run `mise run build` there")
+runs = int(sys.argv[1]) if len(sys.argv) > 1 else 7
+OUT = tempfile.mkdtemp(prefix="t28-cgu-bench-")
+print(f"measure: building in {OUT}")
 ZR = [f"{W}/zig-out/bin/zrust", "rustc"]; ST = ["rustc", "+nightly-2026-11-24"]
 configs = {"stock -O": ST + ["-O"], "stock -O cgu=1": ST + ["-O", "-Ccodegen-units=1"],
            "zrust -O": ZR + ["-O"], "zrust -O cgu=1": ZR + ["-O", "-Ccodegen-units=1"],
