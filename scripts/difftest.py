@@ -109,6 +109,10 @@ def program_seed(seed: int, index: int) -> int:
 
 # Types are strings for scalars and SIMD vectors, tuples for the rest:
 # ("arr", elem, n), ("tup", a, b), ("st", index), ("slice", elem).
+def struct_type(index: int) -> tuple:
+    return ("st", index)
+
+
 def rs(ty) -> str:
     if isinstance(ty, str):
         return ty
@@ -215,15 +219,15 @@ class Generator:
             choices += list(FLOATS) * 2
         return self.rng.pick(choices)
 
-    def value_type(self, c_abi: bool = False):  # NOSONAR: a type is a tagged tuple whose length depends on its tag
+    def value_type(self, c_abi: bool = False):
         rng = self.rng
         k = rng.below(10)
         if k < 6 or (c_abi and not (self.features.structs and self.c_structs())):
             return self.scalar() if not c_abi else self.c_scalar()
         if c_abi:
-            return ("st", rng.pick(self.c_structs()))
+            return struct_type(rng.pick(self.c_structs()))
         if k == 6 and self.features.structs and self.structs:
-            return ("st", rng.below(len(self.structs)))
+            return struct_type(rng.below(len(self.structs)))
         if k == 7:
             return ("tup", self.scalar(), self.scalar())
         if k == 8:
@@ -664,7 +668,7 @@ class Generator:
             self.depth -= 1
             self.emit("}")
         elif c == 10 and self.features.structs and self.structs:
-            ty = ("st", rng.below(len(self.structs)))
+            ty = struct_type(rng.below(len(self.structs)))
             name = self.fresh("s")
             self.emit(f"let mut {name}: {rs(ty)} = {self.expr(ty, 3)};")
             self.declare(name, ty, True)
