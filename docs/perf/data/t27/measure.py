@@ -1,7 +1,28 @@
 """Interleaved compiles of one file by two zrust builds: wall, CPU, peak RSS (wait4), output size."""
 import os, subprocess, sys, time, json, statistics
-src, runs, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-builds = dict(arg.split("=", 1) for arg in sys.argv[4:])
+
+
+def zig_out(name):
+    """A zrust build: the zig-out directory holding bin/zrust."""
+    path = os.path.realpath(os.path.expanduser(name))
+    if not os.path.isfile(os.path.join(path, "bin", "zrust")):
+        sys.exit(f"measure: no bin/zrust in {path}")
+    return path
+
+
+def output_dir(name):
+    """A directory to write into, made if missing; never an existing file or symlink."""
+    path = os.path.abspath(os.path.expanduser(name))
+    if os.path.islink(path) or (os.path.exists(path) and not os.path.isdir(path)):
+        sys.exit(f"measure: {path} is not a directory")
+    os.makedirs(path, exist_ok=True)
+    return os.path.realpath(path)
+
+
+src, runs, out = os.path.realpath(sys.argv[1]), int(sys.argv[2]), output_dir(sys.argv[3])
+if not os.path.isfile(src) or not src.endswith(".rs"):
+    sys.exit(f"measure: {src} is not a Rust source file")
+builds = {name: zig_out(path) for name, path in (arg.split("=", 1) for arg in sys.argv[4:])}
 rows = []
 for i in range(runs):
     for name, zig_out in builds.items():
