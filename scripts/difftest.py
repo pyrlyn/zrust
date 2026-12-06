@@ -221,7 +221,7 @@ class Generator:
         if k < 6 or (c_abi and not (self.features.structs and self.c_structs())):
             return self.scalar() if not c_abi else self.c_scalar()
         if c_abi:
-            return ("st", rng.pick(self.c_structs()))
+            return ("st", rng.pick(self.c_structs()))  # NOSONAR: types are tagged tuples whose length depends on the tag
         if k == 6 and self.features.structs and self.structs:
             return ("st", rng.below(len(self.structs)))
         if k == 7:
@@ -822,8 +822,18 @@ CONFIGS = {
 DEFAULT_CONFIGS = ["zjit-O0", "zjit-O0-g", "zjit-O0-mir2", "auto-O0", "llvm-O0", "llvm-O2"]
 
 REFUSAL = re.compile(r"is not supported (?:by zjit|yet)")
-UNIT_ZJIT = re.compile(r"^zrust-codegen: .+?: zjit$", re.MULTILINE)
-UNIT_LLVM = re.compile(r"^zrust-codegen: .+?: LLVM, zjit refused it: (.*)$", re.MULTILINE)
+UNIT_PREFIX = "zrust-codegen: "
+FALLBACK = ": LLVM, zjit refused it: "
+
+
+def zjit_units(log: str) -> int:
+    """How many units `ZRUST_ZJIT_VERBOSE=1` says zjit compiled."""
+    return sum(1 for line in log.splitlines() if line.startswith(UNIT_PREFIX) and line.endswith(": zjit"))
+
+
+def fallback_reasons(log: str) -> list:
+    """The reason of every unit `ZRUST_ZJIT_VERBOSE=1` says LLVM compiled after zjit refused it."""
+    return [line.partition(FALLBACK)[2] for line in log.splitlines() if line.startswith(UNIT_PREFIX) and FALLBACK in line]
 
 
 @dataclasses.dataclass
@@ -908,9 +918,9 @@ def build_and_run(tools: Tools, config: Config, source: Path, work: Path) -> Out
     compile_stats = {"wall_s": round(wall, 4), **(usage or {})}
     outcome = Outcome(config.name, "", compile=compile_stats)
     if config.name == "auto-O0":
-        outcome.zjit_units = len(UNIT_ZJIT.findall(err_text))
-        outcome.llvm_units = len(UNIT_LLVM.findall(err_text))
-        outcome.fallback_reasons = UNIT_LLVM.findall(err_text)
+        outcome.zjit_units = zjit_units(err_text)
+        outcome.fallback_reasons = fallback_reasons(err_text)
+        outcome.llvm_units = len(outcome.fallback_reasons)
         outcome.detail = "; ".join(sorted(set(outcome.fallback_reasons))[:3])
     if code != 0:
         if code is None:
@@ -1021,6 +1031,8 @@ def minimize(tools: Tools, program: Program, config: str, record: dict, log=prin
 
 
 def fixture(tools: Tools, text: str, name: str, strict: bool) -> str:
+    if Path(name).name != name or not name.endswith(".rs"):
+        raise ValueError(f"not a file name of a Rust source: {name}")
     """A `tests/run-pass` program: the minimized text with the header stock rustc's behaviour gives it."""
     flags = " ".join(COMMON_FLAGS[:-2])
     with tempfile.TemporaryDirectory(prefix="difftest-fixture-") as tmp:
@@ -1049,7 +1061,7 @@ def environment(tools: Tools) -> dict:
             return ""
 
     zon = (ROOT / "build.zig.zon").read_text()
-    pin = re.search(r'\.url = "([^"]*zjit[^"]*)"', zon)
+    pin = re.search(r'\.zjit = \.\{\s*\.url = "([^"]+)"', zon)
     return {
         "zrust_commit": out(["git", "rev-parse", "HEAD"]),
         "zrust_dirty": bool(out(["git", "status", "--porcelain", "--untracked-files=no"])),
@@ -1096,6 +1108,23 @@ def print_summary(summary: dict, records: list) -> None:
                 print(f"  {r['program']} {name}: {o['result'] or r['status']}: {o['detail']}")
 
 
+def output_dir(name: str) -> Path:
+    """A directory given on the command line, made if it is missing; never an existing file or symlink."""
+    path = Path(name).expanduser().absolute()
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        sys.exit(f"difftest: {path} is not a directory")
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+def output_file(name: str) -> Path:
+    """A report file given on the command line: in an existing directory, never a directory or a symlink."""
+    path = Path(name).expanduser().absolute()
+    if path.is_symlink() or path.is_dir() or not path.parent.is_dir():
+        sys.exit(f"difftest: cannot write the report to {path}")
+    return path.parent.resolve() / path.name
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=int, default=1)
@@ -1129,10 +1158,12 @@ def main(argv=None) -> int:
         parser.error(f"unknown configurations: {', '.join(unknown)}")
     tools = find_tools(args.timeout)
     tools.verify = args.verify
+    fixtures = output_dir(args.save_fixtures) if args.save_fixtures else None
+    report = output_file(args.json) if args.json else None
 
     def one(i: int) -> dict:
         program = generate(seed, i)
-        keep = Path(args.keep) if args.keep else None
+        keep = output_dir(args.keep) if args.keep else None
         start = time.perf_counter()
         record = check_program(tools, program.text(), configs, keep)
         record["program"] = f"{seed}:{i}"
@@ -1161,13 +1192,14 @@ def main(argv=None) -> int:
                     s, i = (int(x) for x in r["program"].split(":"))
                     text = minimize(tools, generate(s, i), name, r)
                     r["outcomes"][name]["minimized"] = text
-                    if args.save_fixtures:
+                    if fixtures:
                         strict = check_program(tools, text, ["zjit-O0"])["outcomes"].get("zjit-O0", {}).get("result") != "refused"
-                        path = Path(args.save_fixtures) / f"difftest_{s}_{i}_{name.replace('-', '_').lower()}.rs"
-                        path.write_text(fixture(tools, text, path.name, strict))
+                        file_name = f"difftest_{s}_{i}_{CONFIGS[name].name.replace('-', '_').lower()}.rs"
+                        path = fixtures / file_name
+                        path.write_text(fixture(tools, text, file_name, strict))
                         print(f"difftest: wrote {path}")
-    if args.json:
-        Path(args.json).write_text(json.dumps({"environment": environment(tools), "seed": seed, "configs": configs,
+    if report:
+        report.write_text(json.dumps({"environment": environment(tools), "seed": seed, "configs": configs,
                                                "verify": args.verify, "jobs": args.jobs,
                                                "summary": summary, "records": records}, indent=1) + "\n")
     return 1 if failed else 0

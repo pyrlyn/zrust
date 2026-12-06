@@ -20,7 +20,9 @@ class Generator(unittest.TestCase):
     def test_a_seed_and_an_index_always_make_the_same_program(self):
         for index in range(12):
             with self.subTest(index=index):
-                self.assertEqual(difftest.generate(7, index).text(), difftest.generate(7, index).text())
+                first = difftest.generate(7, index).text()
+                again = difftest.generate(7, index).text()
+                self.assertEqual(first, again)
 
     def test_programs_of_seed_1_are_unchanged(self):
         # A seed names the same programs in every report and every issue: a change to the generator that changes
@@ -77,8 +79,8 @@ class Parsing(unittest.TestCase):
             "zrust-codegen: p.p.abc-cgu.1.rcgu.zrmir: LLVM, zjit refused it: `f`: bb0[1]: the intrinsic `bswap` is not supported by zjit",
             "zrust-codegen: p.p.abc-cgu.2.rcgu.zrmir: zjit",
         ])
-        self.assertEqual(len(difftest.UNIT_ZJIT.findall(log)), 2)
-        self.assertEqual(difftest.UNIT_LLVM.findall(log), ["`f`: bb0[1]: the intrinsic `bswap` is not supported by zjit"])
+        self.assertEqual(difftest.zjit_units(log), 2)
+        self.assertEqual(difftest.fallback_reasons(log), ["`f`: bb0[1]: the intrinsic `bswap` is not supported by zjit"])
 
     def test_refusals_are_told_from_errors(self):
         self.assertTrue(difftest.REFUSAL.search("`f`: an integer of 128 bits is not supported by zjit"))
