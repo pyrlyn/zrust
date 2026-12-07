@@ -1,0 +1,842 @@
+[
+ {
+  "config": "stock -O",
+  "run": 0,
+  "phase": "compile",
+  "wall_s": 0.918,
+  "cpu_s": 0.4226,
+  "max_rss_bytes": 104660992,
+  "size_bytes": 473848,
+  "load1": 15.18
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 0,
+  "phase": "compile",
+  "wall_s": 0.2267,
+  "cpu_s": 0.2876,
+  "max_rss_bytes": 107282432,
+  "size_bytes": 473856,
+  "load1": 15.18
+ },
+ {
+  "config": "zrust -O",
+  "run": 0,
+  "phase": "compile",
+  "wall_s": 0.4626,
+  "cpu_s": 0.3308,
+  "max_rss_bytes": 111083520,
+  "size_bytes": 473848,
+  "load1": 15.18
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 0,
+  "phase": "compile",
+  "wall_s": 0.1963,
+  "cpu_s": 0.2772,
+  "max_rss_bytes": 111017984,
+  "size_bytes": 473856,
+  "load1": 15.18
+ },
+ {
+  "config": "stock -O0",
+  "run": 0,
+  "phase": "compile",
+  "wall_s": 0.1666,
+  "cpu_s": 0.2471,
+  "max_rss_bytes": 105152512,
+  "size_bytes": 495624,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O0",
+  "run": 0,
+  "phase": "compile",
+  "wall_s": 0.1527,
+  "cpu_s": 0.2219,
+  "max_rss_bytes": 109674496,
+  "size_bytes": 498200,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O",
+  "run": 1,
+  "phase": "compile",
+  "wall_s": 0.2083,
+  "cpu_s": 0.2352,
+  "max_rss_bytes": 106561536,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 1,
+  "phase": "compile",
+  "wall_s": 0.1873,
+  "cpu_s": 0.2424,
+  "max_rss_bytes": 107266048,
+  "size_bytes": 473856,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O",
+  "run": 1,
+  "phase": "compile",
+  "wall_s": 0.2048,
+  "cpu_s": 0.2569,
+  "max_rss_bytes": 111263744,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 1,
+  "phase": "compile",
+  "wall_s": 0.2345,
+  "cpu_s": 0.2683,
+  "max_rss_bytes": 111017984,
+  "size_bytes": 473856,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O0",
+  "run": 1,
+  "phase": "compile",
+  "wall_s": 0.1996,
+  "cpu_s": 0.2349,
+  "max_rss_bytes": 105332736,
+  "size_bytes": 495624,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O0",
+  "run": 1,
+  "phase": "compile",
+  "wall_s": 0.1707,
+  "cpu_s": 0.2379,
+  "max_rss_bytes": 109576192,
+  "size_bytes": 498200,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O",
+  "run": 2,
+  "phase": "compile",
+  "wall_s": 0.1916,
+  "cpu_s": 0.2746,
+  "max_rss_bytes": 107511808,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 2,
+  "phase": "compile",
+  "wall_s": 0.2326,
+  "cpu_s": 0.2607,
+  "max_rss_bytes": 107167744,
+  "size_bytes": 473856,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O",
+  "run": 2,
+  "phase": "compile",
+  "wall_s": 0.2621,
+  "cpu_s": 0.2936,
+  "max_rss_bytes": 111165440,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 2,
+  "phase": "compile",
+  "wall_s": 0.3904,
+  "cpu_s": 0.3036,
+  "max_rss_bytes": 111083520,
+  "size_bytes": 473856,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O0",
+  "run": 2,
+  "phase": "compile",
+  "wall_s": 0.1749,
+  "cpu_s": 0.2516,
+  "max_rss_bytes": 104923136,
+  "size_bytes": 495624,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O0",
+  "run": 2,
+  "phase": "compile",
+  "wall_s": 0.1766,
+  "cpu_s": 0.2374,
+  "max_rss_bytes": 109576192,
+  "size_bytes": 498200,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O",
+  "run": 3,
+  "phase": "compile",
+  "wall_s": 0.2016,
+  "cpu_s": 0.2495,
+  "max_rss_bytes": 107298816,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 3,
+  "phase": "compile",
+  "wall_s": 0.1969,
+  "cpu_s": 0.2552,
+  "max_rss_bytes": 107315200,
+  "size_bytes": 473856,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O",
+  "run": 3,
+  "phase": "compile",
+  "wall_s": 0.5186,
+  "cpu_s": 0.2939,
+  "max_rss_bytes": 111214592,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 3,
+  "phase": "compile",
+  "wall_s": 0.2864,
+  "cpu_s": 0.2919,
+  "max_rss_bytes": 110919680,
+  "size_bytes": 473856,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O0",
+  "run": 3,
+  "phase": "compile",
+  "wall_s": 0.2629,
+  "cpu_s": 0.275,
+  "max_rss_bytes": 104857600,
+  "size_bytes": 495624,
+  "load1": 14.28
+ },
+ {
+  "config": "zrust -O0",
+  "run": 3,
+  "phase": "compile",
+  "wall_s": 0.3925,
+  "cpu_s": 0.2507,
+  "max_rss_bytes": 109592576,
+  "size_bytes": 498200,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O",
+  "run": 4,
+  "phase": "compile",
+  "wall_s": 0.2083,
+  "cpu_s": 0.265,
+  "max_rss_bytes": 105758720,
+  "size_bytes": 473848,
+  "load1": 14.28
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 4,
+  "phase": "compile",
+  "wall_s": 0.2484,
+  "cpu_s": 0.2622,
+  "max_rss_bytes": 107790336,
+  "size_bytes": 473856,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O",
+  "run": 4,
+  "phase": "compile",
+  "wall_s": 0.2532,
+  "cpu_s": 0.2907,
+  "max_rss_bytes": 111181824,
+  "size_bytes": 473848,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 4,
+  "phase": "compile",
+  "wall_s": 0.2102,
+  "cpu_s": 0.3044,
+  "max_rss_bytes": 110985216,
+  "size_bytes": 473856,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O0",
+  "run": 4,
+  "phase": "compile",
+  "wall_s": 0.1737,
+  "cpu_s": 0.2342,
+  "max_rss_bytes": 105660416,
+  "size_bytes": 495624,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O0",
+  "run": 4,
+  "phase": "compile",
+  "wall_s": 0.2279,
+  "cpu_s": 0.2484,
+  "max_rss_bytes": 109690880,
+  "size_bytes": 498200,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O",
+  "run": 5,
+  "phase": "compile",
+  "wall_s": 0.2582,
+  "cpu_s": 0.2466,
+  "max_rss_bytes": 107528192,
+  "size_bytes": 473848,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 5,
+  "phase": "compile",
+  "wall_s": 0.244,
+  "cpu_s": 0.2641,
+  "max_rss_bytes": 107397120,
+  "size_bytes": 473856,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O",
+  "run": 5,
+  "phase": "compile",
+  "wall_s": 0.2341,
+  "cpu_s": 0.2907,
+  "max_rss_bytes": 111149056,
+  "size_bytes": 473848,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 5,
+  "phase": "compile",
+  "wall_s": 0.2009,
+  "cpu_s": 0.2782,
+  "max_rss_bytes": 111230976,
+  "size_bytes": 473856,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O0",
+  "run": 5,
+  "phase": "compile",
+  "wall_s": 0.1648,
+  "cpu_s": 0.2446,
+  "max_rss_bytes": 104841216,
+  "size_bytes": 495624,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O0",
+  "run": 5,
+  "phase": "compile",
+  "wall_s": 0.1768,
+  "cpu_s": 0.2394,
+  "max_rss_bytes": 109707264,
+  "size_bytes": 498200,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O",
+  "run": 6,
+  "phase": "compile",
+  "wall_s": 0.2065,
+  "cpu_s": 0.2221,
+  "max_rss_bytes": 107266048,
+  "size_bytes": 473848,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 6,
+  "phase": "compile",
+  "wall_s": 0.2113,
+  "cpu_s": 0.2485,
+  "max_rss_bytes": 107233280,
+  "size_bytes": 473856,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O",
+  "run": 6,
+  "phase": "compile",
+  "wall_s": 0.2242,
+  "cpu_s": 0.2574,
+  "max_rss_bytes": 111034368,
+  "size_bytes": 473848,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 6,
+  "phase": "compile",
+  "wall_s": 0.2185,
+  "cpu_s": 0.2931,
+  "max_rss_bytes": 111230976,
+  "size_bytes": 473856,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O0",
+  "run": 6,
+  "phase": "compile",
+  "wall_s": 0.1697,
+  "cpu_s": 0.256,
+  "max_rss_bytes": 104841216,
+  "size_bytes": 495624,
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O0",
+  "run": 6,
+  "phase": "compile",
+  "wall_s": 0.1473,
+  "cpu_s": 0.2131,
+  "max_rss_bytes": 109805568,
+  "size_bytes": 498200,
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O",
+  "run": 0,
+  "phase": "run",
+  "wall_s": 0.3048,
+  "cpu_s": 0.1127,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 0,
+  "phase": "run",
+  "wall_s": 0.2851,
+  "cpu_s": 0.1034,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O",
+  "run": 0,
+  "phase": "run",
+  "wall_s": 0.3648,
+  "cpu_s": 0.1126,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 15.62
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 0,
+  "phase": "run",
+  "wall_s": 0.3494,
+  "cpu_s": 0.1,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 15.62
+ },
+ {
+  "config": "stock -O0",
+  "run": 0,
+  "phase": "run",
+  "wall_s": 0.9905,
+  "cpu_s": 0.8045,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "zrust -O0",
+  "run": 0,
+  "phase": "run",
+  "wall_s": 1.9125,
+  "cpu_s": 1.726,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "stock -O",
+  "run": 1,
+  "phase": "run",
+  "wall_s": 0.0829,
+  "cpu_s": 0.0802,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 1,
+  "phase": "run",
+  "wall_s": 0.084,
+  "cpu_s": 0.082,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "zrust -O",
+  "run": 1,
+  "phase": "run",
+  "wall_s": 0.0873,
+  "cpu_s": 0.0853,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 1,
+  "phase": "run",
+  "wall_s": 0.0847,
+  "cpu_s": 0.0803,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "stock -O0",
+  "run": 1,
+  "phase": "run",
+  "wall_s": 0.729,
+  "cpu_s": 0.7133,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 14.53
+ },
+ {
+  "config": "zrust -O0",
+  "run": 1,
+  "phase": "run",
+  "wall_s": 1.8271,
+  "cpu_s": 1.8222,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "stock -O",
+  "run": 2,
+  "phase": "run",
+  "wall_s": 0.0894,
+  "cpu_s": 0.0861,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 2,
+  "phase": "run",
+  "wall_s": 0.0841,
+  "cpu_s": 0.0821,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "zrust -O",
+  "run": 2,
+  "phase": "run",
+  "wall_s": 0.0857,
+  "cpu_s": 0.0802,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 2,
+  "phase": "run",
+  "wall_s": 0.0825,
+  "cpu_s": 0.0795,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "stock -O0",
+  "run": 2,
+  "phase": "run",
+  "wall_s": 0.6921,
+  "cpu_s": 0.6855,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "zrust -O0",
+  "run": 2,
+  "phase": "run",
+  "wall_s": 1.7848,
+  "cpu_s": 1.7816,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "stock -O",
+  "run": 3,
+  "phase": "run",
+  "wall_s": 0.0896,
+  "cpu_s": 0.0864,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 3,
+  "phase": "run",
+  "wall_s": 0.0913,
+  "cpu_s": 0.0885,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "zrust -O",
+  "run": 3,
+  "phase": "run",
+  "wall_s": 0.0896,
+  "cpu_s": 0.0853,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 3,
+  "phase": "run",
+  "wall_s": 0.0906,
+  "cpu_s": 0.0875,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "stock -O0",
+  "run": 3,
+  "phase": "run",
+  "wall_s": 0.7066,
+  "cpu_s": 0.7034,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.85
+ },
+ {
+  "config": "zrust -O0",
+  "run": 3,
+  "phase": "run",
+  "wall_s": 1.657,
+  "cpu_s": 1.654,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "stock -O",
+  "run": 4,
+  "phase": "run",
+  "wall_s": 0.0826,
+  "cpu_s": 0.08,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 4,
+  "phase": "run",
+  "wall_s": 0.0903,
+  "cpu_s": 0.0867,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "zrust -O",
+  "run": 4,
+  "phase": "run",
+  "wall_s": 0.091,
+  "cpu_s": 0.0886,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 4,
+  "phase": "run",
+  "wall_s": 0.0895,
+  "cpu_s": 0.0861,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "stock -O0",
+  "run": 4,
+  "phase": "run",
+  "wall_s": 0.725,
+  "cpu_s": 0.722,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "zrust -O0",
+  "run": 4,
+  "phase": "run",
+  "wall_s": 1.9096,
+  "cpu_s": 1.905,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "stock -O",
+  "run": 5,
+  "phase": "run",
+  "wall_s": 0.1047,
+  "cpu_s": 0.1012,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 5,
+  "phase": "run",
+  "wall_s": 0.1087,
+  "cpu_s": 0.103,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "zrust -O",
+  "run": 5,
+  "phase": "run",
+  "wall_s": 0.1054,
+  "cpu_s": 0.0965,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 5,
+  "phase": "run",
+  "wall_s": 0.0988,
+  "cpu_s": 0.096,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.3
+ },
+ {
+  "config": "stock -O0",
+  "run": 5,
+  "phase": "run",
+  "wall_s": 0.7601,
+  "cpu_s": 0.7535,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "zrust -O0",
+  "run": 5,
+  "phase": "run",
+  "wall_s": 1.8431,
+  "cpu_s": 1.8064,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "stock -O",
+  "run": 6,
+  "phase": "run",
+  "wall_s": 0.0987,
+  "cpu_s": 0.0946,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "stock -O cgu=1",
+  "run": 6,
+  "phase": "run",
+  "wall_s": 0.1072,
+  "cpu_s": 0.1013,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "zrust -O",
+  "run": 6,
+  "phase": "run",
+  "wall_s": 0.0955,
+  "cpu_s": 0.0921,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "zrust -O cgu=1",
+  "run": 6,
+  "phase": "run",
+  "wall_s": 0.0979,
+  "cpu_s": 0.095,
+  "max_rss_bytes": 69140480,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "stock -O0",
+  "run": 6,
+  "phase": "run",
+  "wall_s": 0.8071,
+  "cpu_s": 0.8033,
+  "max_rss_bytes": 69173248,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.43
+ },
+ {
+  "config": "zrust -O0",
+  "run": 6,
+  "phase": "run",
+  "wall_s": 1.687,
+  "cpu_s": 1.684,
+  "max_rss_bytes": 69156864,
+  "output": "2b9c983a2c264891 4000000",
+  "load1": 13.0
+ }
+]

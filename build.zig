@@ -178,6 +178,8 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, program.name, linkage_names_program)) addLinkageNameTests(b, test_step, program, llvm_bin_dir);
     }
     addZjitRefusalTests(b, test_step, target.result.cpu.arch);
+    addLtoRefusalTests(b, test_step);
+    addMultiCrateTests(b, test_step);
 
     // The shim's own unit tests, such as those of the placeholders for type names (`shim/src/deferred_names.rs`).
     const shim_tests = addRustCommand(b, &.{ "cargo", "test", "--release", "--locked" });
@@ -405,6 +407,82 @@ fn concat(b: *std.Build, first: []const []const u8, second: []const []const u8) 
 }
 
 /// The installed driver, not the one in the cache: it finds the shim and `zrust-codegen` relative to itself.
+/// `tests/multi-crate`: a library and the program that uses it, each crate built by its own compilation, as Cargo
+/// builds them, by stock rustc and by zrust with the code generators mixed in every way a build may mix them (zjit
+/// alone, the default, LLVM's optimized builds with rustc's default units and with one, a zjit library under an
+/// LLVM program and the other way round). Every build prints what stock rustc's does.
+fn addMultiCrateTests(b: *std.Build, step: *std.Build.Step) void {
+    const Build = struct { backend: ?[]const u8, args: []const []const u8 };
+    const Pair = struct { name: []const u8, dep: Build, main: Build };
+    const zjit: Build = .{ .backend = "zjit", .args = &.{} };
+    const llvm: Build = .{ .backend = "llvm", .args = &.{} };
+    const optimized: Build = .{ .backend = null, .args = &.{"-O"} };
+    const one_unit: Build = .{ .backend = null, .args = &.{ "-O", "-C", "codegen-units=1" } };
+    const pairs = [_]Pair{
+        .{ .name = "stock rustc", .dep = .{ .backend = null, .args = &.{} }, .main = .{ .backend = null, .args = &.{} } },
+        .{ .name = "zjit alone", .dep = zjit, .main = zjit },
+        .{ .name = "zrust -O", .dep = optimized, .main = optimized },
+        .{ .name = "zrust -O, one codegen unit", .dep = one_unit, .main = one_unit },
+        .{ .name = "a zjit library, an LLVM program", .dep = zjit, .main = llvm },
+        .{ .name = "an optimized LLVM library, a zjit program", .dep = optimized, .main = zjit },
+    };
+    for (pairs, 0..) |pair, index| {
+        const stock = index == 0;
+        const dep_args = concat(b, pair.dep.args, &.{ "--edition", "2024", "--crate-type", "rlib", "--crate-name", "dep" });
+        const dep = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/dep.rs ({s})", .{pair.name}), "tests/multi-crate/dep.rs", dep_args, pair.dep.backend);
+        dep.addArg("-o");
+        const rlib = dep.addOutputFileArg("libdep.rlib");
+
+        const main = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/main.rs ({s})", .{pair.name}), "tests/multi-crate/main.rs", concat(b, pair.main.args, &.{ "--edition", "2024" }), pair.main.backend);
+        main.addArg("--extern");
+        main.addPrefixedFileArg("dep=", rlib);
+        main.addArg("-o");
+        const exe = main.addOutputFileArg("main");
+
+        const run = std.Build.Step.Run.create(b, b.fmt("run tests/multi-crate ({s})", .{pair.name}));
+        run.addFileArg(exe);
+        run.expectStdOutEqual("493e0 45 96\nOk(8) true\n");
+        run.expectExitCode(0);
+        step.dependOn(&run.step);
+    }
+}
+
+fn multiCrateCompile(b: *std.Build, stock: bool, name: []const u8, source: []const u8, args: []const []const u8, backend: ?[]const u8) *std.Build.Step.Run {
+    if (!stock) {
+        const zrust = addZrustRustc(b, name, b.path(source), args);
+        if (backend) |which| zrust.setEnvironmentVariable("ZRUST_BACKEND", which);
+        zrust.expectExitCode(0);
+        return zrust;
+    }
+    const rustc = addRustCommand(b, &.{"rustc"});
+    rustc.setName(name);
+    rustc.setCwd(b.path("."));
+    rustc.addFileArg(b.path(source));
+    rustc.addArgs(args);
+    rustc.expectExitCode(0);
+    return rustc;
+}
+
+/// `-C lto=fat` and `-C lto=thin` make rustc link a program without the objects of the crates it uses, std's
+/// included, as if LTO had put their code into the crate's own module; ZRust runs no LTO, so that link failed with
+/// undefined symbols. Now it is refused before anything is compiled, and a library, which links nothing, still builds.
+fn addLtoRefusalTests(b: *std.Build, step: *std.Build.Step) void {
+    const program = b.path("tests/run-pass/hello.rs");
+    for ([_][]const u8{ "fat", "thin" }) |lto| {
+        const refused = addZrustRustc(b, b.fmt("refuse -C lto={s} for a program", .{lto}), program, &.{ "-O", "-C", b.fmt("lto={s}", .{lto}) });
+        refused.addArg("-o");
+        _ = refused.addOutputFileArg("hello");
+        refused.expectStdErrMatch(b.fmt("zrust: `-C lto={s}` is not supported", .{lto}));
+        refused.expectExitCode(1);
+        step.dependOn(&refused.step);
+    }
+    const library = addZrustRustc(b, "build a library with -C lto=fat", program, &.{ "-O", "-C", "lto=fat", "--crate-type", "rlib", "--crate-name", "hello", "-A", "dead_code" });
+    library.addArg("-o");
+    _ = library.addOutputFileArg("libhello.rlib");
+    library.expectExitCode(0);
+    step.dependOn(&library.step);
+}
+
 fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, rustc_args: []const []const u8) *std.Build.Step.Run {
     const zrust = std.Build.Step.Run.create(b, name);
     zrust.addFileArg(b.graph.path(.install_bin, "zrust"));
@@ -424,13 +502,13 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
 /// Turns LLVM's verifier on in `zrust-codegen`, which is off by default.
 const verify_env = "ZRUST_VERIFY_IR";
 
-/// A value of `ZRUST_VERIFY_IR` other than 1 or nothing is a mistake, not a quiet "off".
+/// A value of `ZRUST_VERIFY_IR` other than 1, `each` or nothing is a mistake, not a quiet "off".
 fn addVerifyValueTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
     const run = b.addRunArtifact(codegen);
-    run.setName("refuse a ZRUST_VERIFY_IR that is not 1");
+    run.setName("refuse a ZRUST_VERIFY_IR that is not 1 or each");
     run.setEnvironmentVariable(verify_env, "yes");
     run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
-    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or leave it empty");
+    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or each, or leave it empty");
     run.expectExitCode(2);
     return &run.step;
 }
@@ -1223,6 +1301,16 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     strict.expectStdErrMatch("the cast `float_to_int` to a 128-bit integer");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
+
+    // Saturating arithmetic of 128-bit integers: refused by name, not blamed on the ZRMIR.
+    const saturating = addZrustRustc(b, "refuse 128-bit saturating arithmetic under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/wide_saturating.rs"), flags);
+    saturating.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    saturating.addArg("-o");
+    _ = saturating.addOutputFileArg("wide_saturating");
+    saturating.expectStdErrMatch("of a 128-bit integer is not supported by zjit");
+    saturating.expectStdErrMatch("the intrinsic `saturating_");
+    saturating.expectExitCode(1);
+    step.dependOn(&saturating.step);
 
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");

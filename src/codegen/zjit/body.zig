@@ -430,6 +430,8 @@ const pop_mask_2: i64 = 0x3333_3333_3333_3333;
 const pop_mask_4: i64 = 0x0f0f_0f0f_0f0f_0f0f;
 const pop_bytes_sum: i64 = 0x0101_0101_0101_0101;
 const pop_sum_shift = 56;
+/// For each width 1, 2, 4, ... 32: the low field of every pair of fields of that width (`bitReverse`).
+const reverse_masks = [_]i64{ pop_mask_1, pop_mask_2, pop_mask_4, 0x00ff_00ff_00ff_00ff, 0x0000_ffff_0000_ffff, 0x0000_0000_ffff_ffff };
 /// The bit a 64-bit register is shifted right by to spread its sign over all of it.
 const sign_shift = 63;
 const usize_kind: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = 64, .signed = false } }, .valid_range = null };
@@ -2662,9 +2664,11 @@ const Body = struct {
                 switch (array.count) {
                     .fixed => |count| {
                         const valid = if (c.from_end) c.offset != 0 and c.offset <= count else c.offset < count;
-                        if (!valid) return b.malformed("element {d} of an array of {d}", .{ c.offset, count });
-                        const index = if (c.from_end) count - c.offset else c.offset;
-                        break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                        const index = if (c.from_end) count -% c.offset else c.offset;
+                        if (valid) break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                        // An index out of bounds is behind a bounds check that always panics (see `function.zig`). It
+                        // is computed at run time: as a displacement it may not fit in 32 bits.
+                        break :at try b.elementAt(current, array, try b.constant(@bitCast(index)));
                     },
                     .carried => |len| {
                         const offset = try b.constant(@bitCast(c.offset));
@@ -3695,6 +3699,21 @@ const Body = struct {
         return b.arithImm(.shr, try b.arithImm(.mul, bytes, pop_bytes_sum), pop_sum_shift);
     }
 
+    /// The low `bits` of a register (8 to 64, a power of two) in reverse order, from a register with nothing set above
+    /// them. Swapping neighbouring fields of 1, 2, 4, ... bits up to half the width reverses every aligned field of
+    /// `bits` bits, and the one that holds the value is the low one, so no shift is left to do.
+    fn bitReverse(b: *Body, x: VReg, bits: u32) codegen.Error!VReg {
+        var result = x;
+        var width: u32 = 1;
+        while (width < bits) : (width *= 2) {
+            const mask = reverse_masks[std.math.log2_int(u32, width)];
+            const down = try b.arithImm(.@"and", try b.arithImm(.shr, result, width), mask);
+            const up = try b.arithImm(.shl, try b.arithImm(.@"and", result, mask), width);
+            result = try b.arith(.@"or", down, up);
+        }
+        return result;
+    }
+
     /// The smaller of a count and `limit`.
     fn atMost(b: *Body, v: VReg, limit: u32) codegen.Error!VReg {
         const result = b.vreg();
@@ -4061,14 +4080,14 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_offset_from, ptr_offset_from_unsigned, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.unsupported("the intrinsic `{s}`", .{name});
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
+            .bitreverse, .black_box, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .size_of_val, .align_of_val => 1,
             .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
@@ -4103,7 +4122,11 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = moved, .kind = try b.scalarAt(destination, "a pointer") } });
             },
             .saturating_add, .saturating_sub => {
-                const left = try b.scalarOf(&args[0], .int);
+                // As for the bit counts below: a 128-bit integer is two halves in memory, which `saturating` is not
+                // built for, so it is a refusal rather than inconsistent ZRMIR.
+                const first = try b.read(&args[0]);
+                if (first == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const left = try b.scalarIn(first, .int);
                 const right = try b.scalarOf(&args[1], .int);
                 const saturated = try b.saturating(if (known == .saturating_add) .add else .sub, left, right);
                 try b.write(destination, .{ .scalar = saturated });
@@ -4144,7 +4167,7 @@ const Body = struct {
                 const count = if (known == .ptr_offset_from) try b.arith(.sdiv, bytes, size) else (try b.udiv(bytes, size))[0];
                 try b.write(destination, .{ .scalar = .{ .v = count, .kind = try b.scalarAt(destination, "a distance") } });
             },
-            .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
+            .bitreverse, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
                 // A 128-bit integer is two halves in memory, which these are not built for: a refusal, where reading it
                 // as a scalar would blame the ZRMIR.
                 const value = try b.read(&args[0]);
@@ -4154,6 +4177,7 @@ const Body = struct {
                 // The bits of the type alone: a signed value was loaded extended.
                 const x = if (info.bits < 64) try b.arithImm(.@"and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;
                 const counted = switch (known) {
+                    .bitreverse => try b.bitReverse(x, info.bits),
                     .ctpop => try b.popCount(x),
                     // The trailing zeros are the ones of `!x & (x - 1)`; of 0 that is all 64, the width of the type.
                     .cttz, .cttz_nonzero => try b.atMost(try b.popCount(try b.arith(.@"and", try b.arithImm(.xor, x, -1), try b.arithImm(.sub, x, 1))), info.bits),
