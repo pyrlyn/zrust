@@ -502,13 +502,13 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
 /// Turns LLVM's verifier on in `zrust-codegen`, which is off by default.
 const verify_env = "ZRUST_VERIFY_IR";
 
-/// A value of `ZRUST_VERIFY_IR` other than 1 or nothing is a mistake, not a quiet "off".
+/// A value of `ZRUST_VERIFY_IR` other than 1, `each` or nothing is a mistake, not a quiet "off".
 fn addVerifyValueTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
     const run = b.addRunArtifact(codegen);
-    run.setName("refuse a ZRUST_VERIFY_IR that is not 1");
+    run.setName("refuse a ZRUST_VERIFY_IR that is not 1 or each");
     run.setEnvironmentVariable(verify_env, "yes");
     run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
-    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or leave it empty");
+    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or each, or leave it empty");
     run.expectExitCode(2);
     return &run.step;
 }
@@ -1301,6 +1301,16 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     strict.expectStdErrMatch("the cast `float_to_int` to a 128-bit integer");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
+
+    // Saturating arithmetic of 128-bit integers: refused by name, not blamed on the ZRMIR.
+    const saturating = addZrustRustc(b, "refuse 128-bit saturating arithmetic under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/wide_saturating.rs"), flags);
+    saturating.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    saturating.addArg("-o");
+    _ = saturating.addOutputFileArg("wide_saturating");
+    saturating.expectStdErrMatch("of a 128-bit integer is not supported by zjit");
+    saturating.expectStdErrMatch("the intrinsic `saturating_");
+    saturating.expectExitCode(1);
+    step.dependOn(&saturating.step);
 
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
