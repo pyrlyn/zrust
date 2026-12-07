@@ -1,5 +1,5 @@
 """Unoptimized builds of Forge's single-file benchmark programs, head to head on one host: zrust before and after a
-change (T29, T30), stock rustc, and Forge's code generator. Per program and build: compile wall, CPU and peak RSS
+change (T29, T30, T31), stock rustc, and Forge's code generator. Per program and build: compile wall, CPU and peak RSS
 (wait4), executable size; then interleaved runs of every executable, whose output must be stock rustc's.
 
 `after` is the zrust checkout this file is in (built with `mise run build`); `before` is a commit from BEFORES, which
@@ -15,6 +15,7 @@ import hashlib, json, os, statistics, subprocess, sys, tempfile, time
 BEFORES = {
     "main": "688bacca2d4666fd0ed7ca20bf619b5194988581",  # T29 against main
     "t29": "602184385ed13aee146ce88d7e8bfdd13f184e9d",  # T30 against T29
+    "t30": "053d9e1713ba9538dcf0c28951e881033d9f6ab6",  # T31 against T30
 }
 FORGE_COMMIT = "7c42b09e87f35f09ba536f9d76fa8e2b1b920615"
 STOCK = "+nightly-2026-11-24"
