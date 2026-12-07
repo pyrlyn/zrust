@@ -3369,7 +3369,11 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = moved, .kind = try b.scalarAt(destination, "a pointer") } });
             },
             .saturating_add, .saturating_sub => {
-                const left = try b.scalarOf(&args[0], .int);
+                // As for the bit counts below: a 128-bit integer is two halves in memory, which `saturating` is not
+                // built for, so it is a refusal rather than inconsistent ZRMIR.
+                const first = try b.read(&args[0]);
+                if (first == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const left = try b.scalarIn(first, .int);
                 const right = try b.scalarOf(&args[1], .int);
                 const saturated = try b.saturating(if (known == .saturating_add) .add else .sub, left, right);
                 try b.write(destination, .{ .scalar = saturated });
