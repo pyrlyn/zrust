@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 3
-readiness: 10%
+readiness: 90%
 agent: Claude Code / claude-fable-5-2
 ---
 
@@ -43,7 +43,7 @@ build reports fewer than 22 LLVM units.
 ## Plan
 
 1. `src/codegen/zjit/body.zig`: a `Lanes` view of a vector place (element, count, stride) and helpers that load and
-   store every lane; a lane-by-lane lowering of `simd_eq/ne/lt/le/gt/ge`, `simd_and/or/xor`, `simd_add/sub/mul`,
+   store every lane, or a register of lanes at a time (`Pieces`); a lowering from scalar operations of `simd_eq/ne/lt/le/gt/ge`, `simd_and/or/xor`, `simd_add/sub/mul`,
    `simd_shl/shr`, `simd_cast`, `simd_splat`, `simd_extract`, `simd_insert`, `simd_shuffle`, `simd_bitmask`,
    `simd_reduce_all/any`, `simd_select`; the existing register forms fall back to it instead of refusing.
 2. The same for `llvm.aarch64.neon.umaxp.v16i8` and `llvm.aarch64.neon.tbl1.v16i8`.
@@ -52,4 +52,8 @@ build reports fewer than 22 LLVM units.
 4. `tests/run-pass/simd_lanes.rs` (`zjit: strict`), calling the intrinsics on local vectors so that no vector crosses
    a call, and a NEON test for the two LLVM intrinsics.
 5. `docs/ZJIT.md`: what is built lane by lane and what is still refused.
-6. Measure: LLVM units, clean build time and target size of the tokio test build, against T25's branch.
+6. Measure: LLVM units, clean build time and target size of the tokio test build, against T25's branch
+   (`docs/perf/2026-12-t33-simd-lanes.md`).
+7. The controls of T25 that expected a refusal of these intrinsics (`tests/support/darwin-vector-ops.sh`,
+   `scripts/bench_backend_audit.py`) check the native build instead, and a comparison of float lanes
+   (`tests/zjit-refusals/simd_float_compare.rs`) is the refusal they keep.

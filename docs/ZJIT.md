@@ -153,9 +153,13 @@ smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Atomics and fences (zjit has no atomic instructions), `f16` and `f128` (no instructions and no ABI for them),
-  inline assembly and LLVM intrinsics. Direct SIMD ABI is supported only on Apple ARM64 for exact 16-byte 4×32 and
-  2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector layouts, sret/pair-vector
-  combinations and unimplemented SIMD operations are refused.
+  inline assembly and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
+  for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
+  layouts and sret/pair-vector combinations are refused.
+- SIMD intrinsics other than those built from scalar operations (below); those on float lanes unless they only move
+  the bits of a lane (`simd_splat`, `simd_extract`, `simd_insert`, `simd_shuffle`, `simd_select`); those on vectors
+  of more than 64 lanes or of lanes that are not 8, 16, 32 or 64 bits; a `simd_shuffle` whose indices are not a
+  constant.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
@@ -186,6 +190,19 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   on them, passed in two registers (an even pair on AArch64, but the next two whatever their numbers on Apple's AArch64, as rustc does there; `tests/run-pass/wide_args.rs` checks both directions against LLVM).
   An enum whose tag is a niche of a 128-bit integer (`Option<NonZero<u128>>`) is read and written in both halves
   (`tests/run-pass/wide_niche.rs`).
+- **SIMD, from scalar operations.** A vector lives in memory and is in a register only where a call passes it, so an
+  intrinsic zjit has no vector form for is built from loads, scalar operations and stores, on every target:
+  `simd_eq`, `simd_ne`, `simd_lt`, `simd_le`, `simd_gt`, `simd_ge`, `simd_and`, `simd_or`, `simd_xor`, `simd_add`,
+  `simd_sub`, `simd_mul`, `simd_shl`, `simd_shr`, `simd_cast` and `simd_as` between integers, `simd_splat`,
+  `simd_extract`, `simd_insert`, `simd_shuffle`, `simd_bitmask`, `simd_reduce_all`, `simd_reduce_any` and
+  `simd_select`, for integer and pointer lanes of 8 to 64 bits and up to 64 lanes. Equality, the bitwise operations,
+  `simd_splat`, `simd_bitmask`, the reductions and the runs of a `simd_shuffle` take a register of lanes at a time
+  (eight byte lanes in one 64-bit operation); the others take a lane at a time. A lane of a mask is true by its sign
+  bit, as in rustc's own code generators. The register forms of Apple's AArch64 are used where they apply and fall
+  back to this where they do not. On AArch64 the LLVM intrinsics `llvm.aarch64.neon.umaxp.v16i8` (`vpmaxq_u8`) and
+  `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) are built the same way. `tests/run-pass/simd_lanes.rs` and
+  `tests/run-pass/neon_bytes.rs` compare every one with the operation done on arrays. With these a build of tokio's
+  tests has no codegen unit left for LLVM (`docs/perf/2026-12-t33-simd-lanes.md`).
 - Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
   wide pointers.
 - **Line tables.** Under `-g` every statement and call says its file, line and column (`loc`), and zjit writes DWARF 4

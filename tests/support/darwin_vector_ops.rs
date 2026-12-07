@@ -109,20 +109,20 @@ reduction_shape!(reduce_q16, check_reduce_q16, i16, 8);
 
 #[cfg(with_reduce_shape)]
 #[inline(never)]
-fn unsupported_reduce_shape(a: [i32;4]) -> bool {
+fn lanes_reduce_shape(a: [i32;4]) -> bool {
     let mask: Simd<i32,4> = unsafe{transmute(a)};
     unsafe{core::intrinsics::simd::simd_reduce_all(mask)}
 }
 #[cfg(with_reduce_any)]
 #[inline(never)]
-fn unsupported_reduce_any(a: [i8;8]) -> bool {
+fn lanes_reduce_any(a: [i8;8]) -> bool {
     let mask: Simd<i8,8> = unsafe{transmute(a)};
     unsafe{core::intrinsics::simd::simd_reduce_any(mask)}
 }
 
 #[cfg(with_eq)]
 #[inline(never)]
-fn unsupported_eq(a: [u32;4], b: [u32;4]) -> [i32;4] {
+fn lanes_eq(a: [u32;4], b: [u32;4]) -> [i32;4] {
     let a: Simd<u32,4> = unsafe{transmute(a)};
     let b: Simd<u32,4> = unsafe{transmute(b)};
     let out: Simd<i32,4> = unsafe{core::intrinsics::simd::simd_eq(a,b)};
@@ -130,7 +130,7 @@ fn unsupported_eq(a: [u32;4], b: [u32;4]) -> [i32;4] {
 }
 #[cfg(with_ne)]
 #[inline(never)]
-fn unsupported_ne(a: [u8;8], b: [u8;8]) -> [i8;8] {
+fn lanes_ne(a: [u8;8], b: [u8;8]) -> [i8;8] {
     let a: Simd<u8,8> = unsafe{transmute(a)};
     let b: Simd<u8,8> = unsafe{transmute(b)};
     let out: Simd<i8,8> = unsafe{core::intrinsics::simd::simd_ne(a,b)};
@@ -143,9 +143,9 @@ fn main() {
     check_eq_d8();check_eq_d1();check_eq_q8();check_eq_q16();
     check_eq_sd8();check_eq_sq8();check_eq_sq16();check_eq_sd1();
     check_reduce_d8();check_reduce_d1();check_reduce_q8();check_reduce_q16();
-    #[cfg(with_reduce_shape)] assert!(!unsupported_reduce_shape([-1,0,-1,-1]));
-    #[cfg(with_reduce_any)] assert!(unsupported_reduce_any([0,0,-1,0,0,0,0,0]));
-    #[cfg(with_eq)] assert!(unsupported_eq([1,2,3,4],[1,0,3,0])==[-1,0,-1,0]);
-    #[cfg(with_ne)] assert!(unsupported_ne([1,2,3,4,5,6,7,8],[1,0,3,0,5,0,7,0])==[0,-1,0,-1,0,-1,0,-1]);
+    #[cfg(with_reduce_shape)] assert!(!lanes_reduce_shape([-1,0,-1,-1]));
+    #[cfg(with_reduce_any)] assert!(lanes_reduce_any([0,0,-1,0,0,0,0,0]));
+    #[cfg(with_eq)] assert!(lanes_eq([1,2,3,4],[1,0,3,0])==[-1,0,-1,0]);
+    #[cfg(with_ne)] assert!(lanes_ne([1,2,3,4,5,6,7,8],[1,0,3,0,5,0,7,0])==[0,-1,0,-1,0,-1,0,-1]);
     println!("darwin vector ops ok");
 }
