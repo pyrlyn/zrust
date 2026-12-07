@@ -48,10 +48,22 @@ const Held = struct {
     kind: schema.Scalar,
 };
 
+/// A pair of scalars kept in two registers: the result and the overflow flag of a checked operator, read field by
+/// field. `b_offset` is where the second would be in memory.
+const HeldPair = struct {
+    a: Held,
+    b: Held,
+    b_offset: u64,
+};
+
 /// How a body uses its locals, for `Body.registerLocals`: it clears `kept` of a local used as memory.
 const Uses = struct {
     kept: []bool,
     written: []bool,
+    /// Which locals are pairs `registerLocals` may keep: written whole by a checked operator, read field by field.
+    pairs: []const bool,
+    mentions: []u32,
+    second_reads: []u32,
     /// In a cleanup block: no local it names is kept.
     everything: bool = false,
     /// Whether the body calls `catch_unwind`.
@@ -62,6 +74,8 @@ const Uses = struct {
         value,
         /// A value is assigned to it.
         written,
+        /// A checked operator assigns its result and overflow flag to it.
+        checked,
         /// It is used as memory: borrowed, dropped, or read as an enum or an array.
         memory,
     };
@@ -73,6 +87,15 @@ const Uses = struct {
             else => {},
         };
         uses.named(at);
+        if (uses.pairs[at]) {
+            const field: ?u32 = if (p.projection.len == 1 and p.projection[0] == .field) p.projection[0].field.index else null;
+            if (field != null and context == .value) {
+                if (field.? == 1) uses.second_reads[at] += 1;
+            } else if (p.projection.len == 0 and context == .checked) {
+                uses.written[at] = true;
+            } else uses.kept[at] = false;
+            return;
+        }
         if (p.projection.len != 0) {
             // A place behind the pointer in the local reads the local; one inside it is memory.
             if (p.projection[0] != .deref) uses.kept[at] = false;
@@ -80,12 +103,13 @@ const Uses = struct {
         }
         switch (context) {
             .value => {},
-            .written => uses.written[at] = true,
+            .written, .checked => uses.written[at] = true,
             .memory => uses.kept[at] = false,
         }
     }
 
     fn named(uses: *Uses, local: usize) void {
+        uses.mentions[local] += 1;
         if (uses.everything) uses.kept[local] = false;
     }
 
@@ -102,7 +126,8 @@ const Uses = struct {
                 // A transmute stores the bits of one type as another, which takes memory: zjit has no instruction
                 // that reads a float's bits as an integer.
                 const transmuted = assign.rvalue == .cast and assign.rvalue.cast.kind == .transmute;
-                uses.place(&assign.place, if (transmuted) .memory else .written);
+                const context: Context = if (transmuted) .memory else if (assign.rvalue == .checked_binary_op) .checked else .written;
+                uses.place(&assign.place, context);
                 switch (assign.rvalue) {
                     .use => |*o| uses.operand(o),
                     .repeat => |*repeat| uses.operand(&repeat.operand),
@@ -191,6 +216,8 @@ const Addr = struct {
         /// A local that is the value in a register, not memory (`registerLocals`): only `loadScalar` and
         /// `storeScalar` reach it, and it has no address.
         held: Held,
+        /// A pair kept in two registers (`registerLocals`): its halves are at offsets 0 and `b_offset`.
+        held_pair: HeldPair,
     };
 
     fn offset(a: Addr, by: u64) Addr {
@@ -210,6 +237,9 @@ const Place = struct {
 };
 
 const Value = struct { v: VReg, kind: schema.Scalar };
+
+/// A comparison not yet made into a boolean: `x cond y`.
+const Condition = struct { cond: ir.CondCode, x: VReg, y: VReg };
 
 const Read = union(enum) {
     nothing,
@@ -473,6 +503,13 @@ const Body = struct {
     refused: bool = false,
     /// Which position is to be said before the next instruction.
     lines: Lines = .{},
+    /// By local, how many places name it, and how many read the second half of a pair (`Uses`).
+    mentions: []const u32 = &.{},
+    second_reads: []const u32 = &.{},
+    /// Whether the statement being lowered may leave its comparison to the terminator after it (`fusible`), and the
+    /// comparison it left.
+    fusing: bool = false,
+    fused: ?Condition = null,
 
     const Current = union(enum) {
         none,
@@ -694,7 +731,7 @@ const Body = struct {
             .slot => |index| try b.slotAddress(index),
             .aligned => |aligned| try b.alignedSlotAddress(aligned.slot, aligned.@"align"),
             .vreg => |v| v,
-            .held => return b.malformed("a local kept in a register is used as memory", .{}),
+            .held, .held_pair => return b.malformed("a local kept in a register is used as memory", .{}),
         };
         if (std.math.cast(i32, a.disp)) |disp| return .{ base, disp };
         return .{ try b.arithImm(.add, base, a.disp), 0 };
@@ -729,8 +766,9 @@ const Body = struct {
         return ty;
     }
 
-    fn loadScalar(b: *Body, from: Addr, kind: schema.Scalar) codegen.Error!Value {
+    fn loadScalar(b: *Body, at: Addr, kind: schema.Scalar) codegen.Error!Value {
         const how, _ = try b.accessOf(kind);
+        const from = try b.halfOf(at);
         if (from.base == .held) {
             const in_register = from.base.held;
             try b.heldFits(from, how);
@@ -746,13 +784,14 @@ const Body = struct {
         return .{ .v = v, .kind = kind };
     }
 
-    fn storeScalar(b: *Body, value: Value, into: Addr, kind: schema.Scalar) codegen.Error!void {
+    fn storeScalar(b: *Body, value: Value, at: Addr, kind: schema.Scalar) codegen.Error!void {
         // A float goes only where a float of the same width belongs; integers, booleans and pointers are one class
         // here, and the store takes the width of the place.
         if (isFloat(value.kind) or isFloat(kind)) {
             if (!std.meta.eql(value.kind.primitive, kind.primitive)) return b.malformed("a value of one kind is assigned to a place of another", .{});
         }
         const how, _ = try b.accessOf(kind);
+        const into = try b.halfOf(at);
         if (into.base == .held) {
             try b.heldFits(into, how);
             const own, _ = try b.accessOf(into.base.held.kind);
@@ -760,6 +799,17 @@ const Body = struct {
         }
         const base, const disp = try b.based(into);
         try b.store(how, base, disp, value.v);
+    }
+
+    /// The register of the half of a pair kept in registers that an address is at; any other address as it is.
+    fn halfOf(b: *Body, at: Addr) codegen.Error!Addr {
+        const pair = switch (at.base) {
+            .held_pair => |pair| pair,
+            else => return at,
+        };
+        if (at.disp == 0) return .{ .base = .{ .held = pair.a } };
+        if (at.disp == pair.b_offset) return .{ .base = .{ .held = pair.b } };
+        return b.malformed("a part of a pair kept in registers that is neither of its halves", .{});
     }
 
     /// Refuses an access to a local kept in a register that a load or a store of its memory would not be: one at an
@@ -969,11 +1019,21 @@ const Body = struct {
         return memory;
     }
 
-    /// A local kept in a register (`registerLocals`), of a type `heldKind` takes.
+    /// A local kept in a register (`registerLocals`), of a type `heldKind` takes, or in two of a type `heldPair`
+    /// takes.
     fn held(b: *Body, ty: schema.TypeId) codegen.Error!Place {
         const layout = try b.sized(ty, "a local");
-        const kind = b.heldKind(ty) orelse return b.malformed("a local of `{f}` is kept in a register", .{b.u.typeLabel(ty)});
-        return .{ .addr = .{ .base = .{ .held = .{ .v = b.vreg(), .kind = kind } } }, .ty = ty, .layout = layout };
+        if (b.heldKind(ty)) |kind| return .{ .addr = .{ .base = .{ .held = .{ .v = b.vreg(), .kind = kind } } }, .ty = ty, .layout = layout };
+        const pair = b.heldPair(ty) orelse return b.malformed("a local of `{f}` is kept in a register", .{b.u.typeLabel(ty)});
+        return .{
+            .addr = .{ .base = .{ .held_pair = .{
+                .a = .{ .v = b.vreg(), .kind = pair.a },
+                .b = .{ .v = b.vreg(), .kind = pair.b },
+                .b_offset = pair.b_offset,
+            } } },
+            .ty = ty,
+            .layout = layout,
+        };
     }
 
     /// The scalar a value of this type is, if one register holds all of it: an integer of at most 64 bits, a
@@ -985,20 +1045,36 @@ const Body = struct {
             .scalar => |repr| repr.scalar,
             else => return null,
         };
-        const bytes: u64 = switch (kind.primitive) {
+        return if (layout.size == registerBytes(kind)) kind else null;
+    }
+
+    /// The two scalars a value of this type is, if two registers hold them (`heldKind` of each half).
+    fn heldPair(b: *const Body, ty: schema.TypeId) ?Passed.Pair {
+        const layout = b.u.layoutOf(b.u.typeOf(ty).layout orelse return null);
+        if (function.unsized(layout)) return null;
+        const pair = switch (layout.repr) {
+            .scalar_pair => |pair| pair,
+            else => return null,
+        };
+        if (registerBytes(pair.a) == null or registerBytes(pair.b) == null) return null;
+        return pair;
+    }
+
+    /// The bytes of a scalar one register holds, null for one it does not.
+    fn registerBytes(kind: schema.Scalar) ?u64 {
+        return switch (kind.primitive) {
             .bool => 1,
             .pointer => word,
             .int => |int| switch (int.bits) {
                 8, 16, 32, 64 => int.bits / bits_per_byte,
-                else => return null,
+                else => null,
             },
             .float => |float| switch (float.format) {
                 .f32 => 4,
                 .f64 => 8,
-                else => return null,
+                else => null,
             },
         };
-        return if (layout.size == bytes) kind else null;
     }
 
     /// Which locals are kept in a register rather than a frame slot: those of a type `heldKind` takes that are
@@ -1007,20 +1083,31 @@ const Body = struct {
     /// (`ir.Func.checkPads`). A function that catches what unwinds goes on past its landing pad, and keeps none.
     fn registerLocals(b: *Body) codegen.Error![]const bool {
         const mir = b.mir;
-        const kept = try b.u.arena.alloc(bool, mir.locals.len);
-        const written = try b.u.arena.alloc(bool, mir.locals.len);
-        for (mir.locals, kept) |declared, *keep| keep.* = b.heldKind(declared.ty) != null;
+        const arena = b.u.arena;
+        const kept = try arena.alloc(bool, mir.locals.len);
+        const written = try arena.alloc(bool, mir.locals.len);
+        const pairs = try arena.alloc(bool, mir.locals.len);
+        const mentions = try arena.alloc(u32, mir.locals.len);
+        const second_reads = try arena.alloc(u32, mir.locals.len);
+        for (mir.locals, kept, pairs) |declared, *keep, *pair| {
+            pair.* = b.heldKind(declared.ty) == null and b.heldPair(declared.ty) != null;
+            keep.* = pair.* or b.heldKind(declared.ty) != null;
+        }
         @memset(written, false);
+        @memset(mentions, 0);
+        @memset(second_reads, 0);
         // The caller writes the arguments.
         @memset(written[1..][0..mir.arg_count], true);
         if (mir.spread_arg) |tuple| kept[tuple.index()] = false;
-        var uses: Uses = .{ .kept = kept, .written = written };
+        var uses: Uses = .{ .kept = kept, .written = written, .pairs = pairs, .mentions = mentions, .second_reads = second_reads };
         for (mir.blocks) |*block| {
             uses.everything = block.cleanup;
             for (block.statements) |*statement| uses.statement(statement);
             uses.terminator(&block.terminator);
         }
         for (kept, written) |*keep, was| keep.* = keep.* and was and !uses.catches;
+        b.mentions = mentions;
+        b.second_reads = second_reads;
         return kept;
     }
 
@@ -1270,6 +1357,8 @@ const Body = struct {
             }
             // Every block starts without a line: the one written before it need not be the one that runs before.
             b.lines.block();
+            b.fused = null;
+            const fuse = b.fusible(block);
             for (block.statements, 0..) |*statement, statement_index| {
                 b.at = .{ .block = index, .statement = statement_index };
                 b.current = .{ .statement = statement };
@@ -1277,7 +1366,9 @@ const Body = struct {
                     try b.keepGoing(err);
                     continue;
                 };
+                b.fusing = fuse and statement_index + 1 == block.statements.len;
                 b.lowerStatement(statement) catch |err| try b.keepGoing(err);
+                b.fusing = false;
             }
             b.at = .{ .block = index, .statement = block.statements.len };
             b.current = .{ .terminator = &block.terminator };
@@ -1288,6 +1379,40 @@ const Body = struct {
         b.at = null;
         b.current = .none;
         b.lowerPads() catch |err| try b.keepGoing(err);
+    }
+
+    /// Whether the last statement of a block may leave its comparison to the terminator (`fused`) rather than make it
+    /// a boolean: it assigns a comparison of integers to a local that only the `switchInt` or `assert` after it reads,
+    /// or a checked operator's result to a pair kept in registers whose overflow flag only the `assert` after it reads.
+    /// The terminator then branches on the comparison itself, and the flag is never stored.
+    fn fusible(b: *const Body, block: *const schema.Block) bool {
+        if (block.statements.len == 0) return false;
+        const assign = switch (block.statements[block.statements.len - 1].kind) {
+            .assign => |*assign| assign,
+            else => return false,
+        };
+        if (assign.place.projection.len != 0) return false;
+        const assigned = assign.place.local.index();
+        const branched_on: *const schema.Operand = switch (block.terminator.kind) {
+            .switch_int => |*switch_int| on: {
+                if (switch_int.branches.len != 1 or switch_int.branches[0].value > 1) return false;
+                if (function.decided(b.u.source, block) != null) return false;
+                break :on &switch_int.discr;
+            },
+            .assert => |*assert| if (function.checked(b.u.source, assert)) &assert.cond else return false,
+            else => return false,
+        };
+        const place = switch (branched_on.*) {
+            .copy, .move => |*place| place,
+            .constant, .runtime_checks => return false,
+        };
+        if (place.local.index() != assigned) return false;
+        return switch (assign.rvalue) {
+            .binary_op => |op| condOf(op.op, false) != null and place.projection.len == 0 and b.mentions[assigned] == 2,
+            .checked_binary_op => b.locals[assigned].addr.base == .held_pair and place.projection.len == 1 and
+                place.projection[0] == .field and place.projection[0].field.index == 1 and b.second_reads[assigned] == 1,
+            else => false,
+        };
     }
 
     /// Says which line and column of the source the instructions that follow come from, where the module has debug
@@ -1490,7 +1615,14 @@ const Body = struct {
                         if (op.op != .eq and op.op != .ne) return b.unsupported("the operator `{s}` on wide pointers", .{@tagName(op.op)});
                         break :operated .{ .v = try b.widePointersEqual(op.op, left, try b.read(&op.right)), .kind = boolean };
                     }
-                    break :operated try b.binary(op.op, try b.scalarIn(left, null), try b.scalarOf(&op.right, null), into);
+                    const x = try b.scalarIn(left, null);
+                    const y = try b.scalarOf(&op.right, null);
+                    // The `switchInt` or `assert` that ends the block is the only reader of the boolean.
+                    if (b.fusing and !isFloat(x.kind)) if (condOf(op.op, (try b.intInfo(x.kind)).signed)) |cond| {
+                        b.fused = .{ .cond = cond, .x = x.v, .y = y.v };
+                        return;
+                    };
+                    break :operated try b.binary(op.op, x, y, into);
                 },
             },
             .checked_binary_op => |*op| {
@@ -1505,7 +1637,13 @@ const Body = struct {
                     return b.storeScalar(.{ .v = overflowed, .kind = boolean }, into.addr.offset(pair.b_offset), pair.b);
                 }
                 const result, const overflowed = try b.checkedOp(op.op, try b.scalarOf(&op.left, .int), try b.scalarOf(&op.right, .int));
-                return b.storePair(into.addr, pair, result, overflowed);
+                try b.storeScalar(result, into.addr, pair.a);
+                // The `assert` that ends the block is the only reader of the flag: it branches on the condition.
+                if (b.fusing) {
+                    b.fused = overflowed;
+                    return;
+                }
+                return b.storeScalar(.{ .v = try b.condition(overflowed), .kind = boolean }, into.addr.offset(pair.b_offset), pair.b);
             },
             .unary_op => |*op| switch (op.op) {
                 .ptr_metadata => return b.lowerMetadata(into, &op.operand),
@@ -1552,6 +1690,11 @@ const Body = struct {
     }
 
     /// A boolean (0 or 1) from a comparison of two registers.
+    /// The boolean a condition is: 1 when it holds.
+    fn condition(b: *Body, c: Condition) codegen.Error!VReg {
+        return b.compare(c.cond, c.x, c.y);
+    }
+
     fn compare(b: *Body, cond: ir.CondCode, x: VReg, y: VReg) codegen.Error!VReg {
         const result = b.vreg();
         const yes = b.label();
@@ -1684,7 +1827,7 @@ const Body = struct {
         return b.arithImm(if (info.signed) .sar else .shr, up, shift);
     }
 
-    fn checkedOp(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!struct { Value, Value } {
+    fn checkedOp(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!struct { Value, Condition } {
         const info = try b.intInfo(left.kind);
         const how: ir.Arith = switch (op) {
             .add => .add,
@@ -1693,24 +1836,24 @@ const Body = struct {
             else => return b.unsupported("the checked operator `{s}`", .{@tagName(op)}),
         };
         const r = try b.arith(how, left.v, right.v);
-        const overflowed: VReg = if (info.bits < 64)
+        const overflowed: Condition = if (info.bits < 64)
             // The operands are extended, so the exact result fits 64 bits; it overflowed if it does not survive the
             // trip through the type.
-            try b.compare(.ne, try b.extend(r, info), r)
+            .{ .cond = .ne, .x = try b.extend(r, info), .y = r }
         else switch (op) {
             .add => if (info.signed) signed: {
                 const x = try b.arith(.xor, left.v, r);
                 const y = try b.arith(.xor, right.v, r);
-                break :signed try b.compare(.lt, try b.arith(.@"and", x, y), try b.constant(0));
-            } else try b.compare(.ult, r, left.v),
+                break :signed .{ .cond = .lt, .x = try b.arith(.@"and", x, y), .y = try b.constant(0) };
+            } else .{ .cond = .ult, .x = r, .y = left.v },
             .sub => if (info.signed) signed: {
                 const x = try b.arith(.xor, left.v, right.v);
                 const y = try b.arith(.xor, left.v, r);
-                break :signed try b.compare(.lt, try b.arith(.@"and", x, y), try b.constant(0));
-            } else try b.compare(.ult, left.v, right.v),
-            else => try b.mulOverflow(left.v, right.v, r, info.signed),
+                break :signed .{ .cond = .lt, .x = try b.arith(.@"and", x, y), .y = try b.constant(0) };
+            } else .{ .cond = .ult, .x = left.v, .y = right.v },
+            else => .{ .cond = .ne, .x = try b.mulOverflow(left.v, right.v, r, info.signed), .y = try b.constant(0) },
         };
-        return .{ .{ .v = r, .kind = left.kind }, .{ .v = overflowed, .kind = boolean } };
+        return .{ .{ .v = r, .kind = left.kind }, overflowed };
     }
 
     /// `left op right` clamped to the bounds of the type: the bound the exact result went past when it overflowed.
@@ -1722,7 +1865,7 @@ const Body = struct {
         const zero = try b.constant(0);
         const clamp = b.label();
         const join = b.label();
-        try b.goIf(.ne, overflowed.v, zero, clamp, join);
+        try b.goIf(overflowed.cond, overflowed.x, overflowed.y, clamp, join);
         try b.bind(clamp);
         const max: i64 = if (info.bits >= 64)
             (if (info.signed) std.math.maxInt(i64) else -1)
@@ -2910,6 +3053,13 @@ const Body = struct {
             .goto => |goto| try b.jump(goto.target),
             .switch_int => |*switch_int| {
                 if (function.decided(b.u.source, &b.mir.blocks[b.at.?.block])) |only| return b.jump(only);
+                if (b.fused) |c| {
+                    b.fused = null;
+                    const branch = switch_int.branches[0];
+                    const target = Ref.of(.block, branch.target.index());
+                    const otherwise = Ref.of(.block, switch_int.otherwise.index());
+                    return if (branch.value == 0) b.goIf(c.cond, c.x, c.y, otherwise, target) else b.goIf(c.cond, c.x, c.y, target, otherwise);
+                }
                 const discr_read = try b.read(&switch_int.discr);
                 if (try b.wideIn(discr_read)) |wide| {
                     const lo, const hi = wide.halves;
@@ -3043,10 +3193,16 @@ const Body = struct {
     /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
     fn lowerAssert(b: *Body, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
         if (!function.checked(b.u.source, assert)) return b.jump(assert.target);
-        const cond = try b.scalarOf(&assert.cond, .bool);
-        const zero = try b.constant(0);
         const failed = b.label();
-        try b.goIf(if (assert.expected) .ne else .eq, cond.v, zero, Ref.of(.block, assert.target.index()), failed);
+        const passed = Ref.of(.block, assert.target.index());
+        if (b.fused) |c| {
+            b.fused = null;
+            if (assert.expected) try b.goIf(c.cond, c.x, c.y, passed, failed) else try b.goIf(c.cond, c.x, c.y, failed, passed);
+        } else {
+            const cond = try b.scalarOf(&assert.cond, .bool);
+            const zero = try b.constant(0);
+            try b.goIf(if (assert.expected) .ne else .eq, cond.v, zero, passed, failed);
+        }
         try b.bind(failed);
         var args: std.ArrayList(VReg) = .empty;
         switch (assert.msg) {

@@ -1,16 +1,21 @@
-"""Unoptimized builds of Forge's single-file benchmark programs, head to head on one host: zrust before and after T29,
-stock rustc, and Forge's code generator. Per program and build: compile wall, CPU and peak RSS (wait4), executable
-size; then interleaved runs of every executable, whose output must be stock rustc's.
+"""Unoptimized builds of Forge's single-file benchmark programs, head to head on one host: zrust before and after a
+change (T29, T30), stock rustc, and Forge's code generator. Per program and build: compile wall, CPU and peak RSS
+(wait4), executable size; then interleaved runs of every executable, whose output must be stock rustc's.
 
-`after` is the zrust checkout this file is in (built with `mise run build`); `before` is `main` at BEFORE, which this
-script extracts with `git archive` into a new temporary directory and builds there. Forge is a checkout of
-FORGE_COMMIT at FORGE with its code generator built (`cargo build --release`) at FORGE_DYLIB; its programs are FORGE/bench/programs,
-and it runs on the nightly it pins. Nothing given on the command line names a path: the one argument is the number of
-runs (3 by default). FORGE is a checkout next to this one; edit it and FORGE_DYLIB for another place.
+`after` is the zrust checkout this file is in (built with `mise run build`); `before` is a commit from BEFORES, which
+this script extracts with `git archive` into a new temporary directory and builds there. Forge is a checkout of
+FORGE_COMMIT at FORGE with its code generator built (`cargo build --release`) at FORGE_DYLIB; its programs are
+FORGE/bench/programs, and it runs on the nightly it pins. Nothing given on the command line names a path: the first
+argument is the number of runs (3 by default), the second the name of the `before` build in BEFORES (`main` by
+default). FORGE is a checkout next to this one; edit it and FORGE_DYLIB for another place.
 """
 import hashlib, json, os, statistics, subprocess, sys, tempfile, time
 
-BEFORE = "688bacca2d4666fd0ed7ca20bf619b5194988581"
+# The commits a change is measured against, by name: the command line picks one and never gives git a value of its own.
+BEFORES = {
+    "main": "688bacca2d4666fd0ed7ca20bf619b5194988581",  # T29 against main
+    "t29": "602184385ed13aee146ce88d7e8bfdd13f184e9d",  # T30 against T29
+}
 FORGE_COMMIT = "7c42b09e87f35f09ba536f9d76fa8e2b1b920615"
 STOCK = "+nightly-2026-11-24"
 FORGE_NIGHTLY = "+nightly-2026-11-13"
@@ -22,13 +27,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
 FORGE = os.path.join(os.path.dirname(ROOT), "forge")
 FORGE_DYLIB = os.path.join(FORGE, "target", "release", "librustc_codegen_forge.dylib")
 PROGRAMS = os.path.join(FORGE, "bench", "programs")
+runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+name = sys.argv[2] if len(sys.argv) > 2 else "main"
+if name not in BEFORES:
+    sys.exit(f"measure: no `before` build named `{name}`; one of {', '.join(BEFORES)}")
+BEFORE = BEFORES[name]
 if not os.path.isfile(os.path.join(ROOT, "zig-out", "bin", "zrust")):
     sys.exit(f"measure: no zig-out/bin/zrust in {ROOT}; run `mise run build` there")
 head = subprocess.run(["git", "-C", FORGE, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout
 if head.strip() != FORGE_COMMIT or not os.path.isfile(FORGE_DYLIB):
     sys.exit(f"measure: {FORGE} is not Forge at {FORGE_COMMIT} with its code generator built")
-runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-out = tempfile.mkdtemp(prefix="t29-measure-")
+out = tempfile.mkdtemp(prefix="head-to-head-")
 before = os.path.join(out, "before")
 os.mkdir(before)
 archive = subprocess.run(["git", "-C", ROOT, "archive", BEFORE], capture_output=True, check=True).stdout
