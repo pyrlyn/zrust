@@ -101,6 +101,20 @@ that a shift by 0 needs is made as one by 1 and one by the rest, since targets d
 (loads and stores of a register's worth) and `sqrt` of `f32` and `f64` (the C library's). Of another type (a 128-bit
 integer, `f16`, a larger swap) the body is called as before, so none of them makes a unit refused.
 
+**`#[inline(always)]` callees lowered in place.** LLVM runs its `AlwaysInliner` at every optimization level, and
+rustc gives an `#[inline(always)]` function a copy in the unit of each caller even at opt-level 0 so that LLVM can.
+zjit does the same with that copy (`inlinable`, `lowerInlined`): the body of a callee marked `always` (or `force`)
+that the unit defines is lowered where the call is, in a `Frame` of its own. Its arguments are written to its own
+locals, which `registerLocals` of its body keeps in registers or slots. Its blocks are labels of the caller's
+function (`blockRef`). Its `return` writes the call's destination and goes to the call's target. A call in it that
+unwinds and leaves that to its caller does what unwinding out of the call did (`unwindingOut`). Its instructions
+are at the position of the call, as code that MIR inlined is. A callee is called rather than inlined in these cases:
+it is not to be optimized; it has target features of its own; it is passed its caller's location; it has cleanup
+blocks or calls `catch_unwind` (a landing pad of its own); it is already being inlined further out (recursion); it
+is more than `inline_depth_max` (8) calls deep; or its body has more than `inline_statements_max` (256) statements.
+rustc's own MIR inliner cannot do this at opt-level 0: it runs before monomorphization, where the `T::lt` that
+`core`'s sort calls is not yet a function.
+
 **No text in between.** `lower` in `zjit/body.zig` builds the function zjit compiles (`ir.Func`) through zjit's own
 builder: `addBlock` and `emit` for the instructions, `addSlot` for the frame, `symbol` for what is called or addressed,
 `addLoc` for source positions. `Module.addFunc` then compiles it. A body used to be written as zjit's text IR and read

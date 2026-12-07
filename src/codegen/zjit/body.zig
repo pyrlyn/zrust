@@ -33,6 +33,10 @@ const unresumed = 0;
 
 /// Copies of up to this many bytes are made of loads and stores; longer ones call `memcpy`.
 const inline_copy_max = 64;
+/// How many calls deep, and how many statements and terminators a callee's body has at most, for it to be lowered in
+/// place of its call (`Body.inlinable`).
+const inline_depth_max = 8;
+const inline_statements_max = 256;
 /// Bytes in a word, a pointer and a general-purpose register.
 const word = zjit.pointer_bytes;
 /// Integer argument registers of AAPCS64: arguments past them go on the stack.
@@ -508,6 +512,24 @@ const Body = struct {
     /// comparison it left.
     fusing: bool = false,
     fused: ?Condition = null,
+    /// The call whose callee's body is being lowered in its place (`lowerInlined`), null in the function's own body.
+    frame: ?*const Frame = null,
+
+    /// A callee's body lowered where it is called: where its blocks and its result are, and what the call was.
+    const Frame = struct {
+        /// The label of the callee's first block; the others follow it (`blockRef`).
+        first_label: u32,
+        /// Where the call goes on once the callee returns, and the place its result goes to.
+        after: u32,
+        destination: Place,
+        /// What an unwinding call of the callee that leaves it to its caller does: what unwinding out of the call did.
+        unwind: schema.UnwindAction,
+        /// The position of the call, which the callee's instructions are at (`locate`).
+        site: ?Position,
+        symbol: schema.SymbolId,
+        depth: u32,
+        outer: ?*const Frame,
+    };
 
     const Current = union(enum) {
         none,
@@ -933,7 +955,7 @@ const Body = struct {
 
     /// The landing pad of a call that may unwind, if anything is to be done when it does (`Function.callOrInvoke`).
     fn padFor(b: *Body, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) codegen.Error!?u32 {
-        const action: @FieldType(Pad, "action") = switch (function.unwindOf(fn_abi, unwind)) {
+        const action: @FieldType(Pad, "action") = switch (b.unwindingOut(fn_abi, unwind)) {
             // Nothing is done when the callee unwinds: the unwind tables take it on to the caller.
             .@"continue", .@"unreachable" => return null,
             .cleanup => |cleanup| .{ .cleanup = cleanup.target },
@@ -944,6 +966,14 @@ const Body = struct {
         const pad_label: u32 = @intCast(b.pads.items.len);
         try b.pads.append(b.u.arena, .{ .label = pad_label, .action = action });
         return pad_label;
+    }
+
+    /// What unwinding out of a callee of this ABI does. In a callee's body lowered in place, unwinding out of it is
+    /// what unwinding out of the call of it did: that body has no cleanup of its own (`inlinable`).
+    fn unwindingOut(b: *const Body, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) schema.UnwindAction {
+        const action = function.unwindOf(fn_abi, unwind);
+        if (b.frame) |frame| if (action == .@"continue") return frame.unwind;
+        return action;
     }
 
     /// The memory the landing pads of the function leave what they caught in.
@@ -1418,6 +1448,8 @@ const Body = struct {
     /// that brought it in is, the place of the frame it runs in.
     fn locate(b: *Body, written: schema.SpanId, scope: ?schema.ScopeId) codegen.Error!void {
         if (b.u.source.debug == null) return;
+        // A callee's body lowered in place is at its call, as one that MIR inlined is (`lowerInlined`).
+        if (b.frame != null) return;
         var id = written;
         var at = scope;
         while (at) |current| : (at = b.mir.scopes[current.index()].parent) {
@@ -3041,7 +3073,17 @@ const Body = struct {
     // ---- Terminators ----------------------------------------------------------------------------------------------
 
     fn jump(b: *Body, target: schema.BlockId) codegen.Error!void {
-        try b.goTo(Ref.of(.block, target.index()));
+        try b.goTo(b.blockRef(target));
+    }
+
+    /// The jump target of a block of the body being lowered: of the function's own, or of a callee's in its frame.
+    fn blockRef(b: *const Body, target: schema.BlockId) u32 {
+        return blockRefAt(b, target.index());
+    }
+
+    fn blockRefAt(b: *const Body, index: usize) u32 {
+        const frame = b.frame orelse return Ref.of(.block, index);
+        return Ref.of(.label, frame.first_label + index);
     }
 
     fn lowerTerminator(b: *Body, terminator: *const schema.Terminator) codegen.Error!void {
@@ -3052,8 +3094,8 @@ const Body = struct {
                 if (b.fused) |c| {
                     b.fused = null;
                     const branch = switch_int.branches[0];
-                    const target = Ref.of(.block, branch.target.index());
-                    const otherwise = Ref.of(.block, switch_int.otherwise.index());
+                    const target = b.blockRef(branch.target);
+                    const otherwise = b.blockRef(switch_int.otherwise);
                     return if (branch.value == 0) b.goIf(c.cond, c.x, c.y, otherwise, target) else b.goIf(c.cond, c.x, c.y, target, otherwise);
                 }
                 const discr_read = try b.read(&switch_int.discr);
@@ -3066,7 +3108,7 @@ const Body = struct {
                         try b.goIf(.eq, lo, want_lo, low_matches, next);
                         try b.bind(low_matches);
                         const want_hi = try b.constant(@bitCast(@as(u64, @truncate(branch.value >> 64))));
-                        try b.goIf(.eq, hi, want_hi, Ref.of(.block, branch.target.index()), next);
+                        try b.goIf(.eq, hi, want_hi, b.blockRef(branch.target), next);
                         try b.bind(next);
                     }
                     return b.jump(switch_int.otherwise);
@@ -3082,12 +3124,15 @@ const Body = struct {
                 for (switch_int.branches) |branch| {
                     const value = try b.constant(try b.truncated(branch.value, info));
                     const next = b.label();
-                    try b.goIf(.eq, discr.v, value, Ref.of(.block, branch.target.index()), next);
+                    try b.goIf(.eq, discr.v, value, b.blockRef(branch.target), next);
                     try b.bind(next);
                 }
                 try b.jump(switch_int.otherwise);
             },
-            .@"return" => try b.lowerReturn(),
+            .@"return" => if (b.frame) |frame| {
+                try b.write(frame.destination, try b.readPlace(b.locals[0]));
+                try b.goTo(frame.after);
+            } else try b.lowerReturn(),
             // The program is wrong to get here; stopping it is one of the things it may then do.
             .@"unreachable" => try b.trap(),
             .assert => |*assert| try b.lowerAssert(assert),
@@ -3190,7 +3235,7 @@ const Body = struct {
     fn lowerAssert(b: *Body, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
         if (!function.checked(b.u.source, assert)) return b.jump(assert.target);
         const failed = b.label();
-        const passed = Ref.of(.block, assert.target.index());
+        const passed = b.blockRef(assert.target);
         if (b.fused) |c| {
             b.fused = null;
             if (assert.expected) try b.goIf(c.cond, c.x, c.y, passed, failed) else try b.goIf(c.cond, c.x, c.y, failed, passed);
@@ -3240,7 +3285,7 @@ const Body = struct {
                 try b.load(glue, .word, vtable, 0);
                 const zero = try b.constant(0);
                 const dropping = b.label();
-                try b.goIf(.eq, glue, zero, Ref.of(.block, drop.target.index()), dropping);
+                try b.goIf(.eq, glue, zero, b.blockRef(drop.target), dropping);
                 try b.bind(dropping);
                 try b.callScalars(.{ .address = .{ .v = glue, .fn_abi = &b.u.source.fn_abis[virtual.abi.index()] } }, &.{address}, drop.unwind);
             },
@@ -3282,6 +3327,7 @@ const Body = struct {
         if (call.callee == .intrinsic and call.callee.intrinsic.fallback != null) {
             if (try b.lowerWithoutFallback(call, &call.callee.intrinsic)) return;
         }
+        if (b.inlinable(call)) |callee| return b.lowerInlined(call, callee);
         const fn_abi = function.calledThrough(u.source, call) orelse switch (call.callee) {
             .intrinsic => |*intrinsic| return b.lowerIntrinsic(call, intrinsic),
             .llvm_intrinsic => |intrinsic| return b.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
@@ -3733,6 +3779,109 @@ const Body = struct {
         }
         const target = call.target orelse return b.deadEnd();
         try b.jump(target);
+    }
+
+    /// The function a call is made to, if its body is lowered in place of the call: what LLVM's `AlwaysInliner` does at
+    /// every optimization level for a callee marked `#[inline(always)]`, which rustc then gives a copy of in the unit
+    /// of each caller. Not a callee that is not to be optimized, that has target features of its own, that is passed
+    /// its caller's location, that has cleanup blocks or catches what unwinds (a landing pad of its own), or that is
+    /// already being lowered in place further out (recursion); not past `inline_depth_max` calls deep or a body of more
+    /// than `inline_statements_max` statements, which bound how much one call can grow its caller.
+    fn inlinable(b: *const Body, call: *const @FieldType(schema.TerminatorKind, "call")) ?*const schema.Function {
+        const u = b.u;
+        const symbol = switch (call.callee) {
+            .direct => |direct| direct.symbol,
+            else => return null,
+        };
+        const item = u.bodies[symbol.index()] orelse return null;
+        const attrs = switch (u.source.symbols[symbol.index()].kind) {
+            .@"fn" => |kind| &u.source.fn_attrs[kind.attrs.index()],
+            .static => return null,
+        };
+        if (attrs.@"inline" != .always and attrs.@"inline" != .force) return null;
+        if (attrs.optimize == .none or attrs.target_features.len != 0) return null;
+        if (item.track_caller or call.caller_location != null or call.target == null) return null;
+        const callee = &item.body;
+        if (callee.arg_count != call.args.len or callee.locals.len <= callee.arg_count) return null;
+        var depth: u32 = 0;
+        var outer = b.frame;
+        while (outer) |frame| : (outer = frame.outer) {
+            if (frame.symbol == symbol) return null;
+            depth += 1;
+        }
+        if (depth >= inline_depth_max) return null;
+        var statements: usize = 0;
+        for (callee.blocks) |*block| {
+            if (block.cleanup) return null;
+            statements += block.statements.len + 1;
+            switch (block.terminator.kind) {
+                .@"resume" => return null,
+                .call => |*inner| if (inner.callee == .intrinsic and std.mem.eql(u8, inner.callee.intrinsic.name, "catch_unwind")) return null,
+                else => {},
+            }
+        }
+        if (statements > inline_statements_max) return null;
+        return item;
+    }
+
+    /// Lowers the body of `item` in place of a call of it (`inlinable`). Its arguments are written to locals of its
+    /// own, as a call would pass them; its blocks get labels of their own; its `return` writes the result to the
+    /// call's destination and goes on to the call's target. Its instructions are at the position of the call: zjit's
+    /// line tables have no frames for inlined calls (`locate`).
+    fn lowerInlined(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call"), item: *const schema.Function) codegen.Error!void {
+        const u = b.u;
+        const callee = &item.body;
+        // What the call names, read in the caller's body.
+        const destination = try b.placeOf(&call.destination);
+        const values = try u.arena.alloc(Read, call.args.len);
+        for (call.args, values) |*operand, *value| value.* = try b.read(operand);
+        const fn_abi = function.calledThrough(u.source, call) orelse return b.malformed("a call without an ABI", .{});
+        const frame: Frame = .{
+            .first_label = b.labels,
+            .after = b.blockRef(call.target.?),
+            .destination = destination,
+            .unwind = b.unwindingOut(fn_abi, call.unwind),
+            .site = b.lines.pending orelse b.lines.last,
+            .symbol = call.callee.direct.symbol,
+            .depth = if (b.frame) |outer| outer.depth + 1 else 1,
+            .outer = b.frame,
+        };
+        b.labels += b.fit(u32, callee.blocks.len);
+
+        const saved = .{ b.mir, b.locals, b.mentions, b.second_reads, b.frame, b.at, b.fused, b.fusing };
+        defer b.mir, b.locals, b.mentions, b.second_reads, b.frame, b.at, b.fused, b.fusing = saved;
+        b.mir = callee;
+        b.frame = &frame;
+        const in_registers = try b.registerLocals();
+        const locals = try u.arena.alloc(Place, callee.locals.len);
+        for (callee.locals, locals, in_registers, 0..) |declared, *place, keep, index| {
+            place.* = if (keep) try b.held(declared.ty) else try b.local(declared.ty);
+            if (index >= 1 and index <= callee.arg_count) try b.write(place.*, values[index - 1]);
+        }
+        b.locals = locals;
+        try b.goTo(b.blockRefAt(0));
+
+        const live = try b.reachable();
+        for (callee.blocks, live, 0..) |*block, is_live, index| {
+            try b.startBlock(b.blockRefAt(index));
+            if (!is_live) {
+                try b.goTo(b.blockRefAt(index));
+                continue;
+            }
+            // Each block of the callee says where the call is: the block written before it need not run before it.
+            b.lines.block();
+            if (frame.site) |site| b.lines.statement(site);
+            b.fused = null;
+            const fuse = b.fusible(block);
+            for (block.statements, 0..) |*statement, statement_index| {
+                b.at = .{ .block = index, .statement = statement_index };
+                b.fusing = fuse and statement_index + 1 == block.statements.len;
+                try b.lowerStatement(statement);
+                b.fusing = false;
+            }
+            b.at = .{ .block = index, .statement = block.statements.len };
+            try b.lowerTerminator(&block.terminator);
+        }
     }
 
     /// An intrinsic that has a body of its own, built in a few instructions rather than called: what LLVM does at
