@@ -92,6 +92,15 @@ branches on the comparison itself (`fusible`). The same holds for the overflow f
 registers that only the `assert` after it reads, which is how every `+`, `-` and `*` under overflow checks ends. A
 boolean that is made is still a branch to a 1 or a 0 (`compare`).
 
+**Intrinsics built in place.** An intrinsic that has a body in `core` is called like any function, except the ones
+`lowerWithoutFallback` builds itself, the way LLVM does at every optimization level: `cold_path` (nothing),
+`is_val_statically_known` (false), `integer_min` and `integer_max` (a branch), `disjoint_bitor` (an `or`),
+`rotate_left`, `rotate_right`, `unchecked_funnel_shl` and `unchecked_funnel_shr` (shifts: the shift by the whole width
+that a shift by 0 needs is made as one by 1 and one by the rest, since targets differ on it),
+`select_unpredictable` (a branch, both values read before it), `typed_swap_nonoverlapping` of at most 64 bytes
+(loads and stores of a register's worth) and `sqrt` of `f32` and `f64` (the C library's). Of another type (a 128-bit
+integer, `f16`, a larger swap) the body is called as before, so none of them makes a unit refused.
+
 **No text in between.** `lower` in `zjit/body.zig` builds the function zjit compiles (`ir.Func`) through zjit's own
 builder: `addBlock` and `emit` for the instructions, `addSlot` for the frame, `symbol` for what is called or addressed,
 `addLoc` for source positions. `Module.addFunc` then compiles it. A body used to be written as zjit's text IR and read
@@ -146,7 +155,8 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   inline assembly and LLVM intrinsics.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
-  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
+  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
+  "Intrinsics built in place").
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, an integer narrower than 64 bits passed on the stack (Apple packs those; zjit gives every stack

@@ -3279,6 +3279,9 @@ const Body = struct {
 
     fn lowerCall(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const u = b.u;
+        if (call.callee == .intrinsic and call.callee.intrinsic.fallback != null) {
+            if (try b.lowerWithoutFallback(call, &call.callee.intrinsic)) return;
+        }
         const fn_abi = function.calledThrough(u.source, call) orelse switch (call.callee) {
             .intrinsic => |*intrinsic| return b.lowerIntrinsic(call, intrinsic),
             .llvm_intrinsic => |intrinsic| return b.unsupported("the LLVM intrinsic `{s}`", .{intrinsic.name}),
@@ -3730,6 +3733,162 @@ const Body = struct {
         }
         const target = call.target orelse return b.deadEnd();
         try b.jump(target);
+    }
+
+    /// An intrinsic that has a body of its own, built in a few instructions rather than called: what LLVM does at
+    /// every optimization level, where zjit would call a function that calls another for one shift or comparison.
+    /// False, with nothing emitted, for one zjit leaves to its body: another intrinsic, or a type it does not take
+    /// (a 128-bit integer, `f16`, a swap of many bytes).
+    fn lowerWithoutFallback(
+        b: *Body,
+        call: *const @FieldType(schema.TerminatorKind, "call"),
+        intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
+    ) codegen.Error!bool {
+        const Built = enum { cold_path, is_val_statically_known, integer_min, integer_max, disjoint_bitor, rotate_left, rotate_right, unchecked_funnel_shl, unchecked_funnel_shr, select_unpredictable, typed_swap_nonoverlapping, sqrt };
+        const name = intrinsic.name;
+        const built = std.meta.stringToEnum(Built, name) orelse return false;
+        const args = call.args;
+        const expected: usize = switch (built) {
+            .cold_path => 0,
+            .is_val_statically_known, .sqrt => 1,
+            .integer_min, .integer_max, .disjoint_bitor, .rotate_left, .rotate_right, .typed_swap_nonoverlapping => 2,
+            .unchecked_funnel_shl, .unchecked_funnel_shr, .select_unpredictable => 3,
+        };
+        if (args.len != expected) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
+        // The type the intrinsic is about, where the choice depends on it.
+        const kind: ?schema.Scalar = switch (built) {
+            .cold_path, .is_val_statically_known, .select_unpredictable, .typed_swap_nonoverlapping => null,
+            else => b.heldKind(try typeArg(b, intrinsic, name)) orelse return false,
+        };
+        switch (built) {
+            .integer_min, .integer_max, .rotate_left, .rotate_right, .unchecked_funnel_shl, .unchecked_funnel_shr => {
+                if (kind.?.primitive != .int) return false;
+            },
+            .disjoint_bitor => if (kind.?.primitive != .int and kind.?.primitive != .bool) return false,
+            .sqrt => if (kind.?.primitive != .float) return false,
+            .typed_swap_nonoverlapping => if ((try b.sized(try typeArg(b, intrinsic, name), "a swap")).size > inline_copy_max) return false,
+            else => {},
+        }
+        const destination = try b.placeOf(&call.destination);
+        switch (built) {
+            // A hint for the layout of the code, which zjit does not move.
+            .cold_path => {},
+            // zjit knows no value while it compiles.
+            .is_val_statically_known => {
+                const answer: Value = .{ .v = try b.constant(0), .kind = try b.scalarAt(destination, "an answer") };
+                try b.write(destination, .{ .scalar = answer });
+            },
+            .integer_min, .integer_max => {
+                const x = try b.scalarOf(&args[0], .int);
+                const y = try b.scalarOf(&args[1], .int);
+                // Both are extended as their type is, so a comparison of the registers is one of the values.
+                const less: ir.CondCode = if ((try b.intInfo(kind.?)).signed) .lt else .ult;
+                const smaller = if (built == .integer_min) x.v else y.v;
+                const larger = if (built == .integer_min) y.v else x.v;
+                try b.write(destination, .{ .scalar = .{ .v = try b.choose(less, x.v, y.v, smaller, larger), .kind = kind.? } });
+            },
+            // The bits of the two are disjoint, so `or` is what adding them would give; it keeps the extension too.
+            .disjoint_bitor => {
+                const x = try b.scalarOf(&args[0], null);
+                const y = try b.scalarOf(&args[1], null);
+                try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"or", x.v, y.v), .kind = kind.? } });
+            },
+            .rotate_left, .rotate_right, .unchecked_funnel_shl, .unchecked_funnel_shr => {
+                const info = try b.intInfo(kind.?);
+                const rotate = built == .rotate_left or built == .rotate_right;
+                const high = try b.scalarOf(&args[0], .int);
+                const low = if (rotate) high else try b.scalarOf(&args[1], .int);
+                const amount = try b.scalarOf(&args[if (rotate) 1 else 2], .int);
+                // A rotation by any amount is one by the amount modulo the width; a funnel shift is promised one less
+                // than the width.
+                const shift = if (rotate) try b.arithImm(.@"and", amount.v, info.bits - 1) else amount.v;
+                const left = built == .rotate_left or built == .unchecked_funnel_shl;
+                const shifted = try b.funnel(left, high.v, low.v, shift, info.bits);
+                try b.write(destination, .{ .scalar = .{ .v = shifted, .kind = kind.? } });
+            },
+            // Both values are read before the branch, and whichever is not chosen is forgotten, as the body does.
+            .select_unpredictable => {
+                const chosen = try b.scalarOf(&args[0], .bool);
+                const yes = try b.read(&args[1]);
+                const no = try b.read(&args[2]);
+                const then = b.label();
+                const otherwise = b.label();
+                const join = b.label();
+                try b.goIf(.ne, chosen.v, try b.constant(0), then, otherwise);
+                try b.bind(then);
+                try b.write(destination, yes);
+                try b.goTo(join);
+                try b.bind(otherwise);
+                try b.write(destination, no);
+                try b.goTo(join);
+                try b.bind(join);
+            },
+            // Two values that do not overlap, swapped a register's worth at a time.
+            .typed_swap_nonoverlapping => {
+                const size = (try b.sized(try typeArg(b, intrinsic, name), "a swap")).size;
+                const x = try b.scalarOf(&args[0], .pointer);
+                const y = try b.scalarOf(&args[1], .pointer);
+                var done: u64 = 0;
+                for ([_]u64{ 8, 4, 2, 1 }) |bytes| {
+                    const how = Access.int(bytes, false).?;
+                    while (size - done >= bytes) : (done += bytes) {
+                        const from_x = b.vreg();
+                        const from_y = b.vreg();
+                        try b.load(from_x, how, x.v, done);
+                        try b.load(from_y, how, y.v, done);
+                        try b.store(how, x.v, done, from_y);
+                        try b.store(how, y.v, done, from_x);
+                    }
+                }
+            },
+            // The C library's, which the body calls through `libm` too.
+            .sqrt => {
+                const x = try b.scalarOf(&args[0], .float);
+                const t = try b.tyOf(kind.?);
+                const root = try b.callC(if (t == .f32) "sqrtf" else "sqrt", &.{x.v}, t);
+                try b.write(destination, .{ .scalar = .{ .v = root, .kind = kind.? } });
+            },
+        }
+        const target = call.target orelse {
+            try b.deadEnd();
+            return true;
+        };
+        try b.jump(target);
+        return true;
+    }
+
+    /// `x` where `a cond b` holds, `y` otherwise.
+    fn choose(b: *Body, cond: ir.CondCode, a: VReg, c: VReg, x: VReg, y: VReg) codegen.Error!VReg {
+        const result = b.vreg();
+        const yes = b.label();
+        const no = b.label();
+        const join = b.label();
+        try b.goIf(cond, a, c, yes, no);
+        try b.bind(yes);
+        try b.emit(.{ .copy = .{ .dst = result, .src = x } });
+        try b.goTo(join);
+        try b.bind(no);
+        try b.emit(.{ .copy = .{ .dst = result, .src = y } });
+        try b.goTo(join);
+        try b.bind(join);
+        return result;
+    }
+
+    /// The low `bits` of `high:low`, the two side by side, shifted left (the high half of the result) or right (the
+    /// low half) by `shift`, which is less than `bits`. The bits above the type are left as they come: a store to
+    /// the destination narrows and extends them.
+    fn funnel(b: *Body, left: bool, high: VReg, low: VReg, shift: VReg, bits: u32) codegen.Error!VReg {
+        // The bits of the type alone: a signed value was loaded extended.
+        const mask: i64 = if (bits >= 64) -1 else @bitCast((@as(u64, 1) << @intCast(bits)) - 1);
+        // `bits - shift` is the width when the shift is 0, a shift no instruction makes the same way on every
+        // target: one bit, then the rest.
+        const rest = try b.arith(.sub, try b.constant(bits - 1), shift);
+        if (left) {
+            const bottom = try b.arithImm(.shr, try b.arithImm(.@"and", low, mask), 1);
+            return b.arith(.@"or", try b.arith(.shl, high, shift), try b.arith(.shr, bottom, rest));
+        }
+        const top = try b.arithImm(.shl, high, 1);
+        return b.arith(.@"or", try b.arith(.shr, try b.arithImm(.@"and", low, mask), shift), try b.arith(.shl, top, rest));
     }
 
     /// The few intrinsics without a body that zjit builds itself; the rest are refused.
