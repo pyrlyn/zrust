@@ -2730,6 +2730,16 @@ const Body = struct {
                     try b.load(low, .word, base, disp);
                     return .{ .v = low, .kind = to };
                 }
+                if (isWide(multiple.tag)) {
+                    // A tag of 128 bits in a niche (`Option<NonZero<u128>>`): the distance is taken in both halves.
+                    _ = try b.intInfo(to);
+                    const niche = multiple.tag_encoding.niche;
+                    const distance = try b.wideSub(try b.halves(address), .{
+                        try b.constant(@bitCast(@as(u64, @truncate(niche.niche_start)))),
+                        try b.constant(@bitCast(@as(u64, @truncate(niche.niche_start >> 64)))),
+                    });
+                    return b.variantInNiche(niche, distance[0], distance[1], to);
+                }
                 const tag = try b.loadScalar(address, multiple.tag);
                 const tag_info = try b.intInfo(multiple.tag);
                 switch (multiple.tag_encoding) {
@@ -2737,29 +2747,41 @@ const Body = struct {
                     // into the place takes the width of the discriminant.
                     .direct => return .{ .v = tag.v, .kind = to },
                     .niche => |niche| {
-                        if (niche.last_niche_variant < niche.first_niche_variant) return b.malformed("a niche that stands for no variant", .{});
                         // How far the tag is past the first value that stands for a variant, wrapping in the width of
                         // the tag, so that a value before that one ends up above the last as well.
                         const start = try b.constant(@bitCast(@as(u64, @truncate(niche.niche_start))));
                         var distance = try b.arith(.sub, tag.v, start);
                         if (tag_info.bits < 64) distance = try b.extend(distance, .{ .bits = tag_info.bits, .signed = false });
-                        const last = try b.constant(niche.last_niche_variant - niche.first_niche_variant);
-                        const result = b.vreg();
-                        const inside = b.label();
-                        const join = b.label();
-                        try b.emit(.{ .@"const" = .{ .dst = result, .imm = niche.untagged_variant } });
-                        try b.goIf(.ule, distance, last, inside, join);
-                        try b.bind(inside);
-                        try b.emit(.{ .arith = .{ .op = .add, .dst = result, .a = distance, .b = try b.constant(niche.first_niche_variant) } });
-                        try b.goTo(join);
-                        try b.bind(join);
-                        return .{ .v = result, .kind = to };
+                        return b.variantInNiche(niche, distance, null, to);
                     },
                 }
             },
             // No value of the type exists, so the code that reads one is never run.
             .empty => return .{ .v = try b.constant(0), .kind = to },
         }
+    }
+
+    /// The variant a tag in a niche stands for, from how far the tag is past the first value that stands for a
+    /// variant: `distance`, and above it `high` when the tag is wider than a register.
+    fn variantInNiche(b: *Body, niche: @FieldType(schema.TagEncoding, "niche"), distance: VReg, high: ?VReg, to: schema.Scalar) codegen.Error!Value {
+        if (niche.last_niche_variant < niche.first_niche_variant) return b.malformed("a niche that stands for no variant", .{});
+        const last = try b.constant(niche.last_niche_variant - niche.first_niche_variant);
+        const result = b.vreg();
+        const inside = b.label();
+        const join = b.label();
+        try b.emit(.{ .@"const" = .{ .dst = result, .imm = niche.untagged_variant } });
+        if (high) |above| {
+            // The variants are numbered in 32 bits, so a distance with anything in its upper half is past the last.
+            const low = b.label();
+            try b.goIf(.eq, above, try b.constant(0), low, join);
+            try b.bind(low);
+        }
+        try b.goIf(.ule, distance, last, inside, join);
+        try b.bind(inside);
+        try b.emit(.{ .arith = .{ .op = .add, .dst = result, .a = distance, .b = try b.constant(niche.first_niche_variant) } });
+        try b.goTo(join);
+        try b.bind(join);
+        return .{ .v = result, .kind = to };
     }
 
     /// Makes the enum in a place the variant the place is seen as (`Function.setDiscriminant`, `enums.tag`).
@@ -2788,9 +2810,8 @@ const Body = struct {
                 };
                 if (multiple.tag.primitive == .float) return b.malformed("a tag that is a float", .{});
                 const address = try b.tagOf(place, multiple.tag_field, multiple.tag);
-                if (isWide(multiple.tag) and multiple.tag_encoding == .direct) {
+                if (isWide(multiple.tag)) {
                     // The full tag (not just its discriminant's low bits) is stored in the enum.
-                    // Wide niche decoding is a separate case and remains unsupported.
                     return b.storeHalves(address, .{
                         try b.constant(@bitCast(@as(u64, @truncate(pattern)))),
                         try b.constant(@bitCast(@as(u64, @truncate(pattern >> 64)))),
