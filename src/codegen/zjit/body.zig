@@ -2219,9 +2219,11 @@ const Body = struct {
                 switch (array.count) {
                     .fixed => |count| {
                         const valid = if (c.from_end) c.offset != 0 and c.offset <= count else c.offset < count;
-                        if (!valid) return b.malformed("element {d} of an array of {d}", .{ c.offset, count });
-                        const index = if (c.from_end) count - c.offset else c.offset;
-                        break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                        const index = if (c.from_end) count -% c.offset else c.offset;
+                        if (valid) break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                        // An index out of bounds is behind a bounds check that always panics (see `function.zig`). It
+                        // is computed at run time: as a displacement it may not fit in 32 bits.
+                        break :at try b.elementAt(current, array, try b.constant(@bitCast(index)));
                     },
                     .carried => |len| {
                         const offset = try b.constant(@bitCast(c.offset));
