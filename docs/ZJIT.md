@@ -203,6 +203,9 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) are built the same way. `tests/run-pass/simd_lanes.rs` and
   `tests/run-pass/neon_bytes.rs` compare every one with the operation done on arrays. With these a build of tokio's
   tests has no codegen unit left for LLVM (`docs/perf/2026-12-t33-simd-lanes.md`).
+  A vector of `std::simd` whose lane count is no power of two (`Simd<u8, 3>`) has the layout of memory, its lanes
+  and no padding, and not that of a vector; its lanes are then found from the type, a struct of one array, in zjit
+  and in the LLVM lowering alike (`src/codegen/simd_lanes.zig`, `tests/run-pass/simd_odd_lanes.rs`).
 - Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
   wide pointers.
 - **Line tables.** Under `-g` every statement and call says its file, line and column (`loc`), and zjit writes DWARF 4

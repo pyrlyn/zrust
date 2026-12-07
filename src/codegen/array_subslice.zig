@@ -6,7 +6,8 @@ const schema = @import("../zrmir/schema.zig");
 pub const Resolved = struct { ty: schema.TypeId, layout: *const schema.Layout, offset: u64 };
 pub const Error = error{ Malformed, Unsupported };
 
-fn layoutOf(types: []const schema.Type, layouts: []const schema.Layout, id: schema.TypeId) Error!*const schema.Layout {
+/// The layout of a type, with both indices checked: the ZRMIR is read as it came.
+pub fn layoutOf(types: []const schema.Type, layouts: []const schema.Layout, id: schema.TypeId) Error!*const schema.Layout {
     if (id.index() >= types.len) return error.Malformed;
     const li = types[id.index()].layout orelse return error.Malformed;
     if (li.index() >= layouts.len) return error.Malformed;

@@ -349,6 +349,26 @@ floats!(f32x4, f32, i32, 4);
 floats!(f64x2, f64, i64, 2);
 floats!(f32x8, f32, i32, 8);
 
+// Lane counts that are no power of two: `Simd` is a packed vector, and rustc gives these the layout of memory, as
+// many bytes as the lanes take, where the vectors above have the layout of a vector.
+integers!(u8x3, u8, i8, 3, u8, i32);
+integers!(i8x5, i8, i8, 5, u8, u64);
+integers!(u8x6, u8, i8, 6, u8, i16);
+integers!(i8x7, i8, i8, 7, u8, u16);
+integers!(u8x12, u8, i8, 12, u16, i64);
+integers!(i8x63, i8, i8, 63, u64, i16);
+integers!(u16x3, u16, i16, 3, u8, i8);
+integers!(i16x5, i16, i16, 5, u8, u32);
+integers!(u32x3, u32, i32, 3, u8, i64);
+integers!(i32x7, i32, i32, 7, u8, u8);
+integers!(u64x3, u64, i64, 3, u8, i16);
+integers!(i64x5, i64, i64, 5, u8, u32);
+integers!(usizex3, usize, isize, 3, u8, u8);
+floats!(f32x3, f32, i32, 3);
+floats!(f64x3, f64, i64, 3);
+floats!(f32x5, f32, i32, 5);
+floats!(f64x7, f64, i64, 7);
+
 fn main() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     for _ in 0..200 {
@@ -374,6 +394,23 @@ fn main() {
         f32x4::check(&mut random);
         f64x2::check(&mut random);
         f32x8::check(&mut random);
+        u8x3::check(&mut random);
+        i8x5::check(&mut random);
+        u8x6::check(&mut random);
+        i8x7::check(&mut random);
+        u8x12::check(&mut random);
+        i8x63::check(&mut random);
+        u16x3::check(&mut random);
+        i16x5::check(&mut random);
+        u32x3::check(&mut random);
+        i32x7::check(&mut random);
+        u64x3::check(&mut random);
+        i64x5::check(&mut random);
+        usizex3::check(&mut random);
+        f32x3::check(&mut random);
+        f64x3::check(&mut random);
+        f32x5::check(&mut random);
+        f64x7::check(&mut random);
     }
     println!("SIMD lanes ok");
 }
