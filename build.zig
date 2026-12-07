@@ -396,7 +396,6 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&symbols.step);
     }
 
-
     if ((target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) or
         (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
     {
@@ -1451,6 +1450,16 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
+    // Saturating arithmetic of 128-bit integers: refused by name, not blamed on the ZRMIR.
+    const saturating = addZrustRustc(b, "refuse 128-bit saturating arithmetic under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/wide_saturating.rs"), flags);
+    saturating.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    saturating.addArg("-o");
+    _ = saturating.addOutputFileArg("wide_saturating");
+    saturating.expectStdErrMatch("of a 128-bit integer is not supported by zjit");
+    saturating.expectStdErrMatch("the intrinsic `saturating_");
+    saturating.expectExitCode(1);
+    step.dependOn(&saturating.step);
+
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
@@ -1501,9 +1510,12 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     const mixed_log = mixed.captureStdErr(.{});
     // `llvm_side` is refused for its cast and nothing else; `zjit_side` is not refused at all.
     const units = std.Build.Step.Run.create(b, "check that zjit compiles zjit_side and LLVM llvm_side");
-    units.addArgs(&.{ "sh", "-c",
+    units.addArgs(&.{
+        "sh", "-c",
         \\grep -q 'llvm_side.*the cast `float_to_int` to a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
-    , "sh" });
+        ,
+        "sh",
+    });
     units.addFileArg(mixed_log);
     units.expectExitCode(0);
     step.dependOn(&units.step);
