@@ -1,9 +1,13 @@
 //! Lowers one MIR body to zjit IR: an `ir.Func` built block by block, with no text in between.
 //!
-//! The lowering is the one of `function.zig` without LLVM: every local lives in a frame slot, and every use reads or
+//! The lowering is the one of `function.zig` without LLVM: a local lives in a frame slot, and every use reads or
 //! writes it there. A scalar is loaded into a virtual register as a 64-bit integer (extended as its type is signed or
 //! not) or as an `f32`/`f64`, worked on, and stored back with the width of its type, which is what wraps it. Anything
 //! else is so many bytes, copied from place to place.
+//!
+//! A scalar local that is only read and written, never borrowed or reached into, is no memory at all: it is kept in
+//! a virtual register of its own, in the form a load would give it (`registerLocals`). zjit does not optimize a
+//! function compiled into an object, so this is what keeps a loop counter out of memory in an unoptimized build.
 //!
 //! zjit has no instructions for some of what MIR does; those are built from the ones it has (comparisons into a
 //! boolean are branches, unsigned 64-bit division is a few signed steps). What cannot be built is refused.
@@ -37,6 +41,142 @@ const gp_arg_regs_aarch64 = 8;
 const f32_sign = 0x8000_0000;
 const f64_sign: i64 = std.math.minInt(i64);
 
+/// A local kept in a register: `v` holds its value as a load of `kind` from memory would give it, extended to 64
+/// bits.
+const Held = struct {
+    v: VReg,
+    kind: schema.Scalar,
+};
+
+/// How a body uses its locals, for `Body.registerLocals`: it clears `kept` of a local used as memory.
+const Uses = struct {
+    kept: []bool,
+    written: []bool,
+    /// In a cleanup block: no local it names is kept.
+    everything: bool = false,
+    /// Whether the body calls `catch_unwind`.
+    catches: bool = false,
+
+    const Context = enum {
+        /// Its value is read.
+        value,
+        /// A value is assigned to it.
+        written,
+        /// It is used as memory: borrowed, dropped, or read as an enum or an array.
+        memory,
+    };
+
+    fn place(uses: *Uses, p: *const schema.Place, context: Context) void {
+        const at = p.local.index();
+        for (p.projection) |element| switch (element) {
+            .index => |index| uses.named(index.local.index()),
+            else => {},
+        };
+        uses.named(at);
+        if (p.projection.len != 0) {
+            // A place behind the pointer in the local reads the local; one inside it is memory.
+            if (p.projection[0] != .deref) uses.kept[at] = false;
+            return;
+        }
+        switch (context) {
+            .value => {},
+            .written => uses.written[at] = true,
+            .memory => uses.kept[at] = false,
+        }
+    }
+
+    fn named(uses: *Uses, local: usize) void {
+        if (uses.everything) uses.kept[local] = false;
+    }
+
+    fn operand(uses: *Uses, o: *const schema.Operand) void {
+        switch (o.*) {
+            .copy, .move => |*p| uses.place(p, .value),
+            .constant, .runtime_checks => {},
+        }
+    }
+
+    fn statement(uses: *Uses, s: *const schema.Statement) void {
+        switch (s.kind) {
+            .assign => |*assign| {
+                // A transmute stores the bits of one type as another, which takes memory: zjit has no instruction
+                // that reads a float's bits as an integer.
+                const transmuted = assign.rvalue == .cast and assign.rvalue.cast.kind == .transmute;
+                uses.place(&assign.place, if (transmuted) .memory else .written);
+                switch (assign.rvalue) {
+                    .use => |*o| uses.operand(o),
+                    .repeat => |*repeat| uses.operand(&repeat.operand),
+                    .ref => |*ref| uses.place(&ref.place, .memory),
+                    .reborrow => |*reborrow| uses.place(&reborrow.place, .memory),
+                    .address_of => |*raw| uses.place(&raw.place, .memory),
+                    .thread_local_ref => {},
+                    .len => |*p| uses.place(p, .memory),
+                    .cast => |*cast| uses.operand(&cast.operand),
+                    inline .binary_op, .checked_binary_op => |*op| {
+                        uses.operand(&op.left);
+                        uses.operand(&op.right);
+                    },
+                    .unary_op => |*op| uses.operand(&op.operand),
+                    .discriminant => |*p| uses.place(p, .memory),
+                    .aggregate => |*aggregate| for (aggregate.operands) |*o| uses.operand(o),
+                    .copy_for_deref => |*p| uses.place(p, .value),
+                }
+            },
+            .set_discriminant => |*set| uses.place(&set.place, .memory),
+            .storage_live, .storage_dead => {},
+            .assume => |*o| uses.operand(o),
+            .copy_nonoverlapping => |*copy| {
+                uses.operand(&copy.src);
+                uses.operand(&copy.dst);
+                uses.operand(&copy.count);
+            },
+        }
+    }
+
+    fn terminator(uses: *Uses, t: *const schema.Terminator) void {
+        switch (t.kind) {
+            .goto, .@"resume", .abort, .@"unreachable" => {},
+            .@"return" => uses.named(0),
+            .switch_int => |*switch_int| uses.operand(&switch_int.discr),
+            .drop => |*drop| uses.place(&drop.place, .memory),
+            .call => |*call| {
+                uses.operand(&call.func);
+                for (call.args) |*o| uses.operand(o);
+                uses.place(&call.destination, .written);
+                switch (call.callee) {
+                    .intrinsic => |intrinsic| if (std.mem.eql(u8, intrinsic.name, "catch_unwind")) {
+                        uses.catches = true;
+                    },
+                    else => {},
+                }
+            },
+            .assert => |*assert| {
+                uses.operand(&assert.cond);
+                switch (assert.msg) {
+                    .bounds_check => |*check| {
+                        uses.operand(&check.len);
+                        uses.operand(&check.index);
+                    },
+                    .overflow => |*overflow| {
+                        uses.operand(&overflow.left);
+                        uses.operand(&overflow.right);
+                    },
+                    .misaligned_pointer_dereference => |*misaligned| {
+                        uses.operand(&misaligned.required);
+                        uses.operand(&misaligned.found);
+                    },
+                    inline .overflow_neg, .division_by_zero, .remainder_by_zero, .invalid_enum_construction => |*one| uses.operand(&one.operand),
+                    .resumed_after_return, .resumed_after_panic, .resumed_after_drop, .null_pointer_dereference, .null_reference_constructed => {},
+                }
+            },
+            .inline_asm => |*inline_asm| for (inline_asm.operands) |*o| {
+                if (o.in_value) |*in| uses.operand(in);
+                if (o.out_place) |*out| uses.place(out, .memory);
+            },
+        }
+    }
+};
+
 /// A pointer: a frame slot or a virtual register, and a distance from it.
 const Addr = struct {
     base: Base,
@@ -48,6 +188,9 @@ const Addr = struct {
         /// kept in a register, the address would be live into the landing pads of the function.
         aligned: struct { slot: u32, @"align": u64 },
         vreg: VReg,
+        /// A local that is the value in a register, not memory (`registerLocals`): only `loadScalar` and
+        /// `storeScalar` reach it, and it has no address.
+        held: Held,
     };
 
     fn offset(a: Addr, by: u64) Addr {
@@ -549,6 +692,7 @@ const Body = struct {
             .slot => |index| try b.slotAddress(index),
             .aligned => |aligned| try b.alignedSlotAddress(aligned.slot, aligned.@"align"),
             .vreg => |v| v,
+            .held => return b.malformed("a local kept in a register is used as memory", .{}),
         };
         if (std.math.cast(i32, a.disp)) |disp| return .{ base, disp };
         return .{ try b.arithImm(.add, base, a.disp), 0 };
@@ -585,6 +729,15 @@ const Body = struct {
 
     fn loadScalar(b: *Body, from: Addr, kind: schema.Scalar) codegen.Error!Value {
         const how, _ = try b.accessOf(kind);
+        if (from.base == .held) {
+            const in_register = from.base.held;
+            try b.heldFits(from, how);
+            // A copy: what is read must not change when the local is written later in the same statement.
+            const v = b.vreg();
+            const own, _ = try b.accessOf(in_register.kind);
+            if (own.signed == how.signed) try b.emit(.{ .copy = .{ .dst = v, .src = in_register.v } }) else try b.extendInto(v, in_register.v, how);
+            return .{ .v = v, .kind = kind };
+        }
         const base, const disp = try b.based(from);
         const v = b.vreg();
         try b.load(v, how, base, disp);
@@ -598,8 +751,40 @@ const Body = struct {
             if (!std.meta.eql(value.kind.primitive, kind.primitive)) return b.malformed("a value of one kind is assigned to a place of another", .{});
         }
         const how, _ = try b.accessOf(kind);
+        if (into.base == .held) {
+            try b.heldFits(into, how);
+            const own, _ = try b.accessOf(into.base.held.kind);
+            return b.extendInto(into.base.held.v, value.v, own);
+        }
         const base, const disp = try b.based(into);
         try b.store(how, base, disp, value.v);
+    }
+
+    /// Refuses an access to a local kept in a register that a load or a store of its memory would not be: one at an
+    /// offset into it, or of another size or type.
+    fn heldFits(b: *Body, at: Addr, how: Access) codegen.Error!void {
+        const own, _ = try b.accessOf(at.base.held.kind);
+        if (at.disp != 0 or own.ty != how.ty or own.width != how.width) {
+            return b.malformed("a local kept in a register is accessed as a value of another size", .{});
+        }
+    }
+
+    /// Sets `dst` to what a store of `src` as `how` and a load back would give: the low bits it keeps, extended as
+    /// the load extends them.
+    fn extendInto(b: *Body, dst: VReg, src: VReg, how: Access) codegen.Error!void {
+        const bits: i64 = switch (how.width) {
+            .w8 => 8,
+            .w16 => 16,
+            .w32 => 32,
+            .w64 => return b.emit(.{ .copy = .{ .dst = dst, .src = src } }),
+        };
+        if (!how.signed) {
+            const mask = try b.constant((@as(i64, 1) << @intCast(bits)) - 1);
+            return b.emit(.{ .arith = .{ .op = .@"and", .dst = dst, .a = src, .b = mask } });
+        }
+        const shift = try b.constant(64 - bits);
+        const up = try b.arith(.shl, src, shift);
+        try b.emit(.{ .arith = .{ .op = .sar, .dst = dst, .a = up, .b = shift } });
     }
 
     fn loadPair(b: *Body, from: Addr, pair: Passed.Pair) codegen.Error![2]Value {
@@ -772,6 +957,69 @@ const Body = struct {
     fn local(b: *Body, ty: schema.TypeId) codegen.Error!Place {
         const layout = try b.sized(ty, "a local");
         return .{ .addr = try b.slot(layout.size, layout.@"align"), .ty = ty, .layout = layout };
+    }
+
+    /// The place itself, or a frame slot with the value of a local kept in a register, for what reads it as bytes.
+    fn asMemory(b: *Body, place: Place) codegen.Error!Place {
+        if (place.addr.base != .held) return place;
+        const memory = try b.local(place.ty);
+        try b.write(memory, try b.readPlace(place));
+        return memory;
+    }
+
+    /// A local kept in a register (`registerLocals`), of a type `heldKind` takes.
+    fn held(b: *Body, ty: schema.TypeId) codegen.Error!Place {
+        const layout = try b.sized(ty, "a local");
+        const kind = b.heldKind(ty) orelse return b.malformed("a local of `{f}` is kept in a register", .{b.u.typeLabel(ty)});
+        return .{ .addr = .{ .base = .{ .held = .{ .v = b.vreg(), .kind = kind } } }, .ty = ty, .layout = layout };
+    }
+
+    /// The scalar a value of this type is, if one register holds all of it: an integer of at most 64 bits, a
+    /// boolean, a thin pointer or a float, with no bytes besides.
+    fn heldKind(b: *const Body, ty: schema.TypeId) ?schema.Scalar {
+        const layout = b.u.layoutOf(b.u.typeOf(ty).layout orelse return null);
+        if (function.unsized(layout)) return null;
+        const kind = switch (layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => return null,
+        };
+        const bytes: u64 = switch (kind.primitive) {
+            .bool => 1,
+            .pointer => word,
+            .int => |int| switch (int.bits) {
+                8, 16, 32, 64 => int.bits / bits_per_byte,
+                else => return null,
+            },
+            .float => |float| switch (float.format) {
+                .f32 => 4,
+                .f64 => 8,
+                else => return null,
+            },
+        };
+        return if (layout.size == bytes) kind else null;
+    }
+
+    /// Which locals are kept in a register rather than a frame slot: those of a type `heldKind` takes that are
+    /// written somewhere, whose address nothing takes, that no place reaches into but through the pointer they hold,
+    /// and that no cleanup block names: a landing pad and what it runs have no register live into them
+    /// (`ir.Func.checkPads`). A function that catches what unwinds goes on past its landing pad, and keeps none.
+    fn registerLocals(b: *Body) codegen.Error![]const bool {
+        const mir = b.mir;
+        const kept = try b.u.arena.alloc(bool, mir.locals.len);
+        const written = try b.u.arena.alloc(bool, mir.locals.len);
+        for (mir.locals, kept) |declared, *keep| keep.* = b.heldKind(declared.ty) != null;
+        @memset(written, false);
+        // The caller writes the arguments.
+        @memset(written[1..][0..mir.arg_count], true);
+        if (mir.spread_arg) |tuple| kept[tuple.index()] = false;
+        var uses: Uses = .{ .kept = kept, .written = written };
+        for (mir.blocks) |*block| {
+            uses.everything = block.cleanup;
+            for (block.statements) |*statement| uses.statement(statement);
+            uses.terminator(&block.terminator);
+        }
+        for (kept, written) |*keep, was| keep.* = keep.* and was and !uses.catches;
+        return kept;
     }
 
     fn classify(b: *Body, arg: *const schema.ArgAbi) codegen.Error!Passed {
@@ -969,19 +1217,20 @@ const Body = struct {
             try b.store(.word, base, disp, p);
         }
         const locals = try u.arena.alloc(Place, mir.locals.len);
+        const in_registers = try b.registerLocals();
         // The result returned in memory is where the pointer in `ret_pointer_slot` points; each block loads it.
         locals[0] = if (b.ret_pointer_slot != null) .{
             .addr = .{ .base = .{ .vreg = undefined } },
             .ty = mir.locals[0].ty,
             .layout = try b.sized(mir.locals[0].ty, "a result"),
-        } else try b.local(mir.locals[0].ty);
-        for (incoming[0..whole], args[0..whole], locals[1..][0..whole]) |in, declared, *place| {
-            place.* = try b.argument(in.arg, in.passed, in.first, declared.ty);
+        } else if (in_registers[0] and b.ret == .direct) try b.held(mir.locals[0].ty) else try b.local(mir.locals[0].ty);
+        for (incoming[0..whole], args[0..whole], locals[1..][0..whole], in_registers[1..][0..whole]) |in, declared, *place, keep| {
+            place.* = try b.argument(in.arg, in.passed, in.first, declared.ty, keep);
         }
         if (mir.spread_arg != null) {
             const tuple = try b.local(args[whole].ty);
             for (incoming[whole..][0..taken_apart.len], taken_apart, 0..) |in, field, index| {
-                const passed = try b.argument(in.arg, in.passed, in.first, field);
+                const passed = try b.argument(in.arg, in.passed, in.first, field, false);
                 try b.write(try b.fieldOf(tuple, @intCast(index), field), try b.readPlace(passed));
             }
             locals[1 + whole] = tuple;
@@ -992,12 +1241,14 @@ const Body = struct {
                 return b.malformed("the location of a caller is not passed as a pointer", .{});
             }
             // Kept in a slot: a register would have to live through the whole function.
-            const kept = try b.slot(word, word);
-            const base, const disp = try b.based(kept);
+            const location = try b.slot(word, word);
+            const base, const disp = try b.based(location);
             try b.store(.word, base, disp, in.first);
-            b.location_slot = kept;
+            b.location_slot = location;
         }
-        for (mir.locals[1 + args.len ..], locals[1 + args.len ..]) |declared, *place| place.* = try b.local(declared.ty);
+        for (mir.locals[1 + args.len ..], locals[1 + args.len ..], in_registers[1 + args.len ..]) |declared, *place, keep| {
+            place.* = if (keep) try b.held(declared.ty) else try b.local(declared.ty);
+        }
         b.locals = locals;
         try b.goTo(Ref.of(.block, 0));
 
@@ -1064,11 +1315,13 @@ const Body = struct {
         try b.func.addLoc(block, path, position.line, position.column);
     }
 
-    /// The memory of an argument, with the value the caller passed in it.
-    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, ty: schema.TypeId) codegen.Error!Place {
+    /// The memory of an argument, with the value the caller passed in it; a register instead if it is to be `kept`
+    /// there and comes in one of the same kind.
+    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, ty: schema.TypeId, kept: bool) codegen.Error!Place {
         const layout = try b.sized(ty, "an argument");
         if (b.u.layoutOf(arg.layout).size != layout.size) return b.malformed("`{f}` is passed as a value of another size", .{b.u.typeLabel(ty)});
-        const place = try b.local(ty);
+        const in_register = kept and passed == .direct and if (b.heldKind(ty)) |kind| std.meta.eql(kind.primitive, passed.direct.primitive) else false;
+        const place = if (in_register) try b.held(ty) else try b.local(ty);
         switch (passed) {
             .ignore => {},
             .direct => |kind| try b.storeScalar(.{ .v = first, .kind = kind }, place.addr, kind),
@@ -2170,6 +2423,10 @@ const Body = struct {
                 if (from.layout.size != into.layout.size) {
                     return b.malformed("a value of {d} bytes is assigned to a place of {d}", .{ from.layout.size, into.layout.size });
                 }
+                if (into.addr.base == .held) {
+                    const kind = into.addr.base.held.kind;
+                    return b.storeScalar(try b.loadScalar(from.addr, kind), into.addr, kind);
+                }
                 try b.copyBytes(into.addr, from.addr, into.layout.size);
             },
         }
@@ -2714,7 +2971,7 @@ const Body = struct {
                 try b.emit(.{ .ret = value.v });
             },
             .cast => |cast| {
-                const regs = try b.toCast(result.addr, cast.unit, cast.count, result.layout.size);
+                const regs = try b.toCast((try b.asMemory(result)).addr, cast.unit, cast.count, result.layout.size);
                 if (regs.len == 2) try b.emit(.{ .ret2 = .{ .a = regs[0], .b = regs[1] } }) else try b.emit(.{ .ret = regs[0] });
             },
             .pair => |pair| {
@@ -2981,7 +3238,11 @@ const Body = struct {
             .ignore => {},
             .direct => |kind| try b.write(destination, .{ .scalar = .{ .v = result[0], .kind = kind } }),
             .pair => |pair| try b.storePair(destination.addr, pair, .{ .v = result[0], .kind = pair.a }, .{ .v = result[1], .kind = pair.b }),
-            .cast => |cast| try b.fromCast(result[0], cast.unit, cast.count, destination.addr, destination.layout.size),
+            .cast => |cast| {
+                const memory = if (destination.addr.base == .held) try b.local(destination.ty) else destination;
+                try b.fromCast(result[0], cast.unit, cast.count, memory.addr, destination.layout.size);
+                if (destination.addr.base == .held) try b.write(destination, try b.readPlace(memory));
+            },
             .wide => try b.storeHalves(destination.addr, result),
             .indirect => {},
         }
