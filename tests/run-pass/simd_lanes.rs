@@ -5,6 +5,11 @@
 // lane counts, against the same operation done on arrays: vectors of several registers, of one, and of less than one,
 // which is where an operation on a register of lanes at a time has to stop short. A vector stays inside the function
 // that makes it: only arrays cross a call, so no vector ABI is involved.
+//
+// The lane counts that are no power of two (3, 5, 7, 12) are the vectors rustc does not lay out as vectors: `Simd` is
+// `#[repr(simd, packed)]`, so such a vector is its lanes without padding, an aggregate as large as the array (which is
+// why `transmute` still fits), and its lanes are known from its type alone. The indices of their shuffles are a plain
+// `#[repr(simd)]` vector, which is padded to a power of two.
 
 #![allow(internal_features)]
 #![feature(core_intrinsics, portable_simd, repr_simd)]
@@ -345,9 +350,16 @@ integers!(u8x1, u8, i8, 1, u8, u64);
 integers!(u8x2, u8, i8, 2, u8, i16);
 integers!(i8x4, i8, i8, 4, u8, u16);
 integers!(u16x2, u16, i16, 2, u8, u8);
+integers!(u8x3, u8, i8, 3, u8, i32);
+integers!(u16x5, u16, i16, 5, u8, u64);
+integers!(i32x7, i32, i32, 7, u8, i8);
+integers!(u8x12, u8, i8, 12, u16, i16);
+integers!(i64x3, i64, i64, 3, u8, u16);
 floats!(f32x4, f32, i32, 4);
 floats!(f64x2, f64, i64, 2);
 floats!(f32x8, f32, i32, 8);
+floats!(f32x3, f32, i32, 3);
+floats!(f64x5, f64, i64, 5);
 
 fn main() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -371,9 +383,16 @@ fn main() {
         u8x2::check(&mut random);
         i8x4::check(&mut random);
         u16x2::check(&mut random);
+        u8x3::check(&mut random);
+        u16x5::check(&mut random);
+        i32x7::check(&mut random);
+        u8x12::check(&mut random);
+        i64x3::check(&mut random);
         f32x4::check(&mut random);
         f64x2::check(&mut random);
         f32x8::check(&mut random);
+        f32x3::check(&mut random);
+        f64x5::check(&mut random);
     }
     println!("SIMD lanes ok");
 }

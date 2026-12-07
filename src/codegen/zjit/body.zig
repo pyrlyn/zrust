@@ -12,6 +12,7 @@ const std = @import("std");
 
 const codegen = @import("../../codegen.zig");
 const schema = @import("../../zrmir/schema.zig");
+const zrmir = @import("../../zrmir.zig");
 const function = @import("../function.zig");
 const consts = @import("../consts.zig");
 const zjit = @import("../zjit.zig");
@@ -4129,11 +4130,12 @@ const Body = struct {
         }
     };
 
-    /// The lanes of a vector in memory. The address is put in a register here, once for all the lanes.
+    /// The lanes of a vector in memory. The address is put in a register here, once for all the lanes. A packed
+    /// vector whose lane count is no power of two has the layout of an aggregate and the lanes of its type
+    /// (`zrmir.simdLanes`): in memory it is its lanes one after another like any other vector, without the padding.
     fn lanesOf(b: *Body, place: Place, name: []const u8) codegen.Error!Lanes {
-        const vector = switch (place.layout.repr) {
-            .vector => |vector| vector,
-            else => return b.unsupported("the intrinsic `{s}` of a value that is not a vector", .{name}),
+        const vector = zrmir.simdLanes(b.u.source, place.ty, place.layout) orelse {
+            return b.unsupported("the intrinsic `{s}` of a value that is not a vector", .{name});
         };
         const stride: u64 = switch (vector.element.primitive) {
             .int => |int| switch (int.bits) {
@@ -4397,7 +4399,10 @@ const Body = struct {
                     else => return b.unsupported("`{s}` with indices that are not a constant in memory", .{name}),
                 };
                 const index_bytes = @sizeOf(u32);
-                if (indices.relocs.len != 0 or std.mem.count(u8, indices.bytes, "__") != 0 or indices.bytes.len / 2 != out.count * index_bytes) {
+                // The indices are a vector themselves, which rustc pads to a power of two where its lane count is
+                // none: only the bytes of the indices have to be there.
+                const index_digits = 2 * out.count * index_bytes;
+                if (indices.relocs.len != 0 or indices.bytes.len < index_digits or std.mem.count(u8, indices.bytes[0..@intCast(index_digits)], "__") != 0) {
                     return b.malformed("`{s}` with indices that are not {d} of 32 bits", .{ name, out.count });
                 }
                 const from = try b.u.arena.alloc(u64, @intCast(out.count));
