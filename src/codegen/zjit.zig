@@ -160,6 +160,8 @@ pub const Unit = struct {
     /// By symbol: whether the unit defines it with internal linkage, so that it is reached PC-relative rather than
     /// through the global offset table.
     internal: []bool,
+    /// By symbol: the function of the unit that defines it, whose body a call may take in place of calling it.
+    bodies: []?*const schema.Function,
     /// How many constants have been given memory of their own, to name the next one.
     constants: u32 = 0,
     /// Every refusal of the unit, when all of them are reported (`ZRUST_ZJIT_VERBOSE=2`). Null stops at the first.
@@ -418,11 +420,16 @@ pub fn compile(
         .module = &module,
         .allocs = try arena.alloc(?u32, source.allocs.len),
         .internal = try arena.alloc(bool, source.symbols.len),
+        .bodies = try arena.alloc(?*const schema.Function, source.symbols.len),
         .refusals = refusals,
     };
     @memset(unit.allocs, null);
     @memset(unit.internal, false);
-    for (source.functions) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
+    @memset(unit.bodies, null);
+    for (source.functions) |*item| {
+        unit.internal[item.symbol.index()] = item.linkage == .internal;
+        unit.bodies[item.symbol.index()] = item;
+    }
     for (source.statics) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
 
     if (source.debug) |*described| {
