@@ -83,6 +83,15 @@ optimize a function compiled into an object (`opt.optimize` leaves a function th
 else takes a loop counter out of memory. An access to such a local that is not a whole read or write is a bug in
 `zrust-codegen`, reported as an inconsistent ZRMIR.
 
+The result and overflow flag of a checked operator (`AddWithOverflow` and the like) are kept the same way, in two
+registers, when the pair is only written by the operator and read field by field.
+
+**Branches on a comparison.** When the last statement of a block assigns a comparison of integers, booleans or
+pointers to a local that only the `switchInt` or `assert` ending the block reads, no boolean is made: the terminator
+branches on the comparison itself (`fusible`). The same holds for the overflow flag of a checked operator kept in
+registers that only the `assert` after it reads, which is how every `+`, `-` and `*` under overflow checks ends. A
+boolean that is made is still a branch to a 1 or a 0 (`compare`).
+
 **No text in between.** `lower` in `zjit/body.zig` builds the function zjit compiles (`ir.Func`) through zjit's own
 builder: `addBlock` and `emit` for the instructions, `addSlot` for the frame, `symbol` for what is called or addressed,
 `addLoc` for source positions. `Module.addFunc` then compiles it. A body used to be written as zjit's text IR and read
