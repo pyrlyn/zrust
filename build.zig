@@ -424,13 +424,13 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
 /// Turns LLVM's verifier on in `zrust-codegen`, which is off by default.
 const verify_env = "ZRUST_VERIFY_IR";
 
-/// A value of `ZRUST_VERIFY_IR` other than 1 or nothing is a mistake, not a quiet "off".
+/// A value of `ZRUST_VERIFY_IR` other than 1, `each` or nothing is a mistake, not a quiet "off".
 fn addVerifyValueTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
     const run = b.addRunArtifact(codegen);
-    run.setName("refuse a ZRUST_VERIFY_IR that is not 1");
+    run.setName("refuse a ZRUST_VERIFY_IR that is not 1 or each");
     run.setEnvironmentVariable(verify_env, "yes");
     run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
-    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or leave it empty");
+    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or each, or leave it empty");
     run.expectExitCode(2);
     return &run.step;
 }
