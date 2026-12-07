@@ -195,17 +195,17 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   `simd_eq`, `simd_ne`, `simd_lt`, `simd_le`, `simd_gt`, `simd_ge`, `simd_and`, `simd_or`, `simd_xor`, `simd_add`,
   `simd_sub`, `simd_mul`, `simd_shl`, `simd_shr`, `simd_cast` and `simd_as` between integers, `simd_splat`,
   `simd_extract`, `simd_insert`, `simd_shuffle`, `simd_bitmask`, `simd_reduce_all`, `simd_reduce_any` and
-  `simd_select`, for integer and pointer lanes of 8 to 64 bits and up to 64 lanes. Equality, the bitwise operations,
+  `simd_select`, for integer and pointer lanes of 8 to 64 bits and up to 64 lanes, a power of two or not. Equality, the bitwise operations,
   `simd_splat`, `simd_bitmask`, the reductions and the runs of a `simd_shuffle` take a register of lanes at a time
   (eight byte lanes in one 64-bit operation); the others take a lane at a time. A lane of a mask is true by its sign
-  bit, as in rustc's own code generators. The register forms of Apple's AArch64 are used where they apply and fall
+  bit, as in rustc's own code generators. The lanes are those of the layout where it is a vector and those of the
+  type where it is not: rustc lays `std::simd::Simd<u8, 3>` out as three bytes, an aggregate without the padding of a
+  vector, and such a vector is in memory lane after lane like any other (`simd` of an `adt` in the ZRMIR;
+  `tests/run-pass/simd_odd_lanes.rs` for the LLVM lowering of the same). The register forms of Apple's AArch64 are used where they apply and fall
   back to this where they do not. On AArch64 the LLVM intrinsics `llvm.aarch64.neon.umaxp.v16i8` (`vpmaxq_u8`) and
   `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) are built the same way. `tests/run-pass/simd_lanes.rs` and
   `tests/run-pass/neon_bytes.rs` compare every one with the operation done on arrays. With these a build of tokio's
   tests has no codegen unit left for LLVM (`docs/perf/2026-12-t33-simd-lanes.md`).
-  A vector of `std::simd` whose lane count is no power of two (`Simd<u8, 3>`) has the layout of memory, its lanes
-  and no padding, and not that of a vector; its lanes are then found from the type, a struct of one array, in zjit
-  and in the LLVM lowering alike (`src/codegen/simd_lanes.zig`, `tests/run-pass/simd_odd_lanes.rs`).
 - Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
   wide pointers.
 - **Line tables.** Under `-g` every statement and call says its file, line and column (`loc`), and zjit writes DWARF 4

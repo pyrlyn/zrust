@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 11**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 12**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -226,7 +226,7 @@ Every type is monomorphic. A type says what a value *is*; how it is stored is th
 | `int` | `width`: `isize \| i8 \| i16 \| i32 \| i64 \| i128` | |
 | `uint` | `width`: `usize \| u8 \| u16 \| u32 \| u64 \| u128` | |
 | `float` | `width`: `f16 \| f32 \| f64 \| f128` | |
-| `adt` | `name`: string, `kind`: `struct \| enum \| union`, `variants`: [Variant], `pack`: u64? | A struct or a union has exactly one variant. `pack` is the alignment `#[repr(packed(N))]` caps the fields at, null without it. |
+| `adt` | `name`: string, `kind`: `struct \| enum \| union`, `variants`: [Variant], `pack`: u64?, `simd`: SimdLanes? | A struct or a union has exactly one variant. `pack` is the alignment `#[repr(packed(N))]` caps the fields at, null without it. `simd` is the lanes of a `#[repr(simd)]` type, null for any other. |
 | `foreign` | `name`: string | An `extern type`. |
 | `array` | `elem`: TypeId, `len`: u64 | |
 | `pat` | `base`: TypeId | A pattern type; stored like `base`. |
@@ -240,6 +240,8 @@ Every type is monomorphic. A type says what a value *is*; how it is stored is th
 | `tuple` | `fields`: [TypeId] | The unit type is the empty tuple. |
 
 **Variant** — `name`: string, `discr`: u128, `fields`: [Field]. `discr` is the bits of the variant's discriminant for an enum and `0` otherwise. **Field** — `name`: string, `ty`: TypeId. Variants and fields are in source order; every variant and field index in this format counts in that order.
+
+**SimdLanes** — `element`: TypeId, `count`: u64: the type of a lane and how many lanes there are, as rustc's own code generators find them (`simd_size_and_type`). The layout says the same where its representation is `vector`. It does not for a `#[repr(simd, packed)]` type whose lane count is no power of two, `std::simd::Simd<u8, 3>` for one: rustc lays that out without padding, as an `aggregate` of as many bytes as the lanes take, and a SIMD operation on it takes its lanes from here.
 
 ### 3.2 Layout
 
@@ -260,7 +262,7 @@ rustc's layout of a type, taken as is. ZRust never computes a layout of its own,
 | --- | --- | --- |
 | `scalar` | `scalar`: Scalar | One scalar. |
 | `scalar_pair` | `a`: Scalar, `b`: Scalar, `b_offset`: u64 | Two scalars; `a` is at offset 0. |
-| `vector` | `element`: Scalar, `count`: u64 | A SIMD vector. |
+| `vector` | `element`: Scalar, `count`: u64 | A SIMD vector. Not every SIMD type has it: see SimdLanes. |
 | `aggregate` | `sized`: bool | Lives in memory. `sized` is false for unsized types. |
 
 **Scalar** — `primitive`: Primitive, `valid_range`: WrappingRange?. `valid_range` is `null` for a scalar that may hold any bits, uninitialised ones included (a union's scalar). **WrappingRange** — `start`: u128, `end`: u128, both inclusive, as bits; when `start > end` the range wraps around: the valid values are `start..=MAX` and `0..=end`.
@@ -644,7 +646,7 @@ Both forms take any number of modules and deal with them in parallel, on `--thre
 
 The first form ignores output options, including `--helpers` and `--helpers-from`. It reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
-1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":11,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
+1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":12,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
    - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, of an `abort` and of a `terminate` action, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
@@ -654,6 +656,7 @@ The first form ignores output options, including `--helpers` and `--helpers-from
    - `pointer_width` is 16, 32 or 64, and so is `c_int_width`.
    - A layout's alignment is a power of two of at most 2^29 bytes, and so is the `alignment` of a function. A layout with a `scalar` representation is as large as its scalar, and an integer scalar has 8, 16, 32, 64 or 128 bits.
    - A `memory` constant has as many bytes as the layout of its type, when the type has one.
+   - The lanes of a SIMD type (`simd`) are of a type whose layout is a `scalar`, there is at least one, they take no more bytes than the type has, and a layout that is a `vector` has as many.
    - A call has an `abi` exactly when its callee is not `llvm_intrinsic`, and the name of an LLVM intrinsic starts with `llvm.`.
    - The checksum of a file has the length of its kind, in lowercase hex digits. The parent of a namespace has a smaller id. Scope `0` of a body has no parent and is not inlined, and every other scope has a parent with a smaller id.
    - With `debug`: `dwarf_version` is 2 to 5, every function has a `subprogram`, every body has scopes, and every statement and terminator has a `scope`.
@@ -731,7 +734,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **Type names.** Printing a type's name was about a quarter of what encoding a unit cost, and `zrust-codegen` only needs names for what it says about a unit it fails on or that zjit refuses. So in a build (the binary form over a pipe) every type's `name` is `null`, and the shim keeps the type. `zrust-codegen` then writes a placeholder where a message names such a type, `<<zrust-type <id>>>` with the id of the type in its module. When `zrust-codegen` exits, the shim replaces each placeholder in its standard error with the name of that type in the unit the line is about: the unit whose `--in` follows `zrust-codegen: ` on that line, or on the closest such line before it for a message of several lines (`shim/src/deferred_names.rs`). A placeholder of no unit it knows is left as it is. The files of `ZRUST_KEEP_ZRMIR` and `ZRUST_ZRMIR_ONLY` are for people and for `zrust-codegen` run on its own, so they have the printed names. The objects are the same either way, which `zig build test` checks by building one program both ways.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 11 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
+The shim stops with an error, prefixed `zrust:`, for what version 12 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
 
 ## 10. Versioning and known gaps
 
@@ -756,7 +759,9 @@ Versions so far:
 
 - **11** (T22.5): two names leave the module. A subprogram's `linkage_name` is a `LinkageName`, which refers to the symbol of the same name where the module has one: the mangled names were over a third of what a build handed over, and most were there twice. A type's `name` may be `null`, which it is in a build, where it was a placeholder of about 20 bytes for each type; `zrust-codegen` writes the placeholder itself where a message names the type.
 
-What version 11 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **12** (T34): an `adt` says what its lanes are when it is a `#[repr(simd)]` type (`simd`). The layout of `std::simd::Simd<T, N>` says so only where `N` is a power of two; for any other `N` it is that of an aggregate, and a SIMD intrinsic on such a vector had no lanes to work on.
+
+What version 12 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.

@@ -4,18 +4,18 @@
 //! vectors, computes, and stores the result into its destination, as rustc's LLVM backend does in
 //! `rustc_codegen_llvm/src/intrinsic.rs` (`generic_simd_intrinsic`).
 //!
-//! That holds for a packed vector whose lane count is no power of two as well (`core::simd::Simd<u8, 3>`), which has
-//! the layout of memory and no padding: LLVM loads and stores the lanes of `<3 x i8>` and not the byte the type is
-//! padded with, which is what rustc relies on for these types too.
+//! The lanes of a vector are those of its layout where that is a vector. A packed vector whose lane count is no power
+//! of two (`std::simd::Simd<u8, 3>`) has the layout of an aggregate, as many bytes as its lanes take; its lanes are
+//! those of its type, and it is loaded and stored as an LLVM vector of them all the same, which is what rustc does.
 
 const std = @import("std");
 const llvm = @import("llvm_c");
 
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
+const zrmir = @import("../zrmir.zig");
 const consts = @import("consts.zig");
 const function = @import("function.zig");
-const simd_lanes = @import("simd_lanes.zig");
 const types = @import("types.zig");
 
 const Function = function.Function;
@@ -115,7 +115,7 @@ pub fn lower(f: *Function, call: *const Call, name: []const u8) codegen.Error!vo
             const y = try load(f, &args[1]);
             const bits = try compare(f, known, x, y);
             // A lane that compares true is all ones in the mask the caller gets, as wide as its own elements.
-            try store(f, destination, llvm.LLVMBuildSExt(b, bits, try vectorType(f, destination), ""));
+            try store(f, destination, llvm.LLVMBuildSExt(b, bits, try vectorAt(f, destination), ""));
         },
         .simd_select => {
             try expectArgs(f, name, args, 3);
@@ -170,7 +170,7 @@ pub fn lower(f: *Function, call: *const Call, name: []const u8) codegen.Error!vo
         .simd_splat => {
             try expectArgs(f, name, args, 1);
             const element = try f.scalarOf(&args[0], null);
-            const ty = try vectorType(f, destination);
+            const ty = try vectorAt(f, destination);
             const one = llvm.LLVMBuildInsertElement(b, llvm.LLVMGetPoison(ty), types.toMemory(l, element.value, element.kind), llvm.LLVMConstInt(llvm.LLVMInt32TypeInContext(l.context), 0, 0), "");
             const zeros = llvm.LLVMConstNull(llvm.LLVMVectorType(llvm.LLVMInt32TypeInContext(l.context), llvm.LLVMGetVectorSize(ty)));
             try store(f, destination, llvm.LLVMBuildShuffleVector(b, one, llvm.LLVMGetPoison(ty), zeros, ""));
@@ -231,18 +231,6 @@ fn expectArgs(f: *Function, name: []const u8, args: []const schema.Operand, coun
     if (args.len != count) return f.l.malformed("`{s}` is passed {d} values", .{ name, args.len });
 }
 
-/// The lanes of a place that holds a SIMD value, which its layout says, or for a packed vector its type.
-fn lanesOf(f: *Function, place: function.Place) codegen.Error!simd_lanes.Lanes {
-    const l = f.l;
-    return simd_lanes.of(l.source.types, l.source.layouts, place.ty, place.layout) orelse l.malformed("a SIMD operation on a value that is not a vector", .{});
-}
-
-/// The LLVM vector the SIMD value in a place is computed as.
-fn vectorType(f: *Function, place: function.Place) codegen.Error!llvm.LLVMTypeRef {
-    const found = try lanesOf(f, place);
-    return types.lanes(f.l, found.element, found.count);
-}
-
 /// An operand that is a SIMD vector, loaded as one LLVM value.
 fn load(f: *Function, operand: *const schema.Operand) codegen.Error!Vector {
     const l = f.l;
@@ -250,23 +238,36 @@ fn load(f: *Function, operand: *const schema.Operand) codegen.Error!Vector {
         .memory => |place| place,
         else => return l.malformed("a SIMD operation on a value that is not a vector", .{}),
     };
-    const found = try lanesOf(f, place);
-    const ty = try types.lanes(l, found.element, found.count);
+    const repr = lanesAt(f, place) orelse return l.malformed("a SIMD operation on a value that is not a vector", .{});
+    const ty = try types.vectorOf(l, repr);
+    // Nothing checks a layout that is a vector against its size before this, and the load reads every lane.
     if (types.storeSize(l, ty) > place.layout.size) return l.malformed("a vector of more lanes than its type has bytes for", .{});
     const loaded = llvm.LLVMBuildLoad2(l.builder, ty, place.address.pointer, "");
     llvm.LLVMSetAlignment(loaded, @intCast(place.address.alignment));
-    return .{ .value = loaded, .element = found.element, .count = found.count };
+    return .{ .value = loaded, .element = repr.element, .count = repr.count };
+}
+
+/// The lanes of the SIMD value a place holds, null for a place that holds something else.
+fn lanesAt(f: *Function, place: function.Place) ?@FieldType(schema.ValueRepr, "vector") {
+    return zrmir.simdLanes(f.l.source, place.ty, place.layout);
+}
+
+/// The LLVM vector the SIMD value of a place is computed with.
+fn vectorAt(f: *Function, place: function.Place) codegen.Error!llvm.LLVMTypeRef {
+    const repr = lanesAt(f, place) orelse return f.l.malformed("a SIMD operation that gives something that is not a vector", .{});
+    return types.vectorOf(f.l, repr);
 }
 
 fn store(f: *Function, into: function.Place, value: llvm.LLVMValueRef) codegen.Error!void {
     const l = f.l;
+    if (lanesAt(f, into) == null) return l.malformed("a SIMD operation that gives something that is not a vector", .{});
+    // A layout that is a vector is padded as LLVM pads the vector. One that is not holds the lanes alone, and those
+    // are all the bytes a store of an LLVM vector writes.
     const ty = llvm.LLVMTypeOf(value);
-    const fits = switch (into.layout.repr) {
-        .vector => types.allocSize(l, ty) == into.layout.size,
-        // A packed vector has no padding after its lanes, and the store writes the lanes alone.
-        else => simd_lanes.of(l.source.types, l.source.layouts, into.ty, into.layout) != null and types.storeSize(l, ty) == into.layout.size,
-    };
-    if (!fits) return l.malformed("a SIMD operation gives a vector of another size than its destination", .{});
+    const size = if (into.layout.repr == .vector) types.allocSize(l, ty) else types.storeSize(l, ty);
+    if (size != into.layout.size) {
+        return l.malformed("a SIMD operation gives a vector of another size than its destination", .{});
+    }
     const stored = llvm.LLVMBuildStore(l.builder, value, into.address.pointer);
     llvm.LLVMSetAlignment(stored, @intCast(into.address.alignment));
 }
@@ -368,8 +369,8 @@ fn shuffleMask(f: *Function, operand: *const schema.Operand, destination: functi
         },
         else => return l.malformed("`simd_shuffle` with lane indices that are not a constant", .{}),
     };
-    const count = (try lanesOf(f, destination)).count;
-    // The indices are a vector themselves, padded after the last one where the lane count is no power of two.
+    const count = (lanesAt(f, destination) orelse return l.malformed("`simd_shuffle` gives something that is not a vector", .{})).count;
+    // The indices are a vector themselves, which rustc pads to a power of two where its lane count is none.
     if (memory.bytes.len / 2 < count * index_bytes) return l.malformed("`simd_shuffle` with {d} bytes of lane indices for {d} lanes", .{ memory.bytes.len / 2, count });
     const int32 = llvm.LLVMInt32TypeInContext(l.context);
     var indices: std.ArrayList(llvm.LLVMValueRef) = .empty;
@@ -385,9 +386,8 @@ fn shuffleMask(f: *Function, operand: *const schema.Operand, destination: functi
 fn convert(f: *Function, known: Known, x: Vector, destination: function.Place) codegen.Error!llvm.LLVMValueRef {
     const l = f.l;
     const b = l.builder;
-    const to_lanes = try lanesOf(f, destination);
-    const to = to_lanes.element;
-    const ty = try types.lanes(l, to, to_lanes.count);
+    const to = (lanesAt(f, destination) orelse return l.malformed("a SIMD cast that gives something that is not a vector", .{})).element;
+    const ty = try vectorAt(f, destination);
     const from_bits = types.bits(l, x.element);
     const to_bits = types.bits(l, to);
     return switch (x.element.primitive) {

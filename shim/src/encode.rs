@@ -841,8 +841,16 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
                     .collect();
                 // How far `#[repr(packed)]` lowers the alignment of the fields, which decides where an unsized last
                 // field starts and how large a value with it is.
-                let pack = internal(self.tcx, def).repr().pack.map(|align| align.bytes());
-                z::TypeKind::Adt { name: def.name(), kind, variants, pack }
+                let repr = internal(self.tcx, def).repr();
+                let pack = repr.pack.map(|align| align.bytes());
+                // The lanes as rustc's own code generators find them: from the type, since the layout of a packed
+                // vector whose lane count is no power of two is that of an aggregate. A type rustc lays out is a
+                // well-formed vector, and only such a type has a value an operation may be done on.
+                let simd = (repr.simd() && ty.layout().is_ok()).then(|| {
+                    let (count, element) = internal(self.tcx, ty).simd_size_and_type(self.tcx);
+                    z::SimdLanes { element: self.ty(stable(element)), count }
+                });
+                z::TypeKind::Adt { name: def.name(), kind, variants, pack, simd }
             }
             RigidTy::Foreign(def) => z::TypeKind::Foreign { name: def.name() },
             RigidTy::Array(elem, len) => {

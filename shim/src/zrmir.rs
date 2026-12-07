@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -245,7 +245,7 @@ pub enum TypeKind {
     Int { width: IntWidth },
     Uint { width: UintWidth },
     Float { width: FloatWidth },
-    Adt { name: String, kind: AdtKind, variants: Vec<Variant>, pack: Option<u64> },
+    Adt { name: String, kind: AdtKind, variants: Vec<Variant>, pack: Option<u64>, simd: Option<SimdLanes> },
     Foreign { name: String },
     Array { elem: TypeId, len: u64 },
     Pat { base: TypeId },
@@ -312,6 +312,13 @@ pub struct Variant {
 pub struct Field {
     pub name: String,
     pub ty: TypeId,
+}
+
+/// The lanes of a `#[repr(simd)]` type. The layout of a packed one whose lane count is no power of two does not say.
+#[derive(Serialize)]
+pub struct SimdLanes {
+    pub element: TypeId,
+    pub count: u64,
 }
 
 // Layouts
