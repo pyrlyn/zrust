@@ -28,4 +28,4 @@ before and after are written down.
    its `Condition` in `Body.fused`, and `switchInt` and `assert` branch on it.
 4. `tests/run-pass/fused_branches.rs` (`zjit: strict`, overflow checks on), `docs/ZJIT.md`.
 5. Check: `mise run test`; `scripts/difftest.py` (pull request #58) seeds 2 and 3; the head-to-head of
-   `docs/perf/data/t30/measure.py` against T29, stock rustc and Forge.
+   `docs/perf/data/t29/measure.py` built against T29, stock rustc and Forge.
