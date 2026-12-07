@@ -2,7 +2,7 @@
 """Pinned, reviewed standalone Rust UI smoke tests against stock and ZRust.
 
 This is not rustc's compiletest harness. Unreviewed UI sources are inventory-only,
-not executed. Keep independently reviewed blob IDs and explicit test modes in
+not executed. Keep independently reviewed Git blob IDs, SHA-256 digests and test modes in
 rust_upstream_manifest.json; unsupported directives fail closed as SKIP.
 """
 from __future__ import annotations
@@ -29,6 +29,7 @@ UPSTREAM = "https://github.com/rust-lang/rust.git"
 MODES = {"run-pass", "run-fail", "check-pass", "build-pass", "compile-fail"}
 MARKER = "zrust-reviewed-upstream-v1"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def load_manifest():
@@ -41,7 +42,8 @@ def load_manifest():
         parts = PurePosixPath(path).parts
         if (not path.startswith("tests/ui/") or not path.endswith(".rs") or
                 not re.fullmatch(r"[A-Za-z0-9_./-]+", path) or ".." in parts or path in seen or
-                case["mode"] not in MODES or not HEX40.fullmatch(case["blob"])):
+                case["mode"] not in MODES or not HEX40.fullmatch(case["blob"]) or
+                not HEX64.fullmatch(case.get("sha256", ""))):
             raise ValueError(f"invalid or duplicate reviewed case: {path}")
         if case["mode"] in {"run-fail", "compile-fail"} and not case.get("pattern"):
             raise ValueError(f"negative case lacks expected diagnostic: {path}")
@@ -142,8 +144,8 @@ def verify_case(root, case):
     if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"missing or unsafe reviewed source: {case['path']}")
     raw = path.read_bytes()
-    digest = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
-    if digest != case["blob"]:
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != case["sha256"]:
         raise ValueError(f"reviewed source hash mismatch: {case['path']}")
     return path, raw.decode()
 

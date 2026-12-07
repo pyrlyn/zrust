@@ -9,7 +9,7 @@ The source revision is exactly the commit of ZRust's pinned rustc toolchain:
 `rust-lang/rust@20fe935d50367c0ff8872c2ebfa050c5c99d9201`
 (`nightly-2026-11-24`). `rustc -vV` must agree. The runner initializes an owned
 sparse partial checkout at that exact SHA, fetches the reviewed test files,
-and checks every selected file against its reviewed Git blob SHA before use.
+and checks every selected file against its independently pinned SHA-256 digest before use. The original Git blob IDs are retained for provenance; the manifest digests were derived from the exact upstream revision only after checking those IDs.
 Existing unrelated or dirty checkouts are refused; do not pass a developer's
 Rust source checkout. The upstream sources are not copied into this repository.
 
@@ -125,7 +125,7 @@ inventory remains 21,868 source files with zero executed.
 ## Roadmap to broader compiler testing
 
 1. Extend the checked manifest with independently reviewed ordinary upstream
-   fixtures and their blob hashes; keep the exact nightly pin in sync.
+   fixtures, Git blob IDs and SHA-256 digests; keep the exact nightly pin in sync.
 2. Implement supported directives with tests against upstream compiletest
    behavior: revisions, edition/target filters, expected diagnostics and
    normalized output. Unsupported or unreviewed files remain SKIP, not PASS.

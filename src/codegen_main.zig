@@ -35,6 +35,7 @@ const usage =
     \\
     \\Environment:
     \\  ZRUST_VERIFY_IR=1              have LLVM verify the IR of every module before compiling it (the tests do)
+    \\  ZRUST_VERIFY_IR=each           that, and verify it again after every pass of the pipeline
     \\  ZRUST_BACKEND=auto|llvm|zjit   the code generator: `auto`, the default, writes an unoptimized object file
     \\                                 with zjit and anything else with LLVM, and gives LLVM a module zjit refuses;
     \\                                 `zjit` makes that refusal an error
@@ -55,12 +56,22 @@ const usage =
 /// but every test program is compiled with the check, and in a build it costs a pass over every module for nothing.
 const verify_env = "ZRUST_VERIFY_IR";
 
-/// What `ZRUST_VERIFY_IR` says: unset or empty is off, `1` is on, anything else is a mistake worth stopping for, since
-/// a misspelled value would otherwise silently leave the check off.
-fn verifyRequested(value: ?[]const u8) error{InvalidValue}!bool {
-    const set = value orelse return false;
-    if (set.len == 0) return false;
-    if (std.mem.eql(u8, set, "1")) return true;
+/// What `ZRUST_VERIFY_IR` asks for.
+const Verify = enum {
+    off,
+    /// The module, before the pipeline.
+    module,
+    /// The module before the pipeline and after each of its passes.
+    each,
+};
+
+/// What `ZRUST_VERIFY_IR` says: unset or empty is off, `1` is the module, `each` every pass too, anything else is a
+/// mistake worth stopping for, since a misspelled value would otherwise silently leave the check off.
+fn verifyRequested(value: ?[]const u8) error{InvalidValue}!Verify {
+    const set = value orelse return .off;
+    if (set.len == 0) return .off;
+    if (std.mem.eql(u8, set, "1")) return .module;
+    if (std.mem.eql(u8, set, "each")) return .each;
     return error.InvalidValue;
 }
 
@@ -90,10 +101,12 @@ test threadCount {
 }
 
 test verifyRequested {
-    try std.testing.expect(!try verifyRequested(null));
-    try std.testing.expect(!try verifyRequested(""));
-    try std.testing.expect(try verifyRequested("1"));
+    try std.testing.expectEqual(.off, try verifyRequested(null));
+    try std.testing.expectEqual(.off, try verifyRequested(""));
+    try std.testing.expectEqual(.module, try verifyRequested("1"));
+    try std.testing.expectEqual(.each, try verifyRequested("each"));
     try std.testing.expectError(error.InvalidValue, verifyRequested("yes"));
+    try std.testing.expectError(error.InvalidValue, verifyRequested("Each"));
     try std.testing.expectError(error.InvalidValue, verifyRequested("0"));
 }
 
@@ -248,10 +261,12 @@ pub fn main(init: std.process.Init) !u8 {
     if (check) helpers = null;
     atomics.enabled = helpers != null;
 
-    options.verify = verifyRequested(init.environ_map.get(verify_env)) catch {
-        std.debug.print("zrust-codegen: {s} is `{s}`; set it to 1 or leave it empty\n", .{ verify_env, init.environ_map.get(verify_env).? });
+    const verify = verifyRequested(init.environ_map.get(verify_env)) catch {
+        std.debug.print("zrust-codegen: {s} is `{s}`; set it to 1 or each, or leave it empty\n", .{ verify_env, init.environ_map.get(verify_env).? });
         return 2;
     };
+    options.verify = verify != .off;
+    options.verify_each = verify == .each;
 
     const backend_name = init.environ_map.get("ZRUST_BACKEND") orelse "auto";
     options.backend = std.meta.stringToEnum(codegen.Backend, backend_name) orelse {

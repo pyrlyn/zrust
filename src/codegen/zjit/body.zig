@@ -1,9 +1,13 @@
 //! Lowers one MIR body to zjit IR: an `ir.Func` built block by block, with no text in between.
 //!
-//! The lowering is the one of `function.zig` without LLVM: every local lives in a frame slot, and every use reads or
+//! The lowering is the one of `function.zig` without LLVM: a local lives in a frame slot, and every use reads or
 //! writes it there. A scalar is loaded into a virtual register as a 64-bit integer (extended as its type is signed or
 //! not) or as an `f32`/`f64`, worked on, and stored back with the width of its type, which is what wraps it. Anything
 //! else is so many bytes, copied from place to place.
+//!
+//! A scalar local that is only read and written, never borrowed or reached into, is no memory at all: it is kept in
+//! a virtual register of its own, in the form a load would give it (`registerLocals`). zjit does not optimize a
+//! function compiled into an object, so this is what keeps a loop counter out of memory in an unoptimized build.
 //!
 //! zjit has no instructions for some of what MIR does; those are built from the ones it has (comparisons into a
 //! boolean are branches, unsigned 64-bit division is a few signed steps). What cannot be built is refused.
@@ -31,6 +35,10 @@ const unresumed = 0;
 
 /// Copies of up to this many bytes are made of loads and stores; longer ones call `memcpy`.
 const inline_copy_max = 64;
+/// How many calls deep, and how many statements and terminators a callee's body has at most, for it to be lowered in
+/// place of its call (`Body.inlinable`).
+const inline_depth_max = 8;
+const inline_statements_max = 256;
 /// Bytes in a word, a pointer and a general-purpose register.
 const word = zjit.pointer_bytes;
 /// Integer argument registers of AAPCS64: arguments past them go on the stack.
@@ -38,6 +46,167 @@ const gp_arg_regs_aarch64 = 8;
 /// The bit that is the sign of a float of either width, as an integer of that width.
 const f32_sign = 0x8000_0000;
 const f64_sign: i64 = std.math.minInt(i64);
+
+/// A local kept in a register: `v` holds its value as a load of `kind` from memory would give it, extended to 64
+/// bits.
+const Held = struct {
+    v: VReg,
+    kind: schema.Scalar,
+};
+
+/// A pair of scalars kept in two registers: the result and the overflow flag of a checked operator, read field by
+/// field. `b_offset` is where the second would be in memory.
+const HeldPair = struct {
+    a: Held,
+    b: Held,
+    b_offset: u64,
+};
+
+/// How a body uses its locals, for `Body.registerLocals`: it clears `kept` of a local used as memory.
+const Uses = struct {
+    kept: []bool,
+    written: []bool,
+    /// Which locals are pairs `registerLocals` may keep: written whole by a checked operator, read field by field.
+    pairs: []const bool,
+    mentions: []u32,
+    second_reads: []u32,
+    /// In a cleanup block: no local it names is kept.
+    everything: bool = false,
+    /// Whether the body calls `catch_unwind`.
+    catches: bool = false,
+
+    const Context = enum {
+        /// Its value is read.
+        value,
+        /// A value is assigned to it.
+        written,
+        /// A checked operator assigns its result and overflow flag to it.
+        checked,
+        /// It is used as memory: borrowed, dropped, or read as an enum or an array.
+        memory,
+    };
+
+    fn place(uses: *Uses, p: *const schema.Place, context: Context) void {
+        const at = p.local.index();
+        for (p.projection) |element| switch (element) {
+            .index => |index| uses.named(index.local.index()),
+            else => {},
+        };
+        uses.named(at);
+        if (uses.pairs[at]) {
+            const field: ?u32 = if (p.projection.len == 1 and p.projection[0] == .field) p.projection[0].field.index else null;
+            if (field != null and context == .value) {
+                if (field.? == 1) uses.second_reads[at] += 1;
+            } else if (p.projection.len == 0 and context == .checked) {
+                uses.written[at] = true;
+            } else uses.kept[at] = false;
+            return;
+        }
+        if (p.projection.len != 0) {
+            // A place behind the pointer in the local reads the local; one inside it is memory.
+            if (p.projection[0] != .deref) uses.kept[at] = false;
+            return;
+        }
+        switch (context) {
+            .value => {},
+            .written, .checked => uses.written[at] = true,
+            .memory => uses.kept[at] = false,
+        }
+    }
+
+    fn named(uses: *Uses, local: usize) void {
+        uses.mentions[local] += 1;
+        if (uses.everything) uses.kept[local] = false;
+    }
+
+    fn operand(uses: *Uses, o: *const schema.Operand) void {
+        switch (o.*) {
+            .copy, .move => |*p| uses.place(p, .value),
+            .constant, .runtime_checks => {},
+        }
+    }
+
+    fn statement(uses: *Uses, s: *const schema.Statement) void {
+        switch (s.kind) {
+            .assign => |*assign| {
+                // A transmute stores the bits of one type as another, which takes memory: zjit has no instruction
+                // that reads a float's bits as an integer.
+                const transmuted = assign.rvalue == .cast and assign.rvalue.cast.kind == .transmute;
+                const context: Context = if (transmuted) .memory else if (assign.rvalue == .checked_binary_op) .checked else .written;
+                uses.place(&assign.place, context);
+                switch (assign.rvalue) {
+                    .use => |*o| uses.operand(o),
+                    .repeat => |*repeat| uses.operand(&repeat.operand),
+                    .ref => |*ref| uses.place(&ref.place, .memory),
+                    .reborrow => |*reborrow| uses.place(&reborrow.place, .memory),
+                    .address_of => |*raw| uses.place(&raw.place, .memory),
+                    .thread_local_ref => {},
+                    .len => |*p| uses.place(p, .memory),
+                    .cast => |*cast| uses.operand(&cast.operand),
+                    inline .binary_op, .checked_binary_op => |*op| {
+                        uses.operand(&op.left);
+                        uses.operand(&op.right);
+                    },
+                    .unary_op => |*op| uses.operand(&op.operand),
+                    .discriminant => |*p| uses.place(p, .memory),
+                    .aggregate => |*aggregate| for (aggregate.operands) |*o| uses.operand(o),
+                    .copy_for_deref => |*p| uses.place(p, .value),
+                }
+            },
+            .set_discriminant => |*set| uses.place(&set.place, .memory),
+            .storage_live, .storage_dead => {},
+            .assume => |*o| uses.operand(o),
+            .copy_nonoverlapping => |*copy| {
+                uses.operand(&copy.src);
+                uses.operand(&copy.dst);
+                uses.operand(&copy.count);
+            },
+        }
+    }
+
+    fn terminator(uses: *Uses, t: *const schema.Terminator) void {
+        switch (t.kind) {
+            .goto, .@"resume", .abort, .@"unreachable" => {},
+            .@"return" => uses.named(0),
+            .switch_int => |*switch_int| uses.operand(&switch_int.discr),
+            .drop => |*drop| uses.place(&drop.place, .memory),
+            .call => |*call| {
+                uses.operand(&call.func);
+                for (call.args) |*o| uses.operand(o);
+                uses.place(&call.destination, .written);
+                switch (call.callee) {
+                    .intrinsic => |intrinsic| if (std.mem.eql(u8, intrinsic.name, "catch_unwind")) {
+                        uses.catches = true;
+                    },
+                    else => {},
+                }
+            },
+            .assert => |*assert| {
+                uses.operand(&assert.cond);
+                switch (assert.msg) {
+                    .bounds_check => |*check| {
+                        uses.operand(&check.len);
+                        uses.operand(&check.index);
+                    },
+                    .overflow => |*overflow| {
+                        uses.operand(&overflow.left);
+                        uses.operand(&overflow.right);
+                    },
+                    .misaligned_pointer_dereference => |*misaligned| {
+                        uses.operand(&misaligned.required);
+                        uses.operand(&misaligned.found);
+                    },
+                    inline .overflow_neg, .division_by_zero, .remainder_by_zero, .invalid_enum_construction => |*one| uses.operand(&one.operand),
+                    .resumed_after_return, .resumed_after_panic, .resumed_after_drop, .null_pointer_dereference, .null_reference_constructed => {},
+                }
+            },
+            .inline_asm => |*inline_asm| for (inline_asm.operands) |*o| {
+                if (o.in_value) |*in| uses.operand(in);
+                if (o.out_place) |*out| uses.place(out, .memory);
+            },
+        }
+    }
+};
 
 /// A pointer: a frame slot or a virtual register, and a distance from it.
 const Addr = struct {
@@ -50,6 +219,11 @@ const Addr = struct {
         /// kept in a register, the address would be live into the landing pads of the function.
         aligned: struct { slot: u32, @"align": u64 },
         vreg: VReg,
+        /// A local that is the value in a register, not memory (`registerLocals`): only `loadScalar` and
+        /// `storeScalar` reach it, and it has no address.
+        held: Held,
+        /// A pair kept in two registers (`registerLocals`): its halves are at offsets 0 and `b_offset`.
+        held_pair: HeldPair,
     };
 
     fn offset(a: Addr, by: u64) Addr {
@@ -143,6 +317,9 @@ fn everyLane(bytes: u64, stride: u64, bit: u32) u64 {
 fn unsignedOf(bytes: u64) schema.Scalar {
     return .{ .primitive = .{ .int = .{ .bits = @intCast(bytes * bits_per_byte), .signed = false } }, .valid_range = null };
 }
+
+/// A comparison not yet made into a boolean: `x cond y`.
+const Condition = struct { cond: ir.CondCode, x: VReg, y: VReg };
 
 const Read = union(enum) {
     nothing,
@@ -359,6 +536,8 @@ const pop_mask_2: i64 = 0x3333_3333_3333_3333;
 const pop_mask_4: i64 = 0x0f0f_0f0f_0f0f_0f0f;
 const pop_bytes_sum: i64 = 0x0101_0101_0101_0101;
 const pop_sum_shift = 56;
+/// For each width 1, 2, 4, ... 32: the low field of every pair of fields of that width (`bitReverse`).
+const reverse_masks = [_]i64{ pop_mask_1, pop_mask_2, pop_mask_4, 0x00ff_00ff_00ff_00ff, 0x0000_ffff_0000_ffff, 0x0000_0000_ffff_ffff };
 /// The bit a 64-bit register is shifted right by to spread its sign over all of it.
 const sign_shift = 63;
 const usize_kind: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = 64, .signed = false } }, .valid_range = null };
@@ -435,6 +614,31 @@ const Body = struct {
     refused: bool = false,
     /// Which position is to be said before the next instruction.
     lines: Lines = .{},
+    /// By local, how many places name it, and how many read the second half of a pair (`Uses`).
+    mentions: []const u32 = &.{},
+    second_reads: []const u32 = &.{},
+    /// Whether the statement being lowered may leave its comparison to the terminator after it (`fusible`), and the
+    /// comparison it left.
+    fusing: bool = false,
+    fused: ?Condition = null,
+    /// The call whose callee's body is being lowered in its place (`lowerInlined`), null in the function's own body.
+    frame: ?*const Frame = null,
+
+    /// A callee's body lowered where it is called: where its blocks and its result are, and what the call was.
+    const Frame = struct {
+        /// The label of the callee's first block; the others follow it (`blockRef`).
+        first_label: u32,
+        /// Where the call goes on once the callee returns, and the place its result goes to.
+        after: u32,
+        destination: Place,
+        /// What an unwinding call of the callee that leaves it to its caller does: what unwinding out of the call did.
+        unwind: schema.UnwindAction,
+        /// The position of the call, which the callee's instructions are at (`locate`).
+        site: ?Position,
+        symbol: schema.SymbolId,
+        depth: u32,
+        outer: ?*const Frame,
+    };
 
     const Current = union(enum) {
         none,
@@ -670,6 +874,7 @@ const Body = struct {
             .slot => |index| try b.slotAddress(index),
             .aligned => |aligned| try b.alignedSlotAddress(aligned.slot, aligned.@"align"),
             .vreg => |v| v,
+            .held, .held_pair => return b.malformed("a local kept in a register is used as memory", .{}),
         };
         if (std.math.cast(i32, a.disp)) |disp| return .{ base, disp };
         return .{ try b.arithImm(.add, base, a.disp), 0 };
@@ -704,23 +909,77 @@ const Body = struct {
         return ty;
     }
 
-    fn loadScalar(b: *Body, from: Addr, kind: schema.Scalar) codegen.Error!Value {
+    fn loadScalar(b: *Body, at: Addr, kind: schema.Scalar) codegen.Error!Value {
         const how, _ = try b.accessOf(kind);
+        const from = try b.halfOf(at);
+        if (from.base == .held) {
+            const in_register = from.base.held;
+            try b.heldFits(from, how);
+            // A copy: what is read must not change when the local is written later in the same statement.
+            const v = b.vreg();
+            const own, _ = try b.accessOf(in_register.kind);
+            if (own.signed == how.signed) try b.emit(.{ .copy = .{ .dst = v, .src = in_register.v } }) else try b.extendInto(v, in_register.v, how);
+            return .{ .v = v, .kind = kind };
+        }
         const base, const disp = try b.based(from);
         const v = b.vreg();
         try b.load(v, how, base, disp);
         return .{ .v = v, .kind = kind };
     }
 
-    fn storeScalar(b: *Body, value: Value, into: Addr, kind: schema.Scalar) codegen.Error!void {
+    fn storeScalar(b: *Body, value: Value, at: Addr, kind: schema.Scalar) codegen.Error!void {
         // A float goes only where a float of the same width belongs; integers, booleans and pointers are one class
         // here, and the store takes the width of the place.
         if (isFloat(value.kind) or isFloat(kind)) {
             if (!std.meta.eql(value.kind.primitive, kind.primitive)) return b.malformed("a value of one kind is assigned to a place of another", .{});
         }
         const how, _ = try b.accessOf(kind);
+        const into = try b.halfOf(at);
+        if (into.base == .held) {
+            try b.heldFits(into, how);
+            const own, _ = try b.accessOf(into.base.held.kind);
+            return b.extendInto(into.base.held.v, value.v, own);
+        }
         const base, const disp = try b.based(into);
         try b.store(how, base, disp, value.v);
+    }
+
+    /// The register of the half of a pair kept in registers that an address is at; any other address as it is.
+    fn halfOf(b: *Body, at: Addr) codegen.Error!Addr {
+        const pair = switch (at.base) {
+            .held_pair => |pair| pair,
+            else => return at,
+        };
+        if (at.disp == 0) return .{ .base = .{ .held = pair.a } };
+        if (at.disp == pair.b_offset) return .{ .base = .{ .held = pair.b } };
+        return b.malformed("a part of a pair kept in registers that is neither of its halves", .{});
+    }
+
+    /// Refuses an access to a local kept in a register that a load or a store of its memory would not be: one at an
+    /// offset into it, or of another size or type.
+    fn heldFits(b: *Body, at: Addr, how: Access) codegen.Error!void {
+        const own, _ = try b.accessOf(at.base.held.kind);
+        if (at.disp != 0 or own.ty != how.ty or own.width != how.width) {
+            return b.malformed("a local kept in a register is accessed as a value of another size", .{});
+        }
+    }
+
+    /// Sets `dst` to what a store of `src` as `how` and a load back would give: the low bits it keeps, extended as
+    /// the load extends them.
+    fn extendInto(b: *Body, dst: VReg, src: VReg, how: Access) codegen.Error!void {
+        const bits: i64 = switch (how.width) {
+            .w8 => 8,
+            .w16 => 16,
+            .w32 => 32,
+            .w64 => return b.emit(.{ .copy = .{ .dst = dst, .src = src } }),
+        };
+        if (!how.signed) {
+            const mask = try b.constant((@as(i64, 1) << @intCast(bits)) - 1);
+            return b.emit(.{ .arith = .{ .op = .@"and", .dst = dst, .a = src, .b = mask } });
+        }
+        const shift = try b.constant(64 - bits);
+        const up = try b.arith(.shl, src, shift);
+        try b.emit(.{ .arith = .{ .op = .sar, .dst = dst, .a = up, .b = shift } });
     }
 
     fn loadPair(b: *Body, from: Addr, pair: Passed.Pair) codegen.Error![2]Value {
@@ -828,7 +1087,7 @@ const Body = struct {
 
     /// The landing pad of a call that may unwind, if anything is to be done when it does (`Function.callOrInvoke`).
     fn padFor(b: *Body, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) codegen.Error!?u32 {
-        const action: @FieldType(Pad, "action") = switch (function.unwindOf(fn_abi, unwind)) {
+        const action: @FieldType(Pad, "action") = switch (b.unwindingOut(fn_abi, unwind)) {
             // Nothing is done when the callee unwinds: the unwind tables take it on to the caller.
             .@"continue", .@"unreachable" => return null,
             .cleanup => |cleanup| .{ .cleanup = cleanup.target },
@@ -839,6 +1098,14 @@ const Body = struct {
         const pad_label: u32 = @intCast(b.pads.items.len);
         try b.pads.append(b.u.arena, .{ .label = pad_label, .action = action });
         return pad_label;
+    }
+
+    /// What unwinding out of a callee of this ABI does. In a callee's body lowered in place, unwinding out of it is
+    /// what unwinding out of the call of it did: that body has no cleanup of its own (`inlinable`).
+    fn unwindingOut(b: *const Body, fn_abi: *const schema.FnAbi, unwind: schema.UnwindAction) schema.UnwindAction {
+        const action = function.unwindOf(fn_abi, unwind);
+        if (b.frame) |frame| if (action == .@"continue") return frame.unwind;
+        return action;
     }
 
     /// The memory the landing pads of the function leave what they caught in.
@@ -902,6 +1169,106 @@ const Body = struct {
     fn local(b: *Body, ty: schema.TypeId) codegen.Error!Place {
         const layout = try b.sized(ty, "a local");
         return .{ .addr = try b.slot(layout.size, layout.@"align"), .ty = ty, .layout = layout };
+    }
+
+    /// The place itself, or a frame slot with the value of a local kept in a register, for what reads it as bytes.
+    fn asMemory(b: *Body, place: Place) codegen.Error!Place {
+        if (place.addr.base != .held) return place;
+        const memory = try b.local(place.ty);
+        try b.write(memory, try b.readPlace(place));
+        return memory;
+    }
+
+    /// A local kept in a register (`registerLocals`), of a type `heldKind` takes, or in two of a type `heldPair`
+    /// takes.
+    fn held(b: *Body, ty: schema.TypeId) codegen.Error!Place {
+        const layout = try b.sized(ty, "a local");
+        if (b.heldKind(ty)) |kind| return .{ .addr = .{ .base = .{ .held = .{ .v = b.vreg(), .kind = kind } } }, .ty = ty, .layout = layout };
+        const pair = b.heldPair(ty) orelse return b.malformed("a local of `{f}` is kept in a register", .{b.u.typeLabel(ty)});
+        return .{
+            .addr = .{ .base = .{ .held_pair = .{
+                .a = .{ .v = b.vreg(), .kind = pair.a },
+                .b = .{ .v = b.vreg(), .kind = pair.b },
+                .b_offset = pair.b_offset,
+            } } },
+            .ty = ty,
+            .layout = layout,
+        };
+    }
+
+    /// The scalar a value of this type is, if one register holds all of it: an integer of at most 64 bits, a
+    /// boolean, a thin pointer or a float, with no bytes besides.
+    fn heldKind(b: *const Body, ty: schema.TypeId) ?schema.Scalar {
+        const layout = b.u.layoutOf(b.u.typeOf(ty).layout orelse return null);
+        if (function.unsized(layout)) return null;
+        const kind = switch (layout.repr) {
+            .scalar => |repr| repr.scalar,
+            else => return null,
+        };
+        return if (layout.size == registerBytes(kind)) kind else null;
+    }
+
+    /// The two scalars a value of this type is, if two registers hold them (`heldKind` of each half).
+    fn heldPair(b: *const Body, ty: schema.TypeId) ?Passed.Pair {
+        const layout = b.u.layoutOf(b.u.typeOf(ty).layout orelse return null);
+        if (function.unsized(layout)) return null;
+        const pair = switch (layout.repr) {
+            .scalar_pair => |pair| pair,
+            else => return null,
+        };
+        if (registerBytes(pair.a) == null or registerBytes(pair.b) == null) return null;
+        return pair;
+    }
+
+    /// The bytes of a scalar one register holds, null for one it does not.
+    fn registerBytes(kind: schema.Scalar) ?u64 {
+        return switch (kind.primitive) {
+            .bool => 1,
+            .pointer => word,
+            .int => |int| switch (int.bits) {
+                8, 16, 32, 64 => int.bits / bits_per_byte,
+                else => null,
+            },
+            .float => |float| switch (float.format) {
+                .f32 => 4,
+                .f64 => 8,
+                else => null,
+            },
+        };
+    }
+
+    /// Which locals are kept in a register rather than a frame slot: those of a type `heldKind` takes that are
+    /// written somewhere, whose address nothing takes, that no place reaches into but through the pointer they hold,
+    /// and that no cleanup block names: a landing pad and what it runs have no register live into them
+    /// (`ir.Func.checkPads`). A function that catches what unwinds goes on past its landing pad, and keeps none.
+    fn registerLocals(b: *Body) codegen.Error![]const bool {
+        const mir = b.mir;
+        const arena = b.u.arena;
+        const kept = try arena.alloc(bool, mir.locals.len);
+        const written = try arena.alloc(bool, mir.locals.len);
+        const pairs = try arena.alloc(bool, mir.locals.len);
+        const mentions = try arena.alloc(u32, mir.locals.len);
+        const second_reads = try arena.alloc(u32, mir.locals.len);
+        for (mir.locals, kept, pairs) |declared, *keep, *pair| {
+            pair.* = b.heldKind(declared.ty) == null and b.heldPair(declared.ty) != null;
+            keep.* = pair.* or b.heldKind(declared.ty) != null;
+        }
+        @memset(written, false);
+        @memset(mentions, 0);
+        @memset(second_reads, 0);
+        // The caller writes the arguments.
+        @memset(written[1..][0..mir.arg_count], true);
+        if (mir.spread_arg) |tuple| kept[tuple.index()] = false;
+        var uses: Uses = .{ .kept = kept, .written = written, .pairs = pairs, .mentions = mentions, .second_reads = second_reads };
+        for (mir.blocks) |*block| {
+            uses.everything = block.cleanup;
+            for (block.statements) |*statement| uses.statement(statement);
+            uses.terminator(&block.terminator);
+        }
+        for (kept, written) |*keep, was| keep.* = keep.* and was and !uses.catches;
+        b.mentions = mentions;
+        b.second_reads = second_reads;
+        return kept;
     }
 
     fn classify(b: *Body, arg: *const schema.ArgAbi) codegen.Error!Passed {
@@ -1291,19 +1658,20 @@ const Body = struct {
             try b.store(.word, base, disp, p);
         }
         const locals = try u.arena.alloc(Place, mir.locals.len);
+        const in_registers = try b.registerLocals();
         // The result returned in memory is where the pointer in `ret_pointer_slot` points; each block loads it.
         locals[0] = if (b.ret_pointer_slot != null) .{
             .addr = .{ .base = .{ .vreg = undefined } },
             .ty = mir.locals[0].ty,
             .layout = try b.sized(mir.locals[0].ty, "a result"),
-        } else try b.local(mir.locals[0].ty);
-        for (incoming[0..whole], args[0..whole], locals[1..][0..whole]) |in, declared, *place| {
-            place.* = try b.argument(in.arg, in.passed, in.first, declared.ty);
+        } else if (in_registers[0] and b.ret == .direct) try b.held(mir.locals[0].ty) else try b.local(mir.locals[0].ty);
+        for (incoming[0..whole], args[0..whole], locals[1..][0..whole], in_registers[1..][0..whole]) |in, declared, *place, keep| {
+            place.* = try b.argument(in.arg, in.passed, in.first, declared.ty, keep);
         }
         if (mir.spread_arg != null) {
             const tuple = try b.local(args[whole].ty);
             for (incoming[whole..][0..taken_apart.len], taken_apart, 0..) |in, field, index| {
-                const passed = try b.argument(in.arg, in.passed, in.first, field);
+                const passed = try b.argument(in.arg, in.passed, in.first, field, false);
                 try b.write(try b.fieldOf(tuple, @intCast(index), field), try b.readPlace(passed));
             }
             locals[1 + whole] = tuple;
@@ -1314,12 +1682,14 @@ const Body = struct {
                 return b.malformed("the location of a caller is not passed as a pointer", .{});
             }
             // Kept in a slot: a register would have to live through the whole function.
-            const kept = try b.slot(word, word);
-            const base, const disp = try b.based(kept);
+            const location = try b.slot(word, word);
+            const base, const disp = try b.based(location);
             try b.store(.word, base, disp, in.first);
-            b.location_slot = kept;
+            b.location_slot = location;
         }
-        for (mir.locals[1 + args.len ..], locals[1 + args.len ..]) |declared, *place| place.* = try b.local(declared.ty);
+        for (mir.locals[1 + args.len ..], locals[1 + args.len ..], in_registers[1 + args.len ..]) |declared, *place, keep| {
+            place.* = if (keep) try b.held(declared.ty) else try b.local(declared.ty);
+        }
         b.locals = locals;
         try b.goTo(Ref.of(.block, 0));
 
@@ -1339,6 +1709,8 @@ const Body = struct {
             }
             // Every block starts without a line: the one written before it need not be the one that runs before.
             b.lines.block();
+            b.fused = null;
+            const fuse = b.fusible(block);
             for (block.statements, 0..) |*statement, statement_index| {
                 b.at = .{ .block = index, .statement = statement_index };
                 b.current = .{ .statement = statement };
@@ -1346,7 +1718,9 @@ const Body = struct {
                     try b.keepGoing(err);
                     continue;
                 };
+                b.fusing = fuse and statement_index + 1 == block.statements.len;
                 b.lowerStatement(statement) catch |err| try b.keepGoing(err);
+                b.fusing = false;
             }
             b.at = .{ .block = index, .statement = block.statements.len };
             b.current = .{ .terminator = &block.terminator };
@@ -1359,11 +1733,47 @@ const Body = struct {
         b.lowerPads() catch |err| try b.keepGoing(err);
     }
 
+    /// Whether the last statement of a block may leave its comparison to the terminator (`fused`) rather than make it
+    /// a boolean: it assigns a comparison of integers to a local that only the `switchInt` or `assert` after it reads,
+    /// or a checked operator's result to a pair kept in registers whose overflow flag only the `assert` after it reads.
+    /// The terminator then branches on the comparison itself, and the flag is never stored.
+    fn fusible(b: *const Body, block: *const schema.Block) bool {
+        if (block.statements.len == 0) return false;
+        const assign = switch (block.statements[block.statements.len - 1].kind) {
+            .assign => |*assign| assign,
+            else => return false,
+        };
+        if (assign.place.projection.len != 0) return false;
+        const assigned = assign.place.local.index();
+        const branched_on: *const schema.Operand = switch (block.terminator.kind) {
+            .switch_int => |*switch_int| on: {
+                if (switch_int.branches.len != 1 or switch_int.branches[0].value > 1) return false;
+                if (function.decided(b.u.source, block) != null) return false;
+                break :on &switch_int.discr;
+            },
+            .assert => |*assert| if (function.checked(b.u.source, assert)) &assert.cond else return false,
+            else => return false,
+        };
+        const place = switch (branched_on.*) {
+            .copy, .move => |*place| place,
+            .constant, .runtime_checks => return false,
+        };
+        if (place.local.index() != assigned) return false;
+        return switch (assign.rvalue) {
+            .binary_op => |op| condOf(op.op, false) != null and place.projection.len == 0 and b.mentions[assigned] == 2,
+            .checked_binary_op => b.locals[assigned].addr.base == .held_pair and place.projection.len == 1 and
+                place.projection[0] == .field and place.projection[0].field.index == 1 and b.second_reads[assigned] == 1,
+            else => false,
+        };
+    }
+
     /// Says which line and column of the source the instructions that follow come from, where the module has debug
     /// info. zjit's line tables have no frames for inlined calls: code that MIR inlined is where the outermost call
     /// that brought it in is, the place of the frame it runs in.
     fn locate(b: *Body, written: schema.SpanId, scope: ?schema.ScopeId) codegen.Error!void {
         if (b.u.source.debug == null) return;
+        // A callee's body lowered in place is at its call, as one that MIR inlined is (`lowerInlined`).
+        if (b.frame != null) return;
         var id = written;
         var at = scope;
         while (at) |current| : (at = b.mir.scopes[current.index()].parent) {
@@ -1386,11 +1796,13 @@ const Body = struct {
         try b.func.addLoc(block, path, position.line, position.column);
     }
 
-    /// The memory of an argument, with the value the caller passed in it.
-    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, ty: schema.TypeId) codegen.Error!Place {
+    /// The memory of an argument, with the value the caller passed in it; a register instead if it is to be `kept`
+    /// there and comes in one of the same kind.
+    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, ty: schema.TypeId, kept: bool) codegen.Error!Place {
         const layout = try b.sized(ty, "an argument");
         if (b.u.layoutOf(arg.layout).size != layout.size) return b.malformed("`{f}` is passed as a value of another size", .{b.u.typeLabel(ty)});
-        const place = try b.local(ty);
+        const in_register = kept and passed == .direct and if (b.heldKind(ty)) |kind| std.meta.eql(kind.primitive, passed.direct.primitive) else false;
+        const place = if (in_register) try b.held(ty) else try b.local(ty);
         switch (passed) {
             .ignore => {},
             .direct => |kind| try b.storeScalar(.{ .v = first, .kind = kind }, place.addr, kind),
@@ -1563,7 +1975,14 @@ const Body = struct {
                         if (op.op != .eq and op.op != .ne) return b.unsupported("the operator `{s}` on wide pointers", .{@tagName(op.op)});
                         break :operated .{ .v = try b.widePointersEqual(op.op, left, try b.read(&op.right)), .kind = boolean };
                     }
-                    break :operated try b.binary(op.op, try b.scalarIn(left, null), try b.scalarOf(&op.right, null), into);
+                    const x = try b.scalarIn(left, null);
+                    const y = try b.scalarOf(&op.right, null);
+                    // The `switchInt` or `assert` that ends the block is the only reader of the boolean.
+                    if (b.fusing and !isFloat(x.kind)) if (condOf(op.op, (try b.intInfo(x.kind)).signed)) |cond| {
+                        b.fused = .{ .cond = cond, .x = x.v, .y = y.v };
+                        return;
+                    };
+                    break :operated try b.binary(op.op, x, y, into);
                 },
             },
             .checked_binary_op => |*op| {
@@ -1578,7 +1997,13 @@ const Body = struct {
                     return b.storeScalar(.{ .v = overflowed, .kind = boolean }, into.addr.offset(pair.b_offset), pair.b);
                 }
                 const result, const overflowed = try b.checkedOp(op.op, try b.scalarOf(&op.left, .int), try b.scalarOf(&op.right, .int));
-                return b.storePair(into.addr, pair, result, overflowed);
+                try b.storeScalar(result, into.addr, pair.a);
+                // The `assert` that ends the block is the only reader of the flag: it branches on the condition.
+                if (b.fusing) {
+                    b.fused = overflowed;
+                    return;
+                }
+                return b.storeScalar(.{ .v = try b.condition(overflowed), .kind = boolean }, into.addr.offset(pair.b_offset), pair.b);
             },
             .unary_op => |*op| switch (op.op) {
                 .ptr_metadata => return b.lowerMetadata(into, &op.operand),
@@ -1625,6 +2050,11 @@ const Body = struct {
     }
 
     /// A boolean (0 or 1) from a comparison of two registers.
+    /// The boolean a condition is: 1 when it holds.
+    fn condition(b: *Body, c: Condition) codegen.Error!VReg {
+        return b.compare(c.cond, c.x, c.y);
+    }
+
     fn compare(b: *Body, cond: ir.CondCode, x: VReg, y: VReg) codegen.Error!VReg {
         const result = b.vreg();
         const yes = b.label();
@@ -1757,7 +2187,7 @@ const Body = struct {
         return b.arithImm(if (info.signed) .sar else .shr, up, shift);
     }
 
-    fn checkedOp(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!struct { Value, Value } {
+    fn checkedOp(b: *Body, op: schema.BinOp, left: Value, right: Value) codegen.Error!struct { Value, Condition } {
         const info = try b.intInfo(left.kind);
         const how: ir.Arith = switch (op) {
             .add => .add,
@@ -1766,24 +2196,24 @@ const Body = struct {
             else => return b.unsupported("the checked operator `{s}`", .{@tagName(op)}),
         };
         const r = try b.arith(how, left.v, right.v);
-        const overflowed: VReg = if (info.bits < 64)
+        const overflowed: Condition = if (info.bits < 64)
             // The operands are extended, so the exact result fits 64 bits; it overflowed if it does not survive the
             // trip through the type.
-            try b.compare(.ne, try b.extend(r, info), r)
+            .{ .cond = .ne, .x = try b.extend(r, info), .y = r }
         else switch (op) {
             .add => if (info.signed) signed: {
                 const x = try b.arith(.xor, left.v, r);
                 const y = try b.arith(.xor, right.v, r);
-                break :signed try b.compare(.lt, try b.arith(.@"and", x, y), try b.constant(0));
-            } else try b.compare(.ult, r, left.v),
+                break :signed .{ .cond = .lt, .x = try b.arith(.@"and", x, y), .y = try b.constant(0) };
+            } else .{ .cond = .ult, .x = r, .y = left.v },
             .sub => if (info.signed) signed: {
                 const x = try b.arith(.xor, left.v, right.v);
                 const y = try b.arith(.xor, left.v, r);
-                break :signed try b.compare(.lt, try b.arith(.@"and", x, y), try b.constant(0));
-            } else try b.compare(.ult, left.v, right.v),
-            else => try b.mulOverflow(left.v, right.v, r, info.signed),
+                break :signed .{ .cond = .lt, .x = try b.arith(.@"and", x, y), .y = try b.constant(0) };
+            } else .{ .cond = .ult, .x = left.v, .y = right.v },
+            else => .{ .cond = .ne, .x = try b.mulOverflow(left.v, right.v, r, info.signed), .y = try b.constant(0) },
         };
-        return .{ .{ .v = r, .kind = left.kind }, .{ .v = overflowed, .kind = boolean } };
+        return .{ .{ .v = r, .kind = left.kind }, overflowed };
     }
 
     /// `left op right` clamped to the bounds of the type: the bound the exact result went past when it overflowed.
@@ -1795,7 +2225,7 @@ const Body = struct {
         const zero = try b.constant(0);
         const clamp = b.label();
         const join = b.label();
-        try b.goIf(.ne, overflowed.v, zero, clamp, join);
+        try b.goIf(overflowed.cond, overflowed.x, overflowed.y, clamp, join);
         try b.bind(clamp);
         const max: i64 = if (info.bits >= 64)
             (if (info.signed) std.math.maxInt(i64) else -1)
@@ -2498,6 +2928,21 @@ const Body = struct {
                 if (from.layout.size != into.layout.size) {
                     return b.malformed("a value of {d} bytes is assigned to a place of {d}", .{ from.layout.size, into.layout.size });
                 }
+                if (into.addr.base == .held) {
+                    const kind = into.addr.base.held.kind;
+                    return b.storeScalar(try b.loadScalar(from.addr, kind), into.addr, kind);
+                }
+                // A pair kept in two registers, on either side, has no bytes to copy: half by half.
+                if (into.addr.base == .held_pair or from.addr.base == .held_pair) {
+                    const pair = switch (into.layout.repr) {
+                        .scalar_pair => |pair| pair,
+                        else => return b.malformed("a pair kept in registers is assigned to a place that is no pair", .{}),
+                    };
+                    const first = try b.loadScalar(from.addr, pair.a);
+                    const second = try b.loadScalar(from.addr.offset(pair.b_offset), pair.b);
+                    try b.storeScalar(first, into.addr, pair.a);
+                    return b.storeScalar(second, into.addr.offset(pair.b_offset), pair.b);
+                }
                 try b.copyBytes(into.addr, from.addr, into.layout.size);
             },
         }
@@ -2547,9 +2992,11 @@ const Body = struct {
                 switch (array.count) {
                     .fixed => |count| {
                         const valid = if (c.from_end) c.offset != 0 and c.offset <= count else c.offset < count;
-                        if (!valid) return b.malformed("element {d} of an array of {d}", .{ c.offset, count });
-                        const index = if (c.from_end) count - c.offset else c.offset;
-                        break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                        const index = if (c.from_end) count -% c.offset else c.offset;
+                        if (valid) break :at .{ .addr = current.addr.offset(index * array.stride), .ty = array.element, .layout = array.layout };
+                        // An index out of bounds is behind a bounds check that always panics (see `function.zig`). It
+                        // is computed at run time: as a displacement it may not fit in 32 bits.
+                        break :at try b.elementAt(current, array, try b.constant(@bitCast(index)));
                     },
                     .carried => |len| {
                         const offset = try b.constant(@bitCast(c.offset));
@@ -3015,7 +3462,17 @@ const Body = struct {
     // ---- Terminators ----------------------------------------------------------------------------------------------
 
     fn jump(b: *Body, target: schema.BlockId) codegen.Error!void {
-        try b.goTo(Ref.of(.block, target.index()));
+        try b.goTo(b.blockRef(target));
+    }
+
+    /// The jump target of a block of the body being lowered: of the function's own, or of a callee's in its frame.
+    fn blockRef(b: *const Body, target: schema.BlockId) u32 {
+        return blockRefAt(b, target.index());
+    }
+
+    fn blockRefAt(b: *const Body, index: usize) u32 {
+        const frame = b.frame orelse return Ref.of(.block, index);
+        return Ref.of(.label, frame.first_label + index);
     }
 
     fn lowerTerminator(b: *Body, terminator: *const schema.Terminator) codegen.Error!void {
@@ -3023,6 +3480,13 @@ const Body = struct {
             .goto => |goto| try b.jump(goto.target),
             .switch_int => |*switch_int| {
                 if (function.decided(b.u.source, &b.mir.blocks[b.at.?.block])) |only| return b.jump(only);
+                if (b.fused) |c| {
+                    b.fused = null;
+                    const branch = switch_int.branches[0];
+                    const target = b.blockRef(branch.target);
+                    const otherwise = b.blockRef(switch_int.otherwise);
+                    return if (branch.value == 0) b.goIf(c.cond, c.x, c.y, otherwise, target) else b.goIf(c.cond, c.x, c.y, target, otherwise);
+                }
                 const discr_read = try b.read(&switch_int.discr);
                 if (try b.wideIn(discr_read)) |wide| {
                     const lo, const hi = wide.halves;
@@ -3033,7 +3497,7 @@ const Body = struct {
                         try b.goIf(.eq, lo, want_lo, low_matches, next);
                         try b.bind(low_matches);
                         const want_hi = try b.constant(@bitCast(@as(u64, @truncate(branch.value >> 64))));
-                        try b.goIf(.eq, hi, want_hi, Ref.of(.block, branch.target.index()), next);
+                        try b.goIf(.eq, hi, want_hi, b.blockRef(branch.target), next);
                         try b.bind(next);
                     }
                     return b.jump(switch_int.otherwise);
@@ -3049,12 +3513,15 @@ const Body = struct {
                 for (switch_int.branches) |branch| {
                     const value = try b.constant(try b.truncated(branch.value, info));
                     const next = b.label();
-                    try b.goIf(.eq, discr.v, value, Ref.of(.block, branch.target.index()), next);
+                    try b.goIf(.eq, discr.v, value, b.blockRef(branch.target), next);
                     try b.bind(next);
                 }
                 try b.jump(switch_int.otherwise);
             },
-            .@"return" => try b.lowerReturn(),
+            .@"return" => if (b.frame) |frame| {
+                try b.write(frame.destination, try b.readPlace(b.locals[0]));
+                try b.goTo(frame.after);
+            } else try b.lowerReturn(),
             // The program is wrong to get here; stopping it is one of the things it may then do.
             .@"unreachable" => try b.trap(),
             .assert => |*assert| try b.lowerAssert(assert),
@@ -3089,7 +3556,7 @@ const Body = struct {
             },
             .vector => |v| try b.emit(.{ .ret = try b.loadVector(result, v) }),
             .cast => |cast| {
-                const regs = try b.toCast(result.addr, cast.unit, cast.count, result.layout.size);
+                const regs = try b.toCast((try b.asMemory(result)).addr, cast.unit, cast.count, result.layout.size);
                 if (regs.len == 2) try b.emit(.{ .ret2 = .{ .a = regs[0], .b = regs[1] } }) else try b.emit(.{ .ret = regs[0] });
             },
             .pair => |pair| {
@@ -3157,10 +3624,16 @@ const Body = struct {
     /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
     fn lowerAssert(b: *Body, assert: *const @FieldType(schema.TerminatorKind, "assert")) codegen.Error!void {
         if (!function.checked(b.u.source, assert)) return b.jump(assert.target);
-        const cond = try b.scalarOf(&assert.cond, .bool);
-        const zero = try b.constant(0);
         const failed = b.label();
-        try b.goIf(if (assert.expected) .ne else .eq, cond.v, zero, Ref.of(.block, assert.target.index()), failed);
+        const passed = b.blockRef(assert.target);
+        if (b.fused) |c| {
+            b.fused = null;
+            if (assert.expected) try b.goIf(c.cond, c.x, c.y, passed, failed) else try b.goIf(c.cond, c.x, c.y, failed, passed);
+        } else {
+            const cond = try b.scalarOf(&assert.cond, .bool);
+            const zero = try b.constant(0);
+            try b.goIf(if (assert.expected) .ne else .eq, cond.v, zero, passed, failed);
+        }
         try b.bind(failed);
         var args: std.ArrayList(VReg) = .empty;
         switch (assert.msg) {
@@ -3202,7 +3675,7 @@ const Body = struct {
                 try b.load(glue, .word, vtable, 0);
                 const zero = try b.constant(0);
                 const dropping = b.label();
-                try b.goIf(.eq, glue, zero, Ref.of(.block, drop.target.index()), dropping);
+                try b.goIf(.eq, glue, zero, b.blockRef(drop.target), dropping);
                 try b.bind(dropping);
                 try b.callScalars(.{ .address = .{ .v = glue, .fn_abi = &b.u.source.fn_abis[virtual.abi.index()] } }, &.{address}, drop.unwind);
             },
@@ -3241,6 +3714,10 @@ const Body = struct {
 
     fn lowerCall(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const u = b.u;
+        if (call.callee == .intrinsic and call.callee.intrinsic.fallback != null) {
+            if (try b.lowerWithoutFallback(call, &call.callee.intrinsic)) return;
+        }
+        if (b.inlinable(call)) |callee| return b.lowerInlined(call, callee);
         const fn_abi = function.calledThrough(u.source, call) orelse switch (call.callee) {
             .intrinsic => |*intrinsic| return b.lowerIntrinsic(call, intrinsic),
             .llvm_intrinsic => |intrinsic| return b.lowerLlvmIntrinsic(call, intrinsic.name),
@@ -3385,7 +3862,11 @@ const Body = struct {
             .direct => |kind| try b.write(destination, .{ .scalar = .{ .v = result[0], .kind = kind } }),
             .vector => |v| try b.storeVector(destination, v, result[0]),
             .pair => |pair| try b.storePair(destination.addr, pair, .{ .v = result[0], .kind = pair.a }, .{ .v = result[1], .kind = pair.b }),
-            .cast => |cast| try b.fromCast(result[0], cast.unit, cast.count, destination.addr, destination.layout.size),
+            .cast => |cast| {
+                const memory = if (destination.addr.base == .held) try b.local(destination.ty) else destination;
+                try b.fromCast(result[0], cast.unit, cast.count, memory.addr, destination.layout.size);
+                if (destination.addr.base == .held) try b.write(destination, try b.readPlace(memory));
+            },
             .wide => try b.storeHalves(destination.addr, result),
             .indirect => {},
         }
@@ -3660,6 +4141,21 @@ const Body = struct {
         return b.arithImm(.shr, try b.arithImm(.mul, bytes, pop_bytes_sum), pop_sum_shift);
     }
 
+    /// The low `bits` of a register (8 to 64, a power of two) in reverse order, from a register with nothing set above
+    /// them. Swapping neighbouring fields of 1, 2, 4, ... bits up to half the width reverses every aligned field of
+    /// `bits` bits, and the one that holds the value is the low one, so no shift is left to do.
+    fn bitReverse(b: *Body, x: VReg, bits: u32) codegen.Error!VReg {
+        var result = x;
+        var width: u32 = 1;
+        while (width < bits) : (width *= 2) {
+            const mask = reverse_masks[std.math.log2_int(u32, width)];
+            const down = try b.arithImm(.@"and", try b.arithImm(.shr, result, width), mask);
+            const up = try b.arithImm(.shl, try b.arithImm(.@"and", result, mask), width);
+            result = try b.arith(.@"or", down, up);
+        }
+        return result;
+    }
+
     /// The smaller of a count and `limit`.
     fn atMost(b: *Body, v: VReg, limit: u32) codegen.Error!VReg {
         const result = b.vreg();
@@ -3786,6 +4282,265 @@ const Body = struct {
         try b.jump(target);
     }
 
+    /// The function a call is made to, if its body is lowered in place of the call: what LLVM's `AlwaysInliner` does at
+    /// every optimization level for a callee marked `#[inline(always)]`, which rustc then gives a copy of in the unit
+    /// of each caller. Not a callee that is not to be optimized, that has target features of its own, that is passed
+    /// its caller's location, that has cleanup blocks or catches what unwinds (a landing pad of its own), or that is
+    /// already being lowered in place further out (recursion); not past `inline_depth_max` calls deep or a body of more
+    /// than `inline_statements_max` statements, which bound how much one call can grow its caller.
+    fn inlinable(b: *const Body, call: *const @FieldType(schema.TerminatorKind, "call")) ?*const schema.Function {
+        const u = b.u;
+        const symbol = switch (call.callee) {
+            .direct => |direct| direct.symbol,
+            else => return null,
+        };
+        const item = u.bodies[symbol.index()] orelse return null;
+        const attrs = switch (u.source.symbols[symbol.index()].kind) {
+            .@"fn" => |kind| &u.source.fn_attrs[kind.attrs.index()],
+            .static => return null,
+        };
+        if (attrs.@"inline" != .always and attrs.@"inline" != .force) return null;
+        if (attrs.optimize == .none or attrs.target_features.len != 0) return null;
+        if (item.track_caller or call.caller_location != null or call.target == null) return null;
+        const callee = &item.body;
+        if (callee.arg_count != call.args.len or callee.locals.len <= callee.arg_count) return null;
+        var depth: u32 = 0;
+        var outer = b.frame;
+        while (outer) |frame| : (outer = frame.outer) {
+            if (frame.symbol == symbol) return null;
+            depth += 1;
+        }
+        if (depth >= inline_depth_max) return null;
+        var statements: usize = 0;
+        for (callee.blocks) |*block| {
+            if (block.cleanup) return null;
+            statements += block.statements.len + 1;
+            switch (block.terminator.kind) {
+                .@"resume" => return null,
+                .call => |*inner| if (inner.callee == .intrinsic and std.mem.eql(u8, inner.callee.intrinsic.name, "catch_unwind")) return null,
+                else => {},
+            }
+        }
+        if (statements > inline_statements_max) return null;
+        return item;
+    }
+
+    /// Lowers the body of `item` in place of a call of it (`inlinable`). Its arguments are written to locals of its
+    /// own, as a call would pass them; its blocks get labels of their own; its `return` writes the result to the
+    /// call's destination and goes on to the call's target. Its instructions are at the position of the call: zjit's
+    /// line tables have no frames for inlined calls (`locate`).
+    fn lowerInlined(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call"), item: *const schema.Function) codegen.Error!void {
+        const u = b.u;
+        const callee = &item.body;
+        // What the call names, read in the caller's body.
+        const destination = try b.placeOf(&call.destination);
+        const values = try u.arena.alloc(Read, call.args.len);
+        for (call.args, values) |*operand, *value| value.* = try b.read(operand);
+        const fn_abi = function.calledThrough(u.source, call) orelse return b.malformed("a call without an ABI", .{});
+        const frame: Frame = .{
+            .first_label = b.labels,
+            .after = b.blockRef(call.target.?),
+            .destination = destination,
+            .unwind = b.unwindingOut(fn_abi, call.unwind),
+            .site = b.lines.pending orelse b.lines.last,
+            .symbol = call.callee.direct.symbol,
+            .depth = if (b.frame) |outer| outer.depth + 1 else 1,
+            .outer = b.frame,
+        };
+        b.labels += b.fit(u32, callee.blocks.len);
+
+        const saved = .{ b.mir, b.locals, b.mentions, b.second_reads, b.frame, b.at, b.fused, b.fusing };
+        defer b.mir, b.locals, b.mentions, b.second_reads, b.frame, b.at, b.fused, b.fusing = saved;
+        b.mir = callee;
+        b.frame = &frame;
+        const in_registers = try b.registerLocals();
+        const locals = try u.arena.alloc(Place, callee.locals.len);
+        for (callee.locals, locals, in_registers, 0..) |declared, *place, keep, index| {
+            place.* = if (keep) try b.held(declared.ty) else try b.local(declared.ty);
+            if (index >= 1 and index <= callee.arg_count) try b.write(place.*, values[index - 1]);
+        }
+        b.locals = locals;
+        try b.goTo(b.blockRefAt(0));
+
+        const live = try b.reachable();
+        for (callee.blocks, live, 0..) |*block, is_live, index| {
+            try b.startBlock(b.blockRefAt(index));
+            if (!is_live) {
+                try b.goTo(b.blockRefAt(index));
+                continue;
+            }
+            // Each block of the callee says where the call is: the block written before it need not run before it.
+            b.lines.block();
+            if (frame.site) |site| b.lines.statement(site);
+            b.fused = null;
+            const fuse = b.fusible(block);
+            for (block.statements, 0..) |*statement, statement_index| {
+                b.at = .{ .block = index, .statement = statement_index };
+                b.fusing = fuse and statement_index + 1 == block.statements.len;
+                try b.lowerStatement(statement);
+                b.fusing = false;
+            }
+            b.at = .{ .block = index, .statement = block.statements.len };
+            try b.lowerTerminator(&block.terminator);
+        }
+    }
+
+    /// An intrinsic that has a body of its own, built in a few instructions rather than called: what LLVM does at
+    /// every optimization level, where zjit would call a function that calls another for one shift or comparison.
+    /// False, with nothing emitted, for one zjit leaves to its body: another intrinsic, or a type it does not take
+    /// (a 128-bit integer, `f16`, a swap of many bytes).
+    fn lowerWithoutFallback(
+        b: *Body,
+        call: *const @FieldType(schema.TerminatorKind, "call"),
+        intrinsic: *const @FieldType(schema.Callee, "intrinsic"),
+    ) codegen.Error!bool {
+        const Built = enum { cold_path, is_val_statically_known, integer_min, integer_max, disjoint_bitor, rotate_left, rotate_right, unchecked_funnel_shl, unchecked_funnel_shr, select_unpredictable, typed_swap_nonoverlapping, sqrt };
+        const name = intrinsic.name;
+        const built = std.meta.stringToEnum(Built, name) orelse return false;
+        const args = call.args;
+        const expected: usize = switch (built) {
+            .cold_path => 0,
+            .is_val_statically_known, .sqrt => 1,
+            .integer_min, .integer_max, .disjoint_bitor, .rotate_left, .rotate_right, .typed_swap_nonoverlapping => 2,
+            .unchecked_funnel_shl, .unchecked_funnel_shr, .select_unpredictable => 3,
+        };
+        if (args.len != expected) return b.malformed("`{s}` is passed {d} values", .{ name, args.len });
+        // The type the intrinsic is about, where the choice depends on it.
+        const kind: ?schema.Scalar = switch (built) {
+            .cold_path, .is_val_statically_known, .select_unpredictable, .typed_swap_nonoverlapping => null,
+            else => b.heldKind(try typeArg(b, intrinsic, name)) orelse return false,
+        };
+        switch (built) {
+            .integer_min, .integer_max, .rotate_left, .rotate_right, .unchecked_funnel_shl, .unchecked_funnel_shr => {
+                if (kind.?.primitive != .int) return false;
+            },
+            .disjoint_bitor => if (kind.?.primitive != .int and kind.?.primitive != .bool) return false,
+            .sqrt => if (kind.?.primitive != .float) return false,
+            .typed_swap_nonoverlapping => if ((try b.sized(try typeArg(b, intrinsic, name), "a swap")).size > inline_copy_max) return false,
+            else => {},
+        }
+        const destination = try b.placeOf(&call.destination);
+        switch (built) {
+            // A hint for the layout of the code, which zjit does not move.
+            .cold_path => {},
+            // zjit knows no value while it compiles.
+            .is_val_statically_known => {
+                const answer: Value = .{ .v = try b.constant(0), .kind = try b.scalarAt(destination, "an answer") };
+                try b.write(destination, .{ .scalar = answer });
+            },
+            .integer_min, .integer_max => {
+                const x = try b.scalarOf(&args[0], .int);
+                const y = try b.scalarOf(&args[1], .int);
+                // Both are extended as their type is, so a comparison of the registers is one of the values.
+                const less: ir.CondCode = if ((try b.intInfo(kind.?)).signed) .lt else .ult;
+                const smaller = if (built == .integer_min) x.v else y.v;
+                const larger = if (built == .integer_min) y.v else x.v;
+                try b.write(destination, .{ .scalar = .{ .v = try b.choose(less, x.v, y.v, smaller, larger), .kind = kind.? } });
+            },
+            // The bits of the two are disjoint, so `or` is what adding them would give; it keeps the extension too.
+            .disjoint_bitor => {
+                const x = try b.scalarOf(&args[0], null);
+                const y = try b.scalarOf(&args[1], null);
+                try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"or", x.v, y.v), .kind = kind.? } });
+            },
+            .rotate_left, .rotate_right, .unchecked_funnel_shl, .unchecked_funnel_shr => {
+                const info = try b.intInfo(kind.?);
+                const rotate = built == .rotate_left or built == .rotate_right;
+                const high = try b.scalarOf(&args[0], .int);
+                const low = if (rotate) high else try b.scalarOf(&args[1], .int);
+                const amount = try b.scalarOf(&args[if (rotate) 1 else 2], .int);
+                // A rotation by any amount is one by the amount modulo the width; a funnel shift is promised one less
+                // than the width.
+                const shift = if (rotate) try b.arithImm(.@"and", amount.v, info.bits - 1) else amount.v;
+                const left = built == .rotate_left or built == .unchecked_funnel_shl;
+                const shifted = try b.funnel(left, high.v, low.v, shift, info.bits);
+                try b.write(destination, .{ .scalar = .{ .v = shifted, .kind = kind.? } });
+            },
+            // Both values are read before the branch, and whichever is not chosen is forgotten, as the body does.
+            .select_unpredictable => {
+                const chosen = try b.scalarOf(&args[0], .bool);
+                const yes = try b.read(&args[1]);
+                const no = try b.read(&args[2]);
+                const then = b.label();
+                const otherwise = b.label();
+                const join = b.label();
+                try b.goIf(.ne, chosen.v, try b.constant(0), then, otherwise);
+                try b.bind(then);
+                try b.write(destination, yes);
+                try b.goTo(join);
+                try b.bind(otherwise);
+                try b.write(destination, no);
+                try b.goTo(join);
+                try b.bind(join);
+            },
+            // Two values that do not overlap, swapped a register's worth at a time.
+            .typed_swap_nonoverlapping => {
+                const size = (try b.sized(try typeArg(b, intrinsic, name), "a swap")).size;
+                const x = try b.scalarOf(&args[0], .pointer);
+                const y = try b.scalarOf(&args[1], .pointer);
+                var done: u64 = 0;
+                for ([_]u64{ 8, 4, 2, 1 }) |bytes| {
+                    const how = Access.int(bytes, false).?;
+                    while (size - done >= bytes) : (done += bytes) {
+                        const from_x = b.vreg();
+                        const from_y = b.vreg();
+                        try b.load(from_x, how, x.v, done);
+                        try b.load(from_y, how, y.v, done);
+                        try b.store(how, x.v, done, from_y);
+                        try b.store(how, y.v, done, from_x);
+                    }
+                }
+            },
+            // The C library's, which the body calls through `libm` too.
+            .sqrt => {
+                const x = try b.scalarOf(&args[0], .float);
+                const t = try b.tyOf(kind.?);
+                const root = try b.callC(if (t == .f32) "sqrtf" else "sqrt", &.{x.v}, t);
+                try b.write(destination, .{ .scalar = .{ .v = root, .kind = kind.? } });
+            },
+        }
+        const target = call.target orelse {
+            try b.deadEnd();
+            return true;
+        };
+        try b.jump(target);
+        return true;
+    }
+
+    /// `x` where `a cond b` holds, `y` otherwise.
+    fn choose(b: *Body, cond: ir.CondCode, a: VReg, c: VReg, x: VReg, y: VReg) codegen.Error!VReg {
+        const result = b.vreg();
+        const yes = b.label();
+        const no = b.label();
+        const join = b.label();
+        try b.goIf(cond, a, c, yes, no);
+        try b.bind(yes);
+        try b.emit(.{ .copy = .{ .dst = result, .src = x } });
+        try b.goTo(join);
+        try b.bind(no);
+        try b.emit(.{ .copy = .{ .dst = result, .src = y } });
+        try b.goTo(join);
+        try b.bind(join);
+        return result;
+    }
+
+    /// The low `bits` of `high:low`, the two side by side, shifted left (the high half of the result) or right (the
+    /// low half) by `shift`, which is less than `bits`. The bits above the type are left as they come: a store to
+    /// the destination narrows and extends them.
+    fn funnel(b: *Body, left: bool, high: VReg, low: VReg, shift: VReg, bits: u32) codegen.Error!VReg {
+        // The bits of the type alone: a signed value was loaded extended.
+        const mask: i64 = if (bits >= 64) -1 else @bitCast((@as(u64, 1) << @intCast(bits)) - 1);
+        // `bits - shift` is the width when the shift is 0, a shift no instruction makes the same way on every
+        // target: one bit, then the rest.
+        const rest = try b.arith(.sub, try b.constant(bits - 1), shift);
+        if (left) {
+            const bottom = try b.arithImm(.shr, try b.arithImm(.@"and", low, mask), 1);
+            return b.arith(.@"or", try b.arith(.shl, high, shift), try b.arith(.shr, bottom, rest));
+        }
+        const top = try b.arithImm(.shl, high, 1);
+        return b.arith(.@"or", try b.arith(.shr, try b.arithImm(.@"and", low, mask), shift), try b.arith(.shl, top, rest));
+    }
+
     /// The few intrinsics without a body that zjit builds itself; the rest are refused.
     fn lowerIntrinsic(
         b: *Body,
@@ -3796,14 +4551,14 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.simdByLanes(call, name);
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val => 1,
+            .bitreverse, .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val => 1,
             .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
@@ -3853,7 +4608,11 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"and", ptr.v, mask.v), .kind = kind } });
             },
             .saturating_add, .saturating_sub => {
-                const left = try b.scalarOf(&args[0], .int);
+                // As for the bit counts below: a 128-bit integer is two halves in memory, which `saturating` is not
+                // built for, so it is a refusal rather than inconsistent ZRMIR.
+                const first = try b.read(&args[0]);
+                if (first == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const left = try b.scalarIn(first, .int);
                 const right = try b.scalarOf(&args[1], .int);
                 const saturated = try b.saturating(if (known == .saturating_add) .add else .sub, left, right);
                 try b.write(destination, .{ .scalar = saturated });
@@ -3912,7 +4671,7 @@ const Body = struct {
                     try b.write(destination, .{ .scalar = .{ .v = try b.byteSwap(operand.v, info.bits), .kind = kind } });
                 }
             },
-            .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
+            .bitreverse, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
                 const value = try b.read(&args[0]);
                 const counted = if (value == .memory) wide_count: {
                     // Population count is additive over disjoint halves. The sign bit is just a bit.
@@ -3927,6 +4686,7 @@ const Body = struct {
                     // The bits of the type alone: a signed value was loaded extended.
                     const x = if (info.bits < 64) try b.arithImm(.@"and", operand.v, @bitCast((@as(u64, 1) << @intCast(info.bits)) - 1)) else operand.v;
                     break :narrow_count switch (known) {
+                        .bitreverse => try b.bitReverse(x, info.bits),
                         .ctpop => try b.popCount(x),
                         // The trailing zeros are the ones of `!x & (x - 1)`; of 0 that is all 64, the width of the type.
                         .cttz, .cttz_nonzero => try b.atMost(try b.popCount(try b.arith(.@"and", try b.arithImm(.xor, x, -1), try b.arithImm(.sub, x, 1))), info.bits),

@@ -1574,8 +1574,12 @@ pub const Function = struct {
                 switch (array.count) {
                     .fixed => |count| {
                         const valid = if (constant.from_end) constant.offset != 0 and constant.offset <= count else constant.offset < count;
-                        if (!valid) return l.malformed("element {d} of an array of {d}", .{ constant.offset, count });
-                        break :at nth(l, current, array, if (constant.from_end) count - constant.offset else constant.offset);
+                        if (valid) break :at nth(l, current, array, if (constant.from_end) count - constant.offset else constant.offset);
+                        // rustc's MIR optimizer turns `a[i]` with a constant `i` into this projection whether or not
+                        // `i` is in bounds, behind the bounds check that panics when it is not: the access never runs,
+                        // but it is compiled, as rustc compiles it, from the index as it is.
+                        const index = if (constant.from_end) count -% constant.offset else constant.offset;
+                        break :at elementAt(l, current, array, llvm.LLVMConstInt(llvm.LLVMInt64TypeInContext(l.context), index, 0));
                     },
                     .carried => |len| {
                         const offset = llvm.LLVMConstInt(llvm.LLVMTypeOf(len.value), constant.offset, 0);

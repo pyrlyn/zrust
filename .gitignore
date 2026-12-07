@@ -10,3 +10,4 @@ zig-pkg/
 # zbmk local install and reports
 .tools/
 zbmk-out/
+__pycache__/

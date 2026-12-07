@@ -8,7 +8,7 @@
 | LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`), Linux and macOS only | Code generation in `zrust-codegen` (linked by `libzrust_codegen_llvm`, the library it loads when a build needs LLVM) and in `zrust-jit`; the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
 | rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | mise (`rust` in `mise.toml`; the same pin is in `rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup, which mise's rust backend uses | https://github.com/rust-lang/rust |
 | rustup | installed by mise's rust backend when missing | `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
-| python3 | host `PATH` (the benchmarks and smoke checks need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness`, `zjit-coverage`, `target-size` and `tests/support/docs.py` | https://github.com/python/cpython |
+| python3 | host `PATH` (the benchmarks and smoke checks need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness`, `zjit-coverage`, `target-size`, `difftest` and `tests/support/docs.py` | https://github.com/python/cpython |
 
 ## mise
 
@@ -24,7 +24,7 @@
 | --- | --- |
 | `mise run build` | `zig build` |
 | `mise run test` | `zig build test` |
-| `mise run smoke` | version checks of `zrust` and `zrust-codegen`, a listing of `zig-out/lib`, and documentation checks |
+| `mise run smoke` | version checks of `zrust` and `zrust-codegen`, a listing of `zig-out/lib`, documentation checks, and the differential tests of seed 1 (`scripts/test_difftest.py`, then 12 generated programs) |
 | `mise run ci` | `build`, then `test`, then `smoke` (Linux and macOS CI) |
 | `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |
@@ -33,6 +33,7 @@
 | `mise run bench-tokio` | `python3 scripts/bench_tokio.py` |
 | `mise run bench-tokio-incremental` | `python3 scripts/bench_tokio_incremental.py` |
 | `mise run single-harness` | `python3 scripts/single_harness.py` |
+| `mise run difftest` | `python3 scripts/difftest.py` |
 | `mise run zjit-coverage` | `python3 scripts/zjit_coverage.py` |
 | `mise run target-size` | `python3 scripts/target_size.py` |
 

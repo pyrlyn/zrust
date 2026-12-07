@@ -18,10 +18,11 @@ use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::OutputFilenames;
+use rustc_session::config::{Lto, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
+use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 
 use crate::{binary, deferred_names, encode, stale_objects, zrmir};
@@ -114,6 +115,13 @@ impl CodegenBackend for ZrustBackend {
         // LLVM, so code compiled as if they were on would run without them.
         if !tcx.sess.opts.cg.target_feature.is_empty() {
             tcx.dcx().fatal("zrust: `-C target-feature` is not supported yet");
+        }
+        if let Some(lto) = upstream_lto(tcx.sess, tcx.crate_types()) {
+            tcx.dcx().fatal(format!(
+                "zrust: `-C lto={lto}` is not supported: the link would leave out the code of every other crate, std \
+                 included, which LTO is meant to have brought in, and ZRust runs no LTO; build with `-C lto=off` \
+                 (Cargo: `lto = false`)"
+            ));
         }
 
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
@@ -398,6 +406,18 @@ impl CodegenBackend for ZrustBackend {
         link_binary(sess, &ArArchiveBuilderBuilder, compiled_modules, crate_info, metadata, outputs, self.name());
         remove_stale_objects(sess, outputs, crate_name.as_str(), &objects);
     }
+}
+
+/// The `-C lto` value of a crate whose link rustc would make without the objects of the crates it depends on, because
+/// it takes them to be in the module LTO made (`are_upstream_rust_objects_already_included` in rustc's
+/// `back/link.rs`, which is not public). A library of Rust code alone links nothing, so LTO asked of one is no harm.
+fn upstream_lto(sess: &Session, crate_types: &[CrateType]) -> Option<&'static str> {
+    let lto = match sess.lto() {
+        Lto::Fat => "fat",
+        Lto::Thin if !sess.opts.cg.linker_plugin_lto.enabled() => "thin",
+        Lto::Thin | Lto::ThinLocal | Lto::No => return None,
+    };
+    crate_types.iter().any(|kind| *kind != CrateType::Rlib).then_some(lto)
 }
 
 /// After a link: removes the objects earlier compilations of the crate left beside its output (`stale_objects`),
