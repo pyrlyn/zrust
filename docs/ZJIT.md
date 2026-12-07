@@ -156,7 +156,7 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   inline assembly and LLVM intrinsics. Direct SIMD ABI is supported only on Apple ARM64 for exact 16-byte 4×32 and
   2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector layouts, sret/pair-vector
   combinations and unimplemented SIMD operations are refused.
-- Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
+- Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
@@ -164,7 +164,7 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
   size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
   mixed shapes are still refused. A 128-bit integer that would go on the stack.
-- Casts between floats and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
+- Casts between floats and 128-bit integers; `bitreverse` and non-population bit counts of 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
