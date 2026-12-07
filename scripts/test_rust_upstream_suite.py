@@ -34,6 +34,21 @@ class UpstreamRunnerTests(unittest.TestCase):
         self.assertEqual(len(manifest["cases"]), 46)
         self.assertEqual(sum(bool(c.get("smoke")) for c in manifest["cases"]), 5)
 
+    def test_missing_or_invalid_sha256_manifest_rejected(self):
+        manifest = suite.load_manifest()
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "manifest.json"
+            for invalid in (None, "0" * 40, "g" * 64):
+                row = manifest["cases"][0]
+                if invalid is None:
+                    row.pop("sha256", None)
+                else:
+                    row["sha256"] = invalid
+                file.write_text(json.dumps(manifest))
+                with patch.object(suite, "MANIFEST", file):
+                    with self.assertRaisesRegex(ValueError, "invalid or duplicate reviewed case"):
+                        suite.load_manifest()
+
     def test_reviewed_hash_mismatch_and_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -41,7 +56,7 @@ class UpstreamRunnerTests(unittest.TestCase):
             p.parent.mkdir(parents=True)
             raw = b"//@ run-pass\nfn main(){}\n"
             p.write_bytes(raw)
-            row = {"path": "tests/ui/example.rs", "blob": hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()}
+            row = {"path": "tests/ui/example.rs", "sha256": hashlib.sha256(raw).hexdigest()}
             self.assertEqual(suite.verify_case(root, row)[0], p)
             p.write_text("changed")
             with self.assertRaises(ValueError):

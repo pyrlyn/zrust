@@ -34,9 +34,9 @@ past a refusal (`auto` mode; the unit still goes to LLVM, and nothing else chang
 every refusal of the unit: the function or static, the block and the statement, the source position of the statement
 and the ZRMIR it is about, as JSON cut at 160 bytes (`snippet_max` in `src/codegen/zjit.zig`). A refusal outside any
 statement (a function's signature, a static, the debug info of the unit) has no block; one of a signature quotes the
-pass mode it refused. After a refused statement the lowering goes on with the next one; locals live in frame slots, so
-a statement does not depend on the code of the one before, and the later refusals are what the lowering would meet with
-the earlier ones fixed.
+pass mode it refused. After a refused statement the lowering goes on with the next one; locals live in frame slots or
+in registers of their own, so a statement does not depend on the code of the one before, and the later refusals are
+what the lowering would meet with the earlier ones fixed.
 
 ```
 zrust-codegen: <unit>: LLVM, zjit refused it: `<function>`: bb4[0]: the intrinsic `atomic_load` is not supported by zjit
@@ -93,7 +93,7 @@ native parity; no Tokio or full compiler workload runs in this fixture harness.
 
 ## How a body is lowered
 
-As in `function.zig`, but on zjit's IR: every local lives in a frame slot, every use loads it into a virtual register
+As in `function.zig`, but on zjit's IR: a local lives in a frame slot, every use loads it into a virtual register
 (an integer extended as its type is signed or not, or an `f32`/`f64`), and every store writes it back with the width of
 its type. Larger values are bytes, copied by loads and stores up to 64 bytes and by `memcpy` beyond. What zjit has
 no instruction for is built from the ones it has: unsigned 64-bit division and remainder, overflow checks, float
@@ -101,6 +101,52 @@ negation (the sign bit), float remainder (`fmod`/`fmodf`), saturating float-to-i
 `switch` (a chain of comparisons). Statics, constants and anonymous allocations are data symbols with relocations;
 a symbol that may be defined elsewhere is reached through the GOT, an internal one directly. Linkage and visibility
 map onto global, local, weak and hidden symbols.
+
+**Locals in registers.** A local of a type that one register holds (an integer of at most 64 bits, a boolean, a thin
+pointer, an `f32` or an `f64`, with no padding) that the body only reads and assigns is no memory: it is a virtual
+register of its own (`registerLocals` in `zjit/body.zig`). The register holds what a load of the local's memory would
+give, so the narrowing of a store and the extension of a load are an `and` or a pair of shifts. A local stays in a
+slot when anything borrows it or takes a raw pointer to it, reaches into it (a field, an index, a downcast; a place
+behind the pointer it holds reads it and is fine), reads its discriminant or length, drops it, transmutes into it, or
+writes it from inline assembly; when a cleanup block names it; when nothing assigns it; when it is the tuple of a
+`rust-call` argument, or an argument or result passed in anything but one register of its kind. A function that calls
+`catch_unwind` keeps every local in a slot: its landing pad goes back into the body, and zjit lets no register be live
+into a landing pad (`ir.Func.checkPads`). Without this every use of a local is a load and a store: zjit does not
+optimize a function compiled into an object (`opt.optimize` leaves a function that `needsObject` as it is), so nothing
+else takes a loop counter out of memory. An access to such a local that is not a whole read or write is a bug in
+`zrust-codegen`, reported as an inconsistent ZRMIR.
+
+The result and overflow flag of a checked operator (`AddWithOverflow` and the like) are kept the same way, in two
+registers, when the pair is only written by the operator and read field by field.
+
+**Branches on a comparison.** When the last statement of a block assigns a comparison of integers, booleans or
+pointers to a local that only the `switchInt` or `assert` ending the block reads, no boolean is made: the terminator
+branches on the comparison itself (`fusible`). The same holds for the overflow flag of a checked operator kept in
+registers that only the `assert` after it reads, which is how every `+`, `-` and `*` under overflow checks ends. A
+boolean that is made is still a branch to a 1 or a 0 (`compare`).
+
+**Intrinsics built in place.** An intrinsic that has a body in `core` is called like any function, except the ones
+`lowerWithoutFallback` builds itself, the way LLVM does at every optimization level: `cold_path` (nothing),
+`is_val_statically_known` (false), `integer_min` and `integer_max` (a branch), `disjoint_bitor` (an `or`),
+`rotate_left`, `rotate_right`, `unchecked_funnel_shl` and `unchecked_funnel_shr` (shifts: the shift by the whole width
+that a shift by 0 needs is made as one by 1 and one by the rest, since targets differ on it),
+`select_unpredictable` (a branch, both values read before it), `typed_swap_nonoverlapping` of at most 64 bytes
+(loads and stores of a register's worth) and `sqrt` of `f32` and `f64` (the C library's). Of another type (a 128-bit
+integer, `f16`, a larger swap) the body is called as before, so none of them makes a unit refused.
+
+**`#[inline(always)]` callees lowered in place.** LLVM runs its `AlwaysInliner` at every optimization level, and
+rustc gives an `#[inline(always)]` function a copy in the unit of each caller even at opt-level 0 so that LLVM can.
+zjit does the same with that copy (`inlinable`, `lowerInlined`): the body of a callee marked `always` (or `force`)
+that the unit defines is lowered where the call is, in a `Frame` of its own. Its arguments are written to its own
+locals, which `registerLocals` of its body keeps in registers or slots. Its blocks are labels of the caller's
+function (`blockRef`). Its `return` writes the call's destination and goes to the call's target. A call in it that
+unwinds and leaves that to its caller does what unwinding out of the call did (`unwindingOut`). Its instructions
+are at the position of the call, as code that MIR inlined is. A callee is called rather than inlined in these cases:
+it is not to be optimized; it has target features of its own; it is passed its caller's location; it has cleanup
+blocks or calls `catch_unwind` (a landing pad of its own); it is already being inlined further out (recursion); it
+is more than `inline_depth_max` (8) calls deep; or its body has more than `inline_statements_max` (256) statements.
+rustc's own MIR inliner cannot do this at opt-level 0: it runs before monomorphization, where the `T::lt` that
+`core`'s sort calls is not yet a function.
 
 **No text in between.** `lower` in `zjit/body.zig` builds the function zjit compiles (`ir.Func`) through zjit's own
 builder: `addBlock` and `emit` for the instructions, `addSlot` for the frame, `symbol` for what is called or addressed,
@@ -162,7 +208,8 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   constant.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
-  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called.
+  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
+  "Intrinsics built in place").
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
@@ -312,6 +359,8 @@ Limitations:
   relocations) and `llvm-objdump` (disassembly with relocations): Mach-O arm64 on macOS, ELF x86-64 on Linux.
 - Refusals: `ZRUST_BACKEND=zjit` on a program with an atomic names the reason, `auto` falls back on the
   same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
+- Generated programs ([`DIFFTEST.md`](DIFFTEST.md)): `zjit-O0` builds them with zjit alone and compares them with stock
+  rustc, `auto-O0` counts the units zjit and LLVM took and why.
 - The report of every refusal: `tests/zjit-refusals/many.rs` has refusals in several functions and two in one body;
   built with `ZRUST_ZJIT_VERBOSE=2`, each is listed with its place and ZRMIR, and `scripts/zjit_coverage.py` finds the
   five reasons of its unit.

@@ -15,6 +15,9 @@ pub const Options = struct {
     output: Output = .obj,
     /// Whether LLVM checks the IR the lowering built before anything else reads it (`ZRUST_VERIFY_IR`).
     verify: bool = false,
+    /// Whether LLVM also checks the IR after every pass of the pipeline (`ZRUST_VERIFY_IR=each`): a pass that breaks
+    /// the IR is then named, rather than whatever reads the broken IR later.
+    verify_each: bool = false,
     /// Which code generator compiles it (`ZRUST_BACKEND`).
     backend: Backend = .auto,
     /// Whether a module zjit refuses has every refusal listed, rather than the first (`ZRUST_ZJIT_VERBOSE=2`).
