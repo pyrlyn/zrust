@@ -2602,6 +2602,17 @@ const Body = struct {
                     const kind = into.addr.base.held.kind;
                     return b.storeScalar(try b.loadScalar(from.addr, kind), into.addr, kind);
                 }
+                // A pair kept in two registers, on either side, has no bytes to copy: half by half.
+                if (into.addr.base == .held_pair or from.addr.base == .held_pair) {
+                    const pair = switch (into.layout.repr) {
+                        .scalar_pair => |pair| pair,
+                        else => return b.malformed("a pair kept in registers is assigned to a place that is no pair", .{}),
+                    };
+                    const first = try b.loadScalar(from.addr, pair.a);
+                    const second = try b.loadScalar(from.addr.offset(pair.b_offset), pair.b);
+                    try b.storeScalar(first, into.addr, pair.a);
+                    return b.storeScalar(second, into.addr.offset(pair.b_offset), pair.b);
+                }
                 try b.copyBytes(into.addr, from.addr, into.layout.size);
             },
         }
