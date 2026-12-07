@@ -65,7 +65,7 @@ the runs are interleaved. zrust before: `main` at `688bacc`; after: this branch.
 
 ```sh
 mise run build
-python3 docs/perf/data/t29/measure.py 3     # edit FORGE and FORGE_DYLIB first
+python3 docs/perf/data/t29/measure.py 3     # Forge checked out and built next to zrust: see the script
 python3 scripts/difftest.py --seed 3 --count 400 --jobs 8 --verify 1 --configs zjit-O0,zjit-O0-g,zjit-O0-mir2,auto-O0
 ```
 
