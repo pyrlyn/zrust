@@ -6,20 +6,21 @@ size; then interleaved runs of every executable, whose output must be stock rust
 script extracts with `git archive` into a new temporary directory and builds there. Forge is a checkout of
 FORGE_COMMIT at FORGE with its code generator built (`cargo build --release`) at FORGE_DYLIB; its programs are FORGE/bench/programs,
 and it runs on the nightly it pins. Nothing given on the command line names a path: the one argument is the number of
-runs (3 by default). Edit FORGE and FORGE_DYLIB to where Forge is on the machine.
+runs (3 by default). FORGE is a checkout next to this one; edit it and FORGE_DYLIB for another place.
 """
 import hashlib, json, os, statistics, subprocess, sys, tempfile, time
 
 BEFORE = "602184385ed13aee146ce88d7e8bfdd13f184e9d"  # T29 (pull request #61): scalar locals in registers
 FORGE_COMMIT = "7c42b09e87f35f09ba536f9d76fa8e2b1b920615"
-FORGE = "/private/tmp/claude-501/s/738584011948/scratchpad/forge"
-FORGE_DYLIB = "/private/tmp/claude-501/s/738584011948/scratchpad/forge-target/release/librustc_codegen_forge.dylib"
 STOCK = "+nightly-2026-11-24"
 FORGE_NIGHTLY = "+nightly-2026-11-13"
 FLAGS = ["-Copt-level=0", "-Cpanic=abort", "-Cdebuginfo=0", "--edition", "2021"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
+# A checkout of Forge next to this one, its code generator built where `cargo build --release` puts it.
+FORGE = os.path.join(os.path.dirname(ROOT), "forge")
+FORGE_DYLIB = os.path.join(FORGE, "target", "release", "librustc_codegen_forge.dylib")
 PROGRAMS = os.path.join(FORGE, "bench", "programs")
 if not os.path.isfile(os.path.join(ROOT, "zig-out", "bin", "zrust")):
     sys.exit(f"measure: no zig-out/bin/zrust in {ROOT}; run `mise run build` there")

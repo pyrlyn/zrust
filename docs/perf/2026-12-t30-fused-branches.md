@@ -85,7 +85,7 @@ interleaved. zrust before is T29 (`6021843`, pull request #61). Stock rustc `nig
 
 ```sh
 mise run build
-python3 docs/perf/data/t30/measure.py 3     # edit FORGE and FORGE_DYLIB first
+python3 docs/perf/data/t30/measure.py 3     # Forge checked out and built next to zrust: see the script
 python3 scripts/difftest.py --seed 3 --count 400 --jobs 8 --verify 1 --configs zjit-O0,zjit-O0-g,zjit-O0-mir2,auto-O0
 python3 scripts/difftest.py --seed 2 --count 300 --jobs 8 --verify 1 --configs zjit-O0,auto-O0
 ```
