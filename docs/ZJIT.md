@@ -153,15 +153,15 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Atomics and fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
   inline assembly and LLVM intrinsics.
-- Intrinsics without a body other than `abort`, `assert_inhabited`, `black_box`, `caller_location`, `catch_unwind`,
-  `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
+- Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `caller_location`,
+  `catch_unwind`, `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
   "Intrinsics built in place").
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, an integer narrower than 64 bits passed on the stack (Apple packs those; zjit gives every stack
   argument 8 bytes). A 128-bit integer that would go on the stack.
-- Casts between floats and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
+- Casts between floats and 128-bit integers; the bit counts and `bitreverse` of a 128-bit integer; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
