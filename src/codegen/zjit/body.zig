@@ -5305,14 +5305,42 @@ const Body = struct {
                 }
             },
             // Between integers both are `as`: the register holds the lane extended as its type is signed or not, and
-            // the store keeps as many bits as the new lane has.
+            // the store keeps as many bits as the new lane has. A float uses the scalar conversion. `simd_cast` of a
+            // float out of range is undefined; saturating, which is what `simd_as` and Rust's `as` do, is one result.
             .simd_cast, .simd_as => {
                 const x = try b.lanesIn(&args[0], name);
                 const out = try b.lanesOf(destination, name);
                 if (x.count != out.count) return b.malformed("`{s}` of vectors whose lanes differ", .{name});
-                _ = try b.laneInt(x, name);
-                _ = try b.laneInt(out, name);
-                for (try b.loadLanes(x, x.element), 0..) |v, lane| try b.storeLane(out, lane, v);
+                const from_float = isFloat(x.element);
+                const to_float = isFloat(out.element);
+                if (!from_float and !to_float) {
+                    _ = try b.laneInt(x, name);
+                    _ = try b.laneInt(out, name);
+                    for (try b.loadLanes(x, x.element), 0..) |v, lane| try b.storeLane(out, lane, v);
+                } else if (from_float and to_float) {
+                    for (0..@intCast(x.count)) |lane| {
+                        const value = try b.loadScalar(x.at(lane), x.element);
+                        const converted = if (std.meta.eql(x.element.primitive, out.element.primitive)) value.v else converted: {
+                            const v = b.vreg();
+                            try b.emit(.{ .cvt = .{ .to = (try b.tyOf(out.element)).asIr(), .from = (try b.tyOf(value.kind)).asIr(), .dst = v, .src = value.v } });
+                            break :converted v;
+                        };
+                        try b.storeScalar(.{ .v = converted, .kind = out.element }, out.at(lane), out.element);
+                    }
+                } else if (from_float) {
+                    _ = try b.laneInt(out, name);
+                    for (0..@intCast(x.count)) |lane| {
+                        const value = try b.loadScalar(x.at(lane), x.element);
+                        try b.storeLane(out, lane, try b.floatToInt(value, out.element));
+                    }
+                } else {
+                    _ = try b.laneInt(x, name);
+                    for (0..@intCast(x.count)) |lane| {
+                        const value = try b.loadScalar(x.at(lane), x.element);
+                        const converted = try b.intToFloat(value, out.element);
+                        try b.storeScalar(.{ .v = converted, .kind = out.element }, out.at(lane), out.element);
+                    }
+                }
             },
             .simd_splat => {
                 const value = try b.scalarOf(&args[0], null);

@@ -202,8 +202,8 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   inline assembly and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
   for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
   layouts and sret/pair-vector combinations are refused.
-- SIMD intrinsics other than those built from scalar operations (below); `simd_cast` / `simd_as` between a float
-  and an integer; vectors of more than 64 lanes or of lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
+- SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
+  lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
   included); a `simd_shuffle` whose indices are not a constant; funnel shifts, gather and scatter, and LLVM
   target intrinsics other than the two NEON byte operations below. Direct vector ABI outside the Apple ARM64
   shapes named below is still refused, including a call that passes a vector of some other size.
@@ -248,7 +248,9 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   `simd_reduce_max`, `simd_reduce_and`, `simd_reduce_or`, `simd_reduce_xor` and `simd_select`, for integer and
   pointer lanes of 8 to 64 bits and up to 64 lanes, a power of two or not. The same arithmetic, comparisons,
   `simd_neg`, `simd_fabs`, `simd_minimum_number_nsz` and `simd_maximum_number_nsz` run on `f32` and `f64` lanes
-  (a true comparison lane is still all ones). `minimumNumber` / `maximumNumber` keep one of two equal lanes,
+  (a true comparison lane is still all ones). `simd_cast` and `simd_as` between those floats and integer lanes use
+  the scalar conversion: `simd_as` saturates and turns NaN into 0, as Rust's `as` does, and `simd_cast` does the
+  same, which is one permitted result where the value is out of range. `minimumNumber` / `maximumNumber` keep one of two equal lanes,
   which the intrinsic allows, and a NaN loses to a number. Equality, the bitwise operations,
   `simd_splat`, `simd_bitmask`, the reductions and the runs of a `simd_shuffle` take a register of lanes at a time
   (eight byte lanes in one 64-bit operation); the others take a lane at a time. A lane of a mask is true by its sign
