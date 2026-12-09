@@ -164,6 +164,29 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(executable_exports_tests).step);
 
+    // The native atomic writer can be compiled and tested independently of the compiler or LLVM provider.
+    const atomic_object_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/atomics_native_object_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    atomic_object_tests.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    const atomic_object_run = b.addRunArtifact(atomic_object_tests);
+    b.step("test-native-atomic-object", "Test the native atomic helper object writer").dependOn(&atomic_object_run.step);
+    test_step.dependOn(&atomic_object_run.step);
+
+    // Fixed-array subslice resolution is shared and independently testable without LLVM.
+    const array_subslice_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/array_subslice_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(array_subslice_tests).step);
+
     // The code generator's own unit tests, and those of its LLVM half, linked against LLVM like the library.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
@@ -251,6 +274,165 @@ pub fn build(b: *std.Build) void {
     helpers.expectExitCode(0);
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const retention = b.addSystemCommand(&.{"sh"});
+        retention.addFileArg(b.path("tests/support/macho-linker-retention.sh"));
+        retention.addFileArg(b.graph.path(.install_bin, "zrust"));
+        retention.addFileArg(b.path("tests/support/macho_linker_keep.rs"));
+        retention.addFileArg(b.path("tests/support/macho_keep_macro.rs"));
+        retention.addFileArg(b.path("tests/support/macho_keep_consumer.rs"));
+        retention.addArg(llvm_bin_dir);
+        retention.step.dependOn(b.getInstallStep());
+        retention.has_side_effects = true;
+        retention.expectStdOutMatch("native Mach-O linker retention ok");
+        retention.expectExitCode(0);
+        b.step("test-macho-linker-retention", "Check native Mach-O used/linker retention and real proc macro").dependOn(&retention.step);
+        test_step.dependOn(&retention.step);
+
+        const va_fixed = b.addSystemCommand(&.{"sh"});
+        va_fixed.addFileArg(b.path("tests/support/darwin-fixed-variadic.sh"));
+        va_fixed.addFileArg(b.graph.path(.install_bin, "zrust"));
+        va_fixed.addFileArg(b.path("tests/support/darwin_fixed_variadic.c"));
+        va_fixed.addFileArg(b.path("tests/support/darwin_fixed_variadic.rs"));
+        va_fixed.addArg(llvm_bin_dir);
+        va_fixed.step.dependOn(b.getInstallStep());
+        va_fixed.has_side_effects = true;
+        va_fixed.expectStdOutMatch("darwin fixed variadic ABI ok");
+        va_fixed.expectExitCode(0);
+        b.step("test-darwin-fixed-variadic", "Check fixed-only direct C variadic call ABI and refusal controls").dependOn(&va_fixed.step);
+        test_step.dependOn(&va_fixed.step);
+
+        const packed_named = b.addSystemCommand(&.{"sh"});
+        packed_named.addFileArg(b.path("tests/support/darwin-packed-named.sh"));
+        packed_named.addFileArg(b.graph.path(.install_bin, "zrust"));
+        packed_named.addFileArg(b.path("tests/support/darwin_packed_named.c"));
+        packed_named.addFileArg(b.path("tests/support/darwin_packed_named.rs"));
+        packed_named.addArg(llvm_bin_dir);
+        packed_named.step.dependOn(b.getInstallStep());
+        packed_named.has_side_effects = true;
+        packed_named.expectStdOutMatch("darwin packed named ABI ok");
+        packed_named.expectExitCode(0);
+        b.step("test-darwin-packed-named", "Check direct packed named scalar ABI and refusal controls").dependOn(&packed_named.step);
+        test_step.dependOn(&packed_named.step);
+
+        const vector_abi = b.addSystemCommand(&.{"sh"});
+        vector_abi.addFileArg(b.path("tests/support/darwin-vector-abi.sh"));
+        vector_abi.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_abi.addFileArg(b.path("tests/support/darwin_vector_abi.c"));
+        vector_abi.addFileArg(b.path("tests/support/darwin_vector_abi.rs"));
+        vector_abi.addArg(llvm_bin_dir);
+        vector_abi.step.dependOn(b.getInstallStep());
+        vector_abi.has_side_effects = true;
+        vector_abi.expectStdOutMatch("darwin vector ABI ok");
+        vector_abi.expectExitCode(0);
+        b.step("test-darwin-vector-abi", "Check exact 128-bit native vector C ABI and refusal controls").dependOn(&vector_abi.step);
+        test_step.dependOn(&vector_abi.step);
+
+        const vector_ops = b.addSystemCommand(&.{"sh"});
+        vector_ops.addFileArg(b.path("tests/support/darwin-vector-ops.sh"));
+        vector_ops.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_ops.addFileArg(b.path("tests/support/darwin_vector_ops.rs"));
+        vector_ops.addFileArg(b.path("tests/zjit-refusals/simd_splat_other.rs"));
+        vector_ops.step.dependOn(b.getInstallStep());
+        vector_ops.has_side_effects = true;
+        vector_ops.expectStdOutMatch("darwin vector ops ok");
+        vector_ops.expectExitCode(0);
+        b.step("test-darwin-vector-ops", "Check exact integer SIMD splat/bitwise and refusal controls").dependOn(&vector_ops.step);
+        test_step.dependOn(&vector_ops.step);
+
+        const rmw = b.addSystemCommand(&.{"sh"});
+        rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        rmw.addFileArg(b.graph.path(.install_bin, "zrust"));
+        rmw.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        rmw.addFileArg(b.path("tests/run-pass/atomic_rmw_leaf.rs"));
+        rmw.addFileArg(b.path("tests/support/native_atomic_rmw_contention.rs"));
+        rmw.step.dependOn(b.getInstallStep());
+        rmw.has_side_effects = true;
+        rmw.expectStdErrMatch(dump_warning);
+        rmw.expectStdOutMatch("native atomic rmw contention ok");
+        rmw.expectExitCode(0);
+        b.step("test-native-atomic-rmw", "Run native RMW helper contention fixture").dependOn(&rmw.step);
+        test_step.dependOn(&rmw.step);
+
+        const cas = b.addSystemCommand(&.{"sh"});
+        cas.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        cas.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cas.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        cas.addFileArg(b.path("tests/run-pass/atomic_cas_leaf.rs"));
+        cas.addFileArg(b.path("tests/support/native_atomic_cas_contention.rs"));
+        cas.addArg("atomic_cxchg");
+        cas.step.dependOn(b.getInstallStep());
+        cas.has_side_effects = true;
+        cas.expectStdErrMatch(dump_warning);
+        cas.expectStdOutMatch("native atomic cas contention ok");
+        cas.expectExitCode(0);
+        b.step("test-native-atomic-cas", "Run native CAS helper contention fixture").dependOn(&cas.step);
+        test_step.dependOn(&cas.step);
+
+        const bitwise = b.addSystemCommand(&.{"sh"});
+        bitwise.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        bitwise.addFileArg(b.graph.path(.install_bin, "zrust"));
+        bitwise.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        bitwise.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
+        bitwise.addFileArg(b.path("tests/support/native_atomic_bitwise_contention.rs"));
+        bitwise.addArg("atomic_nand");
+        bitwise.step.dependOn(b.getInstallStep());
+        bitwise.has_side_effects = true;
+        bitwise.expectStdErrMatch(dump_warning);
+        bitwise.expectStdOutMatch("native atomic bitwise contention ok");
+        bitwise.expectExitCode(0);
+        b.step("test-native-atomic-bitwise", "Run native exchange and bitwise helper contention fixture").dependOn(&bitwise.step);
+        test_step.dependOn(&bitwise.step);
+
+        const symbols = b.addSystemCommand(&.{"sh"});
+        symbols.addFileArg(b.path("tests/support/native-atomic-symbols.sh"));
+        symbols.addFileArg(b.graph.path(.install_bin, "zrust"));
+        symbols.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        symbols.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
+        symbols.step.dependOn(b.getInstallStep());
+        symbols.has_side_effects = true;
+        symbols.expectStdErrMatch(dump_warning);
+        symbols.expectStdOutMatch("native atomic symbols ok");
+        symbols.expectExitCode(0);
+        b.step("test-native-atomic-symbols", "Check native helper symbol inspection with reused objects").dependOn(&symbols.step);
+        test_step.dependOn(&symbols.step);
+    }
+
+    if ((target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) or
+        (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
+    {
+        const wide_pair = b.addSystemCommand(&.{"sh"});
+        wide_pair.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        wide_pair.addFileArg(b.graph.path(.install_bin, "zrust"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_callee.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_caller.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_spill.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_other.rs"));
+        wide_pair.step.dependOn(b.getInstallStep());
+        wide_pair.has_side_effects = true;
+        wide_pair.expectStdOutMatch("wide Rust pair interop ok");
+        wide_pair.expectExitCode(0);
+        b.step("test-wide-pair-abi", "Check exact wide Rust pair argument interop and refusal controls").dependOn(&wide_pair.step);
+        test_step.dependOn(&wide_pair.step);
+    }
+
+    if (target.result.cpu.arch == .aarch64) {
+        const isb = b.addSystemCommand(&.{"sh"});
+        isb.addFileArg(b.path("tests/support/native-isb.sh"));
+        isb.addFileArg(b.graph.path(.install_bin, "zrust"));
+        isb.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        isb.addFileArg(b.path("tests/run-pass/aarch64_isb.rs"));
+        isb.addFileArg(b.path("tests/zjit-refusals/isb_collision.rs"));
+        isb.addArg(llvm_bin_dir);
+        isb.addArg(if (target.result.os.tag.isDarwin()) "macho" else "elf");
+        isb.step.dependOn(b.getInstallStep());
+        isb.has_side_effects = true;
+        isb.expectStdErrMatch(dump_warning);
+        isb.expectStdOutMatch("native ISB object ok");
+        isb.expectExitCode(0);
+        b.step("test-native-isb", "Check native AArch64 ISB object, refusal and symbol collision").dependOn(&isb.step);
+        test_step.dependOn(&isb.step);
+    }
 
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
@@ -855,17 +1037,32 @@ fn addLlvmOnDemandTests(
         object_cache: bool = false,
         /// What the standard error must say; nothing is expected of it otherwise.
         stderr: ?[]const u8 = null,
+        /// Exact versioned per-process summary for the single-unit audit fixture.
+        audit: ?[]const u8 = null,
         exit_code: u8,
     };
     for ([_]Case{
         .{ .name = "compile an unoptimized build without loading LLVM", .exit_code = 0 },
+        .{
+            .name = "audit strict native compilation without LLVM library",
+            .backend = "zjit",
+            .audit = "zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0",
+            .exit_code = 0,
+        },
+        .{
+            .name = "audit LLVM provider request even when its library is missing",
+            .backend = "llvm",
+            .stderr = ".zrmir: cannot load ",
+            .audit = "zrust-backend-audit-v1: success=0 units=1 native=0 cache=0 llvm_load=1 llvm_compile=1 llvm_helpers=0 llvm_inspect=0 llvm_version=0",
+            .exit_code = 1,
+        },
         .{
             .name = "name the missing LLVM half when a module needs LLVM",
             .backend = "llvm",
             .stderr = ".zrmir: cannot load ",
             .exit_code = 1,
         },
-        // The object cache names the LLVM in its keys, so it is what goes, and the build goes on.
+        // The default (auto) object cache still names LLVM in its keys; it remains disabled without the library.
         .{
             .name = "go on without the object cache when the LLVM half is missing",
             .object_cache = true,
@@ -887,12 +1084,41 @@ fn addLlvmOnDemandTests(
         if (case.stderr) |text| {
             run.expectStdErrMatch(text);
             run.expectStdErrMatch(llvm_half);
-        } else {
+        } else if (case.audit == null) {
             run.expectStdErrEqual("");
+        }
+        if (case.audit) |report| {
+            run.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
+            run.expectStdErrMatch(report);
+        } else {
+            run.removeEnvironmentVariable("ZRUST_BACKEND_AUDIT");
         }
         run.expectExitCode(case.exit_code);
         step.dependOn(&run.step);
     }
+
+    const lone_cache = b.addSystemCommand(&.{"sh"});
+    lone_cache.addFileArg(b.path("tests/support/native-cache-lone.sh"));
+    lone_cache.addFileArg(lone);
+    lone_cache.addDirectoryArg(modules);
+    lone_cache.has_side_effects = true;
+    lone_cache.expectStdOutMatch("lone strict native cache ok");
+    lone_cache.expectExitCode(0);
+    b.step("test-native-cache-lone", "Check strict native caching with no LLVM half").dependOn(&lone_cache.step);
+    step.dependOn(&lone_cache.step);
+
+    const segregation = b.addSystemCommand(&.{"sh"});
+    segregation.addFileArg(b.path("tests/support/cache-provider-segregation.sh"));
+    segregation.addFileArg(b.graph.path(.install_bin, "zrust"));
+    segregation.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    segregation.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+    segregation.step.dependOn(b.getInstallStep());
+    segregation.has_side_effects = true;
+    segregation.expectStdErrMatch(dump_warning);
+    segregation.expectStdOutMatch("cache provider segregation ok");
+    segregation.expectExitCode(0);
+    b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
+    step.dependOn(&segregation.step);
 
     const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
     lone_version.addFileArg(lone);
@@ -1264,7 +1490,7 @@ fn linkageNameForm(b: *std.Build, function: []const u8, form: LinkageNameForm) [
 /// build and in that of one zjit refuses.
 fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     const simd = b.path("tests/zjit-refusals/simd_by_value.rs");
-    const simd_refusal = "passing `std::simd::Simd<f32, 4>`, which is not a scalar, directly is not supported by zjit";
+    const simd_refusal = "passing `std::simd::Simd<u16, 4>`, which is not a scalar, directly is not supported by zjit";
     const named_strict = addZrustRustc(b, "name the type of a refusal that fails the build", simd, &.{});
     named_strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     named_strict.addArg("-o");
@@ -1329,13 +1555,12 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     report.expectStdErrMatch("LLVM, zjit refused it: ");
     report.expectStdErrMatch("refused 1/");
     report.expectStdErrMatch("a C-variadic function is not supported by zjit");
-    report.expectStdErrMatch("the intrinsic `bswap` is not supported by zjit");
     report.expectStdErrMatch("SECTIONED` in the section `");
     report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
     // Once blamed on the ZRMIR ("a value that is not a scalar where one belongs").
-    report.expectStdErrMatch("the intrinsic `ctpop` of a 128-bit integer is not supported by zjit");
+    report.expectStdErrMatch("the intrinsic `cttz` of a 128-bit integer is not supported by zjit");
     report.expectExitCode(0);
     const log = report.captureStdErr(.{});
     const coverage = b.addSystemCommand(&.{"python3"});
@@ -1343,7 +1568,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     coverage.addFileArg(b.path("scripts/zjit_coverage.py"));
     coverage.setStdIn(.{ .lazy_path = log });
     coverage.expectStdOutMatch("zjit share: 50.0%");
-    coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
+    coverage.expectStdOutMatch("units by number of distinct reasons: 4: 1");
     coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
     coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);
@@ -1363,9 +1588,12 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     const mixed_log = mixed.captureStdErr(.{});
     // `llvm_side` is refused for its cast and nothing else; `zjit_side` is not refused at all.
     const units = std.Build.Step.Run.create(b, "check that zjit compiles zjit_side and LLVM llvm_side");
-    units.addArgs(&.{ "sh", "-c",
+    units.addArgs(&.{
+        "sh", "-c",
         \\grep -q 'llvm_side.*the cast `float_to_int` to a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
-    , "sh" });
+        ,
+        "sh",
+    });
     units.addFileArg(mixed_log);
     units.expectExitCode(0);
     step.dependOn(&units.step);

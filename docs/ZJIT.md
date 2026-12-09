@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit v0.4.0](https://github.com/pyrlyn/zjit/releases/tag/v0.4.0) (the merge of pyrlyn/zjit#96, faster text IR
-parsing and line-row building); no zjit code lives in this repository.
+[pyrlyn/zjit merge 6c3c5c0](https://github.com/pyrlyn/zjit/commit/6c3c5c08065127fdf76128f4c3320d6d737fe86f)
+(the merge of pyrlyn/zjit#112 for exact opaque sign-bit reduction, including #111 equality, #110 splat/bitwise, #109 D/Q transport, #108 typed 128-bit vector ABI and #107 packed narrow argument ABI);
+no zjit code lives in this repository.
 
 ## Which code generator runs
 
@@ -51,12 +52,44 @@ standard error of a `zrust` build) and prints the units on zjit and on LLVM and 
 every refusal by reason, the units that have each reason, how many units have one, two or more distinct reasons, and
 the units each reason alone keeps on LLVM, which fixing it would move to zjit. A reason is the refusal with its names
 (types, symbols, files) replaced by `_`; kinds (an intrinsic, a cast, an operator) stay, and the atomic and SIMD
-intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share.
+intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share. For a complete level-2 refusal inventory,
+`--require-full-refusals` rejects missing, partial, or orphaned sequences; estimates of fixes count only complete
+observations. Repeated unit names in concatenated logs count as distinct observations. Coverage is of reported
+units only: LLVM-only optimized paths or reused objects may not emit a unit line. It is not a native-only proof.
 
 ```sh
 ZRUST_ZJIT_VERBOSE=2 cargo test -p tokio --features full --lib --tests --no-run 2> build.log
 scripts/zjit_coverage.py < build.log
 ```
+
+## Provider accounting (T25)
+
+`ZRUST_BACKEND_AUDIT=1` prints one versioned summary per `zrust-codegen` process on stderr. `units` counts
+input modules; `native` counts successful native object emission; `cache` counts object-cache hits.
+`llvm_load` counts provider load attempts, `llvm_compile` requests (including optimized builds, direct
+LLVM and fallback), `llvm_helpers` object-generation requests, `llvm_inspect` calls to inspect old/cached
+helpers, and `llvm_version` version requests. These count attempts, not only successes. `success=1` is set
+only at normal successful codegen completion; failed or check-only invocations cannot pass the native gate.
+
+```sh
+# For a direct, known-size scratch fixture: save the complete stderr log and require the original command to exit zero.
+ZRUST_BACKEND=zjit ZRUST_BACKEND_AUDIT=1 zig-out/bin/zrust build tests/run-pass/hello.rs 2> build.log
+mise run backend-audit -- --require-native < build.log
+```
+
+When independently known, pass `--expected-processes` and `--expected-units` to catch missing summaries.
+For Cargo use a new isolated target, no `ZRUST_OBJECT_CACHE`, `-vv` for compiler stderr, and verify the build
+exit status. This gate does not cover CGUs rustc reuses without starting `zrust-codegen`, JIT runner or linker
+work; it is not a whole-build proof. Current cache identity and atomic helper services may still load LLVM
+in strict native mode. Treat that as measured evidence of an unmet requirement, not an expected success.
+Keep real incremental parity tests separate from this cold audit. For a decisive negative test, run the isolated
+`zrust-codegen` executable copied without its LLVM library (as in `addLlvmOnDemandTests` in `build.zig`).
+
+For a bounded first baseline after building the checkout, run
+`mise run bench-backend-audit -- --out /path/to/new/scratch-directory`. It compares eight small native,
+mixed, optimized, strict-refusal and atomic-helper cases; successful candidates execute and compare with
+pinned stock rustc. Raw build/run logs and per-case accounting are retained. An expected refusal is not
+native parity; no Tokio or full compiler workload runs in this fixture harness.
 
 ## How a body is lowered
 
@@ -165,17 +198,20 @@ smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md
 
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
-- Atomics and fences (zjit has no atomic instructions), SIMD vectors, `f16` and `f128` (no instructions and no ABI for them),
-  inline assembly and LLVM intrinsics.
-- Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `caller_location`,
-  `catch_unwind`, `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
+- Atomics and fences (zjit has no atomic instructions), `f16` and `f128` (no instructions and no ABI for them),
+  inline assembly and LLVM intrinsics. Direct SIMD ABI is supported only on Apple ARM64 for exact 16-byte 4×32 and
+  2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector layouts, sret/pair-vector
+  combinations and unimplemented SIMD operations are refused.
+- Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
+  `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
   "Intrinsics built in place").
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
-- On Apple's AArch64, an integer narrower than 64 bits passed on the stack (Apple packs those; zjit gives every stack
-  argument 8 bytes). A 128-bit integer that would go on the stack.
-- Casts between floats and 128-bit integers; the bit counts and `bitreverse` of a 128-bit integer; a `size_of_val` of a struct that ends with an `extern type`.
+- On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
+  size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
+  mixed shapes are still refused. A 128-bit integer that would go on the stack.
+- Casts between floats and 128-bit integers; `bitreverse` and non-population bit counts of 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
@@ -208,9 +244,16 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 
 - **Atomics.** zjit has no atomic instructions: an atomic intrinsic becomes a call of a helper that does that one
   access, named for what it does (`__zrust_atomic_xadd_32_acquire`, `__zrust_atomic_cxchg_64_acq_rel_acquire`, ...).
-  `zrust-codegen --helpers <file>` writes the helpers the units of the crate called with LLVM into one more object of
-  the crate (`src/codegen/atomics.zig`), `linkonce_odr` and hidden, so that the crates of a program may each have the
-  same one. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
+  `zrust-codegen --helpers <file>` writes the helpers the units of the crate called into one more object of
+  the crate (`src/codegen/atomics.zig`), weak/`linkonce_odr` and hidden, so that the crates of a program may each have
+  the same one. On Apple AArch64, `atomics_native.zig` writes complete sets containing only aligned 8/16/32/64-bit
+  loads/stores, fences, or wrapping fetch-add/sub without LLVM, using baseline Armv8 LDR/STR, LDAR/STLR, full
+  DMB ISH, LDXR/LDAXR + STXR/STLXR retry loops and leaf compact unwind. The RMW returns the old value, uses
+  only caller-saved registers, and does not depend on optional LSE instructions.
+  The existing external helper call is a compiler barrier; the single-thread fence is a leaf return. Acquire loads
+  and fences may be stronger than LLVM's target-specific LDAPR / DMB ISHLD. If *any* helper is unsupported (e.g. CAS or
+  another RMW, or another target), the entire helper object still goes to LLVM. Cached/reused object inspection may
+  still load LLVM; this is not complete provider independence. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
   returns what was in memory and the caller compares it with what it expected (a weak one is the strong one).
   Loads, stores, exchanges, the arithmetic and bitwise read-modify-writes, `max`/`min` in both signednesses, both
   compare-exchanges and both fences are covered, for 8-, 16-, 32- and 64-bit accesses, volatile loads and stores

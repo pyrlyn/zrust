@@ -1,10 +1,11 @@
 //! Atomics in what zjit compiles. zjit has no atomic instructions, so an atomic intrinsic becomes a call of a small
 //! helper function (`__zrust_atomic_xadd_32_acquire`, ...) that does just that access, and `zrust-codegen` writes the
-//! helpers a crate used with LLVM into one more object file of the crate (`--helpers`). A helper is `linkonce_odr`
-//! and hidden: the crates of a program may each have one of the same name, and the linker keeps one.
+//! helpers a crate used into one more object file of the crate (`--helpers`). Initially LLVM wrote every object;
+//! native supported leaf sets now use the native writer. A helper is weak / `linkonce_odr` and hidden: the crates of a program may each have one of the same name, and the linker keeps one.
 //!
 //! This file is what both halves of the code generator know of the helpers: which there are, how they are named and
-//! which of them the units of this process call. `atomics_llvm.zig`, in the library that holds LLVM, writes them.
+//! which of them the units of this process call. `atomics_native.zig` writes supported leaf sets natively;
+//! `atomics_llvm.zig`, in the library that holds LLVM, writes every remaining set.
 //!
 //! Every helper takes and returns 64-bit integers, whatever the width of the access, and truncates or zero-extends
 //! inside: the caller never depends on how the platform passes narrower integers. A compare-exchange returns what was
@@ -77,7 +78,7 @@ const op_count = @typeInfo(Op).@"enum".field_names.len;
 /// A sized op has one of `widths`; a fence has none, and the slot of the first.
 const width_count = widths.len;
 /// A compare-exchange has an ordering for failure too; every other op the slot of the first.
-const helper_count = op_count * width_count * ordering_count * ordering_count * 2;
+pub const helper_count = op_count * width_count * ordering_count * ordering_count * 2;
 
 pub const word_bits = 64;
 /// How many words hold a bit for every helper.
