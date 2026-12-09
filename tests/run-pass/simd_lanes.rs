@@ -206,7 +206,7 @@ macro_rules! check_neg {
 }
 
 macro_rules! integers {
-    ($name:ident, $lane:ty, $mask:ty, $count:literal, $bitmask:ty, $other:ty) => {
+    ($name:ident, $lane:ident, $mask:ty, $count:literal, $bitmask:ty, $other:ty) => {
         mod $name {
             use super::*;
             use std::intrinsics::simd::*;
