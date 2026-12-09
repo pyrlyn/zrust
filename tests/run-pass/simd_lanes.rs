@@ -463,7 +463,13 @@ macro_rules! floats {
                     assert!(absd[lane].to_bits() == x[lane].abs().to_bits());
                     folded += x[lane];
                 }
-                assert!(sum(&x, 0.5).to_bits() == folded.to_bits());
+                // A NaN's payload and the sign of zero are not fixed across targets. The value is.
+                let got = sum(&x, 0.5);
+                if folded.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert!(got == folded);
+                }
             }
         }
     };
