@@ -4756,8 +4756,8 @@ const Body = struct {
             },
             .simd_eq => {
                 // The result is a same-width integer mask, not a scalar bool. Only
-                // explicitly proven opaque shapes are supported; legacy typed Q
-                // comparisons, other predicates and float lanes remain refused.
+                // explicitly proven opaque integer shapes use a vector compare;
+                // other predicates and float lanes are built lane by lane.
                 const to = b.vectorShape(destination.layout) orelse return b.simdByLanes(call, name);
                 if (to.shape == null or to.element.primitive != .int or !to.element.primitive.int.signed)
                     return b.simdByLanes(call, name);
@@ -4847,6 +4847,14 @@ const Body = struct {
         simd_add,
         simd_sub,
         simd_mul,
+        simd_div,
+        simd_rem,
+        simd_neg,
+        simd_fabs,
+        simd_minimum_number_nsz,
+        simd_maximum_number_nsz,
+        simd_saturating_add,
+        simd_saturating_sub,
         simd_shl,
         simd_shr,
         simd_cast,
@@ -4858,12 +4866,21 @@ const Body = struct {
         simd_bitmask,
         simd_reduce_all,
         simd_reduce_any,
+        simd_reduce_add_ordered,
+        simd_reduce_add_unordered,
+        simd_reduce_mul_ordered,
+        simd_reduce_mul_unordered,
+        simd_reduce_min,
+        simd_reduce_max,
+        simd_reduce_and,
+        simd_reduce_or,
+        simd_reduce_xor,
         simd_select,
 
         fn arity(op: SimdOp) usize {
             return switch (op) {
-                .simd_cast, .simd_as, .simd_splat, .simd_bitmask, .simd_reduce_all, .simd_reduce_any => 1,
-                .simd_eq, .simd_ne, .simd_lt, .simd_le, .simd_gt, .simd_ge, .simd_and, .simd_or, .simd_xor, .simd_add, .simd_sub, .simd_mul, .simd_shl, .simd_shr, .simd_extract => 2,
+                .simd_cast, .simd_as, .simd_splat, .simd_bitmask, .simd_neg, .simd_fabs, .simd_reduce_all, .simd_reduce_any, .simd_reduce_add_unordered, .simd_reduce_mul_unordered, .simd_reduce_min, .simd_reduce_max, .simd_reduce_and, .simd_reduce_or, .simd_reduce_xor => 1,
+                .simd_eq, .simd_ne, .simd_lt, .simd_le, .simd_gt, .simd_ge, .simd_and, .simd_or, .simd_xor, .simd_add, .simd_sub, .simd_mul, .simd_div, .simd_rem, .simd_minimum_number_nsz, .simd_maximum_number_nsz, .simd_saturating_add, .simd_saturating_sub, .simd_shl, .simd_shr, .simd_extract, .simd_reduce_add_ordered, .simd_reduce_mul_ordered => 2,
                 .simd_insert, .simd_shuffle, .simd_select => 3,
             };
         }
@@ -5023,6 +5040,177 @@ const Body = struct {
         return .{ .base = .{ .vreg = moved }, .disp = disp };
     }
 
+    /// Elementwise float arithmetic. The scalar operator already has Rust's rounding, and the store keeps the bits.
+    fn floatLaneBin(b: *Body, op: SimdOp, x: Lanes, y: Lanes, out: Lanes, into: Place, name: []const u8) codegen.Error!void {
+        if (!isFloat(y.element) or !std.meta.eql(x.element.primitive, y.element.primitive) or !std.meta.eql(x.element.primitive, out.element.primitive)) {
+            return b.malformed("`{s}` of vectors whose lanes differ", .{name});
+        }
+        const how: schema.BinOp = switch (op) {
+            .simd_add => .add,
+            .simd_sub => .sub,
+            .simd_mul => .mul,
+            .simd_div => .div,
+            .simd_rem => .rem,
+            else => unreachable,
+        };
+        const xs = try b.loadLanes(x, x.element);
+        const ys = try b.loadLanes(y, y.element);
+        for (xs, ys, 0..) |l, r, lane| {
+            const value = try b.binary(how, .{ .v = l, .kind = x.element }, .{ .v = r, .kind = y.element }, into);
+            try b.storeScalar(value, out.at(lane), out.element);
+        }
+    }
+
+    /// A float comparison as the integer mask rustc's backends write: `!0` where it holds and `0` where it does not.
+    /// A NaN makes every ordered comparison and equality false, which is what `fcmp` already does.
+    fn floatLaneCmp(b: *Body, made: *Made, op: SimdOp, x: Lanes, y: Lanes, out: Lanes, into: Place, name: []const u8) codegen.Error!void {
+        if (!isFloat(y.element) or !std.meta.eql(x.element.primitive, y.element.primitive) or out.element.primitive != .int) {
+            return b.malformed("`{s}` of vectors whose lanes differ", .{name});
+        }
+        const how: schema.BinOp = switch (op) {
+            .simd_eq => .eq,
+            .simd_ne => .ne,
+            .simd_lt => .lt,
+            .simd_le => .le,
+            .simd_gt => .gt,
+            .simd_ge => .ge,
+            else => unreachable,
+        };
+        const xs = try b.loadLanes(x, x.element);
+        const ys = try b.loadLanes(y, y.element);
+        for (xs, ys, 0..) |l, r, lane| {
+            const bit = try b.binary(how, .{ .v = l, .kind = x.element }, .{ .v = r, .kind = y.element }, into);
+            // `0 - 1` is all ones in the register; the store keeps a lane of them.
+            const mask = try b.arith(.sub, try made.get(b, 0), bit.v);
+            try b.storeLane(out, lane, mask);
+        }
+    }
+
+    /// IEEE 754-2019 `minimumNumber` / `maximumNumber`. Equal lanes (including opposite zeros) keep `y` for a
+    /// minimum and `x` for a maximum; the intrinsic allows either. A NaN loses to a number, and two NaNs stay NaN.
+    fn floatNumber(b: *Body, x: VReg, y: VReg, kind: schema.Scalar, minimum: bool) codegen.Error!Value {
+        const t = try b.tyOf(kind);
+        const zero = try b.constant(0);
+        const x_ordered = b.vreg();
+        try b.emit(.{ .fcmp = .{ .cond = .eq, .ty = t.asIr(), .dst = x_ordered, .a = x, .b = x } });
+        const result = b.vreg();
+        const x_nan = b.label();
+        const check_y = b.label();
+        const y_nan = b.label();
+        const ordered = b.label();
+        const take_x = b.label();
+        const take_y = b.label();
+        const join = b.label();
+        try b.goIf(.eq, x_ordered, zero, x_nan, check_y);
+        try b.bind(x_nan);
+        try b.emit(.{ .copy = .{ .dst = result, .src = y } });
+        try b.goTo(join);
+        try b.bind(check_y);
+        const y_ordered = b.vreg();
+        try b.emit(.{ .fcmp = .{ .cond = .eq, .ty = t.asIr(), .dst = y_ordered, .a = y, .b = y } });
+        try b.goIf(.eq, y_ordered, zero, y_nan, ordered);
+        try b.bind(y_nan);
+        try b.emit(.{ .copy = .{ .dst = result, .src = x } });
+        try b.goTo(join);
+        try b.bind(ordered);
+        const less = b.vreg();
+        // `x < y`. Equal lanes keep `y` for a minimum and `x` for a maximum; either is allowed.
+        try b.emit(.{ .fcmp = .{ .cond = .lt, .ty = t.asIr(), .dst = less, .a = x, .b = y } });
+        try b.goIf(.ne, less, zero, take_x, take_y);
+        try b.bind(take_x);
+        try b.emit(.{ .copy = .{ .dst = result, .src = if (minimum) x else y } });
+        try b.goTo(join);
+        try b.bind(take_y);
+        try b.emit(.{ .copy = .{ .dst = result, .src = if (minimum) y else x } });
+        try b.goTo(join);
+        try b.bind(join);
+        return .{ .v = result, .kind = kind };
+    }
+
+    /// Absolute value by clearing the sign bit. zjit has no move between a float register and an integer one, so the
+    /// bit is cleared in memory, the same way negation flips it.
+    fn floatAbs(b: *Body, value: Value) codegen.Error!Value {
+        const t = try b.tyOf(value.kind);
+        const scratch = try b.slot(word, word);
+        const base, const disp = try b.based(scratch);
+        const as_float: Access = .{ .ty = t.asIr() };
+        const as_bits: Access = if (t == .f32) .{ .width = .w32 } else .word;
+        try b.store(as_float, base, disp, value.v);
+        const bits = b.vreg();
+        try b.load(bits, as_bits, base, disp);
+        const cleared = try b.arithImm(.@"and", bits, if (t == .f32) ~@as(i64, f32_sign) else ~f64_sign);
+        try b.store(as_bits, base, disp, cleared);
+        const v = b.vreg();
+        try b.load(v, as_float, base, disp);
+        return .{ .v = v, .kind = value.kind };
+    }
+
+    /// A reduction across lanes, left to right. Ordered forms start from the extra scalar; unordered forms start from
+    /// the first lane. Left to right is one legal order for the unordered forms.
+    fn reduceLanes(b: *Body, op: SimdOp, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        const x = try b.lanesIn(&call.args[0], name);
+        const destination = try b.placeOf(&call.destination);
+        const kind = try b.scalarAt(destination, "a reduction");
+        if (!std.meta.eql(kind.primitive, x.element.primitive)) return b.malformed("`{s}` changes the lane type", .{name});
+        const ordered = switch (op) {
+            .simd_reduce_add_ordered, .simd_reduce_mul_ordered => true,
+            else => false,
+        };
+        const how: schema.BinOp = switch (op) {
+            .simd_reduce_add_ordered, .simd_reduce_add_unordered => .add,
+            else => .mul,
+        };
+        if (!isFloat(kind)) _ = try b.laneInt(x, name);
+        const loaded = try b.loadLanes(x, x.element);
+        var acc: Value = if (ordered) start: {
+            const start = try b.scalarOf(&call.args[1], null);
+            if (!std.meta.eql(start.kind.primitive, kind.primitive)) return b.malformed("`{s}` changes the lane type", .{name});
+            break :start start;
+        } else .{ .v = loaded[0], .kind = kind };
+        const from: usize = if (ordered) 0 else 1;
+        for (loaded[from..]) |lane| acc = try b.binary(how, acc, .{ .v = lane, .kind = kind }, destination);
+        try b.write(destination, .{ .scalar = acc });
+    }
+
+    /// The least or greatest lane. Float lanes stay refused: their minimum is `simd_minimum_number_nsz`, not this.
+    fn reduceExtreme(b: *Body, op: SimdOp, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        const x = try b.lanesIn(&call.args[0], name);
+        const info = try b.laneInt(x, name);
+        const destination = try b.placeOf(&call.destination);
+        const kind = try b.scalarAt(destination, "a reduction");
+        if (!std.meta.eql(kind.primitive, x.element.primitive)) return b.malformed("`{s}` changes the lane type", .{name});
+        const cond: ir.CondCode = switch (op) {
+            .simd_reduce_min => if (info.signed) .lt else .ult,
+            else => if (info.signed) .gt else .ugt,
+        };
+        const loaded = try b.loadLanes(x, x.element);
+        var acc = loaded[0];
+        var made: Made = .{};
+        for (loaded[1..]) |lane| {
+            const take = try b.compare(cond, lane, acc);
+            const mask = try b.arith(.sub, try made.get(b, 0), take);
+            acc = try b.arith(.xor, acc, try b.arith(.@"and", try b.arith(.xor, lane, acc), mask));
+        }
+        try b.write(destination, .{ .scalar = .{ .v = acc, .kind = kind } });
+    }
+
+    fn reduceBits(b: *Body, op: SimdOp, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        const x = try b.lanesIn(&call.args[0], name);
+        _ = try b.laneInt(x, name);
+        const destination = try b.placeOf(&call.destination);
+        const kind = try b.scalarAt(destination, "a reduction");
+        if (!std.meta.eql(kind.primitive, x.element.primitive)) return b.malformed("`{s}` changes the lane type", .{name});
+        const how: ir.Arith = switch (op) {
+            .simd_reduce_and => .@"and",
+            .simd_reduce_or => .@"or",
+            else => .xor,
+        };
+        const loaded = try b.loadLanes(x, x.element);
+        var acc = loaded[0];
+        for (loaded[1..]) |lane| acc = try b.arith(how, acc, lane);
+        try b.write(destination, .{ .scalar = .{ .v = acc, .kind = kind } });
+    }
+
     /// A SIMD intrinsic zjit has no vector form for (or none for these lanes), from scalar operations: a register of
     /// lanes at a time (`Pieces`) where the operation allows it, a lane at a time where it does not.
     fn simdByLanes(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
@@ -5042,17 +5230,21 @@ const Body = struct {
                 const out = try b.lanesOf(destination, name);
                 try b.sameLanes(x, y, name);
                 try b.sameLanes(x, out, name);
-                _ = try b.laneInt(x, name);
-                var pieces: Pieces = .{ .total = x.bytes() };
-                while (pieces.next()) |piece| {
-                    const signs = everyLane(piece.bytes, x.stride, x.bits() - 1);
-                    const rest = try made.get(b, piece.all() ^ signs);
-                    const differ = try b.arith(.xor, try b.loadPiece(x, piece), try b.loadPiece(y, piece));
-                    const carried = try b.arith(.add, try b.arith(.@"and", differ, rest), rest);
-                    const signed = try b.arith(.@"and", try b.arith(.@"or", carried, differ), try made.get(b, signs));
-                    const low = try b.arith(.shr, signed, try made.get(b, x.bits() - 1));
-                    const mask = try b.arith(.mul, low, try made.get(b, x.all()));
-                    try b.storePiece(out, piece, if (op == .simd_ne) mask else try b.arith(.xor, mask, try made.get(b, std.math.maxInt(u64))));
+                if (isFloat(x.element)) {
+                    try b.floatLaneCmp(&made, op, x, y, out, destination, name);
+                } else {
+                    _ = try b.laneInt(x, name);
+                    var pieces: Pieces = .{ .total = x.bytes() };
+                    while (pieces.next()) |piece| {
+                        const signs = everyLane(piece.bytes, x.stride, x.bits() - 1);
+                        const rest = try made.get(b, piece.all() ^ signs);
+                        const differ = try b.arith(.xor, try b.loadPiece(x, piece), try b.loadPiece(y, piece));
+                        const carried = try b.arith(.add, try b.arith(.@"and", differ, rest), rest);
+                        const signed = try b.arith(.@"and", try b.arith(.@"or", carried, differ), try made.get(b, signs));
+                        const low = try b.arith(.shr, signed, try made.get(b, x.bits() - 1));
+                        const mask = try b.arith(.mul, low, try made.get(b, x.all()));
+                        try b.storePiece(out, piece, if (op == .simd_ne) mask else try b.arith(.xor, mask, try made.get(b, std.math.maxInt(u64))));
+                    }
                 }
             },
             .simd_lt, .simd_le, .simd_gt, .simd_ge => {
@@ -5061,10 +5253,14 @@ const Body = struct {
                 const out = try b.lanesOf(destination, name);
                 try b.sameLanes(x, y, name);
                 try b.sameLanes(x, out, name);
-                const info = try b.laneInt(x, name);
-                const xs = try b.loadLanes(x, x.element);
-                const ys = try b.loadLanes(y, y.element);
-                for (xs, ys, 0..) |l, r, lane| try b.storeLane(out, lane, try b.laneOrder(&made, op, l, r, info));
+                if (isFloat(x.element)) {
+                    try b.floatLaneCmp(&made, op, x, y, out, destination, name);
+                } else {
+                    const info = try b.laneInt(x, name);
+                    const xs = try b.loadLanes(x, x.element);
+                    const ys = try b.loadLanes(y, y.element);
+                    for (xs, ys, 0..) |l, r, lane| try b.storeLane(out, lane, try b.laneOrder(&made, op, l, r, info));
+                }
             },
             // Bits have no lanes.
             .simd_and, .simd_or, .simd_xor => {
@@ -5084,24 +5280,29 @@ const Body = struct {
                 }
             },
             // The store keeps the bits of the lane, which is what wrapping arithmetic leaves. A shift by the bits of
-            // the lane or more is undefined.
+            // the lane or more is undefined. Float add/sub/mul use the scalar operator instead of this integer path.
             .simd_add, .simd_sub, .simd_mul, .simd_shl, .simd_shr => {
                 const x = try b.lanesIn(&args[0], name);
                 const y = try b.lanesIn(&args[1], name);
                 const out = try b.lanesOf(destination, name);
                 try b.sameLanes(x, y, name);
                 try b.sameLanes(x, out, name);
-                const info = try b.laneInt(x, name);
-                const how: ir.Arith = switch (op) {
-                    .simd_add => .add,
-                    .simd_sub => .sub,
-                    .simd_mul => .mul,
-                    .simd_shl => .shl,
-                    else => if (info.signed) .sar else .shr,
-                };
-                const xs = try b.loadLanes(x, x.element);
-                const ys = try b.loadLanes(y, y.element);
-                for (xs, ys, 0..) |l, r, lane| try b.storeLane(out, lane, try b.arith(how, l, r));
+                if (isFloat(x.element)) {
+                    if (op == .simd_shl or op == .simd_shr) return b.unsupported("the intrinsic `{s}` of float lanes", .{name});
+                    try b.floatLaneBin(op, x, y, out, destination, name);
+                } else {
+                    const info = try b.laneInt(x, name);
+                    const how: ir.Arith = switch (op) {
+                        .simd_add => .add,
+                        .simd_sub => .sub,
+                        .simd_mul => .mul,
+                        .simd_shl => .shl,
+                        else => if (info.signed) .sar else .shr,
+                    };
+                    const xs = try b.loadLanes(x, x.element);
+                    const ys = try b.loadLanes(y, y.element);
+                    for (xs, ys, 0..) |l, r, lane| try b.storeLane(out, lane, try b.arith(how, l, r));
+                }
             },
             // Between integers both are `as`: the register holds the lane extended as its type is signed or not, and
             // the store keeps as many bits as the new lane has.
@@ -5243,6 +5444,90 @@ const Body = struct {
                 if (op == .simd_reduce_all) result = try b.arith(.xor, result, try made.get(b, 1));
                 try b.write(destination, .{ .scalar = .{ .v = result, .kind = kind } });
             },
+            .simd_div, .simd_rem => {
+                const x = try b.lanesIn(&args[0], name);
+                const y = try b.lanesIn(&args[1], name);
+                const out = try b.lanesOf(destination, name);
+                try b.sameLanes(x, y, name);
+                try b.sameLanes(x, out, name);
+                if (isFloat(x.element)) {
+                    try b.floatLaneBin(op, x, y, out, destination, name);
+                } else {
+                    _ = try b.laneInt(x, name);
+                    const how: schema.BinOp = if (op == .simd_div) .div else .rem;
+                    const xs = try b.loadLanes(x, x.element);
+                    const ys = try b.loadLanes(y, y.element);
+                    for (xs, ys, 0..) |l, r, lane| {
+                        const value = try b.binary(how, .{ .v = l, .kind = x.element }, .{ .v = r, .kind = y.element }, destination);
+                        try b.storeLane(out, lane, value.v);
+                    }
+                }
+            },
+            .simd_neg => {
+                const x = try b.lanesIn(&args[0], name);
+                const out = try b.lanesOf(destination, name);
+                try b.sameLanes(x, out, name);
+                const xs = try b.loadLanes(x, x.element);
+                if (isFloat(x.element)) {
+                    if (!std.meta.eql(x.element.primitive, out.element.primitive)) return b.malformed("`{s}` of vectors whose lanes differ", .{name});
+                    for (xs, 0..) |l, lane| {
+                        const value = try b.unary(.neg, .{ .v = l, .kind = x.element });
+                        try b.storeScalar(value, out.at(lane), out.element);
+                    }
+                } else {
+                    _ = try b.laneInt(x, name);
+                    const zero = try b.constant(0);
+                    for (xs, 0..) |l, lane| try b.storeLane(out, lane, try b.arith(.sub, zero, l));
+                }
+            },
+            .simd_fabs => {
+                const x = try b.lanesIn(&args[0], name);
+                const out = try b.lanesOf(destination, name);
+                try b.sameLanes(x, out, name);
+                if (!isFloat(x.element) or !std.meta.eql(x.element.primitive, out.element.primitive)) {
+                    return b.unsupported("the intrinsic `{s}` of lanes that are not floats", .{name});
+                }
+                for (try b.loadLanes(x, x.element), 0..) |l, lane| {
+                    const value = try b.floatAbs(.{ .v = l, .kind = x.element });
+                    try b.storeScalar(value, out.at(lane), out.element);
+                }
+            },
+            .simd_minimum_number_nsz, .simd_maximum_number_nsz => {
+                const x = try b.lanesIn(&args[0], name);
+                const y = try b.lanesIn(&args[1], name);
+                const out = try b.lanesOf(destination, name);
+                try b.sameLanes(x, y, name);
+                try b.sameLanes(x, out, name);
+                if (!isFloat(x.element) or !std.meta.eql(x.element.primitive, y.element.primitive) or !std.meta.eql(x.element.primitive, out.element.primitive)) {
+                    return b.unsupported("the intrinsic `{s}` of lanes that are not floats", .{name});
+                }
+                const xs = try b.loadLanes(x, x.element);
+                const ys = try b.loadLanes(y, y.element);
+                for (xs, ys, 0..) |l, r, lane| {
+                    const value = try b.floatNumber(l, r, x.element, op == .simd_minimum_number_nsz);
+                    try b.storeScalar(value, out.at(lane), out.element);
+                }
+            },
+            .simd_saturating_add, .simd_saturating_sub => {
+                const x = try b.lanesIn(&args[0], name);
+                const y = try b.lanesIn(&args[1], name);
+                const out = try b.lanesOf(destination, name);
+                try b.sameLanes(x, y, name);
+                try b.sameLanes(x, out, name);
+                _ = try b.laneInt(x, name);
+                const how: schema.BinOp = if (op == .simd_saturating_add) .add else .sub;
+                const xs = try b.loadLanes(x, x.element);
+                const ys = try b.loadLanes(y, y.element);
+                for (xs, ys, 0..) |l, r, lane| {
+                    const value = try b.saturating(how, .{ .v = l, .kind = x.element }, .{ .v = r, .kind = y.element });
+                    try b.storeLane(out, lane, value.v);
+                }
+            },
+            .simd_reduce_add_ordered, .simd_reduce_add_unordered, .simd_reduce_mul_ordered, .simd_reduce_mul_unordered => {
+                try b.reduceLanes(op, call, name);
+            },
+            .simd_reduce_min, .simd_reduce_max => try b.reduceExtreme(op, call, name),
+            .simd_reduce_and, .simd_reduce_or, .simd_reduce_xor => try b.reduceBits(op, call, name),
             // A lane of the first vector where the mask's lane is true, of the second where it is not.
             .simd_select => {
                 const mask = try b.lanesIn(&args[0], name);
