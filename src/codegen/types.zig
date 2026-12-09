@@ -67,12 +67,17 @@ pub fn memory(l: *const Lowering, layout: *const schema.Layout) codegen.Error!ll
 /// The LLVM vector a SIMD value of this layout is computed with and passed in. Its elements are scalars in memory
 /// form: rustc gives no SIMD type `bool` elements.
 pub fn vector(l: *const Lowering, layout: *const schema.Layout) codegen.Error!llvm.LLVMTypeRef {
-    const repr = switch (layout.repr) {
-        .vector => |repr| repr,
-        else => return l.malformed("a SIMD operation on a value that is not a vector", .{}),
+    return switch (layout.repr) {
+        .vector => |repr| vectorOf(l, repr),
+        else => l.malformed("a SIMD operation on a value that is not a vector", .{}),
     };
-    const count = std.math.cast(c_uint, repr.count) orelse return l.malformed("a vector of {d} elements", .{repr.count});
-    return llvm.LLVMVectorType(try scalar(l, repr.element, .memory), count);
+}
+
+/// The LLVM vector of these lanes.
+pub fn vectorOf(l: *const Lowering, lanes: @FieldType(schema.ValueRepr, "vector")) codegen.Error!llvm.LLVMTypeRef {
+    const count = std.math.cast(c_uint, lanes.count) orelse return l.malformed("a vector of {d} elements", .{lanes.count});
+    if (count == 0) return l.malformed("a vector of no elements", .{});
+    return llvm.LLVMVectorType(try scalar(l, lanes.element, .memory), count);
 }
 
 /// So many bytes, which is all LLVM is told about a value that is not a scalar.
@@ -130,6 +135,12 @@ fn register(l: *const Lowering, reg: schema.Reg) codegen.Error!llvm.LLVMTypeRef 
 /// LLVM's own types; the layout of a Rust type is never LLVM's to decide.
 pub fn allocSize(l: *const Lowering, ty: llvm.LLVMTypeRef) u64 {
     return llvm.LLVMABISizeOfType(llvm.LLVMGetModuleDataLayout(l.module), ty);
+}
+
+/// How many bytes a load or a store of this type reads or writes, which for a vector is its lanes without the padding
+/// of a stack slot.
+pub fn storeSize(l: *const Lowering, ty: llvm.LLVMTypeRef) u64 {
+    return llvm.LLVMStoreSizeOfType(llvm.LLVMGetModuleDataLayout(l.module), ty);
 }
 
 pub fn abiAlignment(l: *const Lowering, ty: llvm.LLVMTypeRef) u64 {

@@ -274,7 +274,7 @@ const testing = std.testing;
 
 test "a key depends on the module and on everything in the salt, and on nothing else" {
     const base = salt("program", "library", "22.1.8", "llvm", "obj");
-    const module = "{\"magic\":\"ZRMIR\",\"version\":11}";
+    const module = "{\"magic\":\"ZRMIR\",\"version\":12}";
     // The same inputs make the same key, in this process and in any other: the key is a pure function of them.
     try testing.expectEqualStrings(&key(&base, module), &key(&salt("program", "library", "22.1.8", "llvm", "obj"), module));
     // A file name: lowercase hex digits only.
@@ -294,7 +294,7 @@ test "a key depends on the module and on everything in the salt, and on nothing 
 
 test "strict native cache identity is disjoint from every LLVM-capable namespace" {
     const program = "native executable bytes";
-    const module = "{\"magic\":\"ZRMIR\",\"version\":11}";
+    const module = "{\"magic\":\"ZRMIR\",\"version\":12}";
     const base = nativeSalt(program, "obj");
     try testing.expectEqual(key(&base, module), key(&nativeSalt(program, "obj"), module));
     const other = [_]Digest{
