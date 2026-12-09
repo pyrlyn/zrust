@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a small cold native/mixed/optimized provider baseline against the pinned stock compiler.
 
-A new output directory is required. All eight cases build their existing repository fixtures with one CGU
+A new output directory is required. Every case builds an existing repository fixture with one CGU
 and one codegen worker, requested full debug info and a fresh output path. There is no Cargo or object
 cache. Stock and backend executables must agree on exit status, stdout and stderr where compilation is
 expected to succeed. Expected strict refusals are recorded as such, not benchmark successes.
@@ -45,8 +45,8 @@ CASES = (
     *((Case("wide-rust-pair-arg-native", "tests/run-pass/wide_pair_arg.rs", "zjit", "0", "native"),)
       if ((platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64")) or
           (platform.system() == "Linux" and platform.machine() == "x86_64")) else ()),
-    Case("simd-float-compare-mixed", "tests/zjit-refusals/simd_float_compare.rs", "auto", "0", "fallback"),
-    Case("simd-float-compare-strict", "tests/zjit-refusals/simd_float_compare.rs", "zjit", "0", "refuse"),
+    Case("simd-float-compare-mixed", "tests/run-pass/simd_float.rs", "auto", "0", "native"),
+    Case("simd-float-compare-strict", "tests/run-pass/simd_float.rs", "zjit", "0", "native"),
     Case("simd-byte-splat-memory-native", "tests/run-pass/simd_byte_splat_memory.rs", "zjit", "0", "native"),
     Case("wide-tag-popcount-native", "tests/run-pass/wide_tag_popcount.rs", "zjit", "0", "native"),
     Case("ptr-mask-native", "tests/run-pass/ptr_mask.rs", "zjit", "0", "native"),

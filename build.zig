@@ -332,7 +332,7 @@ pub fn build(b: *std.Build) void {
         vector_ops.addFileArg(b.path("tests/support/darwin-vector-ops.sh"));
         vector_ops.addFileArg(b.graph.path(.install_bin, "zrust"));
         vector_ops.addFileArg(b.path("tests/support/darwin_vector_ops.rs"));
-        vector_ops.addFileArg(b.path("tests/zjit-refusals/simd_float_compare.rs"));
+        vector_ops.addFileArg(b.path("tests/zjit-refusals/simd_funnel.rs"));
         vector_ops.step.dependOn(b.getInstallStep());
         vector_ops.has_side_effects = true;
         vector_ops.expectStdOutMatch("darwin vector ops ok");

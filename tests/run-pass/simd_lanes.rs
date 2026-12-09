@@ -179,8 +179,34 @@ trait Bits: Copy {
     }
 }
 
+/// rustc rejects `simd_neg` on unsigned lanes. Signed modules compare it with wrapping negation.
+/// The names are arguments so they resolve in the module that asks, not where these macros are written.
+macro_rules! define_neg {
+    (i8, $vec:ident, $arr:ident, $intrinsic:ident) => { unary!(negated, $intrinsic, $vec, $arr, $vec, $arr); };
+    (i16, $vec:ident, $arr:ident, $intrinsic:ident) => { unary!(negated, $intrinsic, $vec, $arr, $vec, $arr); };
+    (i32, $vec:ident, $arr:ident, $intrinsic:ident) => { unary!(negated, $intrinsic, $vec, $arr, $vec, $arr); };
+    (i64, $vec:ident, $arr:ident, $intrinsic:ident) => { unary!(negated, $intrinsic, $vec, $arr, $vec, $arr); };
+    (isize, $vec:ident, $arr:ident, $intrinsic:ident) => { unary!(negated, $intrinsic, $vec, $arr, $vec, $arr); };
+    ($other:ty, $vec:ident, $arr:ident, $intrinsic:ident) => {};
+}
+
+macro_rules! check_neg {
+    (i8, $x:ident, $n:ident, $neg:ident) => { check_neg!(@go $x, $n, $neg); };
+    (i16, $x:ident, $n:ident, $neg:ident) => { check_neg!(@go $x, $n, $neg); };
+    (i32, $x:ident, $n:ident, $neg:ident) => { check_neg!(@go $x, $n, $neg); };
+    (i64, $x:ident, $n:ident, $neg:ident) => { check_neg!(@go $x, $n, $neg); };
+    (isize, $x:ident, $n:ident, $neg:ident) => { check_neg!(@go $x, $n, $neg); };
+    (@go $x:ident, $n:ident, $neg:ident) => {{
+        let flipped = $neg(&$x);
+        for lane in 0..$n {
+            assert!(flipped[lane] == $x[lane].wrapping_neg());
+        }
+    }};
+    ($other:ty, $x:ident, $n:ident, $neg:ident) => {};
+}
+
 macro_rules! integers {
-    ($name:ident, $lane:ty, $mask:ty, $count:literal, $bitmask:ty, $other:ty) => {
+    ($name:ident, $lane:ident, $mask:ty, $count:literal, $bitmask:ty, $other:ty) => {
         mod $name {
             use super::*;
             use std::intrinsics::simd::*;
@@ -204,6 +230,12 @@ macro_rules! integers {
             binary!(mul, simd_mul, Vector, Array, Vector, Array);
             binary!(shl, simd_shl, Vector, Array, Vector, Array);
             binary!(shr, simd_shr, Vector, Array, Vector, Array);
+            binary!(divided, simd_div, Vector, Array, Vector, Array);
+            binary!(remained, simd_rem, Vector, Array, Vector, Array);
+            binary!(sat_add, simd_saturating_add, Vector, Array, Vector, Array);
+            binary!(sat_sub, simd_saturating_sub, Vector, Array, Vector, Array);
+            // `simd_neg` of an unsigned lane is rejected by rustc, so only the signed modules get it.
+            define_neg!($lane, Vector, Array, simd_neg);
             unary!(cast, simd_cast, Vector, Array, OtherVector, OtherArray);
             unary!(as_other, simd_as, Vector, Array, OtherVector, OtherArray);
             unary!(bitmask, simd_bitmask, MaskVector, MaskArray, $bitmask, $bitmask);
@@ -222,6 +254,27 @@ macro_rules! integers {
                     let mask: MaskVector = transmute(*mask);
                     simd_reduce_any(mask)
                 }
+            }
+
+            #[inline(never)]
+            pub fn sum(x: &Array) -> $lane {
+                unsafe { simd_reduce_add_ordered::<Vector, $lane>(transmute(*x), 0) }
+            }
+            #[inline(never)]
+            pub fn product(x: &Array) -> $lane {
+                unsafe { simd_reduce_mul_unordered::<Vector, $lane>(transmute(*x)) }
+            }
+            #[inline(never)]
+            pub fn least(x: &Array) -> $lane {
+                unsafe { simd_reduce_min::<Vector, $lane>(transmute(*x)) }
+            }
+            #[inline(never)]
+            pub fn greatest(x: &Array) -> $lane {
+                unsafe { simd_reduce_max::<Vector, $lane>(transmute(*x)) }
+            }
+            #[inline(never)]
+            pub fn bits_xor(x: &Array) -> $lane {
+                unsafe { simd_reduce_xor::<Vector, $lane>(transmute(*x)) }
             }
 
             /// Lanes that are often the ends of the type and often the same in both vectors, since those are where
@@ -294,6 +347,39 @@ macro_rules! integers {
                     assert!(casted[lane] == x[lane] as $other);
                     assert!(other[lane] == x[lane] as $other);
                 }
+                let (saturated_add, saturated_sub) = (sat_add(&x, &y), sat_sub(&x, &y));
+                let mut by_three = [0; N];
+                for lane in 0..N {
+                    by_three[lane] = 3;
+                }
+                let by_three = black_box(by_three);
+                let (quot, remainder) = (divided(&x, &by_three), remained(&x, &by_three));
+                check_neg!($lane, x, N, negated);
+                let mut folded: $lane = 0;
+                let mut prod: $lane = 1;
+                let mut low = x[0];
+                let mut high = x[0];
+                let mut xored: $lane = 0;
+                for lane in 0..N {
+                    assert!(saturated_add[lane] == x[lane].saturating_add(y[lane]));
+                    assert!(saturated_sub[lane] == x[lane].saturating_sub(y[lane]));
+                    assert!(quot[lane] == x[lane] / by_three[lane]);
+                    assert!(remainder[lane] == x[lane] % by_three[lane]);
+                    folded = folded.wrapping_add(x[lane]);
+                    prod = prod.wrapping_mul(x[lane]);
+                    if x[lane] < low {
+                        low = x[lane];
+                    }
+                    if x[lane] > high {
+                        high = x[lane];
+                    }
+                    xored ^= x[lane];
+                }
+                assert!(sum(&x) == folded);
+                assert!(product(&x) == prod);
+                assert!(least(&x) == low);
+                assert!(greatest(&x) == high);
+                assert!(bits_xor(&x) == xored);
             }
         }
     };
@@ -307,15 +393,83 @@ macro_rules! floats {
 
             moves!($lane, $mask, $count);
 
+            binary!(added, simd_add, Vector, Array, Vector, Array);
+            binary!(subbed, simd_sub, Vector, Array, Vector, Array);
+            binary!(mulled, simd_mul, Vector, Array, Vector, Array);
+            binary!(divided, simd_div, Vector, Array, Vector, Array);
+            binary!(eq, simd_eq, Vector, Array, MaskVector, MaskArray);
+            binary!(lt, simd_lt, Vector, Array, MaskVector, MaskArray);
+            binary!(least, simd_minimum_number_nsz, Vector, Array, Vector, Array);
+            binary!(greatest, simd_maximum_number_nsz, Vector, Array, Vector, Array);
+            unary!(negated, simd_neg, Vector, Array, Vector, Array);
+            unary!(absd, simd_fabs, Vector, Array, Vector, Array);
+
+            #[inline(never)]
+            pub fn sum(x: &Array, start: $lane) -> $lane {
+                unsafe { simd_reduce_add_ordered::<Vector, $lane>(transmute(*x), start) }
+            }
+
+            /// `minimumNumber`: a NaN loses, and equal values keep the second, including opposite zeros.
+            fn minimum_number(x: $lane, y: $lane) -> $lane {
+                if x.is_nan() {
+                    y
+                } else if y.is_nan() {
+                    x
+                } else if x < y {
+                    x
+                } else {
+                    y
+                }
+            }
+            fn maximum_number(x: $lane, y: $lane) -> $lane {
+                if x.is_nan() {
+                    y
+                } else if y.is_nan() {
+                    x
+                } else if x < y {
+                    y
+                } else {
+                    x
+                }
+            }
+
             pub fn check(random: &mut Random) {
                 let mut x = [0.0; N];
                 let mut y = [0.0; N];
                 for lane in 0..N {
-                    // Any bits, the ones of a NaN among them: nothing here may change a bit of a lane.
+                    // Any bits, the ones of a NaN among them: a move must not change a bit, and arithmetic is
+                    // compared with the scalar operator on the same bits.
                     x[lane] = <$lane>::from_bits(random.next() as _);
                     y[lane] = <$lane>::from_bits(random.next() as _);
                 }
-                check_moves(random, &black_box(x), &black_box(y));
+                let x = black_box(x);
+                let y = black_box(y);
+                check_moves(random, &x, &y);
+                let (added, subbed, mulled, divided) = (added(&x, &y), subbed(&x, &y), mulled(&x, &y), divided(&x, &y));
+                let (eqm, ltm) = (eq(&x, &y), lt(&x, &y));
+                let (low, high) = (least(&x, &y), greatest(&x, &y));
+                let (flipped, absd) = (negated(&x), absd(&x));
+                let mut folded: $lane = 0.5;
+                for lane in 0..N {
+                    assert!(added[lane].to_bits() == (x[lane] + y[lane]).to_bits());
+                    assert!(subbed[lane].to_bits() == (x[lane] - y[lane]).to_bits());
+                    assert!(mulled[lane].to_bits() == (x[lane] * y[lane]).to_bits());
+                    assert!(divided[lane].to_bits() == (x[lane] / y[lane]).to_bits());
+                    assert!(eqm[lane] == if x[lane] == y[lane] { -1 } else { 0 });
+                    assert!(ltm[lane] == if x[lane] < y[lane] { -1 } else { 0 });
+                    assert!(low[lane].to_bits() == minimum_number(x[lane], y[lane]).to_bits());
+                    assert!(high[lane].to_bits() == maximum_number(x[lane], y[lane]).to_bits());
+                    assert!(flipped[lane].to_bits() == (-x[lane]).to_bits());
+                    assert!(absd[lane].to_bits() == x[lane].abs().to_bits());
+                    folded += x[lane];
+                }
+                // A NaN's payload and the sign of zero are not fixed across targets. The value is.
+                let got = sum(&x, 0.5);
+                if folded.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert!(got == folded);
+                }
             }
         }
     };

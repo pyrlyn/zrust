@@ -202,10 +202,11 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   inline assembly and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
   for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
   layouts and sret/pair-vector combinations are refused.
-- SIMD intrinsics other than those built from scalar operations (below); those on float lanes unless they only move
-  the bits of a lane (`simd_splat`, `simd_extract`, `simd_insert`, `simd_shuffle`, `simd_select`); those on vectors
-  of more than 64 lanes or of lanes that are not 8, 16, 32 or 64 bits; a `simd_shuffle` whose indices are not a
-  constant.
+- SIMD intrinsics other than those built from scalar operations (below); `simd_cast` / `simd_as` between a float
+  and an integer; vectors of more than 64 lanes or of lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
+  included); a `simd_shuffle` whose indices are not a constant; funnel shifts, gather and scatter, and LLVM
+  target intrinsics other than the two NEON byte operations below. Direct vector ABI outside the Apple ARM64
+  shapes named below is still refused, including a call that passes a vector of some other size.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
@@ -240,9 +241,15 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 - **SIMD, from scalar operations.** A vector lives in memory and is in a register only where a call passes it, so an
   intrinsic zjit has no vector form for is built from loads, scalar operations and stores, on every target:
   `simd_eq`, `simd_ne`, `simd_lt`, `simd_le`, `simd_gt`, `simd_ge`, `simd_and`, `simd_or`, `simd_xor`, `simd_add`,
-  `simd_sub`, `simd_mul`, `simd_shl`, `simd_shr`, `simd_cast` and `simd_as` between integers, `simd_splat`,
-  `simd_extract`, `simd_insert`, `simd_shuffle`, `simd_bitmask`, `simd_reduce_all`, `simd_reduce_any` and
-  `simd_select`, for integer and pointer lanes of 8 to 64 bits and up to 64 lanes, a power of two or not. Equality, the bitwise operations,
+  `simd_sub`, `simd_mul`, `simd_div`, `simd_rem`, `simd_neg`, `simd_shl`, `simd_shr`, `simd_cast` and `simd_as`
+  between integers, `simd_saturating_add`, `simd_saturating_sub`, `simd_splat`, `simd_extract`, `simd_insert`,
+  `simd_shuffle`, `simd_bitmask`, `simd_reduce_all`, `simd_reduce_any`, `simd_reduce_add_ordered`,
+  `simd_reduce_add_unordered`, `simd_reduce_mul_ordered`, `simd_reduce_mul_unordered`, `simd_reduce_min`,
+  `simd_reduce_max`, `simd_reduce_and`, `simd_reduce_or`, `simd_reduce_xor` and `simd_select`, for integer and
+  pointer lanes of 8 to 64 bits and up to 64 lanes, a power of two or not. The same arithmetic, comparisons,
+  `simd_neg`, `simd_fabs`, `simd_minimum_number_nsz` and `simd_maximum_number_nsz` run on `f32` and `f64` lanes
+  (a true comparison lane is still all ones). `minimumNumber` / `maximumNumber` keep one of two equal lanes,
+  which the intrinsic allows, and a NaN loses to a number. Equality, the bitwise operations,
   `simd_splat`, `simd_bitmask`, the reductions and the runs of a `simd_shuffle` take a register of lanes at a time
   (eight byte lanes in one 64-bit operation); the others take a lane at a time. A lane of a mask is true by its sign
   bit, as in rustc's own code generators. The lanes are those of the layout where it is a vector and those of the

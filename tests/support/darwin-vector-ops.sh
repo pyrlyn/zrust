@@ -33,9 +33,9 @@ done
 rustup run nightly-2026-11-24 rustc "$unsupported" --edition=2024 -Ccodegen-units=1 -Copt-level=0 -o "$work/refused-stock"
 "$work/refused-stock" >"$work/refused-stock.stdout"
 if ZRUST_BACKEND=zjit "$driver" rustc "$unsupported" --edition=2024 -Ccodegen-units=1 -Copt-level=0 -o "$work/refused-native" 2>"$work/refused.log"; then
-    echo "strict accepted a comparison of float lanes" >&2; exit 1
+    echo "strict accepted a funnel shift" >&2; exit 1
 fi
-grep -Fq 'the intrinsic `simd_lt` of float lanes is not supported by zjit' "$work/refused.log"
+grep -Fq 'the intrinsic `simd_funnel_shl` is not supported by zjit' "$work/refused.log"
 ZRUST_BACKEND=auto "$driver" rustc "$unsupported" --edition=2024 -Ccodegen-units=1 -Copt-level=0 -o "$work/refused-auto" 2>"$work/refused-auto.log"
 grep -Eq 'zrust-backend-audit-v1: success=1 .*llvm_compile=[1-9]' "$work/refused-auto.log"
 "$work/refused-auto" >"$work/refused-auto.stdout"

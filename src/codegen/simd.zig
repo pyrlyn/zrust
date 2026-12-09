@@ -30,12 +30,17 @@ const Known = enum {
     simd_rem,
     simd_shl,
     simd_shr,
+    simd_funnel_shl,
+    simd_funnel_shr,
     simd_and,
     simd_or,
     simd_xor,
     simd_saturating_add,
     simd_saturating_sub,
     simd_neg,
+    simd_fabs,
+    simd_minimum_number_nsz,
+    simd_maximum_number_nsz,
     simd_eq,
     simd_ne,
     simd_lt,
@@ -100,6 +105,16 @@ pub fn lower(f: *Function, call: *const Call, name: []const u8) codegen.Error!vo
             const y = try load(f, &args[1]);
             try store(f, destination, try arithmetic(f, known, x, y));
         },
+        .simd_funnel_shl, .simd_funnel_shr => {
+            try expectArgs(f, name, args, 3);
+            const high = try load(f, &args[0]);
+            const low = try load(f, &args[1]);
+            const shift = try load(f, &args[2]);
+            if (high.element.primitive != .int) return l.unsupported("`{s}` on vectors that are not integers", .{name});
+            const ty = llvm.LLVMTypeOf(high.value);
+            const intrinsic = if (known == .simd_funnel_shl) "llvm.fshl" else "llvm.fshr";
+            try store(f, destination, l.callIntrinsic(intrinsic, &.{ty}, &.{ high.value, low.value, shift.value }));
+        },
         .simd_neg => {
             try expectArgs(f, name, args, 1);
             const x = try load(f, &args[0]);
@@ -108,6 +123,22 @@ pub fn lower(f: *Function, call: *const Call, name: []const u8) codegen.Error!vo
                 else => llvm.LLVMBuildNeg(b, x.value, ""),
             };
             try store(f, destination, value);
+        },
+        .simd_fabs => {
+            try expectArgs(f, name, args, 1);
+            const x = try load(f, &args[0]);
+            if (x.element.primitive != .float) return l.unsupported("`{s}` on vectors that are not floats", .{name});
+            const ty = llvm.LLVMTypeOf(x.value);
+            try store(f, destination, l.callIntrinsic("llvm.fabs", &.{ty}, &.{x.value}));
+        },
+        .simd_minimum_number_nsz, .simd_maximum_number_nsz => {
+            try expectArgs(f, name, args, 2);
+            const x = try load(f, &args[0]);
+            const y = try load(f, &args[1]);
+            if (x.element.primitive != .float) return l.unsupported("`{s}` on vectors that are not floats", .{name});
+            const ty = llvm.LLVMTypeOf(x.value);
+            const intrinsic = if (known == .simd_minimum_number_nsz) "llvm.minimumnum" else "llvm.maximumnum";
+            try store(f, destination, l.callIntrinsic(intrinsic, &.{ty}, &.{ x.value, y.value }));
         },
         .simd_eq, .simd_ne, .simd_lt, .simd_le, .simd_gt, .simd_ge => {
             try expectArgs(f, name, args, 2);
