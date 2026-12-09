@@ -15,4 +15,8 @@ that tree. It is not a timing run and not a claim that every Rust crate is nativ
 
 No invocation compiled a unit with LLVM, loaded an LLVM helper, or reused a cached object.
 `CARGO_INCREMENTAL=0` is why the cache column is zero; it is the setting of the T33 measurement,
-not the default dev profile. The test binaries were not executed in this run.
+not the default dev profile.
+
+The same compiler then ran the 190 test binaries (`--skip fifo_multiple_writes`, eight threads).
+1606 passed, 0 failed. `fifo_multiple_writes` was not run: it hangs on this machine under stock
+rustc as well. This is one Tokio revision, not universal Rust support.
