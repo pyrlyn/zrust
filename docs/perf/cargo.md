@@ -14,14 +14,14 @@ through 0ee5af53a7c168678a1d4cd807707eb6807d7d99 (Tokio and cross)
 to eeb89088247a0816525d3653e29e97798e4e4826 (additional functional checks).
 No compiler sources changed in T37. [Host record](t37/baseline-host.json) includes artifact hashes.
 
-Use an absent result directory under the system temporary directory. Only pass a trusted local build to --base. Forge executable and backend checksums are pinned for macOS arm64. The example assumes rustup 1.100.1 and the pinned nightly are
+Use an absent result directory under a private parent in the system temporary directory. Only pass a trusted local build to --base. Forge executable and backend checksums are pinned for macOS arm64. The example assumes rustup 1.100.1 and the pinned nightly are
 installed, and starts in the T37 checkout. Leave room for temporary builds. Large is opt-in.
 
 ```sh
 mise install
 RUSTC_WRAPPER= mise run build -- -j1
 mise run test-bench-cargo
-out=$(mktemp -d)
+out=$(mktemp -d "${TMPDIR:-/tmp}/zr.XXXXXXXX")
 curl -fLsS https://github.com/0xtlt/forge/releases/download/v0.2.0/forge-v0.2.0-aarch64-apple-darwin.tar.gz -o "$out/forge.tgz"
 echo "fbf9df2e8b109f3241b2130adabb8c2313338194b38fccd4c4a3cb4fab2fefa0  $out/forge.tgz" | shasum -a 256 -c - && tar -xzf "$out/forge.tgz" -C "$out"
 mise run bench-cargo -- --out "$out/baseline" --tools nightly zrust forge stable --forge "$out" --check

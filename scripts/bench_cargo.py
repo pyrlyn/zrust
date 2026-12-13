@@ -237,15 +237,20 @@ def summary(rows):
         yield result
 
 
-def output_path(name):
+def create_output(name):
     requested = Path(name)
     if ".." in requested.parts or not re.fullmatch(r"[A-Za-z0-9._-]+", requested.name):
         raise argparse.ArgumentTypeError("expected a new directory name without traversal")
     parent = requested.parent.resolve(strict=True)
-    roots = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
-    if not any(parent.is_relative_to(root) for root in roots):
+    if not parent.is_relative_to(Path(tempfile.gettempdir()).resolve()):
         raise argparse.ArgumentTypeError("output must be inside a temporary directory")
-    return parent / requested.name
+    # A private parent prevents other users swapping our output between writes.
+    info = parent.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise argparse.ArgumentTypeError("choose a private parent from mktemp -d")
+    destination = parent / requested.name
+    destination.mkdir(mode=0o700, exist_ok=False)
+    return destination
 
 
 def verify_forge(root):
@@ -264,7 +269,7 @@ def verify_forge(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=output_path, required=True)
+    parser.add_argument("--out", required=True)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--cases", nargs="+", default=["cli", "workspace"], choices=["cli", "workspace", "tokio", "large"])
     parser.add_argument("--profiles", nargs="+", default=["debug", "release"], choices=["debug", "release"])
@@ -293,7 +298,10 @@ def main():
         driver = args.base / "bin/zrust-rustc"
         if driver.resolve() != driver or not driver.is_file() or not os.access(driver, os.X_OK):
             parser.error("expected a built ZRust installation")
-    args.out.mkdir(mode=0o700, exist_ok=False)
+    try:
+        args.out = create_output(args.out)
+    except (OSError, argparse.ArgumentTypeError) as error:
+        parser.error(str(error))
     meta = dict(revision=command("git", "rev-parse", "HEAD"), host=command("uname", "-sm"),
                 linker=command("ld", "-v") if sys.platform != "darwin" else
                 subprocess.run(["ld", "-v"], text=True, capture_output=True).stderr.splitlines()[0], versions={}, tools={})

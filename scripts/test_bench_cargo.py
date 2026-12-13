@@ -58,10 +58,14 @@ class CargoTrials(unittest.TestCase):
 
     def test_only_new_temporary_outputs(self):
         from argparse import ArgumentTypeError
-        self.assertEqual(runner.output_path(self.root / "trial"), self.root.resolve() / "trial")
-        for path in (self.root / "../other", "/etc/results"):
+        self.assertEqual(runner.create_output(self.root / "trial"), self.root.resolve() / "trial")
+        with self.assertRaises(FileExistsError):
+            runner.create_output(self.root / "trial")
+        (self.root / "shared").mkdir()
+        (self.root / "shared").chmod(0o777)
+        for path in (self.root / "../other", "/etc/results", self.root / "shared/result"):
             with self.assertRaises(ArgumentTypeError):
-                runner.output_path(path)
+                runner.create_output(path)
 
     def test_unverified_forge_is_rejected(self):
         (self.root / "bin").mkdir()
