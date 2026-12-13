@@ -154,6 +154,27 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(jit_unwind_tests).step);
 
+    // The JIT runner's own linker (src/jit/), not yet used by the runner: objects, archives, relocations,
+    // thread-locals, unwind info. The GDB JIT interface's symbols come without debug info: a debug map stab of them
+    // misleads LLDB (src/jit/gdb_jit.zig).
+    const gdb_jit = b.addObject(.{
+        .name = "gdb_jit",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/jit/gdb_jit.zig"), .target = target, .optimize = optimize, .strip = true }),
+    });
+    const jit_link_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/jit/link.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    jit_link_tests.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    jit_link_tests.root_module.addObject(gdb_jit);
+    const run_jit_link_tests = b.addRunArtifact(jit_link_tests);
+    test_step.dependOn(&run_jit_link_tests.step);
+    b.step("test-jit-link", "Run the unit tests of the JIT mode's linker").dependOn(&run_jit_link_tests.step);
+
     // The driver's choice of the crates rustc compiles incrementally.
     const incremental_tests = b.addTest(.{
         .root_module = b.createModule(.{

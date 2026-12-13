@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 5
-readiness: 5%
+readiness: 55%
 agent: Anthropic / claude-opus-5-5
 ---
 
@@ -26,7 +26,7 @@ CI on its exact commit, and timings to the first working result (the program's o
 1. **zjit: an executable image** (pyrlyn/zjit PR). One mapping per program: code (`MAP_JIT`, written inside the
    thread's write window) and data (RW) side by side, so ADRP and 32-bit deltas reach between them. No second code
    generator: the runner only copies and patches bytes.
-2. **T44.1: the Mach-O arm64 loader** (`src/jit_macho*.zig`, unit tests on objects zjit's own `object.Module`
+2. **T44.1: the Mach-O arm64 loader** (`src/jit/macho.zig`, `src/jit/link.zig`, `src/jit/unwind.zig`; unit tests on objects zjit's own `object.Module`
    writes). Reads the manifest's objects and archives (`__.SYMDEF` symbol tables, only the members a symbol needs),
    resolves symbols (strong over weak, then the dynamic libraries through `dlsym`), lays sections out in the image,
    applies the relocations (`UNSIGNED`, `SUBTRACTOR` pairs, `BRANCH26` with stubs for far and dynamic targets,
@@ -35,9 +35,10 @@ CI on its exact commit, and timings to the first working result (the program's o
    it to libunwind (`__unw_add_find_dynamic_unwind_sections`), runs `__mod_init_func`.
 3. **Thread-locals**: native Mach-O TLVs (`__thread_vars`, `__thread_data`, `__thread_bss`): one pthread key per
    image, a thunk with `tlv_get_addr`'s register contract, per-thread blocks freed at thread exit after the
-   program's own destructors (`_tlv_atexit`, last in, first out). Emulated TLS (`__emutls_get_address`) stays for
+   program's own destructors (a pthread key destructor: pthread runs key destructors in creation order, after the
+   key dyld's `_tlv_atexit` uses) (`src/jit/tls.zig`). Emulated TLS (`__emutls_get_address`) stays for
    objects built with `-Z tls-model=emulated`. TLVs of `std`'s dylib are reached through their descriptors (`dlsym`).
-4. **T44.2: debugging**: the GDB JIT interface without LLVM (`__jit_debug_descriptor`,
+4. **T44.2: debugging** (`src/jit/debug.zig`, `src/jit/gdb_jit.zig`): the GDB JIT interface without LLVM (`__jit_debug_descriptor`,
    `__jit_debug_register_code`): one in-memory Mach-O per object with its sections at their run addresses, its
    symbols, and its `__DWARF` sections relocated, so LLDB stops at source lines and backtraces with files and lines.
 5. **T44.2: wiring**: `zrust-jit` runs the loader instead of ORC, links no libLLVM, and drops `src/jit_unwind.zig`
