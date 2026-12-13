@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const build_options = @import("build_options");
 const codegen = @import("codegen.zig");
@@ -83,6 +84,8 @@ var cache: ?object_cache.Cache = null;
 /// Whether the cache keeps every object, or only those of modules that go straight to LLVM (`goesToLlvm`): what zjit
 /// would report of a module (`ZRUST_ZJIT_VERBOSE`) is not in its object.
 var cache_everything = true;
+/// Whether a `DYLD_` variable is set, which can change which LLVM loading maps: the LLVM salt is then never recalled.
+var dyld_environment = false;
 
 /// What `--threads` says: a count of at least one. The shim passes what rustc's jobserver let it have.
 fn threadCount(text: []const u8) error{InvalidValue}!usize {
@@ -284,11 +287,19 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });
             return 2;
         };
+        for (init.environ_map.keys()) |name| {
+            if (std.mem.startsWith(u8, name, "DYLD_")) dyld_environment = true;
+        }
         // Auto defers the provider-specific part until a unit actually needs LLVM.
-        if (try cacheSalt(init.arena.allocator(), init.io, options)) |process_salt| {
-            cache = object_cache.Cache.open(init.io, cache_path, process_salt, max_bytes);
-        } else {
-            std.debug.print("zrust-codegen: warning: {s} is not used: {s}\n", .{ object_cache.dir_env, llvm_library.whyUnavailable() });
+        if (object_cache.Cache.open(init.io, cache_path, undefined, max_bytes)) |opened| {
+            var open = opened;
+            if (try cacheSalt(init.arena.allocator(), init.io, options, &open)) |process_salt| {
+                open.salt = process_salt;
+                cache = open;
+            } else {
+                open.close(init.io);
+                std.debug.print("zrust-codegen: warning: {s} is not used: {s}\n", .{ object_cache.dir_env, llvm_library.whyUnavailable() });
+            }
         }
     };
     defer if (cache) |*open| open.close(init.io);
@@ -526,7 +537,7 @@ fn process(
         const open = if (cache) |*open| open else break :lookup null;
         if (!cache_everything and !straight_to_llvm) break :lookup null;
         const salt = if (options.backend == .auto and straight_to_llvm)
-            autoLlvmSalt(io, &open.salt) orelse break :lookup null
+            autoLlvmSalt(io, open) orelse break :lookup null
         else
             open.salt;
         const module_key = object_cache.key(&salt, input);
@@ -612,7 +623,7 @@ fn process(
         const open = &cache.?;
         if (!known_llvm) open.mark(io, &object_cache.llvmMarkKey(&open.salt, input));
         cache_key = null;
-        if (autoLlvmSalt(io, &open.salt)) |salt| {
+        if (autoLlvmSalt(io, open)) |salt| {
             const key = object_cache.key(&salt, input);
             if (open.fetchFallback(io, &key, out_path)) {
                 backend_audit.current.record(.cache);
@@ -699,18 +710,30 @@ test goesToLlvm {
 
 /// The identity outside each module. Strict native objects depend on the executable and output capability.
 /// Auto starts with a separate executable key. Explicit LLVM requires the provider immediately.
-fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !?object_cache.Digest {
+fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options, open: *object_cache.Cache) !?object_cache.Digest {
     // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
     const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
         "obj+helpers"
     else
         @tagName(options.output);
     const path = try std.process.executablePathAlloc(io, arena);
-    const cwd = std.Io.Dir.cwd();
-    const program = try cwd.readFileAlloc(io, path, arena, .unlimited);
-    if (options.backend == .zjit) return object_cache.nativeSalt(program, output);
-    if (options.backend == .auto) return object_cache.autoNativeSalt(program, output);
-    return llvmSalt(arena, io, program, "llvm", output);
+    var question: object_cache.Question = .init("process-salt-1");
+    question.part(@tagName(options.backend));
+    question.part(output);
+    var depends: Depends = .{};
+    try depends.add(arena, io, &question, path, .required);
+    const foreseen = if (options.backend == .llvm) try foreseeLlvm(arena, io, &question, &depends) else null;
+    const memo = question.final();
+    if (depends.usable) if (open.recall(io, &memo)) |known| return known;
+
+    const program = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+    const computed = switch (options.backend) {
+        .zjit => object_cache.nativeSalt(program, output),
+        .auto => object_cache.autoNativeSalt(program, output),
+        .llvm => try llvmSalt(arena, io, program, "llvm", output) orelse return null,
+    };
+    if (foreseen == null or confirmed(arena, io, foreseen.?)) depends.remember(io, open, &memo, &computed);
+    return computed;
 }
 
 var auto_salt_lock: std.Io.Mutex = .init;
@@ -718,15 +741,28 @@ var auto_salt: ?object_cache.Digest = null;
 
 /// One executable and output capability per process. The native digest covers
 /// both, so a worker need not reread the executable when adding the LLVM identity.
-fn autoLlvmSalt(io: std.Io, native: *const object_cache.Digest) ?object_cache.Digest {
+fn autoLlvmSalt(io: std.Io, open: *object_cache.Cache) ?object_cache.Digest {
     auto_salt_lock.lockUncancelable(io);
     defer auto_salt_lock.unlock(io);
     if (auto_salt == null) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        auto_salt = llvmSalt(arena.allocator(), io, native, "auto-llvm-1", "provider") catch null;
+        auto_salt = autoLlvmSaltOf(arena.allocator(), io, open) catch null;
     }
     return auto_salt;
+}
+
+fn autoLlvmSaltOf(arena: std.mem.Allocator, io: std.Io, open: *object_cache.Cache) !?object_cache.Digest {
+    var question: object_cache.Question = .init("auto-llvm-salt-1");
+    question.part(&open.salt);
+    var depends: Depends = .{};
+    const foreseen = try foreseeLlvm(arena, io, &question, &depends);
+    const memo = question.final();
+    // The point of the memo: a warm fallback hit needs this salt, and loading LLVM for it costs more than the hit.
+    if (depends.usable) if (open.recall(io, &memo)) |known| return known;
+    const computed = try llvmSalt(arena, io, &open.salt, "auto-llvm-1", "provider") orelse return null;
+    if (foreseen != null and confirmed(arena, io, foreseen.?)) depends.remember(io, open, &memo, &computed);
+    return computed;
 }
 
 fn llvmSalt(arena: std.mem.Allocator, io: std.Io, program: []const u8, backend: []const u8, output: []const u8) !?object_cache.Digest {
@@ -737,6 +773,78 @@ fn llvmSalt(arena: std.mem.Allocator, io: std.Io, program: []const u8, backend: 
     const version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ llvm_version.major, llvm_version.minor, llvm_version.patch });
     return object_cache.salt(program, library, version, backend, output);
 }
+
+/// The files a salt is computed from, stamped when its memo is looked up. The salt is remembered only if none of them
+/// changed while it was computed, nor too recently for a stat to tell (`Stamp.settled`).
+const Depends = struct {
+    paths: std.ArrayList([]const u8) = .empty,
+    stamps: std.ArrayList(?object_cache.Stamp) = .empty,
+    usable: bool = true,
+
+    const Presence = enum { required, either };
+
+    fn add(depends: *Depends, arena: std.mem.Allocator, io: std.Io, question: *object_cache.Question, path: []const u8, presence: Presence) !void {
+        const stamp = object_cache.Stamp.of(io, path);
+        if (stamp == null and presence == .required) depends.usable = false;
+        question.file(path, stamp);
+        try depends.paths.append(arena, path);
+        try depends.stamps.append(arena, stamp);
+    }
+
+    fn remember(depends: *const Depends, io: std.Io, open: *object_cache.Cache, memo: *const object_cache.Key, salt: *const object_cache.Digest) void {
+        if (!depends.usable) return;
+        const now = std.Io.Timestamp.now(io, .real).nanoseconds;
+        for (depends.paths.items, depends.stamps.items) |path, before| {
+            const after = object_cache.Stamp.of(io, path);
+            if (!std.meta.eql(before, after)) return;
+            if (after) |stamp| if (!stamp.settled(now)) return;
+        }
+        open.remember(io, memo, salt);
+    }
+};
+
+/// Adds to `question` the files that decide what loading LLVM would map (`llvm_library.foresee`). Where they cannot be
+/// told without loading, the memo is not used.
+fn foreseeLlvm(arena: std.mem.Allocator, io: std.Io, question: *object_cache.Question, depends: *Depends) !?llvm_library.Foreseen {
+    const foreseen = if (dyld_environment) null else try llvm_library.foresee(arena, io);
+    const known = foreseen orelse {
+        depends.usable = false;
+        return null;
+    };
+    try depends.add(arena, io, question, known.library, .required);
+    for (known.tried) |path| try depends.add(arena, io, question, path, .either);
+    return known;
+}
+
+/// Whether the files `foresee` named are those the loaded LLVM mapped. A search this program worked out wrong is then
+/// never remembered.
+fn confirmed(arena: std.mem.Allocator, io: std.Io, foreseen: llvm_library.Foreseen) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const images = dyld.loadedImages(arena) catch return false;
+    for (foreseen.found) |path| {
+        const expected = object_cache.Stamp.of(io, path) orelse return false;
+        const mapped = for (images) |image| {
+            if (!std.mem.eql(u8, std.fs.path.basename(image), std.fs.path.basename(path))) continue;
+            if (std.meta.eql(object_cache.Stamp.of(io, image), expected)) break true;
+        } else false;
+        if (!mapped) return false;
+    }
+    return true;
+}
+
+const dyld = struct {
+    extern "c" fn _dyld_image_count() u32;
+    extern "c" fn _dyld_get_image_name(index: u32) ?[*:0]const u8;
+
+    fn loadedImages(arena: std.mem.Allocator) ![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (0.._dyld_image_count()) |index| {
+            const name = _dyld_get_image_name(@intCast(index)) orelse continue;
+            try names.append(arena, try arena.dupe(u8, std.mem.span(name)));
+        }
+        return names.items;
+    }
+};
 
 test {
     _ = object_cache;

@@ -1118,6 +1118,21 @@ fn addLlvmOnDemandTests(
     b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
     step.dependOn(&segregation.step);
 
+    if (b.graph.host.result.os.tag == .macos) {
+        const salt_memo = b.addSystemCommand(&.{"sh"});
+        salt_memo.addFileArg(b.path("tests/support/salt-memo.sh"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        salt_memo.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+        salt_memo.step.dependOn(b.getInstallStep());
+        salt_memo.has_side_effects = true;
+        salt_memo.expectStdErrMatch(dump_warning);
+        salt_memo.expectStdOutMatch("salt memo ok");
+        salt_memo.expectExitCode(0);
+        b.step("test-salt-memo", "Recall cache salts only while the files and environment they came from are unchanged").dependOn(&salt_memo.step);
+        step.dependOn(&salt_memo.step);
+    }
+
     const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
     lone_version.addFileArg(lone);
     lone_version.addArg("--version");
