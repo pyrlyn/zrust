@@ -1,16 +1,8 @@
 use std::hint::black_box;
 
-#[derive(Copy, Clone)]
-pub struct ActionId(pub u128);
-#[derive(Copy, Clone)]
-pub struct SigId { pub signal: i32, pub action: ActionId }
-// Pairs with the wide half first, with two wide halves, and with a one-bit narrow half.
-#[derive(Copy, Clone)]
-pub struct Both(pub u128, pub u128);
-#[derive(Copy, Clone)]
-pub struct Tail(pub i128, pub u32);
-#[derive(Copy, Clone)]
-pub struct Flagged(pub bool, pub u128);
+#[path = "wide_pair_abi_types.rs"]
+mod types;
+pub use types::*;
 
 unsafe extern "Rust" {
     fn pair_odd(before: u64, id: SigId, after: u64) -> u64;
