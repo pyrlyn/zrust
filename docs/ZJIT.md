@@ -305,11 +305,12 @@ crate and its dependencies. JIT mode skips the link. It is off unless asked for,
 How to turn it on (what `scripts/bench_tokio.py zrust-jit` does):
 
     RUSTC=zig-out/bin/zrust-rustc CARGO_INCREMENTAL=0 \
-    RUSTFLAGS="-Z tls-model=emulated -C prefer-dynamic -C debuginfo=0 -C linker=$PWD/zig-out/bin/zrust-jit-ld" \
+    RUSTFLAGS="-Z tls-model=emulated -C prefer-dynamic -C linker=$PWD/zig-out/bin/zrust-jit-ld" \
     cargo test --target aarch64-apple-darwin ...
 
 `--target` keeps the flags away from build scripts and proc macros, which Cargo and rustc run themselves as normal
-programs.
+programs. Debug info follows the profile as usual (`debuginfo=2` in Cargo's dev profile); the benchmark adds
+`-C debuginfo=0` because it measures speed.
 
 How it works:
 
@@ -319,13 +320,15 @@ How it works:
   and an access calls `__emutls_get_address(&control)` (`src/codegen/globals.zig`). zjit refuses the emulated model,
   so a unit that touches a thread-local goes to LLVM.
 - **The "link"**: `zrust-jit-ld` is the same binary as `zrust-jit` under another name. rustc runs it as the linker.
-  It links nothing. It merges the program's own objects into one with `ld -r`, keeps it next to the output in
-  `<exe>.jit/`, records the archives (rlibs) and dynamic libraries (`std`'s, `-l`, `-framework`) in
-  `<exe>.jit/manifest`, and writes in place of the executable a two-line shell launcher:
-  `exec zrust-jit <manifest> "$@"`.
+  It links nothing. It keeps the program's own objects next to the output in `<exe>.jit/` (hard links, so rustc
+  deleting its copies does not lose them and the debug info stays inside them), records them, the archives (rlibs)
+  and the dynamic libraries (`std`'s, `-l`, `-framework`) in `<exe>.jit/manifest`, and writes in place of the
+  executable a two-line shell launcher: `exec zrust-jit <manifest> "$@"`. The objects are not merged: Apple's
+  `ld -r` replaces their DWARF with a debug map that points at the objects rustc deletes.
 - **Running**: `zrust-jit` loads the dynamic libraries (`dlopen`, global) and creates an LLVM ORC LLJIT. It resolves
   undefined symbols from the process, reads the archives lazily (only the members a symbol is looked up in) and adds
-  the program's object. Then it looks up `main` and calls it with the program's arguments. It defines
+  the program's objects. It registers each object it links with debuggers through the GDB JIT interface
+  (`LLVMOrcLLJITEnableDebugSupport`), and repairs the unwind info of each (see Unwinding below). Then it looks up `main` and calls it with the program's arguments. It defines
   `__emutls_get_address` itself: per-thread tables, a copy allocated on first use from the template. A thread-local
   of `std` that the program names (a generic of `std` instantiated in it) is a native one in `std`'s dylib; its
   control variable is made on demand and points at the TLV descriptor, which the runtime calls. Before calling
@@ -333,28 +336,60 @@ How it works:
   `std::env::args` sees the program's arguments. It sets `ZRUST_JIT_MANIFEST`, so a program that runs itself again
   through `std::env::current_exe` (which names `zrust-jit`) is run again, not mistaken for a manifest.
 
-What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode adds the
-merged object of each test program (`ld -r`, a few MB) and a manifest, and drops the linked executable. The machine
+What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode keeps the
+objects of each test program (hard links, no extra space) and a manifest, and drops the linked executable. The machine
 code of a run is relocated and mapped only in the runner's memory: no executable file of it ever exists.
+
+What the debug path costs a run (T41; the 190 tokio test executables run with `--list`, so each pays the JIT link
+and startup and runs no test; median of 3 rounds, Apple Silicon):
+
+| Runner and build | ms per executable |
+| --- | ---: |
+| before T41: merged object, no registration, `debuginfo=0` | 155–164 |
+| separate objects, no registration, `debuginfo=0` | 180 |
+| separate objects, registration, `debuginfo=0` | 182 |
+| separate objects, no registration, `debuginfo=2` | 189 |
+| separate objects, registration, `debuginfo=2` | 197 |
+
+Registering with debuggers costs about 2 ms a run without debug info and 7 ms (4%) with it; the unwind transform
+costs nothing measurable. Linking several objects instead of one costs about 20–25 ms a run, about what `ld -r`
+cost each build (22 ms per executable), so one build and one run come out even.
+
+`zig build test` checks it on Apple Silicon: `tests/jit/jit_mode.rs` (arguments, thread-locals, drops, re-running
+itself) and `tests/support/jit-debug-unwind.sh`, which builds `tests/jit/unwind_dep.rs` as an rlib of 16 codegen
+units with `debuginfo=2`, checks that a panic crossing them runs a `Drop` and is caught, and has `xcrun lldb -b` stop
+at a source line of the rlib and print a symbolicated backtrace.
 
 Limitations:
 
 - **Apple Silicon macOS only so far.** The runner builds for x86-64 and Linux too, but there it neither fixes
   `std::env::args` (glibc's `std` reads `argv` at load time) nor has the TLV bridge.
-- **Debuggers** do not see the code. There is no executable or dSYM to read, LLDB is not told about JIT-ed code
-  (no GDB JIT interface registration), and debug info is off. Backtraces show raw addresses for JIT-ed frames.
+- **Debuggers** see the code through the GDB JIT interface, which LLDB reads on macOS only when asked:
+
+      xcrun lldb -o 'settings set plugin.jit-loader.gdb.enable on' -- zig-out/bin/zrust-jit target/.../deps/foo-hash
+
+  `zrust-jit <launcher>` runs the manifest next to the launcher; LLDB cannot debug the shell launcher itself, so an
+  IDE that starts the test executable directly does not stop in it. Source-line breakpoints resolve once the code
+  is linked (a pending breakpoint until then), and backtraces show functions, files and lines of JIT-ed frames.
+  rustc's own default outside Cargo, `-C split-debuginfo=packed`, runs `dsymutil` on the launcher, which warns that
+  it is not a Mach-O file; Cargo's dev profile (`unpacked`) does not.
 - **Process semantics**: `std::env::current_exe` is `zrust-jit`. Programs that re-run themselves work through
   `ZRUST_JIT_MANIFEST`, but tools that inspect the executable file (codesign, `otool`, `dladdr` of the program's own
   code) find the launcher or nothing. Static constructors (`__mod_init_func`) of the program's objects are not run,
   because LLJIT without the ORC runtime has no platform support. Rust does not emit them; the `ctor` crate would.
   Each thread's emulated thread-locals are never freed: their destructors run at thread exit in an order the runner
   does not control.
-- **Unwinding**: zjit writes compact unwind info on Mach-O (no DWARF CFI). LLVM 22's JITLink registers it per object,
-  and a panic that crosses zjit frames of several objects can fail ("failed to initiate panic, error 5"). Merging
-  the program's objects with `ld -r` keeps most panics within one object. A panic that crosses zjit code of several
-  CGUs of a dependency (the rlib members stay separate) can still abort the test executable. On tokio, 4 of 190 test
-  executables hit this (`net_bind_resource`, `process_issue_2174`, `process_stdin_shutdown`, `task_blocking`). Merging the rlibs too (`ld -r -all_load`) drops the DWARF
-  FDEs of LLVM's members, which JITLink then refuses, so it is not done. The real fix is DWARF CFI from zjit on Mach-O.
+- **Unwinding** works around a JITLink bug of LLVM 22. JITLink builds each object's `__unwind_info` from its compact
+  unwind records, merging neighbours with the same encoding, and ends the table at the end of the *last record left*
+  instead of the last function. A function merged into that record falls outside the table, libunwind finds no
+  unwind info for it, and a panic through it aborts with "failed to initiate panic, error 5". ORC also drops dead
+  functions with their records, so the last live function can be merged away too. It was fixed upstream after 22.1
+  (llvm-project 3700e7cebb, "[ORC] Fix malformed Mach-O `__unwind_info` tables", #217781); no 22.x or 23.x release
+  has it. Until LLVM is bumped past it, the runner's object transform (`src/jit_unwind.zig`) marks the function laid
+  out last `N_NO_DEAD_STRIP` and sets a bit in its compact unwind encoding that libunwind ignores (`0x20`, unused in
+  the frame and frameless modes), so its record is never merged and the table covers every function. Merging the
+  program's objects with `ld -r` used to hide most of this; it is gone (see the link above). With the transform all
+  190 tokio test executables pass in JIT mode, with debug info on or off. Drop the transform when LLVM has the fix.
 - **`cargo test` integration**: Cargo runs the launchers like executables (`cargo test`, `--no-run` printing their
   paths, filters, `--exact`, `--test-threads`). Every run pays the JIT link (tens to hundreds of ms per test
   executable) instead of the build paying the linker once. Moving `target/` breaks the launchers, because the

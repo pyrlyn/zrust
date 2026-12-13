@@ -1,0 +1,53 @@
+#!/bin/sh
+# JIT mode with Cargo's dev-profile debug info (docs/ZJIT.md, "JIT mode"): a panic across the codegen units of an
+# rlib unwinds and runs `Drop`, and LLDB stops at a source line of JIT-ed code and backtraces it with symbols.
+set -eu
+driver=$1
+dep_source=$2
+main_source=$3
+bin=$(dirname "$driver")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+unset ZRUST_BACKEND ZRUST_OBJECT_CACHE ZRUST_ZJIT_VERBOSE ZRUST_ZRMIR_ONLY ZRUST_KEEP_ZRMIR
+# What Cargo's dev profile passes on macOS, and what JIT mode adds.
+flags='--edition=2021 -Cdebuginfo=2 -Csplit-debuginfo=unpacked -Ztls-model=emulated -Cprefer-dynamic'
+
+# flags are fixed words, not user input.
+ZRUST_BACKEND=zjit "$driver" rustc "$dep_source" $flags --crate-type=rlib --crate-name unwind_dep \
+    -Ccodegen-units=16 --out-dir "$work"
+"$driver" rustc "$main_source" $flags --extern "unwind_dep=$work/libunwind_dep.rlib" \
+    "-Clinker=$bin/zrust-jit-ld" -o "$work/unwind_main"
+
+expected='drop guard
+caught true'
+output=$("$work/unwind_main")
+if [ "$output" != "$expected" ]; then
+    printf 'unexpected output of the JIT run:\n%s\n' "$output" >&2
+    exit 1
+fi
+
+line=$(grep -n '// breakpoint' "$dep_source" | cut -d: -f1)
+# LLDB cannot run the launcher's shell; it runs the runner on the launcher instead. Launching under a debugger can
+# fail on a busy machine ("attach failed"), which is no fault of JIT mode: tried up to three times.
+for attempt in 1 2 3; do
+    xcrun lldb -b \
+        -o 'settings set plugin.jit-loader.gdb.enable on' \
+        -o "breakpoint set --file $(basename "$dep_source") --line $line --move-to-nearest-code false" \
+        -o run -o bt -o 'process kill' \
+        -- "$bin/zrust-jit" "$work/unwind_main" >"$work/lldb.log" 2>&1 || true
+    grep -q 'attach failed' "$work/lldb.log" || break
+done
+check() {
+    if ! grep -Eq "$1" "$work/lldb.log"; then
+        printf 'LLDB did not show `%s`:\n' "$1" >&2
+        cat "$work/lldb.log" >&2
+        exit 1
+    fi
+}
+check '^1 location added to breakpoint 1'
+check "stop reason = breakpoint 1\.1"
+check "frame #0: .*unwind_dep::pass::second at unwind_dep\.rs:$line"
+check 'frame #1: .*unwind_dep::pass::first at unwind_dep\.rs:'
+check 'unwind_dep::guard::guarded at unwind_dep\.rs:'
+check 'unwind_main::main at unwind_main\.rs:'
+echo "jit debug and unwind ok"
