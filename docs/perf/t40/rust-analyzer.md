@@ -9,7 +9,9 @@ Debug builds of the `rust-analyzer` binary of rust-analyzer at commit
 
 - Machine: Apple M3 Max, 16 cores, 64 GB, macOS 27.0.1 (`Darwin arm64`), linker `ld-27106.1`. The machine was shared
   with other work during the run (load average between about 5 and 15), so the p95 columns carry that noise.
-- Harness: commit `c04496f` of this branch.
+- Harness: commit `c04496f` of this branch. It copied the checkout without `.git` and `target`; the checkout had no
+  ignored files (`git status --ignored`), so the trials built exactly the files of the pinned commit, which is what
+  `7990017` now enforces.
 - ZRust: built from PR #77 (`0449c06`: main at `f7a7b93` plus T40.3), without T40.1. Frontend nightly-2026-11-24
   (rustc 1.102.0-nightly `20fe935d5`), mixed path: zjit for every unit it compiles, LLVM for the rest.
 - nightly: the same nightly-2026-11-24 with its own LLVM backend.
