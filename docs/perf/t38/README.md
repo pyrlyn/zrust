@@ -18,8 +18,28 @@ reads every byte. No timestamp shortcuts, profile changes or cache relocation.
 
 Five alternating rounds, all programs checked against the same output oracle. Both arms passed
 the panic/drop test, source breakpoint resolution and profile switch. Disk and binary size did
-not improve. The CLI regression is unresolved. Repeat on a quiet machine before considering
-this for merge. A sub-millisecond isolated saving does not explain tens of milliseconds end to end.
+not improve. A sub-millisecond isolated saving does not explain tens of milliseconds end to end.
+
+### Review re-measurement: the CLI regression does not reproduce
+
+Same isolation (A = baseline b3d9c5f installation, B = the same with only this shim), the T37
+harness at 2140e1e (no disk sampling during timed builds), 20 alternating rounds per arm,
+`--cases cli workspace --profiles debug`, every build's output verified. The host was busy
+(load average about 10). Raw rows: review-raw.jsonl, host: review-host.json. Paired by round,
+median of B/A − 1 with a 95% bootstrap interval:
+
+| Step | CLI | Workspace |
+|---|---:|---:|
+| clean | −1.9% [−5.1, +6.1] | +0.2% [−10.9, +1.9] |
+| body | +1.0% [−3.6, +8.4] | −2.0% [−5.7, +12.5] |
+| revert | −2.8% [−10.5, +3.5] | −0.8% [−5.3, +6.0] |
+| feature | +1.9% [−6.7, +8.1] | −0.4% [−5.4, +5.5] |
+| input | | +0.4% [−3.8, +3.9] |
+
+CLI body medians were 226.4 ms (A) and 229.2 ms (B); p95 268.3 and 338.8. No step shows a
+difference distinguishable from noise, so the earlier 170 → 224 ms was noise on five rounds.
+Peak RSS of the build is 1.1–1.4 MiB lower with B in every building step, as the removed
+whole-image buffers predict. No wall-clock speedup is claimed.
 
 In digest.csv 0 is whole-file and 1 is streaming. Over 18 alternating pairs the medians were
 2.369 and 2.013 ms (ranges 1.849–4.673 and 1.910–2.956). alternatives.csv is an earlier screen

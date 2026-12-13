@@ -134,4 +134,4 @@ run = "python3 scripts/target_size.py"
 
 [tasks.bench-shim-identity]
 description = "Time incremental identity checks against ZR_BENCH_DIR on macOS"
-run = "cargo test --manifest-path shim/Cargo.toml --release --locked identity_cost -- --ignored --nocapture"
+run = "env -u RUSTUP_TOOLCHAIN cargo test --manifest-path shim/Cargo.toml --release --locked identity_cost -- --ignored --nocapture"
