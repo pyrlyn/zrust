@@ -1188,6 +1188,20 @@ fn addLlvmOnDemandTests(
     b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
     step.dependOn(&segregation.step);
 
+    if (b.graph.host.result.os.tag != .windows) {
+        const api_reuse = b.addSystemCommand(&.{"sh"});
+        api_reuse.addFileArg(b.path("tests/support/upstream-api-reuse.sh"));
+        api_reuse.addFileArg(b.graph.path(.install_bin, "zrust"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_dep.rs"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_main.rs"));
+        api_reuse.step.dependOn(b.getInstallStep());
+        api_reuse.has_side_effects = true;
+        api_reuse.expectStdOutMatch("upstream api reuse ok");
+        api_reuse.expectExitCode(0);
+        b.step("test-upstream-api-reuse", "Keep the units of a dependent crate after a new public item upstream").dependOn(&api_reuse.step);
+        step.dependOn(&api_reuse.step);
+    }
+
     if (b.graph.host.result.os.tag == .macos) {
         const salt_memo = b.addSystemCommand(&.{"sh"});
         salt_memo.addFileArg(b.path("tests/support/salt-memo.sh"));
