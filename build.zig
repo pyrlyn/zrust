@@ -1615,6 +1615,14 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     saturating.expectExitCode(1);
     step.dependOn(&saturating.step);
 
+    const volatile_fill = addZrustRustc(b, "refuse a volatile fill of memory under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/volatile_set_memory.rs"), flags);
+    volatile_fill.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    volatile_fill.addArg("-o");
+    _ = volatile_fill.addOutputFileArg("volatile_set_memory");
+    volatile_fill.expectStdErrMatch("the intrinsic `volatile_set_memory` is not supported by zjit");
+    volatile_fill.expectExitCode(1);
+    step.dependOn(&volatile_fill.step);
+
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");

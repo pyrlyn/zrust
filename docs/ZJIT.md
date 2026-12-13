@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 6c3c5c0](https://github.com/pyrlyn/zjit/commit/6c3c5c08065127fdf76128f4c3320d6d737fe86f)
-(the merge of pyrlyn/zjit#112 for exact opaque sign-bit reduction, including #111 equality, #110 splat/bitwise, #109 D/Q transport, #108 typed 128-bit vector ABI and #107 packed narrow argument ABI);
+[pyrlyn/zjit merge 26e0726](https://github.com/pyrlyn/zjit/commit/26e07266a4e2ba81d14268d8ac2ddd3aeadaab02)
+(the merge of pyrlyn/zjit#121, volatile loads and stores; it includes #107–#112 for the opaque vector shapes and the
+packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
 ## Which code generator runs
@@ -209,7 +210,7 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   shapes named below is still refused, including a call that passes a vector of some other size.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
-  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
+  `size_of_val`, `align_of_val`, `volatile_load`, `volatile_store` (and their `unaligned_` forms) and `write_bytes`; one with a body in `core` is called or built in place (see
   "Intrinsics built in place").
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
@@ -238,6 +239,13 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   on them, passed in two registers (an even pair on AArch64, but the next two whatever their numbers on Apple's AArch64, as rustc does there; `tests/run-pass/wide_args.rs` checks both directions against LLVM).
   An enum whose tag is a niche of a 128-bit integer (`Option<NonZero<u128>>`) is read and written in both halves
   (`tests/run-pass/wide_niche.rs`).
+- **Volatile reads and writes** (`read_volatile`, `write_volatile`, `unaligned_volatile_load`/`_store`): zjit's
+  `volatile` loads and stores, which happen once, in program order, as one access of their width, and which zjit's
+  optimizer never merges, moves or drops. As in rustc, a scalar is one access and a pair one access of each half;
+  any other value (an aggregate, a 128-bit integer) is copied in pieces of 8, 4, 2 and 1 bytes with the volatile
+  side's pieces volatile (LLVM may lower the volatile `memcpy` rustc makes of it so), inline at any size.
+  `volatile_copy_memory`, `volatile_copy_nonoverlapping_memory` and `volatile_set_memory`, whose length is known only
+  at run time, are still refused (`tests/zjit-refusals/volatile_set_memory.rs`).
 - **SIMD, from scalar operations.** A vector lives in memory and is in a register only where a call passes it, so an
   intrinsic zjit has no vector form for is built from loads, scalar operations and stores, on every target:
   `simd_eq`, `simd_ne`, `simd_lt`, `simd_le`, `simd_gt`, `simd_ge`, `simd_and`, `simd_or`, `simd_xor`, `simd_add`,
