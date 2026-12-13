@@ -1062,11 +1062,9 @@ fn addLlvmOnDemandTests(
             .stderr = ".zrmir: cannot load ",
             .exit_code = 1,
         },
-        // The default (auto) object cache still names LLVM in its keys; it remains disabled without the library.
         .{
-            .name = "go on without the object cache when the LLVM half is missing",
+            .name = "cache auto native objects without the LLVM half",
             .object_cache = true,
-            .stderr = "zrust-codegen: warning: ZRUST_OBJECT_CACHE is not used: cannot load ",
             .exit_code = 0,
         },
     }) |case| {
@@ -1179,7 +1177,7 @@ fn addLlvmOnDemandTests(
     }
 }
 
-/// The object cache the test of a missing LLVM half names. Nothing is ever written there: the cache stays off.
+/// The object cache the test of a missing LLVM half names. Native entries remain usable.
 const missing_half_object_cache_test_dir = ".zig-cache/zrust-object-cache-missing-half-test";
 
 /// The object cache of the zjit test below, apart from the LLVM one so that neither trims the other's entries.

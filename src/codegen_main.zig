@@ -284,8 +284,7 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("zrust-codegen: {s} is `{s}`; set it to a number of MiB of at least 1\n", .{ object_cache.max_env, init.environ_map.get(object_cache.max_env).? });
             return 2;
         };
-        // Mixed/LLVM keys name the LLVM that may compile a module. Explicit strict native objects use
-        // their own executable-only keys; LLVM is not needed merely to open the cache.
+        // Auto defers the provider-specific part until a unit actually needs LLVM.
         if (try cacheSalt(init.arena.allocator(), init.io, options)) |process_salt| {
             cache = object_cache.Cache.open(init.io, cache_path, process_salt, max_bytes);
         } else {
@@ -522,11 +521,15 @@ fn process(
     const straight_to_llvm = unit.out != null and goesToLlvm(arena, options, input);
 
     // The object of a module compiled before is copied from the cache, before the module is even decoded.
-    const cache_key: ?object_cache.Key = lookup: {
+    var cache_key: ?object_cache.Key = lookup: {
         const out_path = unit.out orelse break :lookup null;
         const open = if (cache) |*open| open else break :lookup null;
         if (!cache_everything and !straight_to_llvm) break :lookup null;
-        const module_key = object_cache.key(&open.salt, input);
+        const salt = if (options.backend == .auto and straight_to_llvm)
+            autoLlvmSalt(io, &open.salt) orelse break :lookup null
+        else
+            open.salt;
+        const module_key = object_cache.key(&salt, input);
         if (open.fetch(io, &module_key, out_path)) {
             const recovered = recovered: {
                 fetchedHelpers(arena, io, input, out_path) catch |err| switch (err) {
@@ -534,10 +537,10 @@ fn process(
                     error.Unavailable => {
                         // A strict native cache can exist without LLVM. If an unsupported object format
                         // still needs LLVM inspection, recompile this unit, as a cold strict build would.
-                        if (options.backend == .zjit) break :recovered false;
+                        if (!straight_to_llvm) break :recovered false;
                         return .{ .failed = try std.fmt.allocPrint(results, "{s}: {s}", .{ unit.in, llvm_library.whyUnavailable() }) };
                     },
-                    error.Unreadable => break :recovered options.backend != .zjit,
+                    error.Unreadable => break :recovered straight_to_llvm,
                 };
                 break :recovered true;
             };
@@ -597,6 +600,20 @@ fn process(
     };
 
     const out_path = unit.out.?;
+    if (!straight_to_llvm and options.backend == .auto and cache_key != null) {
+        // A refused native unit is now known to be an LLVM unit. LLVM objects
+        // cannot reference the synthetic native atomic helpers.
+        const open = &cache.?;
+        cache_key = null;
+        if (autoLlvmSalt(io, &open.salt)) |salt| {
+            const key = object_cache.key(&salt, input);
+            if (open.fetchFallback(io, &key, out_path)) {
+                backend_audit.current.record(.cache);
+                return .compiled;
+            }
+            cache_key = key;
+        }
+    }
     object_cache.unlinkOutput(io, out_path);
     llvm_library.compile(arena, io, unit.in, input, out_path, options, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -674,7 +691,7 @@ test goesToLlvm {
 }
 
 /// The identity outside each module. Strict native objects depend on the executable and output capability.
-/// Mixed/LLVM objects additionally depend on the LLVM half and its loaded version; null if that provider is absent.
+/// Auto starts with a separate executable key. Explicit LLVM requires the provider immediately.
 fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !?object_cache.Digest {
     // A zjit object that calls the crate's atomic helpers cannot stand alone without --helpers.
     const output = if (atomics.enabled and options.output == .obj and options.backend != .llvm)
@@ -685,11 +702,33 @@ fn cacheSalt(arena: std.mem.Allocator, io: std.Io, options: codegen.Options) !?o
     const cwd = std.Io.Dir.cwd();
     const program = try cwd.readFileAlloc(io, path, arena, .unlimited);
     if (options.backend == .zjit) return object_cache.nativeSalt(program, output);
+    if (options.backend == .auto) return object_cache.autoNativeSalt(program, output);
+    return llvmSalt(arena, io, program, "llvm", output);
+}
+
+var auto_salt_lock: std.Io.Mutex = .init;
+var auto_salt: ?object_cache.Digest = null;
+
+/// One executable and output capability per process. The native digest covers
+/// both, so a worker need not reread the executable when adding the LLVM identity.
+fn autoLlvmSalt(io: std.Io, native: *const object_cache.Digest) ?object_cache.Digest {
+    auto_salt_lock.lockUncancelable(io);
+    defer auto_salt_lock.unlock(io);
+    if (auto_salt == null) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        auto_salt = llvmSalt(arena.allocator(), io, native, "auto-llvm-1", "provider") catch null;
+    }
+    return auto_salt;
+}
+
+fn llvmSalt(arena: std.mem.Allocator, io: std.Io, program: []const u8, backend: []const u8, output: []const u8) !?object_cache.Digest {
+    const cwd = std.Io.Dir.cwd();
     const loaded = llvm_library.get(io) catch return null;
     const llvm_version = llvm_library.llvmVersion(io) catch return null;
     const library = try cwd.readFileAlloc(io, loaded.path, arena, .unlimited);
     const version = try std.fmt.allocPrint(arena, "{d}.{d}.{d}", .{ llvm_version.major, llvm_version.minor, llvm_version.patch });
-    return object_cache.salt(program, library, version, @tagName(options.backend), output);
+    return object_cache.salt(program, library, version, backend, output);
 }
 
 test {

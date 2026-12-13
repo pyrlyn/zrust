@@ -15,6 +15,12 @@ for module in "$modules"/*.zrmir; do
     grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/warm.log"
     cmp "$work/$name.cold.o" "$work/$name.warm.o"
 
+    ZRUST_BACKEND=auto "$codegen" --in "$module" --out "$work/auto.o" 2>"$work/auto.log"
+    ZRUST_BACKEND=auto "$codegen" --in "$module" --out "$work/hit.o" 2>"$work/hit.log"
+    cmp "$work/cold.log" "$work/auto.log"
+    cmp "$work/warm.log" "$work/hit.log"
+    cmp "$work/auto.o" "$work/hit.o"
+
     # On a target whose helper symbol reader needs LLVM, a missing library cannot turn a warm
     # strict build into a failure: bypass that cache hit and compile again. The strict fixture
     # can compile without helper calls, and enabling the capability uses a separate key.

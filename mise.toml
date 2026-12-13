@@ -131,3 +131,7 @@ run = "python3 scripts/zbmk_bench.py smoke"
 description = "What a Cargo target directory is made of (macOS)"
 usage = "mise run target-size -- kinds <target dir>"
 run = "python3 scripts/target_size.py"
+
+[tasks.test-cache-providers]
+description = "Check cold and warm native objects and strict rejection of LLVM fallback entries"
+run = "zig build -j1 test-native-cache-lone test-cache-provider-segregation"

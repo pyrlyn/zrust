@@ -62,6 +62,12 @@ pub fn nativeSalt(program: []const u8, output: []const u8) Digest {
     return hashParts(&.{ "zrust-object-cache-native-1", program, "zjit", output });
 }
 
+/// Auto can look up a natively compiled unit before loading LLVM. A refusal must
+/// never populate this namespace or the strict native one.
+pub fn autoNativeSalt(program: []const u8, output: []const u8) Digest {
+    return hashParts(&.{ "zrust-object-cache-auto-native-1", program, output });
+}
+
 fn hashParts(parts: []const []const u8) Digest {
     var hash = Hash.init(.{});
     for (parts) |part| {
@@ -157,6 +163,12 @@ pub const Cache = struct {
         }
         _ = cache.hits.fetchAdd(1, .monotonic);
         return true;
+    }
+
+    /// A native miss followed by an LLVM lookup is one unit, even if both keys miss.
+    pub fn fetchFallback(cache: *Cache, io: std.Io, module_key: *const Key, out_path: []const u8) bool {
+        _ = cache.misses.fetchSub(1, .monotonic);
+        return cache.fetch(io, module_key, out_path);
     }
 
     /// A fetched object whose helper set could not be recovered is unusable. Report it as a miss.
@@ -298,6 +310,7 @@ test "strict native cache identity is disjoint from every LLVM-capable namespace
     const base = nativeSalt(program, "obj");
     try testing.expectEqual(key(&base, module), key(&nativeSalt(program, "obj"), module));
     const other = [_]Digest{
+        autoNativeSalt(program, "obj"),
         nativeSalt(program ++ "rebuilt", "obj"),
         nativeSalt(program, "obj+helpers"),
         nativeSalt(program, "llvm-ir"),
