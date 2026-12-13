@@ -53,3 +53,23 @@ later and save more. A warm fallback hit still costs about 30 ms against 11 ms f
 hit, almost all of it loading LLVM to compute the LLVM key's salt: the next step. A hit on an LLVM object keeps
 the library and LLVM version in its key. The next performance target is safe reuse across
 paths without stale debug maps.
+
+## Hits and misses per provider (review)
+
+One zrust-codegen process, `ZRUST_BACKEND=auto`, 1 thread, warm page cache, 30 hyperfine
+runs each, macOS arm64 M3 Max on a shared host. Native: the non-refused CGU of
+`tests/zjit-refusals/isb_collision.rs`; fallback: its refused CGU (50 KB). Before is
+098017d, after is the warm-fallback fix. Milliseconds, p50 / p95.
+
+| Case | Before | After |
+|---|---:|---:|
+| Native, no cache | 7.63 / 9.80 | 7.30 / 9.42 |
+| Native miss | 11.34 / 20.64 | 10.60 / 12.34 |
+| Native hit | 10.90 / 12.32 | 9.29 / 10.81 |
+| Fallback, no cache | 27.47 / 30.66 | 28.64 / 32.15 |
+| Fallback miss | 33.32 / 37.41 | 32.91 / 35.49 |
+| Fallback hit | 29.20 / 32.60 | 27.90 / 34.66 |
+
+On units this small a hit costs more than compiling natively without the cache: the salt
+hashes the 3 MB executable and the fetch clones a file. A fallback hit still loads LLVM for
+its key. The cache pays off only on larger units; it stays opt-in.
