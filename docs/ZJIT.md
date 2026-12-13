@@ -325,27 +325,37 @@ programs. Debug info follows the profile as usual (`debuginfo=2` in Cargo's dev 
 
 How it works:
 
-- **Compilation** is the same, except for thread-locals. A JIT without a platform runtime cannot place Mach-O
-  thread-local variables (`__thread_vars`), so `-Z tls-model=emulated` gives each one LLVM's emulated form. The control
-  variable is `__emutls_v.<name>` = `{size, align, index, template}`, the read-only template is `__emutls_t.<name>`,
-  and an access calls `__emutls_get_address(&control)` (`src/codegen/globals.zig`). zjit refuses the emulated model,
-  so a unit that touches a thread-local goes to LLVM.
+- **Compilation** is the same. The runner places native Mach-O thread-local variables (`__thread_vars`) itself, so
+  `-Z tls-model=emulated` is no longer needed; it is still served. With it each thread-local takes LLVM's emulated
+  form: the control variable is `__emutls_v.<name>` = `{size, align, index, template}`, the read-only template is
+  `__emutls_t.<name>`, and an access calls `__emutls_get_address(&control)` (`src/codegen/globals.zig`). zjit refuses
+  the emulated model, so with the flag a unit that touches a thread-local goes to LLVM.
 - **The "link"**: `zrust-jit-ld` is the same binary as `zrust-jit` under another name. rustc runs it as the linker.
   It links nothing. It keeps the program's own objects next to the output in `<exe>.jit/` (hard links, so rustc
   deleting its copies does not lose them and the debug info stays inside them), records them, the archives (rlibs)
   and the dynamic libraries (`std`'s, `-l`, `-framework`) in `<exe>.jit/manifest`, and writes in place of the
   executable a two-line shell launcher: `exec zrust-jit <manifest> "$@"`. The objects are not merged: Apple's
   `ld -r` replaces their DWARF with a debug map that points at the objects rustc deletes.
-- **Running**: `zrust-jit` loads the dynamic libraries (`dlopen`, global) and creates an LLVM ORC LLJIT. It resolves
-  undefined symbols from the process, reads the archives lazily (only the members a symbol is looked up in) and adds
-  the program's objects. It registers each object it links with debuggers through the GDB JIT interface
-  (`LLVMOrcLLJITEnableDebugSupport`), and repairs the unwind info of each (see Unwinding below). Then it looks up `main` and calls it with the program's arguments. It defines
-  `__emutls_get_address` itself: per-thread tables, a copy allocated on first use from the template. A thread-local
-  of `std` that the program names (a generic of `std` instantiated in it) is a native one in `std`'s dylib; its
-  control variable is made on demand and points at the TLV descriptor, which the runtime calls. Before calling
-  `main` it points the C runtime's `argc`/`argv` (`_NSGetArgc`/`_NSGetArgv`) at the program's own, so
-  `std::env::args` sees the program's arguments. It sets `ZRUST_JIT_MANIFEST`, so a program that runs itself again
-  through `std::env::current_exe` (which names `zrust-jit`) is run again, not mistaken for a manifest.
+- **Running**: `zrust-jit` is a small linker of its own (`src/jit/`); it does not use LLVM, and its executable links
+  only `libSystem`. It loads the dynamic libraries (`dlopen`, global), maps the program's objects and archives
+  read-only, adds the objects and then only the archive members that define a symbol still undefined (as `ld` does),
+  and takes the rest from the loaded libraries (`dlsym`). It lays everything out in one image of zjit's executable
+  memory (`JitImage`: code, stubs, constants and `__eh_frame`, then GOT, data, the thread-local template and
+  zero-fill) and applies the arm64 relocations: branches (through a stub when the target is in a library), page and
+  page-offset pairs, GOT loads, pointers, differences and thread-local accesses. It builds one `__unwind_info` for the
+  whole image from the objects' compact unwind entries (DWARF-mode entries for functions with only an FDE) and hands
+  it with `__eh_frame` to libunwind (`__unw_add_find_dynamic_unwind_sections`). Then it runs the static constructors
+  (`__mod_init_func`) and calls `main` with the program's arguments.
+- **Thread-locals**: each native one is a TLV descriptor whose thunk is the runner's: like dyld's `tlv_get_addr`, it
+  keeps every register but `x0` and returns this thread's copy, made from the template on the thread's first access
+  and freed by a pthread key destructor when the thread ends, after the variables' own destructors (pthread runs
+  key destructors in creation order, and dyld's key for `_tlv_atexit` is older). The runner also defines
+  `__emutls_get_address` for emulated ones: per-thread tables, a copy allocated on first use from the template. A
+  thread-local of `std` that the program names (a generic of `std` instantiated in it) is a native one in `std`'s
+  dylib: `dlsym` gives its descriptor, and an emulated control variable for it is made on demand.
+- **Process**: before calling `main` it points the C runtime's `argc`/`argv` (`_NSGetArgc`/`_NSGetArgv`) at the
+  program's own, so `std::env::args` sees the program's arguments. It sets `ZRUST_JIT_MANIFEST`, so a program that runs
+  itself again through `std::env::current_exe` (which names `zrust-jit`) is run again, not mistaken for a manifest.
 
 What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode keeps the
 objects of each test program (hard links, no extra space) and a manifest, and drops the linked executable. The machine
@@ -373,9 +383,12 @@ at a source line of the rlib and print a symbolicated backtrace.
 
 Limitations:
 
-- **Apple Silicon macOS only so far.** The runner builds for x86-64 and Linux too, but there it neither fixes
-  `std::env::args` (glibc's `std` reads `argv` at load time) nor has the TLV bridge.
-- **Debuggers** see the code through the GDB JIT interface, which LLDB reads on macOS only when asked:
+- **Apple Silicon macOS only.** The runner links Mach-O arm64 objects; built for any other host it says so and
+  exits. Release builds are not affected: they are linked as always and never use the runner.
+- **Debuggers** see the code through the GDB JIT interface. The runner registers one in-memory Mach-O object per
+  program object that has DWARF, the shape LLVM ORC's debugger support gives LLDB (its sections at their run
+  addresses, its DWARF relocated, stabs for its symbols). It does so only when a debugger is attached at start
+  (`P_TRACED`) or `ZRUST_JIT_DEBUG` is set, since it costs time on every run. LLDB reads it on macOS only when asked:
 
       xcrun lldb -o 'settings set plugin.jit-loader.gdb.enable on' -- zig-out/bin/zrust-jit target/.../deps/foo-hash
 
@@ -386,21 +399,12 @@ Limitations:
   it is not a Mach-O file; Cargo's dev profile (`unpacked`) does not.
 - **Process semantics**: `std::env::current_exe` is `zrust-jit`. Programs that re-run themselves work through
   `ZRUST_JIT_MANIFEST`, but tools that inspect the executable file (codesign, `otool`, `dladdr` of the program's own
-  code) find the launcher or nothing. Static constructors (`__mod_init_func`) of the program's objects are not run,
-  because LLJIT without the ORC runtime has no platform support. Rust does not emit them; the `ctor` crate would.
-  Each thread's emulated thread-locals are never freed: their destructors run at thread exit in an order the runner
-  does not control.
-- **Unwinding** works around a JITLink bug of LLVM 22. JITLink builds each object's `__unwind_info` from its compact
-  unwind records, merging neighbours with the same encoding, and ends the table at the end of the *last record left*
-  instead of the last function. A function merged into that record falls outside the table, libunwind finds no
-  unwind info for it, and a panic through it aborts with "failed to initiate panic, error 5". ORC also drops dead
-  functions with their records, so the last live function can be merged away too. It was fixed upstream after 22.1
-  (llvm-project 3700e7cebb, "[ORC] Fix malformed Mach-O `__unwind_info` tables", #217781); no 22.x or 23.x release
-  has it. Until LLVM is bumped past it, the runner's object transform (`src/jit_unwind.zig`) marks the function laid
-  out last `N_NO_DEAD_STRIP` and sets a bit in its compact unwind encoding that libunwind ignores (`0x20`, unused in
-  the frame and frameless modes), so its record is never merged and the table covers every function. Merging the
-  program's objects with `ld -r` used to hide most of this; it is gone (see the link above). With the transform all
-  190 tokio test executables pass in JIT mode, with debug info on or off. Drop the transform when LLVM has the fix.
+  code) find the launcher or nothing. Each thread's emulated thread-locals are never freed: their destructors run at
+  thread exit in an order the runner does not control. Native ones are freed (see Thread-locals above).
+- **Backtraces printed by the program** (`RUST_BACKTRACE`) show `<unknown>` for JIT-ed frames: `std`'s symbolizer
+  reads executable files and the runner's code has none. Debuggers show them in full.
+- **Size**: the code part of the image must stay within the 128 MiB reach of a branch; a larger program is refused
+  with a message.
 - **`cargo test` integration**: Cargo runs the launchers like executables (`cargo test`, `--no-run` printing their
   paths, filters, `--exact`, `--test-threads`). Every run pays the JIT link (tens to hundreds of ms per test
   executable) instead of the build paying the linker once. Moving `target/` breaks the launchers, because the

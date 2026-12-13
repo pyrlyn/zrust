@@ -15,6 +15,7 @@ use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_data_structures::jobserver::{self, Acquired};
+use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
@@ -246,7 +247,10 @@ impl CodegenBackend for ZrustBackend {
         // A dump keeps the names of the types for its readers; a build prints only those a report needs.
         let naming = if keep { encode::TypeNaming::Printed } else { encode::TypeNaming::Deferred };
         let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
-            let encoded = rustc_public::rustc_internal::run(tcx, || {
+            // Without visible paths: they come from `visible_parent_map`, which walks the modules of every crate, so
+            // a unit that printed one would depend on the public items of all of them, and a new `pub fn` anywhere
+            // upstream would recompile every unit. rustc's own code generators name items by their definition paths too.
+            let encoded = rustc_public::rustc_internal::run(tcx, || with_no_visible_paths!({
                 let mut shared = encode::CrateCache::new(naming);
                 for (position, &(index, tracking)) in fresh_units.iter().enumerate() {
                     let cgu = &codegen_units[index];
@@ -273,7 +277,7 @@ impl CodegenBackend for ZrustBackend {
                     let methods = allocator_shim_contents(tcx, *kind);
                     each(fresh_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
                 }
-            });
+            }));
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
         let backend_env = |command: &mut Command| {
