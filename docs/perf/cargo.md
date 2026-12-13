@@ -14,14 +14,14 @@ through 0ee5af53a7c168678a1d4cd807707eb6807d7d99 (Tokio and cross)
 to eeb89088247a0816525d3653e29e97798e4e4826 (additional functional checks).
 No compiler sources changed in T37. [Host record](t37/baseline-host.json) includes artifact hashes.
 
-Use an absent result directory under a private parent in the system temporary directory. Only pass a trusted local build to --base. Forge executable and backend checksums are pinned for macOS arm64. The example assumes rustup 1.100.1 and the pinned nightly are
+Use an absent result directory under an existing parent only you can write to, outside the system temporary directory, so the raw rows are kept. Only pass a trusted local build of your own to --base. Forge executable and backend checksums are pinned for macOS arm64. The example assumes rustup 1.100.1 and the pinned nightly are
 installed, and starts in the T37 checkout. Leave room for temporary builds. Large is opt-in.
 
 ```sh
 mise install
 RUSTC_WRAPPER= mise run build -- -j1
 mise run test-bench-cargo
-out=$(mktemp -d "${TMPDIR:-/tmp}/zr.XXXXXXXX")
+out=$HOME/zrust-bench/$(date +%Y%m%d-%H%M%S); mkdir -p -m 700 "$out"
 curl -fLsS https://github.com/0xtlt/forge/releases/download/v0.2.0/forge-v0.2.0-aarch64-apple-darwin.tar.gz -o "$out/forge.tgz"
 echo "fbf9df2e8b109f3241b2130adabb8c2313338194b38fccd4c4a3cb4fab2fefa0  $out/forge.tgz" | shasum -a 256 -c - && tar -xzf "$out/forge.tgz" -C "$out"
 mise run bench-cargo -- --out "$out/baseline" --tools nightly zrust forge stable --forge "$out" --check
@@ -113,7 +113,11 @@ is insufficient to certify native execution, especially for the build script and
 - Bytes are logical lengths and st_blocks times 512 per device/inode. target is a subset
   of total, which includes the private HOME, TMPDIR and external stores. Registry inputs and
   harness logs are excluded. APFS clones may share physical extents beyond inode deduplication.
-  Peaks sample allocated files every 25 ms plus endpoints and may miss short spikes. RSS is
+  Peaks sample allocated files every 25 ms plus endpoints and may miss short spikes. Since the
+  review of T37 the sampler runs only with --peak, whose rows are for disk and not for time:
+  walking the target competes with the build being timed. The rows above predate that change.
+  host.json records each tool's frontend and direct_ranking, false when they differ. Each trial
+  refuses to start below 6 GiB free (12 for large) unless --min-free-gib says otherwise. RSS is
   wait4 high water, not aggregate concurrent memory. No claim of physical block savings.
 - Cross uses two byte-identical source copies with different absolute paths, independent
   targets and one private store per pair. These were not linked Git worktrees. Second CLI

@@ -50,9 +50,15 @@ def disk(root):
     return dict(logical=logical, allocated=allocated, kinds=kinds)
 
 
-def measure(argv, cwd, env, storage, log):
+def frontend(tool):
+    return STABLE if tool in ("forge", "stable") else bench_tokio.NIGHTLY_TOOLCHAIN
+
+
+def measure(argv, cwd, env, storage, log, sample_peak=False):
+    # Walking the target every 25 ms competes with the build it times, more so on large
+    # targets. Disk peaks therefore come from separate --peak runs, never from timed ones.
     stop = threading.Event()
-    peaks = [disk(storage)["allocated"]]
+    peaks = [disk(storage)["allocated"]] if sample_peak else []
 
     def sample():
         while not stop.wait(0.025):
@@ -60,7 +66,8 @@ def measure(argv, cwd, env, storage, log):
 
     sampler = threading.Thread(target=sample)
     with log.open("wb") as output:
-        sampler.start()
+        if sample_peak:
+            sampler.start()
         try:
             start = time.perf_counter_ns()
             with subprocess.Popen(argv, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT) as process:
@@ -69,16 +76,18 @@ def measure(argv, cwd, env, storage, log):
                 process.returncode = os.waitstatus_to_exitcode(status)
         finally:
             stop.set()
-            sampler.join()
+            if sample_peak:
+                sampler.join()
     total = disk(storage)
-    return dict(ms=elapsed / 1e6, rc=process.returncode, total=total, target=disk(storage / "target"),
-                peak=max(max(peaks), total["allocated"]),
-                rss=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+    row = dict(ms=elapsed / 1e6, rc=process.returncode, total=total, target=disk(storage / "target"),
+               rss=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+    if sample_peak:
+        row["peak"] = max(max(peaks), total["allocated"])
+    return row
 
 
 def setup(tool, args, root):
-    channel = STABLE if tool in ("forge", "stable") else bench_tokio.NIGHTLY_TOOLCHAIN
-    rc = Path(bench_tokio.toolchain_rustc(channel))
+    rc = Path(bench_tokio.toolchain_rustc(frontend(tool)))
     cargo = rc.with_name("cargo")
     storage = root / "storage"
     storage.mkdir()
@@ -188,10 +197,11 @@ def trial(args, root, case, profile, tool, index):
             env["CARGO_TARGET_DIR"] = str(storage / "second")
         reuse.write_text("")
         argv = [cargo, "build", *common, "--message-format=json-render-diagnostics", *release, *flags]
-        row = measure(argv, project, env, storage, log)
+        row = measure(argv, project, env, storage, log, args.peak)
         if args.trace:
             shutil.copyfile(log, args.out / f"{tool}-{case}-{profile}-{index}-{step}.log")
-        row.update(case=case, tool=tool, profile=profile, step=step, round=index, startup_ms=startup["ms"],
+        row.update(case=case, tool=tool, frontend=frontend(tool), profile=profile, step=step, round=index,
+                   timed=not args.peak, startup_ms=startup["ms"],
                    **observe(log, reuse))
         if row["rc"]:
             print(tool, log.read_text()[-750:], file=sys.stderr)
@@ -242,12 +252,11 @@ def create_output(name):
     if ".." in requested.parts or not re.fullmatch(r"[A-Za-z0-9._-]+", requested.name):
         raise argparse.ArgumentTypeError("expected a new directory name without traversal")
     parent = requested.parent.resolve(strict=True)
-    if not parent.is_relative_to(Path(tempfile.gettempdir()).resolve()):
-        raise argparse.ArgumentTypeError("output must be inside a temporary directory")
-    # A private parent prevents other users swapping our output between writes.
+    # Raw measurements are kept, so they belong in a durable directory of the user's. A parent
+    # others can write to (such as /tmp) would let them swap the output between writes.
     info = parent.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise argparse.ArgumentTypeError("choose a private parent from mktemp -d")
+        raise argparse.ArgumentTypeError("choose an existing parent only you can write to")
     destination = parent / requested.name
     destination.mkdir(mode=0o700, exist_ok=False)
     return destination
@@ -281,6 +290,10 @@ def main():
     parser.add_argument("--cross", action="store_true", help="empty second target and shared local object store")
     parser.add_argument("--same-sources", action="store_true", help="with --cross, keep original absolute source paths")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--min-free-gib", type=float,
+                        help="free space each trial requires (default 6, 12 for large); recorded in host.json")
+    parser.add_argument("--peak", action="store_true",
+                        help="sample allocated bytes every 25 ms; such rows are for disk peaks, not timings")
     args = parser.parse_args()
     if args.runs < 1 or any(t in args.tools and not getattr(args, t) for t in ("forge", "base")):
         parser.error("positive runs and paths for selected external tools required")
@@ -295,9 +308,12 @@ def main():
     if args.forge:
         verify_forge(args.forge)
     if args.base:
+        # --base runs whatever it names: accept only an installation the user built and owns.
+        info = args.base.stat()
         driver = args.base / "bin/zrust-rustc"
-        if driver.resolve() != driver or not driver.is_file() or not os.access(driver, os.X_OK):
-            parser.error("expected a built ZRust installation")
+        if (info.st_uid != os.getuid() or info.st_mode & 0o022 or driver.resolve() != driver
+                or not driver.is_file() or not os.access(driver, os.X_OK)):
+            parser.error("expected a built ZRust installation of your own")
     try:
         args.out = create_output(args.out)
     except (OSError, argparse.ArgumentTypeError) as error:
@@ -309,7 +325,12 @@ def main():
         rc = Path(bench_tokio.toolchain_rustc(channel))
         meta["versions"][channel] = [command(rc, "-vV"), command(rc.with_name("cargo"), "-Vv")]
     meta["command"] = dict(runs=args.runs, cases=args.cases, profiles=args.profiles, tools=args.tools,
-                           cross=args.cross, same_sources=args.same_sources, trace=args.trace, check=args.check)
+                           cross=args.cross, same_sources=args.same_sources, trace=args.trace, check=args.check,
+                           peak=args.peak, min_free_gib=args.min_free_gib)
+    # Tools on different rustc frontends cannot be ranked against each other: compare each with
+    # the stock LLVM of its own frontend, and treat cross-frontend differences as diagnostic.
+    meta["frontends"] = {tool: frontend(tool) for tool in args.tools}
+    meta["direct_ranking"] = len(set(meta["frontends"].values())) == 1
     paths = [ROOT / "zig-out"]
     if args.base:
         paths.append(args.base)
@@ -335,7 +356,8 @@ def main():
                     for tool in args.tools[offset:] + args.tools[:offset]:
                         with tempfile.TemporaryDirectory(prefix="zr-") as tmp:
                             root = Path(tmp).resolve()
-                            if shutil.disk_usage(root).free < (12 if case == "large" else 6) * GIB:
+                            floor = args.min_free_gib if args.min_free_gib is not None else (12 if case == "large" else 6)
+                            if shutil.disk_usage(root).free < floor * GIB:
                                 raise SystemExit("insufficient free space for this workload")
                             for row in trial(args, root, case, profile, tool, i):
                                 rows.append(row)

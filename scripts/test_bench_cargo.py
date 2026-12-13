@@ -73,6 +73,18 @@ class CargoTrials(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.verify_forge(self.root.resolve())
 
+    def test_timed_runs_do_not_walk_the_target(self):
+        with patch.object(runner, "disk", wraps=runner.disk) as walk:
+            row = runner.measure(["true"], self.root, dict(os.environ), self.root, self.root / "log")
+        self.assertNotIn("peak", row)
+        self.assertEqual(walk.call_count, 2)  # the final total and target, after the process exited
+        row = runner.measure(["sleep", "0.1"], self.root, dict(os.environ), self.root, self.root / "log", True)
+        self.assertGreaterEqual(row["peak"], row["total"]["allocated"])
+
+    def test_frontends(self):
+        self.assertEqual(runner.frontend("forge"), runner.STABLE)
+        self.assertEqual(runner.frontend("zrust"), runner.bench_tokio.NIGHTLY_TOOLCHAIN)
+
     def test_timings(self):
         text = "time: 0.005; rss: 42MB  run_linker\ntime: 1.234; rss: 10MB  parse_crate"
         self.assertEqual(runner.phases(text), [["0.005", "run_linker"]])
