@@ -131,3 +131,11 @@ run = "python3 scripts/zbmk_bench.py smoke"
 description = "What a Cargo target directory is made of (macOS)"
 usage = "mise run target-size -- kinds <target dir>"
 run = "python3 scripts/target_size.py"
+
+[tasks.bench-cargo]
+description = "Interleaved disposable Cargo edit sequences"
+run = "python3 -B scripts/bench_cargo.py"
+
+[tasks.test-bench-cargo]
+description = "Check the Cargo benchmark's isolation and measurements"
+run = "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py"

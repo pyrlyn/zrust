@@ -1,0 +1,57 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+import bench_cargo as runner
+import cargo_fixture
+
+
+class CargoTrials(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_target_and_store_hardlinks(self):
+        a = self.root / "a"
+        a.write_bytes(b"x" * 42)
+        (self.root / "store").mkdir()
+        os.link(a, self.root / "store/link")
+        self.assertEqual(runner.disk(self.root)["logical"], 42)
+        self.assertEqual(runner.disk(self.root)["allocated"], a.stat().st_blocks * 512)
+
+    def test_edit_oracles(self):
+        cargo_fixture.create(self.root, "workspace")
+        steps = list(cargo_fixture.sequence(self.root, "workspace"))
+        self.assertEqual([n for _, n, _ in steps], [1000012, 1000012, 2000012, 1000012, 1000013, 1000014, 1000013])
+        self.assertEqual((self.root / "input").read_text(), "4")
+
+    def test_no_ambient_cache_or_profile(self):
+        with patch.dict(os.environ, RUSTC_WRAPPER="cache", CARGO_PROFILE_DEV_DEBUG="0",
+                        CARGO_BUILD_BUILD_DIR="elsewhere", FORGE_STORE="/shared"), patch.object(
+                            runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False), self.root)
+        self.assertEqual(env["RUSTUP_TOOLCHAIN"], "channel-host")
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(self.root / "storage/target"))
+        for key in ("RUSTC_WRAPPER", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_BUILD_DIR", "FORGE_STORE"):
+            self.assertNotIn(key, env)
+
+    def test_replayed_stderr_is_not_new_work(self):
+        log = self.root / "log"
+        log.write_text("zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=0 "
+                       "llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0\n"
+                       + json.dumps(dict(reason="compiler-artifact", fresh=True)) + "\n")
+        cache = self.root / "cache"
+        cache.touch()
+        result = runner.observe(log, cache)
+        self.assertTrue(result["replay_possible"])
+        self.assertEqual(result["audit"]["invocations"], 0)
+
+    def test_failed_trials_do_not_yield_a_median(self):
+        rows = [dict(case="cli", tool="zrust", profile="debug", step="body", rc=rc, ms=10, total={})
+                for rc in (0, 1)]
+        self.assertNotIn("ms", next(runner.summary(rows)))
