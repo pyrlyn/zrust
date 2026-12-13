@@ -797,3 +797,31 @@ mod tests {
         assert_eq!(codegen_llvm_library(Path::new("false")), None);
     }
 }
+
+#[test]
+#[ignore = "requires ZR_BENCH_DIR naming a built macOS installation"]
+fn identity_cost() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let base = PathBuf::from(std::env::var_os("ZR_BENCH_DIR").unwrap());
+    let files = ["lib/libzrust_shim.dylib", "bin/zrust-codegen", "lib/libzrust_codegen_llvm.dylib"].map(|p| base.join(p));
+    for i in 0..18 {
+        for j in 0..2 {
+            let method = (i + j) % 2;
+            let start = std::time::Instant::now();
+            let mut hasher = DefaultHasher::new();
+            let mut buf = if method == 1 { vec![0; 65536] } else { vec![] };
+            for path in &files {
+                if method == 0 {
+                    std::fs::read(path).unwrap().hash(&mut hasher);
+                } else {
+                    let file = File::open(path).unwrap();
+                    let n = file.metadata().unwrap().len() as usize;
+                    hasher = hash_image(hasher.clone(), file, n, &mut buf).unwrap();
+                }
+            }
+            std::hint::black_box(hasher.finish());
+            println!("digest,{i},{method},{}", start.elapsed().as_nanos());
+        }
+    }
+}

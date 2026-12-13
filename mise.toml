@@ -131,3 +131,7 @@ run = "python3 scripts/zbmk_bench.py smoke"
 description = "What a Cargo target directory is made of (macOS)"
 usage = "mise run target-size -- kinds <target dir>"
 run = "python3 scripts/target_size.py"
+
+[tasks.bench-shim-identity]
+description = "Time incremental identity checks against ZR_BENCH_DIR on macOS"
+run = "cargo test --manifest-path shim/Cargo.toml --release --locked identity_cost -- --ignored --nocapture"
