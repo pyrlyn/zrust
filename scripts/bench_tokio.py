@@ -160,8 +160,8 @@ VARIANTS["zrust-jit"] = {
 }
 DEFAULT_VARIANTS = ["stock", "nightly", "nightly-lines", "zrust"]
 # What JIT mode (docs/ZJIT.md, "JIT mode") gives the target's crates: thread-locals through `__emutls_get_address`,
-# which the runner provides; `std` as its dylib, which the runner loads; no debug info, which no debugger would find
-# in JIT-loaded code; and `zrust-jit-ld` as the linker, which writes launchers. `--target` keeps build scripts and
+# which the runner provides; `std` as its dylib, which the runner loads; no debug info, as in the other speed
+# variants (JIT mode works with it too); and `zrust-jit-ld` as the linker, which writes launchers. `--target` keeps build scripts and
 # proc macros, which rustc and Cargo run themselves, out of it.
 JIT_RUSTFLAGS = "-Z tls-model=emulated -C prefer-dynamic -C debuginfo=0"
 JIT_LINKER = REPO / "zig-out" / "bin" / "zrust-jit-ld"

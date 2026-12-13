@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const llvm = @import("llvm_c");
+const jit_unwind = @import("jit_unwind.zig");
 /// The C library functions the runner uses.
 const c = struct {
     const FILE = opaque {};
@@ -32,11 +33,7 @@ const c = struct {
     extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
     extern "c" fn posix_memalign(memptr: *?*anyopaque, alignment: usize, size: usize) c_int;
     extern "c" fn exit(status: c_int) noreturn;
-    const pid_t = c_int;
-    extern "c" var environ: [*:null]const ?[*:0]const u8;
-    extern "c" fn posix_spawnp(pid: *pid_t, file: [*:0]const u8, actions: ?*const anyopaque, attr: ?*const anyopaque, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    extern "c" fn waitpid(pid: pid_t, status: *c_int, options: c_int) pid_t;
     extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
     extern "c" fn malloc(size: usize) ?*anyopaque;
     /// `RTLD_DEFAULT`: every image the process has loaded.
@@ -69,10 +66,17 @@ pub fn main(init: std.process.Init) !u8 {
         if (args.len < 2 or !std.mem.eql(u8, args[1], path)) return run(arena, path, args[1..]);
     }
     if (args.len < 2) {
-        std.debug.print("usage: zrust-jit <manifest> [program arguments]\n       {s} <the linker arguments rustc passes>\n", .{linker_name});
+        std.debug.print("usage: zrust-jit <manifest | launcher> [program arguments]\n       {s} <the linker arguments rustc passes>\n", .{linker_name});
         return 2;
     }
-    return run(arena, args[1], args[2..]);
+    return run(arena, try manifestOf(arena, args[1]), args[2..]);
+}
+
+/// The manifest a launcher stands for, so that a debugger, which cannot run the launcher's shell, can be pointed at
+/// `zrust-jit <launcher>`; any other path is the manifest itself.
+fn manifestOf(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const beside = try std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ path, kept_suffix, manifest_name });
+    return if (c.access(try arena.dupeSentinel(u8, beside, 0), c.F_OK) == 0) beside else path;
 }
 
 // ---- The linker -------------------------------------------------------------------------------------------------
@@ -143,20 +147,16 @@ fn findLibrary(arena: std.mem.Allocator, dirs: []const []const u8, name: []const
     return null;
 }
 
-/// The system linker, which only merges the program's objects into one here (`-r`).
-const relocatable_linker = "ld";
-/// The merged object's name in the kept directory.
-const merged_name = "program.o";
-
-/// The architecture `ld -r` is told when rustc names none.
-const default_arch = if (builtin.cpu.arch == .aarch64) "arm64" else "x86_64";
-fn spawnAndWait(argv: [*:null]const ?[*:0]const u8) bool {
-    var pid: c.pid_t = 0;
-    if (c.posix_spawnp(&pid, argv[0].?, null, null, argv, c.environ) != 0) return false;
-    var status: c_int = 0;
-    while (c.waitpid(pid, &status, 0) < 0) {}
-    // Exited (the low 7 bits clear) with status 0.
-    return status == 0;
+/// Removes the objects an earlier link kept in the directory; the manifest is rewritten after.
+fn removeObjects(arena: std.mem.Allocator, dir: []const u8) !void {
+    const handle = std.c.opendir(try arena.dupeSentinel(u8, dir, 0)) orelse return error.FileNotFound;
+    defer _ = std.c.closedir(handle);
+    var stale: std.ArrayList([]const u8) = .empty;
+    while (std.c.readdir(handle)) |entry| {
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (std.mem.endsWith(u8, name, ".o")) try stale.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name }));
+    }
+    for (stale.items) |path| _ = c.unlink(try arena.dupeSentinel(u8, path, 0));
 }
 
 /// The extensions of what rustc links: objects, archives (rlibs among them) and dynamic libraries.
@@ -170,7 +170,6 @@ fn isInput(arg: []const u8) bool {
 fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     const args = try expand(arena, raw_args);
     var output: ?[]const u8 = null;
-    var arch: []const u8 = default_arch;
     var dirs: std.ArrayList([]const u8) = .empty;
     var libraries: std.ArrayList([]const u8) = .empty;
     var frameworks: std.ArrayList([]const u8) = .empty;
@@ -189,9 +188,6 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
         } else if (std.mem.eql(u8, arg, "-framework") and i + 1 < args.len) {
             i += 1;
             try frameworks.append(arena, args[i]);
-        } else if (std.mem.eql(u8, arg, "-arch") and i + 1 < args.len) {
-            i += 1;
-            arch = args[i];
         } else if (std.mem.startsWith(u8, arg, "-l")) {
             try libraries.append(arena, arg[2..]);
         } else if (arg.len > 0 and arg[0] != '-' and isInput(arg)) {
@@ -205,10 +201,11 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     const kept_dir = try std.fmt.allocPrint(arena, "{s}{s}", .{ out, kept_suffix });
     _ = c.mkdir(try arena.dupeSentinel(u8, kept_dir, 0), 0o755);
 
+    // The objects of an earlier link of the same output: one with fewer codegen units would leave some behind.
+    removeObjects(arena, kept_dir) catch return fail("cannot clear `{s}`", .{kept_dir});
+
     var manifest: std.ArrayList(u8) = .empty;
-    // The program's own objects become one (`ld -r`), as the JIT's unwinder finds its way through the frames of zjit's
-    // compact unwind info only within one object (docs/ZJIT.md "JIT mode").
-    var own: std.ArrayList([]const u8) = .empty;
+    var own: usize = 0;
     for (inputs.items) |input| {
         const kind: Kind = if (std.mem.endsWith(u8, input, ".dylib") or std.mem.endsWith(u8, input, ".so"))
             .dylib
@@ -218,29 +215,17 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
             .object;
         const path = absolute(arena, input) catch return fail("cannot find the input `{s}`", .{input});
         const recorded = switch (kind) {
-            .dylib => path,
-            // Not merged like the program's objects: `ld -r` of an archive loses the DWARF unwind info of the members
-            // LLVM compiled, which the JIT then refuses.
-            .archive => path,
-            .object => {
-                try own.append(arena, path);
-                continue;
+            .dylib, .archive => path,
+            // Kept one by one, not merged (`ld -r` would replace their DWARF with a debug map naming objects rustc
+            // deletes). The index keeps apart two inputs of one name from different directories.
+            .object => kept: {
+                const kept = try std.fmt.allocPrint(arena, "{s}/{d}-{s}", .{ kept_dir, own, std.fs.path.basename(path) });
+                own += 1;
+                keep(arena, path, kept) catch return fail("cannot keep the object `{s}`", .{path});
+                break :kept try absolute(arena, kept);
             },
         };
         try manifest.print(arena, "{s} {s}\n", .{ @tagName(kind), recorded });
-    }
-    if (own.items.len == 1) {
-        const kept = try std.fmt.allocPrint(arena, "{s}/{s}", .{ kept_dir, std.fs.path.basename(own.items[0]) });
-        keep(arena, own.items[0], kept) catch return fail("cannot keep the object `{s}`", .{own.items[0]});
-        try manifest.print(arena, "object {s}\n", .{try absolute(arena, kept)});
-    } else if (own.items.len > 1) {
-        const merged = try std.fmt.allocPrint(arena, "{s}/{s}", .{ kept_dir, merged_name });
-        var argv: std.ArrayList(?[*:0]const u8) = .empty;
-        for ([_][]const u8{ relocatable_linker, "-r", "-arch", arch, "-o", merged }) |arg| try argv.append(arena, try arena.dupeSentinel(u8, arg, 0));
-        for (own.items) |object| try argv.append(arena, try arena.dupeSentinel(u8, object, 0));
-        try argv.append(arena, null);
-        if (!spawnAndWait(argv.items[0 .. argv.items.len - 1 :null])) return fail("`{s} -r` could not merge the objects", .{relocatable_linker});
-        try manifest.print(arena, "object {s}\n", .{try absolute(arena, merged)});
     }
     libs: for (libraries.items) |name| {
         for (system_libraries) |system| if (std.mem.eql(u8, name, system)) continue :libs;
@@ -327,6 +312,9 @@ fn run(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []cons
 
     var jit: llvm.LLVMOrcLLJITRef = undefined;
     if (!check(llvm.LLVMOrcCreateLLJIT(&jit, llvm.LLVMOrcCreateLLJITBuilder()), "creating the JIT")) return 1;
+    // Each object is registered through the GDB JIT interface (`__jit_debug_register_code`), which LLDB reads once
+    // told to (`plugin.jit-loader.gdb.enable on`): source breakpoints and symbolicated backtraces in JIT-ed code.
+    if (!check(llvm.LLVMOrcLLJITEnableDebugSupport(jit), "registering with debuggers")) return 1;
     const main_dylib = llvm.LLVMOrcLLJITGetMainJITDylib(jit);
     var process: llvm.LLVMOrcDefinitionGeneratorRef = undefined;
     if (!check(llvm.LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(&process, llvm.LLVMOrcLLJITGetGlobalPrefix(jit), null, null), "searching the process")) return 1;
@@ -348,7 +336,12 @@ fn run(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []cons
         llvm.LLVMOrcJITDylibAddGenerator(main_dylib, llvm.LLVMOrcCreateCustomCAPIDefinitionGenerator(nativeThreadLocals, null, null));
     }
 
-    const layer = llvm.LLVMOrcLLJITGetObjLinkingLayer(jit);
+    // Every object, the archives' members included, goes through `keepUnwindTail` before JITLink links it. The
+    // transform layer is an object layer, and the C API's handles of both are the C++ objects' addresses, which single
+    // inheritance makes the same: the archives' generator can be given it.
+    const transform = llvm.LLVMOrcLLJITGetObjTransformLayer(jit);
+    llvm.LLVMOrcObjectTransformLayerSetTransform(transform, keepUnwindTail, null);
+    const layer: llvm.LLVMOrcObjectLayerRef = @ptrCast(transform);
     lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "archive ")) {
@@ -386,6 +379,29 @@ fn run(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []cons
     const status = entry(@intCast(argv.len), argv.ptr);
     // As returning from a C `main` does: the status is the process's.
     c.exit(status);
+}
+
+/// Copies an object whose last function's unwind info JITLink would lose (`jit_unwind`) and changes what keeps it in
+/// the copy. An object it cannot read is linked as it is: JITLink judges it.
+fn keepUnwindTail(_: ?*anyopaque, object: [*c]llvm.LLVMMemoryBufferRef) callconv(.c) llvm.LLVMErrorRef {
+    const buffer = object.*;
+    const start = llvm.LLVMGetBufferStart(buffer);
+    const size = llvm.LLVMGetBufferSize(buffer);
+    const tail = (jit_unwind.tail(@as([*]const u8, @ptrCast(start))[0..size]) catch null) orelse return null;
+    const copy = llvm.LLVMCreateMemoryBufferWithMemoryRangeCopy(start, size, "zrust-jit object");
+    // The copy is LLVM's own allocation, writable, though the C API hands out its contents as `const`.
+    const bytes: [*]u8 = @ptrCast(@constCast(llvm.LLVMGetBufferStart(copy)));
+    if (tail.desc) |offset| {
+        const desc = bytes[offset..][0..2];
+        std.mem.writeInt(u16, desc, std.mem.readInt(u16, desc, .little) | std.macho.N_NO_DEAD_STRIP, .little);
+    }
+    if (tail.encoding) |offset| {
+        const encoding = bytes[offset..][0..4];
+        std.mem.writeInt(u32, encoding, std.mem.readInt(u32, encoding, .little) | jit_unwind.unmergeable_bit, .little);
+    }
+    llvm.LLVMDisposeMemoryBuffer(buffer);
+    object.* = copy;
+    return null;
 }
 
 // ---- Emulated thread-local storage ------------------------------------------------------------------------------
