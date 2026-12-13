@@ -68,6 +68,13 @@ pub fn autoNativeSalt(program: []const u8, output: []const u8) Digest {
     return hashParts(&.{ "zrust-object-cache-auto-native-1", program, output });
 }
 
+/// The key of the mark `Cache.mark` leaves for a module auto sent to LLVM after zjit refused or left it, under the
+/// auto native salt. Disjoint from every object key, so a mark is never copied out as an object.
+pub fn llvmMarkKey(auto_native_salt: *const Digest, module: []const u8) Key {
+    const mark_salt = hashParts(&.{ "zrust-object-cache-auto-llvm-mark-1", auto_native_salt });
+    return key(&mark_salt, module);
+}
+
 fn hashParts(parts: []const []const u8) Digest {
     var hash = Hash.init(.{});
     for (parts) |part| {
@@ -117,6 +124,8 @@ pub fn maxBytes(value: ?[]const u8) error{InvalidValue}!u64 {
 pub fn unlinkOutput(io: std.Io, path: []const u8) void {
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }
+
+const mark_data = "zrust-object-cache-llvm-mark\n";
 
 pub const Cache = struct {
     dir: std.Io.Dir,
@@ -169,6 +178,30 @@ pub const Cache = struct {
     pub fn fetchFallback(cache: *Cache, io: std.Io, module_key: *const Key, out_path: []const u8) bool {
         _ = cache.misses.fetchSub(1, .monotonic);
         return cache.fetch(io, module_key, out_path);
+    }
+
+    /// Whether `mark` left the entry of `module_key`. Refreshes its time of use, as a hit does.
+    pub fn marked(cache: *Cache, io: std.Io, module_key: *const Key) bool {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, module_key);
+        _ = cache.dir.statFile(io, name, .{}) catch return false;
+        if (comptime builtin.os.tag != .windows) {
+            cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        }
+        return true;
+    }
+
+    /// Leaves a small entry under `module_key` that says only that it is there. Only its existence is read, so a
+    /// reader racing the write is not misled by a partial file; one that cannot be written is skipped.
+    pub fn mark(cache: *Cache, io: std.Io, module_key: *const Key) void {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, module_key);
+        cache.dir.writeFile(io, .{ .sub_path = name, .data = mark_data }) catch |first| {
+            if (first != error.FileNotFound) return;
+            cache.dir.createDirPath(io, name[0..fanout_digits]) catch return;
+            cache.dir.writeFile(io, .{ .sub_path = name, .data = mark_data }) catch return;
+        };
+        _ = cache.stored.fetchAdd(1, .monotonic);
     }
 
     /// A fetched object whose helper set could not be recovered is unusable. Report it as a miss.
@@ -373,6 +406,35 @@ test "a stored object is fetched again, and a missing one is a miss" {
     cache.rejectHit();
     try testing.expectEqual(0, cache.hits.load(.monotonic));
     try testing.expectEqual(2, cache.misses.load(.monotonic));
+}
+
+test "an LLVM mark is found again and never fetched as an object" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const cache_path = try std.fs.path.join(testing.allocator, &.{ root, "cache" });
+    defer testing.allocator.free(cache_path);
+    const fetched = try std.fs.path.join(testing.allocator, &.{ root, "fetched.o" });
+    defer testing.allocator.free(fetched);
+
+    var cache = Cache.open(io, cache_path, autoNativeSalt("p", "obj"), bytes_per_mib).?;
+    defer cache.close(io);
+    const mark_key = llvmMarkKey(&cache.salt, "module");
+    const object_key = key(&cache.salt, "module");
+    try testing.expect(!std.mem.eql(u8, &mark_key, &object_key));
+    try testing.expect(!std.mem.eql(u8, &mark_key, &llvmMarkKey(&cache.salt, "module edited")));
+    try testing.expect(!std.mem.eql(u8, &mark_key, &llvmMarkKey(&nativeSalt("p", "obj"), "module")));
+    try testing.expect(!cache.marked(io, &mark_key));
+    cache.mark(io, &mark_key);
+    try testing.expect(cache.marked(io, &mark_key));
+    try testing.expectEqual(1, cache.stored.load(.monotonic));
+    // The mark is not the module's object: the object key still misses.
+    try testing.expect(!cache.fetch(io, &object_key, fetched));
+    // Marking twice is harmless.
+    cache.mark(io, &mark_key);
+    try testing.expect(cache.marked(io, &mark_key));
 }
 
 test "trimming removes the least recently used entries first" {

@@ -553,8 +553,14 @@ fn process(
         break :lookup module_key;
     };
 
+    // A unit zjit refused or left before goes straight to its LLVM entry: lowering it natively again would only be
+    // refused again, and that turn is the expensive part of a warm fallback hit. Never under ZRUST_ZJIT_VERBOSE, whose
+    // report of the refusal needs that turn (`cache_key` is null for these units then).
+    const auto_fallback = !straight_to_llvm and options.backend == .auto and cache_key != null;
+    const known_llvm = auto_fallback and cache.?.marked(io, &object_cache.llvmMarkKey(&cache.?.salt, input));
+
     var diagnostic: zrmir.Diagnostic = .{};
-    const result: Unit.Result = if (straight_to_llvm) .compiled else zjit_turn: {
+    const result: Unit.Result = if (straight_to_llvm or known_llvm) .compiled else zjit_turn: {
         // The decoded module and what zjit makes of it are freed before LLVM starts on a module zjit left or refused:
         // the LLVM half decodes the module for itself.
         var decoded_state: std.heap.ArenaAllocator = .init(gpa);
@@ -600,10 +606,11 @@ fn process(
     };
 
     const out_path = unit.out.?;
-    if (!straight_to_llvm and options.backend == .auto and cache_key != null) {
+    if (auto_fallback) {
         // A refused native unit is now known to be an LLVM unit. LLVM objects
         // cannot reference the synthetic native atomic helpers.
         const open = &cache.?;
+        if (!known_llvm) open.mark(io, &object_cache.llvmMarkKey(&open.salt, input));
         cache_key = null;
         if (autoLlvmSalt(io, &open.salt)) |salt| {
             const key = object_cache.key(&salt, input);

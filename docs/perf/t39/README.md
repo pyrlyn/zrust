@@ -42,7 +42,14 @@ programs matched via auto and LLVM. Strict native declined two. See diff.txt. Th
 difftest usage string was rejected by mise 2026.12.1. A temporary mise task ran
 `python3 -B scripts/difftest.py --seed 1 --count 4 --jobs 1`.
 
-Remaining risk: a warm auto fallback repeats the native attempt before checking the LLVM
-entry. Measure mixed workloads before enabling this change. A hit on an LLVM object keeps
+Review fix (warm fallback): the first version repeated the native attempt on every warm
+auto fallback before checking the LLVM entry. A refusal now leaves a mark, so a warm build
+goes straight to the LLVM entry. `tests/support/cache-provider-segregation.sh` checks the
+mark, the warm hit and a mark whose object was trimmed. A/B on the six refused modules of
+`tests/zjit-refusals` (one zrust-codegen process per module, warm, 40 alternating hyperfine
+runs each, 1 thread, shared host): p50 changed by −3.9, −3.2, −4.7, +1.0, −6.9 and −0.9 %
+(29–31 ms before), objects byte-identical. The modules are 46–153 KB; larger units refuse
+later and save more. A warm fallback hit still costs about 30 ms against 11 ms for a native
+hit, almost all of it loading LLVM to compute the LLVM key's salt: the next step. A hit on an LLVM object keeps
 the library and LLVM version in its key. The next performance target is safe reuse across
 paths without stale debug maps.
