@@ -1,5 +1,5 @@
-//! `zrust-jit`: runs a Rust program from its object files in memory, through LLVM's ORC JIT, instead of a linked
-//! executable (zrust's opt-in JIT mode, docs/ZJIT.md "JIT mode").
+//! `zrust-jit`: runs a Rust program from its object files in memory instead of a linked executable (zrust's opt-in
+//! JIT mode, docs/ZJIT.md "JIT mode"). It links the objects itself (`jit/link.zig`), with no LLVM.
 //!
 //! Under the name `zrust-jit-ld` it is the linker rustc is given (`-C linker=`): it links nothing, keeps the objects
 //! rustc hands it (hard links next to the output, as rustc deletes its own), and writes in place of the executable a
@@ -9,8 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const llvm = @import("llvm_c");
-const jit_unwind = @import("jit_unwind.zig");
+const native = @import("jit/link.zig");
 /// The C library functions the runner uses.
 const c = struct {
     const FILE = opaque {};
@@ -30,14 +29,17 @@ const c = struct {
     extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
     extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
     extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, size: usize) isize;
-    extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
-    extern "c" fn posix_memalign(memptr: *?*anyopaque, alignment: usize, size: usize) c_int;
     extern "c" fn exit(status: c_int) noreturn;
+    extern "c" var environ: [*:null]const ?[*:0]const u8;
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+    extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) isize;
+    const O_RDONLY = 0;
+    const SEEK_END = 2;
+    const PROT_READ = 1;
+    const MAP_PRIVATE = 2;
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
-    extern "c" fn malloc(size: usize) ?*anyopaque;
-    /// `RTLD_DEFAULT`: every image the process has loaded.
-    const RTLD_DEFAULT: ?*anyopaque = if (builtin.os.tag.isDarwin()) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
 };
 
 /// The name under which the program is the linker.
@@ -48,6 +50,8 @@ const kept_suffix = ".jit";
 const manifest_name = "manifest";
 /// The environment variable that names the manifest of the program running, for the runs of itself it starts.
 const manifest_env = "ZRUST_JIT_MANIFEST";
+/// The environment variable that has the runner show the program to debuggers even when none runs it.
+const debug_env = "ZRUST_JIT_DEBUG";
 /// The permissions of the launcher: an executable script.
 const launcher_mode = 0o755;
 /// Where Apple keeps the system frameworks that `-framework` names.
@@ -273,34 +277,15 @@ extern fn _NSGetArgv() *[*:null]const ?[*:0]const u8;
 
 // ---- The runner -------------------------------------------------------------------------------------------------
 
-fn check(err: llvm.LLVMErrorRef, what: []const u8) bool {
-    if (err == null) return true;
-    const message = llvm.LLVMGetErrorMessage(err);
-    defer llvm.LLVMDisposeErrorMessage(message);
-    std.debug.print("zrust-jit: {s}: {s}\n", .{ what, message });
-    return false;
-}
+/// The runner links Mach-O arm64 objects (`jit/link.zig`).
+const native_runner = builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin();
 
 fn run(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []const []const u8) !u8 {
+    if (!native_runner) return fail("the runner links Mach-O arm64 programs: it runs on macOS arm64 only", .{});
     const manifest = readAll(arena, manifest_path) catch return fail("cannot read the manifest `{s}`", .{manifest_path});
     if (c.setenv(manifest_env, try arena.dupeSentinel(u8, manifest_path, 0), 1) != 0) return fail("cannot set {s}", .{manifest_env});
-    switch (builtin.cpu.arch) {
-        .aarch64 => {
-            llvm.LLVMInitializeAArch64TargetInfo();
-            llvm.LLVMInitializeAArch64Target();
-            llvm.LLVMInitializeAArch64TargetMC();
-            llvm.LLVMInitializeAArch64AsmPrinter();
-        },
-        .x86_64 => {
-            llvm.LLVMInitializeX86TargetInfo();
-            llvm.LLVMInitializeX86Target();
-            llvm.LLVMInitializeX86TargetMC();
-            llvm.LLVMInitializeX86AsmPrinter();
-        },
-        else => @compileError("zrust-jit runs on AArch64 and x86-64 only"),
-    }
 
-    // The dynamic libraries first, globally: the JIT finds what the objects call in them through the process.
+    // The dynamic libraries first, globally: what the objects call in them is found through the process.
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "dylib ")) continue;
@@ -310,189 +295,69 @@ fn run(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []cons
         }
     }
 
-    var jit: llvm.LLVMOrcLLJITRef = undefined;
-    if (!check(llvm.LLVMOrcCreateLLJIT(&jit, llvm.LLVMOrcCreateLLJITBuilder()), "creating the JIT")) return 1;
-    // Each object is registered through the GDB JIT interface (`__jit_debug_register_code`), which LLDB reads once
-    // told to (`plugin.jit-loader.gdb.enable on`): source breakpoints and symbolicated backtraces in JIT-ed code.
-    if (!check(llvm.LLVMOrcLLJITEnableDebugSupport(jit), "registering with debuggers")) return 1;
-    const main_dylib = llvm.LLVMOrcLLJITGetMainJITDylib(jit);
-    var process: llvm.LLVMOrcDefinitionGeneratorRef = undefined;
-    if (!check(llvm.LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(&process, llvm.LLVMOrcLLJITGetGlobalPrefix(jit), null, null), "searching the process")) return 1;
-    llvm.LLVMOrcJITDylibAddGenerator(main_dylib, process);
-
-    // The runtime of emulated thread-local storage, which the objects of JIT mode reach their thread-locals by.
-    var runtime = [_]llvm.LLVMOrcCSymbolMapPair{.{
-        .Name = llvm.LLVMOrcLLJITMangleAndIntern(jit, "__emutls_get_address"),
-        .Sym = .{
-            .Address = @intFromPtr(&emutlsGetAddress),
-            .Flags = .{ .GenericFlags = llvm.LLVMJITSymbolGenericFlagsExported | llvm.LLVMJITSymbolGenericFlagsCallable, .TargetFlags = 0 },
+    var linker: native.Linker = .{ .gpa = arena };
+    const program = linkProgram(arena, &linker, manifest) catch |err| switch (err) {
+        error.LinkFailed => {
+            std.debug.print("zrust-jit: cannot link `{s}`:\n{s}", .{ manifest_path, linker.messages.items });
+            return 1;
         },
-    }};
-    if (!check(llvm.LLVMOrcJITDylibDefine(main_dylib, llvm.LLVMOrcAbsoluteSymbols(&runtime, runtime.len)), "defining the runtime")) return 1;
+        else => |e| return e,
+    };
 
-    // A thread-local static of the standard library that the program's code names (a generic of `std` instantiated in
-    // it) is a native one, in `libstd`'s dylib: its emulated control variable is made here, pointing at it.
-    if (builtin.os.tag.isDarwin()) {
-        llvm.LLVMOrcJITDylibAddGenerator(main_dylib, llvm.LLVMOrcCreateCustomCAPIDefinitionGenerator(nativeThreadLocals, null, null));
+    // Debug info is copied and relocated only for a debugger: when one runs the program, or when asked (to attach one
+    // later).
+    if (std.c.getenv(debug_env) != null or native.debuggerAttached()) {
+        linker.registerDebug(arena, program.layout) catch |err| switch (err) {
+            error.LinkFailed => std.debug.print("zrust-jit: debuggers will not see the program:\n{s}", .{linker.messages.items}),
+            else => |e| return e,
+        };
     }
-
-    // Every object, the archives' members included, goes through `keepUnwindTail` before JITLink links it. The
-    // transform layer is an object layer, and the C API's handles of both are the C++ objects' addresses, which single
-    // inheritance makes the same: the archives' generator can be given it.
-    const transform = llvm.LLVMOrcLLJITGetObjTransformLayer(jit);
-    llvm.LLVMOrcObjectTransformLayerSetTransform(transform, keepUnwindTail, null);
-    const layer: llvm.LLVMOrcObjectLayerRef = @ptrCast(transform);
-    lines = std.mem.tokenizeScalar(u8, manifest, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "archive ")) {
-            const path = try arena.dupeSentinel(u8, line["archive ".len..], 0);
-            var generator: llvm.LLVMOrcDefinitionGeneratorRef = undefined;
-            if (!check(llvm.LLVMOrcCreateStaticLibrarySearchGeneratorForPath(&generator, layer, path), path)) return 1;
-            llvm.LLVMOrcJITDylibAddGenerator(main_dylib, generator);
-        } else if (std.mem.startsWith(u8, line, "object ")) {
-            const path = try arena.dupeSentinel(u8, line["object ".len..], 0);
-            var buffer: llvm.LLVMMemoryBufferRef = undefined;
-            var message: [*c]u8 = null;
-            if (llvm.LLVMCreateMemoryBufferWithContentsOfFile(path, &buffer, &message) != 0) {
-                return fail("cannot read `{s}`: {s}", .{ path, std.mem.span(message) });
-            }
-            if (!check(llvm.LLVMOrcLLJITAddObjectFile(jit, main_dylib, buffer), path)) return 1;
-        }
-    }
-
-    var address: llvm.LLVMOrcExecutorAddress = 0;
-    if (!check(llvm.LLVMOrcLLJITLookup(jit, &address, "main"), "finding `main`")) return 1;
-    const entry: *const fn (c_int, [*:null]const ?[*:0]const u8) callconv(.c) c_int = @ptrFromInt(address);
 
     // The program's own name is the launcher's, which the manifest's directory is named after.
-    const program = std.fs.path.dirname(manifest_path) orelse manifest_path;
-    const name = program[0 .. program.len - kept_suffix.len];
+    const dir = std.fs.path.dirname(manifest_path) orelse manifest_path;
+    const name = dir[0 .. dir.len - kept_suffix.len];
     const argv = try arena.allocSentinel(?[*:0]const u8, program_args.len + 1, null);
     argv[0] = try arena.dupeSentinel(u8, name, 0);
     for (program_args, 1..) |arg, n| argv[n] = try arena.dupeSentinel(u8, arg, 0);
     // `std::env::args` does not read `main`'s arguments on Apple's systems but the C runtime's copy, which names the
     // runner and the manifest: it is pointed at the program's own.
-    if (builtin.os.tag.isDarwin()) {
-        _NSGetArgc().* = @intCast(argv.len);
-        _NSGetArgv().* = argv.ptr;
-    }
-    const status = entry(@intCast(argv.len), argv.ptr);
+    _NSGetArgc().* = @intCast(argv.len);
+    _NSGetArgv().* = argv.ptr;
+    for (program.initializers) |initializer| initializer(@intCast(argv.len), argv.ptr, c.environ);
+    const status = program.main(@intCast(argv.len), argv.ptr);
     // As returning from a C `main` does: the status is the process's.
     c.exit(status);
 }
 
-/// Copies an object whose last function's unwind info JITLink would lose (`jit_unwind`) and changes what keeps it in
-/// the copy. An object it cannot read is linked as it is: JITLink judges it.
-fn keepUnwindTail(_: ?*anyopaque, object: [*c]llvm.LLVMMemoryBufferRef) callconv(.c) llvm.LLVMErrorRef {
-    const buffer = object.*;
-    const start = llvm.LLVMGetBufferStart(buffer);
-    const size = llvm.LLVMGetBufferSize(buffer);
-    const tail = (jit_unwind.tail(@as([*]const u8, @ptrCast(start))[0..size]) catch null) orelse return null;
-    const copy = llvm.LLVMCreateMemoryBufferWithMemoryRangeCopy(start, size, "zrust-jit object");
-    // The copy is LLVM's own allocation, writable, though the C API hands out its contents as `const`.
-    const bytes: [*]u8 = @ptrCast(@constCast(llvm.LLVMGetBufferStart(copy)));
-    if (tail.desc) |offset| {
-        const desc = bytes[offset..][0..2];
-        std.mem.writeInt(u16, desc, std.mem.readInt(u16, desc, .little) | std.macho.N_NO_DEAD_STRIP, .little);
+fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8) !native.Program {
+    var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
+    while (lines.next()) |line| {
+        const archive = std.mem.startsWith(u8, line, "archive ");
+        if (!archive and !std.mem.startsWith(u8, line, "object ")) continue;
+        const path = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
+        const bytes = mapFile(path) orelse {
+            try linker.messages.print(arena, "cannot read `{s}`\n", .{path});
+            return error.LinkFailed;
+        };
+        if (archive) try linker.addArchive(path, bytes) else try linker.addObject(path, bytes);
     }
-    if (tail.encoding) |offset| {
-        const encoding = bytes[offset..][0..4];
-        std.mem.writeInt(u32, encoding, std.mem.readInt(u32, encoding, .little) | jit_unwind.unmergeable_bit, .little);
-    }
-    llvm.LLVMDisposeMemoryBuffer(buffer);
-    object.* = copy;
-    return null;
+    try linker.resolveArchives(arena);
+    try linker.resolveDynamic();
+    return linker.finish(arena);
 }
 
-// ---- Emulated thread-local storage ------------------------------------------------------------------------------
-
-/// What LLVM's emulation of a thread-local variable makes of it: `__emutls_v.<name>`.
-const Control = extern struct {
-    size: usize,
-    alignment: usize,
-    /// 0 until a thread first asks for the variable; then its slot in every thread's table, from 1.
-    index: usize,
-    /// The initial bytes, or null for zeroes.
-    template: ?[*]const u8,
-};
-
-/// The `size` of a control variable made for a native thread-local variable of a dynamic library, whose `template` is
-/// then the variable's descriptor (Apple's `__thread_vars` entry): no emulated variable is that large.
-const native_marker = std.math.maxInt(usize);
-
-/// The descriptor of a native thread-local variable on Apple's systems: `thunk(descriptor)` is its address in the
-/// calling thread.
-const TlvDescriptor = extern struct {
-    thunk: *const fn (*TlvDescriptor) callconv(.c) *anyopaque,
-    key: usize,
-    offset: usize,
-};
-
-/// The symbol prefix of an emulated control variable, as the objects name it (with the platform's `_`).
-const mangled_control_prefix = if (builtin.os.tag.isDarwin()) "___emutls_v." else "__emutls_v.";
-
-fn nativeThreadLocals(
-    _: llvm.LLVMOrcDefinitionGeneratorRef,
-    _: ?*anyopaque,
-    _: [*c]llvm.LLVMOrcLookupStateRef,
-    _: llvm.LLVMOrcLookupKind,
-    dylib: llvm.LLVMOrcJITDylibRef,
-    _: llvm.LLVMOrcJITDylibLookupFlags,
-    set: llvm.LLVMOrcCLookupSet,
-    count: usize,
-) callconv(.c) llvm.LLVMErrorRef {
-    for (set[0..count]) |element| {
-        const name = std.mem.span(llvm.LLVMOrcSymbolStringPoolEntryStr(element.Name));
-        if (!std.mem.startsWith(u8, name, mangled_control_prefix)) continue;
-        // `dlsym` takes the name without the platform's `_`, which the variable's name after the prefix lacks too.
-        const native = name[mangled_control_prefix.len..];
-        var buffer: [max_path]u8 = undefined;
-        if (native.len >= buffer.len) continue;
-        @memcpy(buffer[0..native.len], native);
-        buffer[native.len] = 0;
-        const descriptor = c.dlsym(c.RTLD_DEFAULT, buffer[0..native.len :0]) orelse continue;
-        const control: *Control = @ptrCast(@alignCast(c.malloc(@sizeOf(Control)) orelse return null));
-        control.* = .{ .size = native_marker, .alignment = 0, .index = 0, .template = @ptrCast(descriptor) };
-        llvm.LLVMOrcRetainSymbolStringPoolEntry(element.Name);
-        var pair = [_]llvm.LLVMOrcCSymbolMapPair{.{
-            .Name = element.Name,
-            .Sym = .{ .Address = @intFromPtr(control), .Flags = .{ .GenericFlags = llvm.LLVMJITSymbolGenericFlagsExported, .TargetFlags = 0 } },
-        }};
-        if (llvm.LLVMOrcJITDylibDefine(dylib, llvm.LLVMOrcAbsoluteSymbols(&pair, pair.len))) |err| return err;
-    }
-    return null;
-}
-
-/// The last slot given to a variable.
-var last_index: std.atomic.Value(usize) = .init(0);
-/// This thread's copies, by slot (slot `n` at `n - 1`).
-threadlocal var copies: []?*anyopaque = &.{};
-
-/// A thread's copy of a variable is allocated the first time the thread asks for it, from its template, and lives as
-/// long as the process: a thread's copies are not freed when it ends, as the variables' own destructors run at the
-/// end of a thread in an order nothing here controls.
-fn emutlsGetAddress(control: *Control) callconv(.c) *anyopaque {
-    if (control.size == native_marker) {
-        const descriptor: *TlvDescriptor = @ptrCast(@alignCast(@constCast(control.template.?)));
-        return descriptor.thunk(descriptor);
-    }
-    var index = @atomicLoad(usize, &control.index, .acquire);
-    if (index == 0) {
-        const fresh = last_index.fetchAdd(1, .monotonic) + 1;
-        index = if (@cmpxchgStrong(usize, &control.index, 0, fresh, .acq_rel, .acquire)) |won| won else fresh;
-    }
-    if (index > copies.len) {
-        const grown_len = @max(index, copies.len * 2);
-        const raw = c.realloc(if (copies.len == 0) null else @ptrCast(copies.ptr), grown_len * @sizeOf(?*anyopaque)) orelse @panic("out of memory");
-        const grown: [*]?*anyopaque = @ptrCast(@alignCast(raw));
-        @memset(grown[copies.len..grown_len], null);
-        copies = grown[0..grown_len];
-    }
-    if (copies[index - 1]) |copy| return copy;
-    var memory: ?*anyopaque = null;
-    if (c.posix_memalign(&memory, @max(control.alignment, @sizeOf(usize)), @max(control.size, 1)) != 0) @panic("out of memory");
-    const bytes: [*]u8 = @ptrCast(memory.?);
-    if (control.template) |template| @memcpy(bytes[0..control.size], template[0..control.size]) else @memset(bytes[0..control.size], 0);
-    copies[index - 1] = memory;
-    return memory.?;
+/// The bytes of a file, mapped read-only for the life of the process.
+fn mapFile(path: []const u8) ?[]const u8 {
+    var buffer: [max_path]u8 = undefined;
+    if (path.len >= buffer.len) return null;
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = 0;
+    const fd = c.open(buffer[0..path.len :0], c.O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    const size = c.lseek(fd, 0, c.SEEK_END);
+    if (size <= 0) return if (size == 0) &.{} else null;
+    const address = c.mmap(null, @intCast(size), c.PROT_READ, c.MAP_PRIVATE, fd, 0);
+    if (address == -1) return null;
+    return @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(size)];
 }

@@ -34,7 +34,7 @@ and only the compiler Cargo runs differs (`RUSTC`):
   as one more test crate of the same package, all in one Cargo. A test file is no longer a process of its own when
   the tests run, so this is opt-in.
 * `zrust-jit`: `zrust-clean` in JIT mode (`docs/ZJIT.md`, "JIT mode"): the test executables are not linked;
-  `zrust-jit-ld` keeps their objects and writes launchers that load them into memory with LLVM's ORC JIT when they run.
+  `zrust-jit-ld` keeps their objects and writes launchers that link them into memory with `zrust-jit` when they run.
   Opt-in, as debuggers and some process semantics differ.
 
 The last six change what is built (the debug info, the frontend, the linking), so they are not the clean benchmark;
