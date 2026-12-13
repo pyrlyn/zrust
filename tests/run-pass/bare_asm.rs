@@ -2,8 +2,7 @@
 // rustc-flags: -C panic=abort -C default-linker-libraries
 // zjit: strict
 
-// Inline assembly whose template is only comments, as zmij hides values from the optimiser with: every output takes
-// the value of its input, whichever code generator compiles it.
+// Inline assembly whose template is only comments, with pure, nomem options: every output takes the value of its input.
 
 #![no_std]
 #![no_main]
@@ -18,7 +17,7 @@ pub extern "C" fn rust_eh_personality() {}
 
 #[inline(never)]
 fn barrier(mut x: u64) -> u64 {
-    unsafe { asm!("/*{0}*/", inout(reg) x) };
+    unsafe { asm!("/*{0}*/", inout(reg) x, options(pure, nomem)) };
     x + 1
 }
 
@@ -26,14 +25,15 @@ fn barrier(mut x: u64) -> u64 {
 #[inline(never)]
 fn crossed(a: u64, b: u64) -> (u64, u64) {
     let (mut x, mut y) = (a, b);
-    unsafe { asm!("/* {0} {1} */", inout(reg) x => y, inout(reg) y => x) };
+    unsafe { asm!("/* {0} {1} */", inout(reg) x => y, inout(reg) y => x, options(pure, nomem)) };
     (x, y)
 }
 
 #[inline(never)]
 fn input_only(p: *const u8) -> usize {
-    unsafe { asm!("  /*{0}*/  /* and another */", in(reg) p, options(nostack)) };
-    p as usize & 1
+    let out: *const u8;
+    unsafe { asm!("  /*{0}*/  /* and another */", inout(reg) p => out, options(pure, nomem, nostack)) };
+    out as usize & 1
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -41,7 +41,7 @@ fn input_only(p: *const u8) -> usize {
 fn vector(lanes: [u32; 4]) -> [u32; 4] {
     use core::arch::aarch64::uint32x4_t;
     let mut v: uint32x4_t = unsafe { core::mem::transmute(lanes) };
-    unsafe { asm!("/*{:v}*/", inout(vreg) v) };
+    unsafe { asm!("/*{:v}*/", inout(vreg) v, options(pure, nomem)) };
     unsafe { core::mem::transmute(v) }
 }
 

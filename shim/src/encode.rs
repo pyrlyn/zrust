@@ -1506,12 +1506,13 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             },
             mir::TerminatorKind::InlineAsm { template, operands, options, line_spans, destination, unwind } => {
                 let original = &cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator().kind;
-                let TerminatorKind::InlineAsm { template: pieces, operands: rustc_operands, .. } = original else {
+                let TerminatorKind::InlineAsm { template: pieces, operands: rustc_operands, options: rustc_options, .. } = original else {
                     self.unsupported("inline assembly of `rustc_public` that is not one in rustc's MIR")
                 };
                 z::TerminatorKind::InlineAsm {
                     template: template.clone(),
                     instruction_free: instruction_free(pieces, rustc_operands),
+                    can_elide: rustc_options.contains(rustc_ast::InlineAsmOptions::PURE | rustc_ast::InlineAsmOptions::NOMEM),
                     operands: operands
                         .iter()
                         .map(|operand| z::InlineAsmOperand {
@@ -1905,8 +1906,8 @@ mod tests {
 }
 
 /// Whether inline assembly assembles to nothing: a template of comments and white space only, whose operands are all
-/// registers. Such a block is an optimisation barrier (`asm!("/*{0}*/", inout(reg) x)`), and a code generator that
-/// cannot assemble may run it as what it is: every output takes the value of its input. Anything else in the template,
+/// registers. For a tied output the bits pass through unchanged, but a non-elidable block still needs its
+/// optimisation barrier. Anything else in the template,
 /// a `//` comment included, which not every assembler takes as one, counts as an instruction.
 fn instruction_free(
     template: &[rustc_ast::InlineAsmTemplatePiece],

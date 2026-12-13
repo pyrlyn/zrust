@@ -699,6 +699,7 @@ pub const TerminatorKind = union(enum) {
         template: []const u8,
         /// The template assembles to nothing and every operand is a register: every output takes its input's value.
         instruction_free: bool,
+        can_elide: bool,
         operands: []const InlineAsmOperand,
         options: []const u8,
         line_spans: []const u8,

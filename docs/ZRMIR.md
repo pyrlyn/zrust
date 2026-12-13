@@ -569,7 +569,7 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | `drop` | `place`: Place, `glue`: DropGlue, `target`: BlockId, `unwind`: UnwindAction | Drop the value in `place`. |
 | `call` | see §7.7 | |
 | `assert` | `cond`: Operand, `expected`: bool, `msg`: AssertMessage, `panic`: SymbolId, `caller_location`: CallerLocation, `target`: BlockId, `unwind`: UnwindAction | Go to `target` when `cond == expected`, panic with `msg` otherwise: call `panic`, which does not return. |
-| `inline_asm` | `template`: string, `instruction_free`: bool, `operands`: [InlineAsmOperand], `options`: string, `line_spans`: string, `destination`: BlockId?, `unwind`: UnwindAction | See §10. |
+| `inline_asm` | `template`: string, `instruction_free`: bool, `can_elide`: bool, `operands`: [InlineAsmOperand], `options`: string, `line_spans`: string, `destination`: BlockId?, `unwind`: UnwindAction | See §10. |
 
 **SwitchBranch** — `value`: u128 (bits), `target`: BlockId.
 
@@ -589,7 +589,7 @@ The panic function of an assertion is the lang item rustc calls for its message.
 
 **InlineAsmOperand** — `in_value`: Operand?, `out_place`: Place?, `raw`: string.
 
-`instruction_free` is true when the template is block comments (`/* ... */`) and white space only, so that it assembles to nothing, and every operand is a register (`in`, `out` or `inout`). Such a block is an optimisation barrier, `asm!("/*{0}*/", inout(reg) x)` for one: a code generator may lower it as what it does, which is to give every output the value of its input and go on to `destination`. The shim decides it from rustc's own template pieces, which the `template` string only renders. A `//` comment counts as an instruction, since not every assembler takes it as a comment.
+`instruction_free` is true when the template is block comments (`/* ... */`) and whitespace only, and every operand is a register (`in`, `out` or `inout`). A tied output receives its input's unchanged value. The shim decides this using rustc's template pieces, not the diagnostic string. A `//` comment counts as an instruction since not every assembler recognizes it. `can_elide` is true only for `pure, nomem`: plain copies are then sufficient. LLVM conservatively keeps the optimization barrier for other supported blocks, including an opaque memory clobber and escaped operand snapshots. Strict zjit rejects such blocks, and auto mode falls back to LLVM.
 
 ### 7.7 Calls
 
@@ -763,7 +763,7 @@ Versions so far:
 
 - **12** (T34): an `adt` says what its lanes are when it is a `#[repr(simd)]` type (`simd`). The layout of `std::simd::Simd<T, N>` says so only where `N` is a power of two; for any other `N` it is that of an aggregate, and a SIMD intrinsic on such a vector had no lanes to work on.
 
-- **13** (T40.3): `inline_asm` says whether its template assembles to nothing (`instruction_free`). zmij, which rust-analyzer formats floats with, hides values from the optimiser with such blocks, and the string forms of the template are not enough to tell one from real assembly.
+- **13** (T40.3): `inline_asm` says whether its template assembles to nothing (`instruction_free`) and whether an optimization barrier can be removed (`can_elide`). zmij, which rust-analyzer formats floats with, hides values from the optimiser with such blocks, and the string forms of the template are not enough to tell one from real assembly.
 
 What version 13 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 

@@ -956,6 +956,8 @@ pub enum TerminatorKind {
         template: String,
         /// The template assembles to nothing and every operand is a register (§10 of `docs/ZRMIR.md`).
         instruction_free: bool,
+        /// Only a pure, nomem block may be replaced by ordinary copies without an optimization barrier.
+        can_elide: bool,
         operands: Vec<InlineAsmOperand>,
         options: String,
         line_spans: String,

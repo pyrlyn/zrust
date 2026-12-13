@@ -3541,9 +3541,10 @@ const Body = struct {
         }
     }
 
-    /// As `function.Function.lowerBareAsm`: inline assembly that assembles to nothing copies every input to its output.
+    /// A pure, nomem comment-only block needs no barrier; its tied outputs take their inputs unchanged.
     fn lowerBareAsm(b: *Body, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
         if (!inline_asm.instruction_free) return b.unsupported("the terminator `inline_asm` with instructions", .{});
+        if (!inline_asm.can_elide) return b.unsupported("an inline assembly optimization barrier", .{});
         const target = inline_asm.destination orelse return b.unsupported("inline assembly that does not return", .{});
         const values = try b.u.arena.alloc(Read, inline_asm.operands.len);
         // Every input is read before any output is written: an output may be the place of another operand's input.

@@ -274,6 +274,19 @@ pub fn build(b: *std.Build) void {
     helpers.expectExitCode(0);
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+    if (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64) {
+        const barrier = b.addSystemCommand(&.{"sh"});
+        barrier.addFileArg(b.path("tests/support/bare-asm-barrier.sh"));
+        barrier.addFileArg(b.graph.path(.install_bin, "zrust"));
+        barrier.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        barrier.addFileArg(b.path("tests/support/bare-asm-barrier.rs"));
+        barrier.step.dependOn(b.getInstallStep());
+        barrier.has_side_effects = true;
+        barrier.expectStdOutMatch("bare asm barrier ok");
+        barrier.expectExitCode(0);
+        b.step("test-bare-asm-barrier", "Preserve LLVM inline assembly barriers and refuse them in strict zjit").dependOn(&barrier.step);
+        test_step.dependOn(&barrier.step);
+    }
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
         const retention = b.addSystemCommand(&.{"sh"});
         retention.addFileArg(b.path("tests/support/macho-linker-retention.sh"));

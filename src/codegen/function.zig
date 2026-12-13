@@ -987,15 +987,16 @@ pub const Function = struct {
         }
     }
 
-    /// Inline assembly that assembles to nothing runs as what it is: every output takes the value of its input, and
-    /// the block goes on. Anything else needs an assembler, which this code generator does not drive yet.
+    /// Comment-only assembly preserves tied values. A non-elidable block still needs an opaque LLVM barrier.
     fn lowerBareAsm(f: *Function, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
         const l = f.l;
         if (!inline_asm.instruction_free) return l.unsupported("the terminator `inline_asm` with instructions", .{});
         const target = inline_asm.destination orelse return l.unsupported("inline assembly that does not return", .{});
         const values = try l.arena.alloc(Read, inline_asm.operands.len);
+        const escaped = try l.arena.alloc(?Address, inline_asm.operands.len);
+        @memset(escaped, null);
         // Every input is read before any output is written: an output may be the place of another operand's input.
-        for (inline_asm.operands, values) |*operand, *value| {
+        for (inline_asm.operands, values, escaped) |*operand, *value, *escaped_slot| {
             const input = operand.in_value orelse {
                 if (operand.out_place != null) return l.unsupported("an output of inline assembly without an input", .{});
                 value.* = .nothing;
@@ -1010,6 +1011,35 @@ pub const Function = struct {
                 },
                 else => |value_read| value_read,
             };
+            if (!inline_asm.can_elide) switch (value.*) {
+                .scalar => |scalar| {
+                    const buffer = f.alloca(llvm.LLVMTypeOf(scalar.value), 1);
+                    llvm.LLVMSetAlignment(llvm.LLVMBuildStore(l.builder, scalar.value, buffer.pointer), 1);
+                    escaped_slot.* = buffer;
+                },
+                .memory => |from| escaped_slot.* = from.address,
+                .nothing => {},
+            };
+        }
+        if (!inline_asm.can_elide) {
+            // Escape the addresses of the saved operands so LLVM cannot simplify the outputs to their inputs.
+            // A memory clobber is also required for asm with no operands. For a non-elidable nomem or readonly
+            // block the stronger clobber is conservative. One pointer per call avoids register pressure limits.
+            var barrier_emitted = false;
+            for (escaped) |slot| {
+                if (slot) |buffer| {
+                    f.bareAsmBarrier(buffer.pointer);
+                    barrier_emitted = true;
+                }
+            }
+            if (!barrier_emitted) f.bareAsmBarrier(null);
+            for (values, escaped) |*value, slot| switch (value.*) {
+                .scalar => |*scalar| {
+                    scalar.value = llvm.LLVMBuildLoad2(l.builder, llvm.LLVMTypeOf(scalar.value), slot.?.pointer, "");
+                    llvm.LLVMSetAlignment(scalar.value, 1);
+                },
+                else => {},
+            };
         }
         for (inline_asm.operands, values) |*operand, value| {
             const place = operand.out_place orelse continue;
@@ -1023,6 +1053,17 @@ pub const Function = struct {
             try f.write(into, value);
         }
         _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
+    }
+
+    fn bareAsmBarrier(f: *Function, buffer: llvm.LLVMValueRef) void {
+        const l = f.l;
+        var param: llvm.LLVMTypeRef = if (buffer != null) llvm.LLVMTypeOf(buffer) else null;
+        const count: c_uint = @intFromBool(buffer != null);
+        const fn_ty = llvm.LLVMFunctionType(llvm.LLVMVoidTypeInContext(l.context), &param, count, 0);
+        const constraints: []const u8 = if (buffer != null) "r,~{memory}" else "~{memory}";
+        const barrier = llvm.LLVMGetInlineAsm(fn_ty, "", 0, constraints.ptr, constraints.len, 1, 0, llvm.LLVMInlineAsmDialectATT, 0);
+        var arg = buffer;
+        _ = llvm.LLVMBuildCall2(l.builder, fn_ty, barrier, &arg, count, "");
     }
 
     /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
