@@ -2,6 +2,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -475,16 +476,56 @@ fn codegen_llvm_library(codegen: &Path) -> Option<PathBuf> {
 /// rebuilt ZRust or another `ZRUST_BACKEND` makes the work products of earlier sessions unusable. A file that cannot
 /// be read counts as empty.
 fn backend_identity() -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     let shim = std::env::args().find_map(|arg| arg.strip_prefix(CODEGEN_BACKEND_FLAG).map(PathBuf::from));
     let codegen = std::env::var_os(CODEGEN_ENV).map(PathBuf::from);
     let codegen_llvm = codegen.as_deref().and_then(codegen_llvm_library);
     let mut hasher = DefaultHasher::new();
+    let mut buffer = vec![0; 64 * 1024];
     for path in [shim, codegen, codegen_llvm] {
-        path.and_then(|path| std::fs::read(path).ok()).unwrap_or_default().hash(&mut hasher);
+        // A failed read used to contribute an empty slice. Discard any partial digest too.
+        let next = path.and_then(|path| {
+            let file = File::open(path).ok()?;
+            let length = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            hash_image(hasher.clone(), file, length, &mut buffer).ok()
+        });
+        if let Some(next) = next {
+            hasher = next;
+        } else {
+            (&[] as &[u8]).hash(&mut hasher);
+        }
     }
     std::env::var(BACKEND_ENV).unwrap_or_default().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Keep the length prefix and byte stream of a slice hash, without allocating the entire backend image.
+fn hash_image(mut hash: DefaultHasher, mut file: impl Read, size: usize, buffer: &mut [u8]) -> std::io::Result<DefaultHasher> {
+    size.hash(&mut hash);
+    let mut left = size;
+    while left > 0 {
+        let count = left.min(buffer.len());
+        file.read_exact(&mut buffer[..count])?;
+        hash.write(&buffer[..count]);
+        left -= count;
+    }
+    if file.read(&mut [0])? != 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(hash)
+}
+
+#[test]
+fn streamed_identity_matches_whole_images() {
+    let mut streamed = DefaultHasher::new();
+    let mut whole = DefaultHasher::new();
+    for bytes in [b"" as &[u8], b"abc", b"longer than two blocks of eight", b"12345678"] {
+        bytes.hash(&mut whole);
+        streamed = hash_image(streamed, bytes, bytes.len(), &mut [0; 8]).unwrap();
+        assert_eq!(streamed.finish(), whole.finish());
+    }
+    for wrong_size in [2, 4] {
+        assert!(hash_image(streamed.clone(), &b"abc"[..], wrong_size, &mut [0; 8]).is_err());
+    }
 }
 
 /// Writes the crate's size where the driver asked for it, if it did: rustc's own size estimates of the units and
@@ -754,5 +795,33 @@ mod tests {
         assert_eq!(codegen_llvm_library(Path::new("/opt/zrust/bin/zrust-codegen")), Some(expected));
         // A stand-in named without a directory, as the tests' `false`, has no library to read.
         assert_eq!(codegen_llvm_library(Path::new("false")), None);
+    }
+}
+
+#[test]
+#[ignore = "requires ZR_BENCH_DIR naming a built macOS installation"]
+fn identity_cost() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let base = PathBuf::from(std::env::var_os("ZR_BENCH_DIR").unwrap());
+    let files = ["lib/libzrust_shim.dylib", "bin/zrust-codegen", "lib/libzrust_codegen_llvm.dylib"].map(|p| base.join(p));
+    for i in 0..18 {
+        for j in 0..2 {
+            let method = (i + j) % 2;
+            let start = std::time::Instant::now();
+            let mut hasher = DefaultHasher::new();
+            let mut buf = if method == 1 { vec![0; 65536] } else { vec![] };
+            for path in &files {
+                if method == 0 {
+                    std::fs::read(path).unwrap().hash(&mut hasher);
+                } else {
+                    let file = File::open(path).unwrap();
+                    let n = file.metadata().unwrap().len() as usize;
+                    hasher = hash_image(hasher.clone(), file, n, &mut buf).unwrap();
+                }
+            }
+            std::hint::black_box(hasher.finish());
+            println!("digest,{i},{method},{}", start.elapsed().as_nanos());
+        }
     }
 }

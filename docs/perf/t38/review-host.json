@@ -1,0 +1,94 @@
+{
+  "revision": "e59daaa0874c4c078d5a1df73e4bbb57037e2abf",
+  "host": "Darwin arm64",
+  "linker": "@(#)PROGRAM:ld PROJECT:ld-27106.1",
+  "versions": {
+    "nightly-2026-11-24": [
+      "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: aarch64-apple-darwin\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+      "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)\nrelease: 1.102.0-nightly\ncommit-hash: ae8f06eb41b8c4a534d0f280f1b9d287f45ead73\ncommit-date: 2026-11-21\nhost: aarch64-apple-darwin\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.7.1 (sys:0.4.90+curl-8.21.0 system ssl:(SecureTransport) LibreSSL/3.3.6)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Mac OS 27.0.1 [64-bit]"
+    ]
+  },
+  "tools": {
+    "0/bin/zrust-jit": [
+      556088,
+      "ceb926f4902fb0d108d6b569d5bc6f7ba5081a727265993290b9f667656a4321"
+    ],
+    "0/bin/zrust": [
+      570872,
+      "8e806e62bc6fcb3f736af2a094193b22b842ac849c71bbe21a75760d0e855c7a"
+    ],
+    "0/bin/zrust-jit-ld": [
+      556088,
+      "ceb926f4902fb0d108d6b569d5bc6f7ba5081a727265993290b9f667656a4321"
+    ],
+    "0/bin/zrust-rustc": [
+      570872,
+      "8e806e62bc6fcb3f736af2a094193b22b842ac849c71bbe21a75760d0e855c7a"
+    ],
+    "0/bin/zrust-codegen": [
+      2992304,
+      "b31e83fa3b5f58b789c05d49913b84c51f1452b5722154f3311efccc944aaf08"
+    ],
+    "0/lib/libzrust_shim.dylib": [
+      1429648,
+      "0b6d4dc6c3d6834dc38f4dbe1041db3dafb7ab718579d7da711590a0fdeddafd"
+    ],
+    "0/lib/libzrust_codegen_llvm.dylib": [
+      1475352,
+      "d5942a4796c422324214e53f31b242e2a93b285c3786d7ed9f6c25779521023e"
+    ],
+    "1/bin/zrust-jit": [
+      556088,
+      "ceb926f4902fb0d108d6b569d5bc6f7ba5081a727265993290b9f667656a4321"
+    ],
+    "1/bin/zrust": [
+      570872,
+      "8e806e62bc6fcb3f736af2a094193b22b842ac849c71bbe21a75760d0e855c7a"
+    ],
+    "1/bin/zrust-jit-ld": [
+      556088,
+      "ceb926f4902fb0d108d6b569d5bc6f7ba5081a727265993290b9f667656a4321"
+    ],
+    "1/bin/zrust-rustc": [
+      570872,
+      "8e806e62bc6fcb3f736af2a094193b22b842ac849c71bbe21a75760d0e855c7a"
+    ],
+    "1/bin/zrust-codegen": [
+      2992304,
+      "b31e83fa3b5f58b789c05d49913b84c51f1452b5722154f3311efccc944aaf08"
+    ],
+    "1/lib/libzrust_shim.dylib": [
+      1430832,
+      "6645cead5accda65cd780bc3547e314f0df29d875b4fb557dd129b79d4bfbfbd"
+    ],
+    "1/lib/libzrust_codegen_llvm.dylib": [
+      1475352,
+      "d5942a4796c422324214e53f31b242e2a93b285c3786d7ed9f6c25779521023e"
+    ]
+  },
+  "command": {
+    "runs": 20,
+    "cases": [
+      "cli",
+      "workspace"
+    ],
+    "profiles": [
+      "debug"
+    ],
+    "tools": [
+      "zrust",
+      "base"
+    ],
+    "cross": false,
+    "same_sources": false,
+    "trace": false,
+    "check": false,
+    "peak": false,
+    "min_free_gib": 2.0
+  },
+  "frontends": {
+    "zrust": "nightly-2026-11-24",
+    "base": "nightly-2026-11-24"
+  },
+  "direct_ranking": true
+}
