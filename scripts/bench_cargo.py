@@ -92,7 +92,10 @@ def setup(tool, args, root):
     cargo = rc.with_name("cargo")
     storage = root / "storage"
     storage.mkdir()
-    env = dict(PATH=f"{rc.parent}:{os.environ['PATH']}", HOME=str(storage), TMPDIR=str(storage),
+    # A version manager's shims (mise's `cc`, for one) look up their configuration under HOME, which is the
+    # disposable storage here: a build script's link would fail on them. The real programs stay on PATH.
+    path = [p for p in os.environ["PATH"].split(os.pathsep) if "/mise/shims" not in p]
+    env = dict(PATH=os.pathsep.join([str(rc.parent), *path]), HOME=str(storage), TMPDIR=str(storage),
                RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
                RUSTUP_TOOLCHAIN=rc.parent.parent.name, CARGO_TARGET_DIR=str(storage / "target"),
                CARGO_HOME=str(root / "cargo"), CARGO_NET_OFFLINE="true", RUSTC=str(rc))
@@ -169,6 +172,13 @@ def verify(binary, expected, env, root, external=False):
     return dict(runtime_ms=runtime, binary=binary.stat().st_size, stripped=stripped.stat().st_size)
 
 
+def breakpoint_resolved(listing, file, line, function=None):
+    """Whether lldb's `breakpoint list` has a location of the breakpoint at `file:line`, in `function` when one is
+    named. lldb gives a breakpoint with several locations as their count alone, without a file and a line."""
+    at = re.compile(re.escape(f" at {file}:{line}") + r"(?:\D|$)")
+    return any(at.search(entry) and (function is None or function in entry) for entry in listing.splitlines())
+
+
 def trial(args, root, case, profile, tool, index):
     project = root / "project"
     external = case == "rust-analyzer"
@@ -235,10 +245,10 @@ def trial(args, root, case, profile, tool, index):
         yield row
     if args.check and index == 0:
         if profile == "debug" and sys.platform == "darwin":
-            file, line = cargo_external.RUST_ANALYZER["breakpoint"] if external else ("main.rs", 3)
+            file, line, function = cargo_external.RUST_ANALYZER["breakpoint"] if external else ("main.rs", 3, None)
             check = subprocess.run(["xcrun", "lldb", "-b", "-o", f"breakpoint set -f {file} -l {line}",
-                                    str(binary)], capture_output=True, text=True, timeout=60)
-            resolved = bool(re.search(re.escape(file) + f":{line}" + r"(?:\D|$)", check.stdout))
+                                    "-o", "breakpoint list", str(binary)], capture_output=True, text=True, timeout=60)
+            resolved = breakpoint_resolved(check.stdout, file, line, function)
             yield dict(case=case, tool=tool, profile=profile, step="breakpoint", round=index,
                        rc=int(check.returncode != 0 or not resolved), total={})
         for action, options in [("test", release), ("build", [] if release else ["--release"])]:

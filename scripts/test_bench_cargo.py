@@ -113,3 +113,23 @@ class CargoTrials(unittest.TestCase):
                                (b"rust-analyzer 0.0.0\n", "-zr1"), (b"", "")]:
             with self.assertRaises(RuntimeError):
                 cargo_external.check_version(stdout, marker)
+
+    def test_breakpoint_resolved_by_location(self):
+        import cargo_external
+        file, line, function = cargo_external.RUST_ANALYZER["breakpoint"]
+        listing = (
+            "1: file = 'version.rs', line = 28, exact_match = 0, locations = 2\n"
+            "  1.1: where = rust-analyzer`project_model::toolchain_info::version::get + 1028 at version.rs:28:9\n"
+            f"  1.2: where = rust-analyzer`{function} + 28 at version.rs:28:9, address = 0x1, unresolved\n")
+        self.assertTrue(runner.breakpoint_resolved(listing, file, line, function))
+        # Only the other crate's file: the line exists, but not in the function the edits change.
+        self.assertFalse(runner.breakpoint_resolved(listing.rsplit("  1.2", 1)[0], file, line, function))
+        self.assertFalse(runner.breakpoint_resolved("Breakpoint 1: 5 locations.\n", file, line, function))
+        self.assertFalse(runner.breakpoint_resolved("  1.1: where = x`main + 4 at main.rs:30:5\n", "main.rs", 3))
+        self.assertTrue(runner.breakpoint_resolved("  1.1: where = x`main + 4 at main.rs:3:5\n", "main.rs", 3))
+
+    def test_no_version_manager_shims(self):
+        with patch.dict(os.environ, PATH="/home/u/.local/share/mise/shims:/usr/bin"), patch.object(
+                runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            _, env = runner.setup("nightly", SimpleNamespace(sdk=None, trace=False, cross=False), self.root)
+        self.assertEqual(env["PATH"], "/rust/channel-host/bin:/usr/bin")

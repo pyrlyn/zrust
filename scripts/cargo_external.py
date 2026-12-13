@@ -13,7 +13,8 @@ RUST_ANALYZER = dict(
     body=("crates/rust-analyzer/src/version.rs", 'write!(f, "{}", self.version)?;', 'write!(f, "{{}}{marker}", self.version)?;'),
     # A new public item in a crate that `ide` and `rust-analyzer` depend on: their metadata changes.
     api="crates/ide-ssr/src/lib.rs",
-    breakpoint=("version.rs", 28),
+    # The file name alone is not enough: `project_model` has a `version.rs` with a line 28 of its own.
+    breakpoint=("version.rs", 28, "<rust_analyzer::version::VersionInfo as core::fmt::Display>::fmt"),
 )
 
 
