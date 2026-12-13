@@ -39,6 +39,27 @@ and 52 ms in run_linker, nightly LLVM 11 and 54. Nested link phases overlap. Reu
 regular ZRust units. A preliminary short RUSTUP_TOOLCHAIN disabled Cargo's compiler metadata
 cache. The measured runs use the full installed toolchain directory name.
 
+### An external workspace: rust-analyzer
+
+`--cases rust-analyzer` builds the `rust-analyzer` binary of
+[rust-analyzer](https://github.com/rust-lang/rust-analyzer) at its release tag
+[2026-12-07](https://github.com/rust-lang/rust-analyzer/releases/tag/2026-12-07), commit
+ab4c80c6aaef780c7f046b53bf5ecb54be4715ea, from a clean checkout named by `--project-src`
+(any other commit or a local change is refused). Each trial copies it without `.git`, fetches its
+locked dependencies untimed into one registry under the result directory, then times: a clean
+build, a no-op, `--edits` leaf body edits (default 20) in `crates/rust-analyzer/src/version.rs`,
+each with a marker of its own that `rust-analyzer --version` must print, and one public API edit
+(a new `pub fn` in `ide-ssr`, which `ide` and `rust-analyzer` depend on). The project's own
+profiles are kept: its dev profile has `debug = 1`. `--jobs` sets `cargo -j` (default 2, as for
+the fixtures); `--cross` adds a build from a second copy into an empty target with the shared
+object store. Each trial refuses to start below 20 GiB free unless `--min-free-gib` says otherwise.
+
+```sh
+git clone --depth 1 --branch 2026-12-07 https://github.com/rust-lang/rust-analyzer.git "$out/rust-analyzer"
+mise run bench-cargo -- --out "$out/ra" --tools nightly zrust forge stable --forge "$out" \
+    --cases rust-analyzer --project-src "$out/rust-analyzer" --profiles debug --jobs 16 --runs 5 --check
+```
+
 ## Measurements
 
 [Raw CLI and workspace](t37/baseline.jsonl), [Tokio](t37/tokio.jsonl), [cache](t37/cross.jsonl)

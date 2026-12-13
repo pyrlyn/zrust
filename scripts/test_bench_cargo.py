@@ -88,3 +88,28 @@ class CargoTrials(unittest.TestCase):
     def test_timings(self):
         text = "time: 0.005; rss: 42MB  run_linker\ntime: 1.234; rss: 10MB  parse_crate"
         self.assertEqual(runner.phases(text), [["0.005", "run_linker"]])
+
+    def test_rust_analyzer_edits_are_each_visible(self):
+        import cargo_external
+        path, old, _ = cargo_external.RUST_ANALYZER["body"]
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(f"fn fmt() {{\n        {old}\n}}\n")
+        (self.root / cargo_external.RUST_ANALYZER["api"]).parent.mkdir(parents=True)
+        (self.root / cargo_external.RUST_ANALYZER["api"]).write_text("pub struct S;\n")
+        steps = []
+        for name, marker, _ in cargo_external.sequence(self.root, 3):
+            steps.append((name, marker))
+            if name == "body":
+                self.assertIn(f'"{{}}{marker}"', (self.root / path).read_text())
+        self.assertEqual(steps, [("clean", ""), ("noop", ""), ("body", "-zr1"), ("body", "-zr2"), ("body", "-zr3"),
+                                 ("api", "-zr3")])
+        self.assertIn("pub fn zrust_bench_api", (self.root / cargo_external.RUST_ANALYZER["api"]).read_text())
+
+    def test_rust_analyzer_version_oracle(self):
+        import cargo_external
+        cargo_external.check_version(b"rust-analyzer 0.0.0-zr2 (abc 2026-12-07)\n", "-zr2")
+        cargo_external.check_version(b"rust-analyzer 0.0.0\n", "")
+        for stdout, marker in [(b"rust-analyzer 0.0.0-zr1\n", "-zr2"), (b"rust-analyzer 0.0.0-zr1\n", ""),
+                               (b"rust-analyzer 0.0.0\n", "-zr1"), (b"", "")]:
+            with self.assertRaises(RuntimeError):
+                cargo_external.check_version(stdout, marker)
