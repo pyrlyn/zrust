@@ -10,9 +10,13 @@
 // expect-stdout: 200 9 2 -5
 // expect-stdout: Ok(2) Err(3) 3 true
 // expect-stdout: 30 20
+// expect-stdout: 7 -7 2 4294967295
 
 // What the integers, the pointers, the slices and the atomics of the standard library ask the code generator for by
 // name: rustc has no body for these.
+
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
 
 use std::num::NonZero;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering, compiler_fence, fence};
@@ -124,9 +128,19 @@ fn atomics() {
     println!("{} {}", unsafe { *third }, unsafe { *pointer.load(Ordering::Relaxed) });
 }
 
+/// `exact_div` is the division of slices' lengths by the size of their elements (`ptr_offset_from` in `core`, the
+/// `as_chunks` family): signed and unsigned, 64 and 32 bits.
+#[inline(never)]
+fn exact() {
+    use std::intrinsics::exact_div;
+    let (a, b): (i64, u32) = (opaque(-21), opaque(u32::MAX));
+    println!("{} {} {} {}", unsafe { exact_div(opaque(21i64), 3) }, unsafe { exact_div(a, 3) }, unsafe { exact_div(opaque(12u64), 4) } - 1, unsafe { exact_div(b, 1) });
+}
+
 fn main() {
     bits();
     memory();
     sizes();
     atomics();
+    exact();
 }

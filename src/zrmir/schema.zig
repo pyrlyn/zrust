@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 12;
+pub const version = 13;
 
 /// What an id points into. `blocks`, `locals` and `scopes` belong to the body the id appears in, the rest to the module.
 pub const Table = enum {
@@ -697,6 +697,8 @@ pub const TerminatorKind = union(enum) {
     },
     inline_asm: struct {
         template: []const u8,
+        /// The template assembles to nothing and every operand is a register: every output takes its input's value.
+        instruction_free: bool,
         operands: []const InlineAsmOperand,
         options: []const u8,
         line_spans: []const u8,

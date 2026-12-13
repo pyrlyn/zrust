@@ -2,7 +2,7 @@
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.
 
-This document specifies **version 12**. The data model is declared twice, and both declarations follow this document:
+This document specifies **version 13**. The data model is declared twice, and both declarations follow this document:
 
 - `shim/src/zrmir.rs` — the writing side (serde types);
 - `src/zrmir/schema.zig` — the reading side (`std.json` types).
@@ -569,7 +569,7 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 | `drop` | `place`: Place, `glue`: DropGlue, `target`: BlockId, `unwind`: UnwindAction | Drop the value in `place`. |
 | `call` | see §7.7 | |
 | `assert` | `cond`: Operand, `expected`: bool, `msg`: AssertMessage, `panic`: SymbolId, `caller_location`: CallerLocation, `target`: BlockId, `unwind`: UnwindAction | Go to `target` when `cond == expected`, panic with `msg` otherwise: call `panic`, which does not return. |
-| `inline_asm` | `template`: string, `operands`: [InlineAsmOperand], `options`: string, `line_spans`: string, `destination`: BlockId?, `unwind`: UnwindAction | See §10. |
+| `inline_asm` | `template`: string, `instruction_free`: bool, `operands`: [InlineAsmOperand], `options`: string, `line_spans`: string, `destination`: BlockId?, `unwind`: UnwindAction | See §10. |
 
 **SwitchBranch** — `value`: u128 (bits), `target`: BlockId.
 
@@ -588,6 +588,8 @@ MIR statements that generate no code (`FakeRead`, `PlaceMention`, `AscribeUserTy
 The panic function of an assertion is the lang item rustc calls for its message. It takes the caller location last, and before it the `index` and the `len` of a `bounds_check`, the `required` and the `found` of a `misaligned_pointer_dereference`, or the `operand` of an `invalid_enum_construction`; for every other message the location is all it takes. An `overflow_neg` assertion, and an `overflow` one whose `op` is `add`, `sub`, `mul`, `shl` or `shr`, is not checked at all when the module's `overflow_checks` is `false`: control goes to `target`.
 
 **InlineAsmOperand** — `in_value`: Operand?, `out_place`: Place?, `raw`: string.
+
+`instruction_free` is true when the template is block comments (`/* ... */`) and white space only, so that it assembles to nothing, and every operand is a register (`in`, `out` or `inout`). Such a block is an optimisation barrier, `asm!("/*{0}*/", inout(reg) x)` for one: a code generator may lower it as what it does, which is to give every output the value of its input and go on to `destination`. The shim decides it from rustc's own template pieces, which the `template` string only renders. A `//` comment counts as an instruction, since not every assembler takes it as a comment.
 
 ### 7.7 Calls
 
@@ -646,7 +648,7 @@ Both forms take any number of modules and deal with them in parallel, on `--thre
 
 The first form ignores output options, including `--helpers` and `--helpers-from`. It reads every file and exits with `0` when all pass, printing one line per file (`ok <path>: <n> functions, <n> statics, <n> types, <n> allocs`), and with `1` after `zrust-codegen: <path>: <message>` on stderr for each file that does not. A file passes three checks:
 
-1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":12,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
+1. **Decoding.** `magic` and `version` are checked first, so a file of another version is reported as such. A canonical file starts with them (`{"magic":"ZRMIR","version":13,`), and they are read there in place; a file that starts otherwise is scanned for them by the JSON parser. Then the file is parsed strictly: an unknown or duplicate field, a missing field, an unknown tag or enum value, a value of the wrong shape or a number that does not fit its type is an error with the line, the column, the byte offset and the text around it.
 2. **Validation**, for what the shape of the data cannot express. The error names the path of the value (`functions[0].body.locals[0].ty: id 7 is out of range: ...`).
    - Every id is inside its table; block and local ids are inside their own body.
    - A symbol is of the kind its use needs: `fn` for a function, a direct callee, an intrinsic fallback, the panic function of an assertion, of an `abort` and of a `terminate` action, direct drop glue, a `function` allocation, `entry.main` and `entry.start`; `static` for a static and a `static` allocation.
@@ -734,7 +736,7 @@ For every compilation the shim encodes every codegen unit and writes the files. 
 - **Type names.** Printing a type's name was about a quarter of what encoding a unit cost, and `zrust-codegen` only needs names for what it says about a unit it fails on or that zjit refuses. So in a build (the binary form over a pipe) every type's `name` is `null`, and the shim keeps the type. `zrust-codegen` then writes a placeholder where a message names such a type, `<<zrust-type <id>>>` with the id of the type in its module. When `zrust-codegen` exits, the shim replaces each placeholder in its standard error with the name of that type in the unit the line is about: the unit whose `--in` follows `zrust-codegen: ` on that line, or on the closest such line before it for a message of several lines (`shim/src/deferred_names.rs`). A placeholder of no unit it knows is left as it is. The files of `ZRUST_KEEP_ZRMIR` and `ZRUST_ZRMIR_ONLY` are for people and for `zrust-codegen` run on its own, so they have the printed names. The objects are the same either way, which `zig build test` checks by building one program both ways.
 - **`ZRUST_ZRMIR_ONLY`.** The shim runs `zrust-codegen --check --in <files>`, keeps the files, lists them in a warning (`zrust: only ZRMIR was asked for, nothing is compiled or linked`) and lets rustc finish successfully without object files or a linked artifact. `zrust dump-zrmir <file.rs>` is this mode: it writes into `target/zrmir/<file stem>/` and prints the paths of the files.
 
-The shim stops with an error, prefixed `zrust:`, for what version 12 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
+The shim stops with an error, prefixed `zrust:`, for what version 13 cannot express: the entry point of a target whose programs do not start in a C `main(argc, argv)`, `global_asm!`, scalable vector types, a constant or a type that reached code generation unevaluated, an LLVM intrinsic without a link name, an `unsize` cast of something other than a pointer or a pointer in a wrapper, a thread-local static of another crate on a target that reaches one through a function instead of its symbol (Windows with the GNU toolchain). It also refuses `-C target-feature`, which would have to change both `target.features` and the features of single functions, and with debug info a target that takes it as CodeView, split DWARF, `-Z embed-source`, `-Z debuginfo-for-profiling` and `-Z debuginfo-compression`.
 
 ## 10. Versioning and known gaps
 
@@ -761,7 +763,9 @@ Versions so far:
 
 - **12** (T34): an `adt` says what its lanes are when it is a `#[repr(simd)]` type (`simd`). The layout of `std::simd::Simd<T, N>` says so only where `N` is a power of two; for any other `N` it is that of an aggregate, and a SIMD intrinsic on such a vector had no lanes to work on.
 
-What version 12 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
+- **13** (T40.3): `inline_asm` says whether its template assembles to nothing (`instruction_free`). zmij, which rust-analyzer formats floats with, hides values from the optimiser with such blocks, and the string forms of the template are not enough to tell one from real assembly.
+
+What version 13 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that needs it:
 
 - **A static the unit only mentions** has no type, so its size and alignment are unknown to the code generator.
 - **Unsizing casts** of a struct that holds the pointer among other fields with a size are an error in the shim.
@@ -772,7 +776,7 @@ What version 12 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that need
 - **Function pointer types** carry no signature; the ABI of an indirect call is at the call site.
 - **Function attributes** that are not carried: `naked`, instruction sets, `#[sanitize]`, `#[patchable_function_entry]`, and what only the command line says of every function (sanitizers, profiling and coverage, which also turn stack probes off; branch protection; `-Ztune-cpu`; `-Zinline-llvm`; `-Zfunction-return`; `-Ctarget-feature`, which the shim refuses).
 - **Layouts** say whether a type has values, not which variants of an enum with several of them do, so `zrust-codegen` cannot tell such a variant that cannot exist from one that can.
-- **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from.
+- **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from, except for a block that assembles to nothing (`instruction_free`).
 - **`global_asm!`** and **scalable vectors** are errors.
 - **Coverage instrumentation** is dropped.
 - **Size.** JSON is large (49 MB for the 2000-line shim crate in a debug build); a binary encoding is planned once the format settles.

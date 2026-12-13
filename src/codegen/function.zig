@@ -983,8 +983,46 @@ pub const Function = struct {
                 _ = try f.callWithScalars(try l.abiOf(abort.panic), try l.functionOf(abort.panic), &.{}, .@"unreachable");
                 _ = llvm.LLVMBuildUnreachable(l.builder);
             },
-            .inline_asm => return l.unsupported("the terminator `inline_asm`", .{}),
+            .inline_asm => |*inline_asm| try f.lowerBareAsm(inline_asm),
         }
+    }
+
+    /// Inline assembly that assembles to nothing runs as what it is: every output takes the value of its input, and
+    /// the block goes on. Anything else needs an assembler, which this code generator does not drive yet.
+    fn lowerBareAsm(f: *Function, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
+        const l = f.l;
+        if (!inline_asm.instruction_free) return l.unsupported("the terminator `inline_asm` with instructions", .{});
+        const target = inline_asm.destination orelse return l.unsupported("inline assembly that does not return", .{});
+        const values = try l.arena.alloc(Read, inline_asm.operands.len);
+        // Every input is read before any output is written: an output may be the place of another operand's input.
+        for (inline_asm.operands, values) |*operand, *value| {
+            const input = operand.in_value orelse {
+                if (operand.out_place != null) return l.unsupported("an output of inline assembly without an input", .{});
+                value.* = .nothing;
+                continue;
+            };
+            value.* = switch (try f.read(&input)) {
+                .memory => |from| copied: {
+                    const word = llvm.LLVMInt8TypeInContext(l.context);
+                    const slot = f.alloca(llvm.LLVMArrayType2(word, from.layout.size), from.layout.@"align");
+                    f.copyBytes(slot, from.address, from.layout.size);
+                    break :copied .{ .memory = .{ .address = slot, .ty = from.ty, .layout = from.layout } };
+                },
+                else => |value_read| value_read,
+            };
+        }
+        for (inline_asm.operands, values) |*operand, value| {
+            const place = operand.out_place orelse continue;
+            const into = try f.placeOf(&place);
+            const same = switch (value) {
+                .scalar => |scalar| into.layout.repr == .scalar and std.meta.eql(scalar.kind.primitive, into.layout.repr.scalar.scalar.primitive),
+                .memory => |from| from.layout.size == into.layout.size and into.layout.repr != .scalar,
+                .nothing => into.layout.size == 0,
+            };
+            if (!same) return l.unsupported("inline assembly whose output is not of its input's kind", .{});
+            try f.write(into, value);
+        }
+        _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
     }
 
     /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
