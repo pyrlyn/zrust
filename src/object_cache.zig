@@ -75,6 +75,87 @@ pub fn llvmMarkKey(auto_native_salt: *const Digest, module: []const u8) Key {
     return key(&mark_salt, module);
 }
 
+/// What `stat` says about a file's bytes. A program that rewrites a file changes its ctime, which no one but the
+/// kernel sets, and a file put in its place has another inode; so two equal stamps of one path name the same bytes.
+pub const Stamp = struct {
+    inode: u64,
+    size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+
+    /// The stamp of `path`, or null when it cannot be had: absent, unreadable, or a file system without inodes.
+    pub fn of(io: std.Io, path: []const u8) ?Stamp {
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+        if (stat.kind != .file or stat.inode == 0) return null;
+        return .{
+            .inode = @intCast(stat.inode),
+            .size = stat.size,
+            .mtime_ns = stat.mtime.nanoseconds,
+            .ctime_ns = stat.ctime.nanoseconds,
+        };
+    }
+
+    /// Whether the file was last changed long enough ago that a change in the same tick of a coarse clock as `now`
+    /// cannot go unseen by the next stat (the "racily clean" files of git).
+    pub fn settled(stamp: Stamp, now_ns: i96) bool {
+        const margin_ns = 2 * std.time.ns_per_s;
+        return @max(stamp.mtime_ns, stamp.ctime_ns) < now_ns - margin_ns;
+    }
+};
+
+/// The question a memo answers: a salt and everything it was computed from, as file paths with their stamps. Memos
+/// spare a process the reads behind a salt (`Cache.recall`): hashing the executable, and on macOS loading LLVM for its
+/// version. The answer is the very digest a process without the memo computes, so keys are unchanged.
+pub const Question = struct {
+    hash: Hash,
+
+    pub fn init(kind: []const u8) Question {
+        var question: Question = .{ .hash = Hash.init(.{}) };
+        question.part("zrust-object-cache-memo-1");
+        question.part(kind);
+        return question;
+    }
+
+    pub fn part(question: *Question, bytes: []const u8) void {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, bytes.len, .little);
+        question.hash.update(&length);
+        question.hash.update(bytes);
+    }
+
+    /// A file the answer depends on: its path and its stamp, or that there is none (`null`), which is as much a
+    /// part of the answer when a search would have found a file there first.
+    pub fn file(question: *Question, path: []const u8, stamp: ?Stamp) void {
+        question.part(path);
+        var bytes: [1 + 8 + 8 + 12 + 12]u8 = @splat(0);
+        if (stamp) |s| {
+            bytes[0] = 1;
+            std.mem.writeInt(u64, bytes[1..9], s.inode, .little);
+            std.mem.writeInt(u64, bytes[9..17], s.size, .little);
+            std.mem.writeInt(i96, bytes[17..29], s.mtime_ns, .little);
+            std.mem.writeInt(i96, bytes[29..41], s.ctime_ns, .little);
+        }
+        question.part(&bytes);
+    }
+
+    pub fn final(question: *Question) Key {
+        var digest: Digest = undefined;
+        question.hash.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+};
+
+const memo_len = 2 * Hash.digest_length;
+
+/// The bytes of a memo: the answer, then a check over the question and the answer, so that a memo cut short by a
+/// writer that died, or written by two processes at once, is no answer at all.
+fn memoBytes(question: *const Key, answer: *const Digest) [memo_len]u8 {
+    var bytes: [memo_len]u8 = undefined;
+    bytes[0..Hash.digest_length].* = answer.*;
+    bytes[Hash.digest_length..].* = hashParts(&.{ "zrust-object-cache-memo-check-1", question, answer });
+    return bytes;
+}
+
 fn hashParts(parts: []const []const u8) Digest {
     var hash = Hash.init(.{});
     for (parts) |part| {
@@ -202,6 +283,34 @@ pub const Cache = struct {
             cache.dir.writeFile(io, .{ .sub_path = name, .data = mark_data }) catch return;
         };
         _ = cache.stored.fetchAdd(1, .monotonic);
+    }
+
+    /// The answer `remember` left for `question`. Null when there is none, or it is not whole. Refreshes its time of
+    /// use, as a hit does. Not counted as a hit or miss: those count units.
+    pub fn recall(cache: *Cache, io: std.Io, question: *const Key) ?Digest {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, question);
+        var bytes: [memo_len + 1]u8 = undefined;
+        const read = cache.dir.readFile(io, name, &bytes) catch return null;
+        if (read.len != memo_len) return null;
+        const answer: Digest = read[0..Hash.digest_length].*;
+        if (!std.mem.eql(u8, read, &memoBytes(question, &answer))) return null;
+        if (comptime builtin.os.tag != .windows) {
+            cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        }
+        return answer;
+    }
+
+    /// Leaves `answer` for `question`; skipped if it cannot be written. Trimmed like any entry.
+    pub fn remember(cache: *Cache, io: std.Io, question: *const Key, answer: *const Digest) void {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, question);
+        const bytes = memoBytes(question, answer);
+        cache.dir.writeFile(io, .{ .sub_path = name, .data = &bytes }) catch |first| {
+            if (first != error.FileNotFound) return;
+            cache.dir.createDirPath(io, name[0..fanout_digits]) catch return;
+            cache.dir.writeFile(io, .{ .sub_path = name, .data = &bytes }) catch return;
+        };
     }
 
     /// A fetched object whose helper set could not be recovered is unusable. Report it as a miss.
