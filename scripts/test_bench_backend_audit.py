@@ -34,7 +34,7 @@ class BaselineAssessment(unittest.TestCase):
     def test_mixed_requires_complete_refusal_sequence(self):
         log = ("zrust-codegen: unit: LLVM, zjit refused it: cast is not supported by zjit\n"
                "zrust-codegen: unit: refused 1/1 in the unit: cast is not supported by zjit\n")
-        case = case_named("wide-cast-mixed")
+        case = case_named("inline-asm-mixed")
         self.assertTrue(harness.assessment(case, result(stderr_extra=log, native=1, llvm_compile=1), True)["passed"])
         self.assertFalse(harness.assessment(case, result(stderr_extra=log.replace("1/1", "1/2"), native=1, llvm_compile=1), True)["passed"])
 
