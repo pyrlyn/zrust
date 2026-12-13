@@ -56,6 +56,7 @@ const Known = enum {
     ctpop,
     cttz,
     cttz_nonzero,
+    exact_div,
     ptr_mask,
     ptr_offset_from,
     ptr_offset_from_unsigned,
@@ -63,6 +64,10 @@ const Known = enum {
     saturating_add,
     saturating_sub,
     size_of_val,
+    unaligned_volatile_load,
+    unaligned_volatile_store,
+    volatile_load,
+    volatile_store,
     write_bytes,
 };
 
@@ -190,6 +195,55 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
                 (if (signed) "llvm.ssub.sat" else "llvm.usub.sat");
             const kind = try site.returns(destination, .int);
             break :saturated .{ .value = l.callIntrinsic(intrinsic_name, &.{llvm.LLVMTypeOf(x.value)}, &.{ x.value, y.value }), .kind = kind };
+        },
+        .volatile_load, .unaligned_volatile_load => read: {
+            const operands = try site.operands(1);
+            const layout = try f.sized(try site.typeArg(0), "a volatile read");
+            const src = try f.scalarOf(&operands[0], .pointer);
+            if (layout.size != destination.layout.size) return l.malformed("`{s}` of {d} bytes into a place of {d}", .{ name, layout.size, destination.layout.size });
+            const from: function.Address = .{ .pointer = src.value, .alignment = if (known == .volatile_load) layout.@"align" else 1 };
+            switch (destination.layout.repr) {
+                // As rustc does: a volatile load of the value, then a plain store where the call puts it.
+                .scalar => |repr| {
+                    const loaded = llvm.LLVMBuildLoad2(b, try types.scalar(l, repr.scalar, .memory), from.pointer, "");
+                    llvm.LLVMSetAlignment(loaded, @intCast(from.alignment));
+                    llvm.LLVMSetVolatile(loaded, 1);
+                    try f.write(destination, .{ .scalar = .{ .value = types.toImmediate(l, loaded, repr.scalar), .kind = repr.scalar } });
+                },
+                else => volatileCopy(l, destination.address.pointer, from.pointer, layout.size),
+            }
+            break :read null;
+        },
+        .volatile_store, .unaligned_volatile_store => written: {
+            const operands = try site.operands(2);
+            const layout = try f.sized(try site.typeArg(0), "a volatile write");
+            const dst = try f.scalarOf(&operands[0], .pointer);
+            const alignment: u64 = if (known == .volatile_store) layout.@"align" else 1;
+            switch (try f.read(&operands[1])) {
+                .nothing => {},
+                .scalar => |value| {
+                    const stored = llvm.LLVMBuildStore(b, types.toMemory(l, value.value, value.kind), dst.value);
+                    llvm.LLVMSetAlignment(stored, @intCast(alignment));
+                    llvm.LLVMSetVolatile(stored, 1);
+                },
+                .memory => |from| {
+                    if (from.layout.size != layout.size) return l.malformed("`{s}` of a value of {d} bytes as one of {d}", .{ name, from.layout.size, layout.size });
+                    volatileCopy(l, dst.value, from.address.pointer, layout.size);
+                },
+            }
+            break :written null;
+        },
+        .exact_div => divided: {
+            const operands = try site.operands(2);
+            const x = try f.scalarOf(&operands[0], .int);
+            const y = try f.scalarOf(&operands[1], .int);
+            const kind = try site.returns(destination, .int);
+            // The caller promises no remainder, no zero divisor and no overflow, as `exactsdiv`/`exactudiv` do.
+            const value = if (x.kind.primitive.int.signed)
+                llvm.LLVMBuildExactSDiv(b, x.value, y.value, "")
+            else
+                llvm.LLVMBuildExactUDiv(b, x.value, y.value, "");
+            break :divided .{ .value = value, .kind = kind };
         },
         .ptr_offset_from, .ptr_offset_from_unsigned => distance: {
             const operands = try site.operands(2);
@@ -608,4 +662,12 @@ pub fn roundUp(l: *const Lowering, value: llvm.LLVMValueRef, alignment: llvm.LLV
     const mask = llvm.LLVMBuildSub(b, alignment, llvm.LLVMConstInt(word, 1, 0), "");
     const raised = llvm.LLVMBuildAdd(b, value, mask, "");
     return llvm.LLVMBuildAnd(b, raised, llvm.LLVMBuildNeg(b, alignment, ""), "");
+}
+
+/// A volatile `memcpy` of `size` bytes, which is how rustc reads or writes a value that is not one scalar volatilely.
+fn volatileCopy(l: *const Lowering, into: llvm.LLVMValueRef, from: llvm.LLVMValueRef, size: u64) void {
+    if (size == 0) return;
+    const word = types.pointerSized(l);
+    const volatile_flag = llvm.LLVMConstInt(llvm.LLVMInt1TypeInContext(l.context), 1, 0);
+    _ = l.callIntrinsic("llvm.memcpy", &.{ llvm.LLVMTypeOf(into), llvm.LLVMTypeOf(from), word }, &.{ into, from, llvm.LLVMConstInt(word, size, 0), volatile_flag });
 }

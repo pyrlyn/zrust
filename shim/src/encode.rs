@@ -226,6 +226,8 @@ struct Encoder<'c, 'tcx> {
     instance_abis: FxHashMap<Instance, z::FnAbiId>,
     allocs: Table<AllocId, z::GlobalAlloc>,
     symbols: Table<SymbolKey, z::Symbol>,
+    /// The types of the locals of the body being encoded, which the type of a place is worked out from.
+    local_tys: Vec<Ty>,
 }
 
 impl<'c, 'tcx> Encoder<'c, 'tcx> {
@@ -245,6 +247,7 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             instance_abis: FxHashMap::default(),
             allocs: Table::new(),
             symbols: Table::new(),
+            local_tys: Vec::new(),
         }
     }
 
@@ -1154,6 +1157,14 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
 
     fn body(&mut self, cx: &BodyCx<'_, 'tcx>) -> z::Body {
         let body = cx.body;
+        let outer = std::mem::replace(&mut self.local_tys, body.locals().iter().map(|local| local.ty).collect());
+        let encoded = self.body_of(cx);
+        self.local_tys = outer;
+        encoded
+    }
+
+    fn body_of(&mut self, cx: &BodyCx<'_, 'tcx>) -> z::Body {
+        let body = cx.body;
         z::Body {
             span: self.span(cx.original.span),
             arg_count: body.arg_locals().len() as u32,
@@ -1218,6 +1229,20 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
     }
 
     fn place(&mut self, place: &mir::Place) -> z::Place {
+        // A fixed-array subslice does not name its result type, and the code generator takes it from the module's
+        // types (`src/codegen/array_subslice.zig`): it must be there even when nothing else in the body has it.
+        if place.projection.iter().any(|elem| matches!(elem, mir::ProjectionElem::Subslice { .. })) {
+            if let Some(&start) = self.local_tys.get(place.local) {
+                let mut ty = start;
+                for elem in &place.projection {
+                    let Ok(next) = elem.ty(ty) else { break };
+                    if matches!(elem, mir::ProjectionElem::Subslice { .. }) {
+                        self.ty(next);
+                    }
+                    ty = next;
+                }
+            }
+        }
         z::Place {
             local: place.local as u32,
             projection: place
@@ -1480,8 +1505,14 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
                 unwind: self.unwind_action(cx, block, unwind),
             },
             mir::TerminatorKind::InlineAsm { template, operands, options, line_spans, destination, unwind } => {
+                let original = &cx.original.basic_blocks[BasicBlock::from_usize(block)].terminator().kind;
+                let TerminatorKind::InlineAsm { template: pieces, operands: rustc_operands, options: rustc_options, .. } = original else {
+                    self.unsupported("inline assembly of `rustc_public` that is not one in rustc's MIR")
+                };
                 z::TerminatorKind::InlineAsm {
                     template: template.clone(),
+                    instruction_free: instruction_free(pieces, rustc_operands),
+                    can_elide: rustc_options.contains(rustc_ast::InlineAsmOptions::PURE | rustc_ast::InlineAsmOptions::NOMEM),
                     operands: operands
                         .iter()
                         .map(|operand| z::InlineAsmOperand {
@@ -1871,5 +1902,41 @@ mod tests {
         }
         let lengths: Vec<usize> = keys.iter().map(|key| key.len()).chain([0]).collect();
         assert_eq!(table.finish(), lengths);
+    }
+}
+
+/// Whether inline assembly assembles to nothing: a template of comments and white space only, whose operands are all
+/// registers. For a tied output the bits pass through unchanged, but a non-elidable block still needs its
+/// optimisation barrier. Anything else in the template,
+/// a `//` comment included, which not every assembler takes as one, counts as an instruction.
+fn instruction_free(
+    template: &[rustc_ast::InlineAsmTemplatePiece],
+    operands: &[rustc_middle::mir::InlineAsmOperand<'_>],
+) -> bool {
+    use rustc_ast::InlineAsmTemplatePiece;
+    use rustc_middle::mir::InlineAsmOperand;
+    let registers = operands.iter().all(|operand| {
+        matches!(operand, InlineAsmOperand::In { .. } | InlineAsmOperand::Out { .. } | InlineAsmOperand::InOut { .. })
+    });
+    if !registers {
+        return false;
+    }
+    // A placeholder stands for a register name, which is an instruction's operand unless a comment holds it.
+    let text: String = template
+        .iter()
+        .map(|piece| match piece {
+            InlineAsmTemplatePiece::String(text) => text.as_ref(),
+            InlineAsmTemplatePiece::Placeholder { .. } => "x",
+        })
+        .collect();
+    let mut rest = text.as_str();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(comment) = rest.strip_prefix("/*") else { return false };
+        let Some(end) = comment.find("*/") else { return false };
+        rest = &comment[end + 2..];
     }
 }
