@@ -226,8 +226,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
-- Link sections, `#[used(linker)]`, protected visibility, extern-weak linkage, `-C debuginfo` with line directives only
-  and DWARF versions other than 4.
+- Link sections other than the loader's initializers, `#[used(linker)]`, protected visibility, extern-weak linkage,
+  `-C debuginfo` with line directives only and DWARF versions other than 4. An array of function pointers in
+  `__DATA,__mod_init_func` (Mach-O) or `.init_array` (ELF), as the `ctor` crate places them, is written to that
+  section (`tests/run-pass/initializers.rs`); anything else there is refused (`tests/zjit-refusals/initializer_data.rs`).
 
 What zjit compiles since T20, with the features of pyrlyn/zjit#88 (indirect calls, pair and in-memory results,
 stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local storage):

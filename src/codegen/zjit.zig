@@ -344,6 +344,16 @@ pub const Unit = struct {
         u.module.addData(sym, binding, kind, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
     }
 
+    /// Defines `sym` as entries of the loader's initializers: function pointers it calls before `main`, as the
+    /// `ctor` crate places them. Anything but whole pointers is refused, since the loader reads every 8 bytes as one.
+    pub fn initializers(u: *Unit, sym: u32, binding: object.Binding, memory: *const schema.Memory, alignment: u64, name: []const u8) codegen.Error!void {
+        const value = try u.contents(memory, alignment);
+        if (value.bytes.len == 0 or value.bytes.len % 8 != 0 or value.@"align" % 8 != 0 or value.relocs.len != value.bytes.len / 8) {
+            return u.unsupported("the static `{s}` among the initializers that is not an array of function pointers", .{name});
+        }
+        u.module.addData(sym, binding, .init_array, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
+    }
+
     /// Defines `sym` as a thread-local variable: every thread has its own copy, which starts as `memory`.
     pub fn threadLocal(u: *Unit, sym: u32, binding: object.Binding, memory: *const schema.Memory, alignment: u64) codegen.Error!void {
         const value = try u.contents(memory, alignment);
@@ -567,14 +577,30 @@ fn visibility(u: *const Unit, sym: u32, binding: object.Binding, given: schema.V
     }
 }
 
+/// The sections of the loader's initializers, as rustc names them in `#[link_section]`: zjit writes these alone among
+/// named sections (`object.SectionKind.init_array`).
+fn isInitializerSection(format: object.Format, section: []const u8) bool {
+    return switch (format) {
+        .macho => std.mem.eql(u8, section, "__DATA,__mod_init_func") or std.mem.eql(u8, section, "__DATA,__mod_init_func,mod_init_funcs"),
+        .elf => std.mem.eql(u8, section, ".init_array"),
+    };
+}
+
 fn static(u: *Unit, item: *const schema.Static) codegen.Error!void {
     const symbol = &u.source.symbols[item.symbol.index()];
     if (symbol.kind != .static) return u.malformed("the function `{s}` is defined as a static", .{symbol.name});
     if (symbol.kind.static.thread_local) try u.dynamicTls();
-    if (item.link_section) |section| return u.unsupported("the static `{s}` in the section `{s}`", .{ symbol.name, section });
+    const initializer = if (item.link_section) |section| init: {
+        if (!isInitializerSection(u.module.target.format, section) or symbol.kind.static.thread_local) {
+            return u.unsupported("the static `{s}` in the section `{s}`", .{ symbol.name, section });
+        }
+        break :init true;
+    } else false;
     // Only thin Apple ARM64 Mach-O has a proven symbol-level retention contract here.
     // ELF section-wide retention, TLS and missing definitions remain refused.
-    const keep = item.used == .linker;
+    // Every linker keeps the initializer sections whole, so a static there needs no retention of its own (on ELF,
+    // `#[used]` asks for it).
+    const keep = item.used == .linker and !initializer;
     if (keep and (u.module.target.arch != .aarch64 or u.module.target.format != .macho or symbol.kind.static.thread_local)) {
         return u.unsupported("the static `{s}` that the linker must keep", .{symbol.name});
     }
@@ -585,6 +611,8 @@ fn static(u: *Unit, item: *const schema.Static) codegen.Error!void {
     const sym = try u.symbolOf(item.symbol);
     if (symbol.kind.static.thread_local) {
         try u.threadLocal(sym, binding, &item.init.memory, item.init.@"align");
+    } else if (initializer) {
+        try u.initializers(sym, binding, &item.init.memory, item.init.@"align", symbol.name);
     } else {
         try u.data(sym, binding, item.init.mutable, &item.init.memory, item.init.@"align");
     }

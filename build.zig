@@ -1618,6 +1618,15 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
+    // The initializer section takes function pointers alone.
+    const initializer = addZrustRustc(b, "refuse a static of data among the initializers under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/initializer_data.rs"), flags);
+    initializer.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    initializer.addArg("-o");
+    _ = initializer.addOutputFileArg("initializer_data");
+    initializer.expectStdErrMatch("among the initializers that is not an array of function pointers is not supported by zjit");
+    initializer.expectExitCode(1);
+    step.dependOn(&initializer.step);
+
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
