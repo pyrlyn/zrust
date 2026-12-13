@@ -3537,8 +3537,45 @@ const Body = struct {
                 try b.callScalars(.{ .symbol = abort.panic }, &.{}, .@"unreachable");
                 try b.deadEnd();
             },
-            .inline_asm => return b.unsupported("the terminator `inline_asm`", .{}),
+            .inline_asm => |*inline_asm| try b.lowerBareAsm(inline_asm),
         }
+    }
+
+    /// A pure, nomem comment-only block needs no barrier; its tied outputs take their inputs unchanged.
+    fn lowerBareAsm(b: *Body, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
+        if (!inline_asm.instruction_free) return b.unsupported("the terminator `inline_asm` with instructions", .{});
+        if (!inline_asm.can_elide) return b.unsupported("an inline assembly optimization barrier", .{});
+        const target = inline_asm.destination orelse return b.unsupported("inline assembly that does not return", .{});
+        const values = try b.u.arena.alloc(Read, inline_asm.operands.len);
+        // Every input is read before any output is written: an output may be the place of another operand's input.
+        for (inline_asm.operands, values) |*operand, *value| {
+            const input = operand.in_value orelse {
+                if (operand.out_place != null) return b.unsupported("an output of inline assembly without an input", .{});
+                value.* = .nothing;
+                continue;
+            };
+            value.* = switch (try b.read(&input)) {
+                .memory => |from| copied: {
+                    const copy: Place = .{ .addr = try b.slot(from.layout.size, from.layout.@"align"), .ty = from.ty, .layout = from.layout };
+                    try b.write(copy, .{ .memory = from });
+                    break :copied .{ .memory = copy };
+                },
+                else => |value_read| value_read,
+            };
+        }
+        for (inline_asm.operands, values) |*operand, value| {
+            const place = operand.out_place orelse continue;
+            const into = try b.placeOf(&place);
+            const same = switch (value) {
+                .scalar => |scalar| into.layout.repr == .scalar and std.meta.eql(scalar.kind.primitive, into.layout.repr.scalar.scalar.primitive),
+                .memory => |from| from.layout.size == into.layout.size and from.layout.repr != .scalar and into.layout.repr != .scalar or
+                    from.layout.repr == .scalar and into.layout.repr == .scalar and std.meta.eql(from.layout.repr.scalar.scalar.primitive, into.layout.repr.scalar.scalar.primitive),
+                .nothing => into.layout.size == 0,
+            };
+            if (!same) return b.unsupported("inline assembly whose output is not of its input's kind", .{});
+            try b.write(into, value);
+        }
+        try b.jump(target);
     }
 
     fn lowerReturn(b: *Body) codegen.Error!void {
@@ -4551,7 +4588,7 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, exact_div, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
         const known = std.meta.stringToEnum(Known, name) orelse return b.simdByLanes(call, name);
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
@@ -4559,7 +4596,7 @@ const Body = struct {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
             .bitreverse, .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val => 1,
-            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
+            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .exact_div, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -4606,6 +4643,18 @@ const Body = struct {
                     return b.unsupported("a pointer mask in a non-default address space", .{});
                 }
                 try b.write(destination, .{ .scalar = .{ .v = try b.arith(.@"and", ptr.v, mask.v), .kind = kind } });
+            },
+            .exact_div => {
+                // A 128-bit integer is two halves in memory: refused, as for `saturating_*`.
+                const first = try b.read(&args[0]);
+                if (first == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const left = try b.scalarIn(first, .int);
+                const right = try b.scalarOf(&args[1], .int);
+                const info = try b.intInfo(left.kind);
+                // The caller promises an exact quotient and a divisor that is neither zero nor an overflowing -1, so
+                // the plain division of the `Div` operator gives it.
+                const quotient = if (info.bits == 64 and !info.signed) (try b.udiv(left.v, right.v))[0] else try b.arith(.sdiv, left.v, right.v);
+                try b.write(destination, .{ .scalar = .{ .v = quotient, .kind = left.kind } });
             },
             .saturating_add, .saturating_sub => {
                 // As for the bit counts below: a 128-bit integer is two halves in memory, which `saturating` is not
