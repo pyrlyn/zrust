@@ -354,9 +354,8 @@ const Ty = enum {
     }
 };
 
-/// Layout evidence for each ABI register. Only exact direct scalar stack values
-/// participate in the new packed path; existing cast/pair paths retain their refusal
-/// when narrow, and cannot mix with a new packed stack argument.
+/// Layout evidence for each ABI register. Exact direct scalars and the halves of scalar pairs participate in the
+/// packed path; cast paths retain their refusal when narrow, and cannot mix with a packed stack argument.
 const ArgShape = struct {
     narrow: bool = false,
     stack_known: bool = true,
@@ -1442,7 +1441,7 @@ const Body = struct {
 
     /// Apple ARM64 stack placement is now available for exact named direct
     /// scalars. Leave all other targets and register-only signatures unchanged.
-    /// Do not infer a packed width from a cast or a scalar pair's components.
+    /// Do not infer a packed width from a cast.
     fn stackMetas(b: *Body, tys: []const Ty, shapes: []const ArgShape, sret_apart: bool) codegen.Error![]const ir.ArgAbi {
         if (b.u.module.target.arch != .aarch64 or b.u.module.target.format != .macho) return &.{};
         var gp: usize = 0;
@@ -1469,7 +1468,7 @@ const Body = struct {
             }
             metas.?[i] = shape.meta;
         }
-        if (metas != null and legacy_spill) return b.unsupported("mixing packed named stack arguments with an unproven cast or pair layout", .{});
+        if (metas != null and legacy_spill) return b.unsupported("mixing packed named stack arguments with an unproven cast layout", .{});
         return metas orelse &.{};
     }
 
@@ -1477,24 +1476,36 @@ const Body = struct {
     /// outer type or a rounded integer register used for an aggregate cast.
     fn directShape(b: *const Body, arg: *const schema.ArgAbi, kind: schema.Scalar) ArgShape {
         const layout = b.u.layoutOf(arg.layout);
-        const bytes: u64, const meta: ir.ArgAbi = switch (kind.primitive) {
+        const bytes, const meta = scalarShape(kind) orelse return .legacy(narrowInt(kind));
+        if (layout.size != bytes or layout.@"align" != bytes) return .legacy(narrowInt(kind));
+        return .{ .narrow = meta.narrow(), .meta = meta };
+    }
+
+    /// A half of a scalar pair: rustc passes it as an argument of its own scalar type, so on the stack it takes that
+    /// type's natural size and alignment, as a direct scalar does.
+    fn pairHalfShape(kind: schema.Scalar) ArgShape {
+        _, const meta = scalarShape(kind) orelse return .legacy(narrowInt(kind));
+        return .{ .narrow = meta.narrow(), .meta = meta };
+    }
+
+    /// The natural size of a scalar and how a stack argument of it is read; null for one without a proven shape.
+    fn scalarShape(kind: schema.Scalar) ?struct { u64, ir.ArgAbi } {
+        return switch (kind.primitive) {
             .bool => .{ 1, .{ .width = .w8 } },
             .int => |int| switch (int.bits) {
                 8 => .{ 1, .{ .width = .w8, .signed = int.signed } },
                 16 => .{ 2, .{ .width = .w16, .signed = int.signed } },
                 32 => .{ 4, .{ .width = .w32, .signed = int.signed } },
                 64 => .{ 8, .{} },
-                else => return .legacy(narrowInt(kind)),
+                else => null,
             },
-            .pointer => |ptr| if (ptr.address_space == 0) .{ word, .{} } else return .legacy(false),
+            .pointer => |ptr| if (ptr.address_space == 0) .{ word, .{} } else null,
             .float => |float| switch (float.format) {
                 .f32 => .{ 4, .{} },
                 .f64 => .{ 8, .{} },
-                else => return .legacy(false),
+                else => null,
             },
         };
-        if (layout.size != bytes or layout.@"align" != bytes) return .legacy(narrowInt(kind));
-        return .{ .narrow = meta.narrow(), .meta = meta };
     }
 
     /// Whether a scalar is a 128-bit integer, which lives in memory as two halves.
@@ -1630,8 +1641,8 @@ const Body = struct {
                             } else _ = try b.paramOf(.i64, .legacy(narrowInt(half)));
                         }
                     } else {
-                        _ = try b.paramOf(try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
-                        _ = try b.paramOf(try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
+                        _ = try b.paramOf(try b.tyOf(pair.a), pairHalfShape(pair.a));
+                        _ = try b.paramOf(try b.tyOf(pair.b), pairHalfShape(pair.b));
                     }
                 },
                 .cast => |cast| for (0..cast.count) |_| {
@@ -4081,8 +4092,8 @@ const Body = struct {
                     }
                 } else {
                     const first, const second = try b.loadPair(place.addr, pair);
-                    try args.addOf(arena, first.v, try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
-                    try args.addOf(arena, second.v, try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
+                    try args.addOf(arena, first.v, try b.tyOf(pair.a), pairHalfShape(pair.a));
+                    try args.addOf(arena, second.v, try b.tyOf(pair.b), pairHalfShape(pair.b));
                 }
             },
             .cast => |cast| {

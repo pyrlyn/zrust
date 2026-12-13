@@ -214,8 +214,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
-  size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
-  mixed shapes are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
+  size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
+  pairs, each at its own scalar's size and alignment (`tests/support/wide-pair-abi.sh` checks `&str`, `Option<u32>`,
+  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc). Narrow cast stack layouts,
+  and a cast spilled beside a packed argument, are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
   half that would, or whose other half is a float.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.

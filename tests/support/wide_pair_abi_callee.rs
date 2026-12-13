@@ -29,11 +29,18 @@ pub fn pair_flagged(before: u64, flagged: Flagged) -> u128 {
     before as u128 ^ if flagged.0 { flagged.1 } else { !flagged.1 }
 }
 
-// Each signature fits the six argument registers of x86-64, where zjit still refuses a wide pair on the stack.
+// Each signature with a 128-bit half fits the six argument registers of x86-64, where zjit still refuses a wide
+// pair on the stack.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn pair_tail(tail: Tail, scale: i64) -> Option<i128> {
     if scale == 0 { None } else { Some(tail.0.wrapping_mul(scale as i128) ^ tail.1 as i128) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn pair_stack(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, small: Option<i8>, mixed: Mixed, tail: u8) -> u64 {
+    stack_digest(a, b, c, line, flag, small, mixed, tail)
 }
 
 #[unsafe(no_mangle)]

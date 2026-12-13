@@ -11,6 +11,7 @@ unsafe extern "Rust" {
     fn pair_flagged(before: u64, flagged: Flagged) -> u128;
     fn pair_tail(tail: Tail, scale: i64) -> Option<i128>;
     fn pair_option(after: Option<i128>, scale: i64) -> Option<i128>;
+    fn pair_stack(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, small: Option<i8>, mixed: Mixed, tail: u8) -> u64;
 }
 
 fn main() {
@@ -39,5 +40,14 @@ fn main() {
     let after = black_box(wide.rotate_right(29) as i128);
     assert!(unsafe { pair_option(Some(after), scale) } == Some(after.wrapping_mul(scale as i128)));
     assert!(unsafe { pair_option(black_box(None), scale) }.is_none());
+    let words = black_box(["alpha", "beta", "gamma"]);
+    for (line, flag, small, mixed, tail) in [
+        (Some(4_000_000_001), Flag(true, 0xfedc), Some(-7), Mixed(-2.5, 0x8000_0001), 0xff),
+        (None, Flag(false, 1), None, Mixed(f64::MAX, 0), 0),
+    ] {
+        let expected = stack_digest(words[0], words[1], words[2], line, flag, small, mixed, tail);
+        let got = unsafe { pair_stack(words[0], words[1], words[2], black_box(line), black_box(flag), black_box(small), black_box(mixed), black_box(tail)) };
+        assert!(got == expected);
+    }
     println!("wide Rust pair interop ok");
 }
