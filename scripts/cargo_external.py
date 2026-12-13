@@ -20,10 +20,17 @@ RUST_ANALYZER = dict(
 
 def create(root: Path, source: Path):
     """A copy of the pinned checkout at `source`, without its `.git`. Refuses any other commit or local change."""
-    head = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+    # The path goes to git as its working directory, never as an argument, and must be the top of a checkout:
+    # git would otherwise answer for a repository around it.
+    source = Path(source).resolve(strict=True)
+    def git(*command):
+        return subprocess.check_output(["git", *command], cwd=source, text=True).strip()
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != source:
+        raise ValueError(f"{source} is not the top of a git checkout")
+    head = git("rev-parse", "HEAD")
     if head != RUST_ANALYZER["commit"]:
         raise ValueError(f"{source} is at {head}, not the pinned {RUST_ANALYZER['commit']}")
-    if subprocess.check_output(["git", "-C", source, "status", "--porcelain"], text=True).strip():
+    if git("status", "--porcelain"):
         raise ValueError(f"{source} has local changes")
     shutil.copytree(source, root, ignore=shutil.ignore_patterns(".git", "target"), symlinks=True)
 

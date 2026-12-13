@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -113,6 +114,21 @@ class CargoTrials(unittest.TestCase):
                                (b"rust-analyzer 0.0.0\n", "-zr1"), (b"", "")]:
             with self.assertRaises(RuntimeError):
                 cargo_external.check_version(stdout, marker)
+
+    def test_external_source_is_the_pinned_checkout_itself(self):
+        import cargo_external
+        repo = self.root / "repo"
+        (repo / "sub").mkdir(parents=True)
+        (repo / "sub" / "f").write_text("x")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q", str(repo)], check=True)
+        subprocess.run([*git, "-C", str(repo), "add", "."], check=True)
+        subprocess.run([*git, "-C", str(repo), "commit", "-qm", "c"], check=True)
+        with self.assertRaisesRegex(ValueError, "not the pinned"):
+            cargo_external.create(self.root / "copy", repo)
+        with self.assertRaisesRegex(ValueError, "not the top"):
+            cargo_external.create(self.root / "copy", repo / "sub")
+        self.assertFalse((self.root / "copy").exists())
 
     def test_breakpoint_resolved_by_location(self):
         import cargo_external
