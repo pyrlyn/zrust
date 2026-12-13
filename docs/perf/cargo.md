@@ -14,7 +14,7 @@ through 0ee5af53a7c168678a1d4cd807707eb6807d7d99 (Tokio and cross)
 to eeb89088247a0816525d3653e29e97798e4e4826 (additional functional checks).
 No compiler sources changed in T37. [Host record](t37/baseline-host.json) includes artifact hashes.
 
-Use a new temporary directory. The example assumes rustup 1.100.1 and the pinned nightly are
+Use an absent result directory under the system temporary directory. Only pass a trusted local build to --base. Forge executable and backend checksums are pinned for macOS arm64. The example assumes rustup 1.100.1 and the pinned nightly are
 installed, and starts in the T37 checkout. Leave room for temporary builds. Large is opt-in.
 
 ```sh

@@ -55,3 +55,20 @@ class CargoTrials(unittest.TestCase):
         rows = [dict(case="cli", tool="zrust", profile="debug", step="body", rc=rc, ms=10, total={})
                 for rc in (0, 1)]
         self.assertNotIn("ms", next(runner.summary(rows)))
+
+    def test_only_new_temporary_outputs(self):
+        from argparse import ArgumentTypeError
+        self.assertEqual(runner.output_path(self.root / "trial"), self.root.resolve() / "trial")
+        for path in (self.root / "../other", "/etc/results"):
+            with self.assertRaises(ArgumentTypeError):
+                runner.output_path(path)
+
+    def test_unverified_forge_is_rejected(self):
+        (self.root / "bin").mkdir()
+        (self.root / "bin/forge").write_text("unknown")
+        with self.assertRaises(ValueError):
+            runner.verify_forge(self.root.resolve())
+
+    def test_timings(self):
+        text = "time: 0.005; rss: 42MB  run_linker\ntime: 1.234; rss: 10MB  parse_crate"
+        self.assertEqual(runner.phases(text), [["0.005", "run_linker"]])

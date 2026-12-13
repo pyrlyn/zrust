@@ -88,13 +88,11 @@ def setup(tool, args, root):
                CARGO_HOME=str(root / "cargo"), CARGO_NET_OFFLINE="true", RUSTC=str(rc))
     if args.sdk:
         env["SDKROOT"] = args.sdk
-    if tool in ("zrust", "base", "custom"):
+    if tool in ("zrust", "base"):
         prefix = args.base if tool == "base" else ROOT / "zig-out"
         env.update(RUSTC=str(prefix / "bin/zrust-rustc"), ZRUST_RUSTC=str(rc),
                    ZRUST_BACKEND_AUDIT="1", ZRUST_INCREMENTAL="always",
                    ZRUST_CACHE_VERBOSE=str(root / "reuse"))
-    if tool == "custom":
-        cargo = args.custom
     if args.cross and tool in ("zrust", "base"):
         env["ZRUST_OBJECT_CACHE"] = str(storage / "objects")
     if args.trace:
@@ -105,6 +103,19 @@ def setup(tool, args, root):
                    FORGE_BACKEND=str(args.forge / "backend/librustc_codegen_forge.dylib"))
         cargo = args.forge / "bin/forge"
     return cargo, env
+
+
+def phases(text):
+    result = []
+    for line in text.splitlines():
+        if not line.startswith("time:"):
+            continue
+        fields = line.split()
+        if len(fields) >= 3 and fields[-1] in {
+            "codegen_crate", "codegen_to_LLVM_IR", "link_binary", "run_linker", "link_crate", "link", "total"
+        }:
+            result.append([fields[1].rstrip(";"), fields[-1]])
+    return result
 
 
 def observe(log, reuse):
@@ -129,7 +140,7 @@ def observe(log, reuse):
     return dict(rebuilt=artifacts, audit=backend_audit.summarize(entries if active and len(entries) <= len(artifacts) else []),
                 replay_possible=bool(entries and (not active or len(entries) > len(artifacts))),
                 cache=counts(reuse), warnings=[s[:200] for s in text.splitlines() if "forge: warning:" in s],
-                phases=re.findall(r"time:\s+([\d.]+).*?\s(codegen_crate|codegen_to_LLVM_IR|link_binary|run_linker|link_crate|link|total)$", text, re.M))
+                phases=phases(text))
 
 
 def verify(binary, expected, env, root):
@@ -188,7 +199,10 @@ def trial(args, root, case, profile, tool, index):
             return
         if step == "second":
             row["target"] = disk(storage / "second")
-        binary = Path(env["CARGO_TARGET_DIR"]) / profile / "probe"
+        target = storage / ("second" if step == "second" else "target")
+        binary = target / ("release" if profile == "release" else "debug") / "probe"
+        if binary.resolve(strict=True) != binary or not binary.is_file():
+            raise RuntimeError("expected a regular binary in the disposable target")
         row.update(verify(binary, expected, env, root))
         yield row
     if args.check and index == 0:
@@ -223,22 +237,47 @@ def summary(rows):
         yield result
 
 
+def output_path(name):
+    requested = Path(name)
+    if ".." in requested.parts or not re.fullmatch(r"[A-Za-z0-9._-]+", requested.name):
+        raise argparse.ArgumentTypeError("expected a new directory name without traversal")
+    parent = requested.parent.resolve(strict=True)
+    roots = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
+    if not any(parent.is_relative_to(root) for root in roots):
+        raise argparse.ArgumentTypeError("output must be inside a temporary directory")
+    return parent / requested.name
+
+
+def verify_forge(root):
+    # The manifest is shipped alongside the executable, so check the actual
+    # files against independent hashes from the pinned arm64 release.
+    files = {
+        "bin/forge": "c86887921f09b6483533945a908d5934efc00e293037da102b6cc72492177906",
+        "backend/librustc_codegen_forge.dylib": "043f9a98e17dcc913c08a1428507797ef8a827dbae4cc24a73f3776b9edcb797",
+    }
+    for name, digest in files.items():
+        path = root / name
+        if (path.resolve() != path or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise ValueError(f"unexpected arm64 Forge v0.2.0 payload: {name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=output_path, required=True)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--cases", nargs="+", default=["cli", "workspace"], choices=["cli", "workspace", "tokio", "large"])
     parser.add_argument("--profiles", nargs="+", default=["debug", "release"], choices=["debug", "release"])
     parser.add_argument("--tools", nargs="+", default=["nightly", "zrust"],
-                        choices=["nightly", "zrust", "stable", "forge", "base", "custom"])
-    for opt in ("forge", "base", "custom"):
+                        choices=["nightly", "zrust", "stable", "forge", "base"])
+    for opt in ("forge", "base"):
         parser.add_argument("--" + opt, type=lambda p: Path(p).resolve())
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--cross", action="store_true", help="empty second target and shared local object store")
     parser.add_argument("--same-sources", action="store_true", help="with --cross, keep original absolute source paths")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    if args.runs < 1 or any(t in args.tools and not getattr(args, t) for t in ("forge", "base", "custom")):
+    if args.runs < 1 or any(t in args.tools and not getattr(args, t) for t in ("forge", "base")):
         parser.error("positive runs and paths for selected external tools required")
     if args.same_sources and not args.cross:
         parser.error("--same-sources requires --cross")
@@ -248,10 +287,16 @@ def main():
         parser.error("trace requires nightly")
     args.sdk = bench_tokio.sdkroot()
     args.stock = Path(bench_tokio.toolchain_rustc(bench_tokio.NIGHTLY_TOOLCHAIN)).with_name("cargo")
-    args.out.mkdir(parents=True, exist_ok=False)
+    if args.forge:
+        verify_forge(args.forge)
+    if args.base:
+        driver = args.base / "bin/zrust-rustc"
+        if driver.resolve() != driver or not driver.is_file() or not os.access(driver, os.X_OK):
+            parser.error("expected a built ZRust installation")
+    args.out.mkdir(mode=0o700, exist_ok=False)
     meta = dict(revision=command("git", "rev-parse", "HEAD"), host=command("uname", "-sm"),
                 linker=command("ld", "-v") if sys.platform != "darwin" else
-                subprocess.getoutput("ld -v").splitlines()[0], versions={}, tools={})
+                subprocess.run(["ld", "-v"], text=True, capture_output=True).stderr.splitlines()[0], versions={}, tools={})
     for channel in [bench_tokio.NIGHTLY_TOOLCHAIN] + ([STABLE] if set(args.tools) & {"forge", "stable"} else []):
         rc = Path(bench_tokio.toolchain_rustc(channel))
         meta["versions"][channel] = [command(rc, "-vV"), command(rc.with_name("cargo"), "-Vv")]
@@ -268,7 +313,9 @@ def main():
     for i, path in enumerate(paths):
         for subdir in ("bin", "lib", "backend"):
             for file in (path / subdir).glob("*"):
-                if file.is_file():
+                if path == args.forge and file.name not in ("forge", "librustc_codegen_forge.dylib"):
+                    continue
+                if file.is_file() and not file.is_symlink():
                     meta["tools"][f"{i}/{subdir}/{file.name}"] = [file.stat().st_size, hashlib.sha256(file.read_bytes()).hexdigest()]
     (args.out / "host.json").write_text(json.dumps(meta, indent=2) + "\n")
     rows = []
