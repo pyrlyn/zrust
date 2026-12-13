@@ -130,6 +130,29 @@ class CargoTrials(unittest.TestCase):
             cargo_external.create(self.root / "copy", repo / "sub")
         self.assertFalse((self.root / "copy").exists())
 
+    def test_external_source_excludes_ignored_inputs(self):
+        import cargo_external
+        repo = self.root / "repo"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (repo / ".gitignore").write_text(".cargo/\ntarget/\n")
+        (repo / "file with spaces.txt").write_text("pinned")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "pinned"], check=True)
+        for directory in (".cargo", "target"):
+            ignored = repo / directory
+            ignored.mkdir()
+            (ignored / "config.toml").write_text("local, not pinned")
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        destination = self.root / "copy"
+        with patch.dict(cargo_external.RUST_ANALYZER, commit=commit):
+            cargo_external.create(destination, repo)
+        self.assertEqual((destination / "file with spaces.txt").read_text(), "pinned")
+        self.assertTrue((destination / ".gitignore").exists())
+        for directory in (".git", ".cargo", "target"):
+            self.assertFalse((destination / directory).exists())
+
     def test_breakpoint_resolved_by_location(self):
         import cargo_external
         file, line, function = cargo_external.RUST_ANALYZER["breakpoint"]

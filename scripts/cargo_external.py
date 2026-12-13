@@ -1,4 +1,5 @@
 """External workspaces for scripts/bench_cargo.py, pinned by commit. See docs/perf/cargo.md."""
+import os
 from pathlib import Path
 import re
 import shutil
@@ -32,7 +33,15 @@ def create(root: Path, source: Path):
         raise ValueError(f"{source} is at {head}, not the pinned {RUST_ANALYZER['commit']}")
     if git("status", "--porcelain"):
         raise ValueError(f"{source} has local changes")
-    shutil.copytree(source, root, ignore=shutil.ignore_patterns(".git", "target"), symlinks=True)
+    # Copy only paths tracked by the pinned commit. Git status omits ignored files, which must
+    # not sneak in and change the benchmark (e.g. a locally ignored .cargo/config.toml).
+    tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", head], cwd=source)
+    root.mkdir()
+    for raw in tracked.split(b"\0")[:-1]:
+        relative = os.fsdecode(raw)
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, destination, follow_symlinks=False)
 
 
 def sequence(root: Path, edits: int):
