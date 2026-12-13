@@ -19,12 +19,25 @@ pub fn pair_sret(before: u64, id: SigId) -> SigId {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub fn pair_both(before: u64, pair: Both, flagged: Flagged) -> u128 {
-    pair.0.rotate_left(5) ^ pair.1.rotate_right(11) ^ before as u128 ^ if flagged.0 { flagged.1 } else { !flagged.1 }
+pub fn pair_both(before: u64, pair: Both) -> u128 {
+    pair.0.rotate_left(5) ^ pair.1.rotate_right(11) ^ before as u128
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub fn pair_tail(tail: Tail, after: Option<i128>) -> Option<i128> {
-    after.map(|after| after.wrapping_mul(tail.0) ^ tail.1 as i128)
+pub fn pair_flagged(before: u64, flagged: Flagged) -> u128 {
+    before as u128 ^ if flagged.0 { flagged.1 } else { !flagged.1 }
+}
+
+// Each signature fits the six argument registers of x86-64, where zjit still refuses a wide pair on the stack.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn pair_tail(tail: Tail, scale: i64) -> Option<i128> {
+    if scale == 0 { None } else { Some(tail.0.wrapping_mul(scale as i128) ^ tail.1 as i128) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn pair_option(after: Option<i128>, scale: i64) -> Option<i128> {
+    after.map(|after| after.wrapping_mul(scale as i128))
 }

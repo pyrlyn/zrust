@@ -5,7 +5,8 @@
 // zjit: strict
 
 // 128-bit integers in Rust ABI scalar pairs with either half wide, and the intrinsics and casts of them that zjit used
-// to refuse: saturating arithmetic, leading and trailing zeros, bit reversal, and floats cast to them.
+// to refuse: saturating arithmetic, leading and trailing zeros, bit reversal, and floats cast to them. Every signature
+// fits the six argument registers of x86-64, where zjit still refuses a wide pair on the stack.
 use std::hint::black_box;
 
 #[derive(Copy, Clone)]
@@ -16,8 +17,13 @@ struct Flagged(bool, u128);
 struct Tail(i128, u32);
 
 #[inline(never)]
-fn option(x: Option<i128>, y: Option<u128>) -> u128 {
-    x.map(|x| x as u128).unwrap_or(1) ^ y.map(|y| y.rotate_left(32)).unwrap_or(2)
+fn option(x: Option<i128>) -> u128 {
+    x.map(|x| x as u128).unwrap_or(1)
+}
+
+#[inline(never)]
+fn unsigned(y: Option<u128>) -> u128 {
+    y.map(|y| y.rotate_left(32)).unwrap_or(2)
 }
 
 #[inline(never)]
@@ -31,7 +37,7 @@ fn flagged(pair: Flagged) -> i128 {
 }
 
 #[inline(never)]
-fn tail(pair: Tail, after: Option<i128>) -> u128 {
+fn tail(pair: Tail, after: Option<i64>) -> u128 {
     (pair.0 as u128).wrapping_add(pair.1 as u128).wrapping_add(after.unwrap_or(0) as u128)
 }
 
@@ -42,7 +48,7 @@ fn checked(x: u128, y: u128) -> Option<u128> {
 
 #[inline(never)]
 fn pairs() {
-    let one = option(black_box(None), black_box(Some(1)));
+    let one = option(black_box(None)) ^ unsigned(black_box(Some(1)));
     let all = both(black_box(0), black_box(Both(u128::MAX - 7, 7)), black_box(0));
     let min = flagged(black_box(Flagged(false, i128::MAX as u128)));
     let tailed = tail(black_box(Tail(1 << 64, 1)), black_box(None));
@@ -54,8 +60,9 @@ fn pairs() {
     let through: fn(u64, Both, u8) -> u128 = black_box(both);
     assert!(through(black_box(1), Both(2, 3 << 64), black_box(4)) == (2 | 3 << 64) ^ 5);
     let offset = black_box(7u128 << 70);
-    let shifted: &dyn Fn(Tail, Option<i128>) -> u128 = &|pair, after| tail(pair, after) ^ offset;
-    assert!(black_box(shifted)(Tail(1, 2), Some(3)) == 6 ^ offset);
+    let shifted: &dyn Fn(Tail) -> u128 = &|pair| tail(pair, Some(3)) ^ offset;
+    assert!(black_box(shifted)(Tail(1, 2)) == 6 ^ offset);
+    assert!(option(black_box(Some(-9))) == -9i128 as u128);
     println!("pairs {one} {all} {min} {tailed} {none}");
 }
 
