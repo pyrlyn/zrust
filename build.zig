@@ -144,6 +144,16 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
+    // The runner's repair of the unwind info JITLink loses (src/jit_unwind.zig).
+    const jit_unwind_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/jit_unwind.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(jit_unwind_tests).step);
+
     // The driver's choice of the crates rustc compiles incrementally.
     const incremental_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -260,7 +270,21 @@ pub fn build(b: *std.Build) void {
     addLlvmOnDemandTests(b, test_step, codegen, target);
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
-    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        test_step.dependOn(addJitModeTest(b));
+        // With debug info: a panic across an rlib's codegen units, and LLDB at a source line of JIT-ed code.
+        const debug_unwind = b.addSystemCommand(&.{"sh"});
+        debug_unwind.addFileArg(b.path("tests/support/jit-debug-unwind.sh"));
+        debug_unwind.addFileArg(b.graph.path(.install_bin, "zrust"));
+        debug_unwind.addFileArg(b.path("tests/jit/unwind_dep.rs"));
+        debug_unwind.addFileArg(b.path("tests/jit/unwind_main.rs"));
+        debug_unwind.step.dependOn(b.getInstallStep());
+        debug_unwind.has_side_effects = true;
+        debug_unwind.expectStdOutEqual("jit debug and unwind ok\n");
+        debug_unwind.expectExitCode(0);
+        b.step("test-jit-debug-unwind", "Check JIT mode with debug info: unwinding across codegen units, LLDB breakpoints").dependOn(&debug_unwind.step);
+        test_step.dependOn(&debug_unwind.step);
+    }
     test_step.dependOn(addIncrementalHelpersTest(b));
 
     const helpers = b.addSystemCommand(&.{"sh"});
@@ -1130,6 +1154,21 @@ fn addLlvmOnDemandTests(
     segregation.expectExitCode(0);
     b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
     step.dependOn(&segregation.step);
+
+    if (b.graph.host.result.os.tag == .macos) {
+        const salt_memo = b.addSystemCommand(&.{"sh"});
+        salt_memo.addFileArg(b.path("tests/support/salt-memo.sh"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        salt_memo.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+        salt_memo.step.dependOn(b.getInstallStep());
+        salt_memo.has_side_effects = true;
+        salt_memo.expectStdErrMatch(dump_warning);
+        salt_memo.expectStdOutMatch("salt memo ok");
+        salt_memo.expectExitCode(0);
+        b.step("test-salt-memo", "Recall cache salts only while the files and environment they came from are unchanged").dependOn(&salt_memo.step);
+        step.dependOn(&salt_memo.step);
+    }
 
     const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
     lone_version.addFileArg(lone);
