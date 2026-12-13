@@ -19,7 +19,7 @@ use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{Lto, OutputFilenames};
+use rustc_session::config::{Lto, OptLevel, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
@@ -62,6 +62,8 @@ const SIZE_FILE_ENV: &str = "ZRUST_CRATE_SIZE_FILE";
 const BODY_SIZE: usize = 100;
 /// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
 const BACKEND_ENV: &str = "ZRUST_BACKEND";
+/// The value of `ZRUST_BACKEND` that only the shim knows: zjit alone for debug crates, `auto` for the others.
+const DEBUG_BACKEND: &str = "zjit-debug";
 /// The file in an incremental session directory that says which ZRust made its work products.
 const IDENTITY_FILE: &str = "zrust-backend-identity";
 /// How rustc is told which code generator to load; the `zrust` driver passes the shim's path with it.
@@ -124,6 +126,25 @@ impl CodegenBackend for ZrustBackend {
                  (Cargo: `lto = false`)"
             ));
         }
+        if zjit_debug(tcx.sess) && tcx.sess.opts.optimize != OptLevel::No {
+            // The opt level of a debug crate is the project's own choice (rust-analyzer's dev profile optimizes eight
+            // of its dependencies), so it is said, not hidden, that zjit compiles it as it compiles every debug crate.
+            // Straight to the standard error, as Cargo passes it on: a dependency's `--cap-lints allow` silences
+            // every warning of rustc's own.
+            let name = tcx.crate_name(LOCAL_CRATE);
+            // A build script is always `build_script_build`: the package says whose it is.
+            let package = std::env::var("CARGO_PKG_NAME")
+                .ok()
+                .filter(|package| package.replace('-', "_") != name.as_str())
+                .map(|package| format!(" of package `{package}`"))
+                .unwrap_or_default();
+            eprintln!(
+                "warning: zrust: `{name}`{package} asks for `-C opt-level={}`; under {BACKEND_ENV}={DEBUG_BACKEND} zjit \
+                 compiles it unoptimized",
+                opt_level_name(tcx.sess.opts.optimize)
+            );
+        }
+        let backend = codegen_backend(tcx.sess);
 
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
         record_size(tcx, codegen_units);
@@ -255,7 +276,13 @@ impl CodegenBackend for ZrustBackend {
             });
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
+        let backend_env = |command: &mut Command| {
+            if let Some(backend) = backend {
+                command.env(BACKEND_ENV, backend);
+            }
+        };
         let helper_args = |command: &mut Command| {
+            backend_env(command);
             command.arg("--helpers").arg(&helpers);
             if let Some(previous) = &previous_helpers {
                 command.arg("--helpers-from").arg(previous);
@@ -278,7 +305,10 @@ impl CodegenBackend for ZrustBackend {
                 }
             });
             if zrmir_only {
-                run_codegen(&codegen, |command| command.arg("--threads").arg(&count).arg("--check").arg("--in").args(zrmirs))
+                run_codegen(&codegen, |command| {
+                    backend_env(command);
+                    command.arg("--threads").arg(&count).arg("--check").arg("--in").args(zrmirs)
+                })
                     .err()
                     .map(|output| format!("zrust: {} rejected the ZRMIR{output}", codegen.display()))
             } else {
@@ -288,7 +318,7 @@ impl CodegenBackend for ZrustBackend {
                     command
                 })
                 .err()
-                .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
+                .map(|output| format!("zrust: {} could not compile the crate `{}`{output}", codegen.display(), tcx.crate_name(LOCAL_CRATE)))
             }
         } else {
             // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
@@ -323,7 +353,7 @@ impl CodegenBackend for ZrustBackend {
                 Ok((status, reports)) => Some(format!(" ({status}):\n{}", resolve(reports.trim_end()))),
                 Err(output) => Some(output),
             }
-            .map(|output| format!("zrust: {} could not compile the crate{output}", codegen.display()))
+            .map(|output| format!("zrust: {} could not compile the crate `{}`{output}", codegen.display(), tcx.crate_name(LOCAL_CRATE)))
         };
         drop(threads);
 
@@ -709,8 +739,37 @@ fn report_cache(line: &str) {
     let _ = file.and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
 }
 
+/// Whether `ZRUST_BACKEND=zjit-debug` makes this crate zjit's alone. Cargo does not tell rustc its profile, so debug
+/// assertions stand for it: on in the dev and test profiles and their per-package overrides, off in release, in
+/// bench and in the build scripts of a release build.
+pub(crate) fn zjit_debug(sess: &Session) -> bool {
+    sess.opts.debug_assertions && std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND)
+}
+
+/// The `ZRUST_BACKEND` this crate's `zrust-codegen` gets in place of `zjit-debug`, which it does not know; `None`
+/// leaves it what the environment says.
+fn codegen_backend(sess: &Session) -> Option<&'static str> {
+    if std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND) {
+        Some(if zjit_debug(sess) { "zjit" } else { "auto" })
+    } else {
+        None
+    }
+}
+
 fn is_set(variable: &str) -> bool {
     std::env::var_os(variable).is_some_and(|value| !value.is_empty())
+}
+
+/// How `-C opt-level` spells a level.
+fn opt_level_name(level: OptLevel) -> &'static str {
+    match level {
+        OptLevel::No => "0",
+        OptLevel::Less => "1",
+        OptLevel::More => "2",
+        OptLevel::Aggressive => "3",
+        OptLevel::Size => "s",
+        OptLevel::SizeMin => "z",
+    }
 }
 
 fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
