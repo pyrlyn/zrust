@@ -3607,7 +3607,9 @@ const Body = struct {
             .ignore => 0,
             .direct => |kind| if (isFloat(kind)) return b.malformed("a function the compiler calls takes a float", .{}) else 1,
             .pair => |pair| if (isFloat(pair.a) or isFloat(pair.b)) return b.malformed("a function the compiler calls takes a float", .{}) else 2,
-            .cast, .indirect, .wide, .vector => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
+            // The source of an invalid enum, as a `u128`, in two registers; the caller gives both halves.
+            .wide => if (try b.wideNeedsPadding(count)) return b.unsupported("a 128-bit integer passed to a function the compiler calls after an odd register", .{}) else 2,
+            .cast, .indirect, .vector => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return b.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
         const pad = try b.padFor(fn_abi, unwind);
@@ -3645,7 +3647,11 @@ const Body = struct {
                 try args.append(b.u.arena, (try b.scalarOf(&misaligned.required, .int)).v);
                 try args.append(b.u.arena, (try b.scalarOf(&misaligned.found, .int)).v);
             },
-            .invalid_enum_construction => |*invalid| try args.append(b.u.arena, (try b.scalarOf(&invalid.operand, .int)).v),
+            // rustc widens the value to a `u128`, which is two halves in memory.
+            .invalid_enum_construction => |*invalid| {
+                const value = try b.read(&invalid.operand);
+                if (try b.wideIn(value)) |wide| try args.appendSlice(b.u.arena, &wide.halves) else try args.append(b.u.arena, (try b.scalarIn(value, .int)).v);
+            },
             else => {},
         }
         try args.append(b.u.arena, try b.locationOf(&assert.caller_location));

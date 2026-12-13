@@ -1,0 +1,460 @@
+{
+  "units": 872,
+  "zjit": 805,
+  "llvm": 67,
+  "coverage": 92.31651376146789,
+  "first_reasons": [
+    [
+      "an integer of 128 bits",
+      17
+    ],
+    [
+      "the static `_` in the section `_`",
+      14
+    ],
+    [
+      "passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)",
+      11
+    ],
+    [
+      "the ZRMIR is inconsistent: a value that is not a scalar where one belongs",
+      11
+    ],
+    [
+      "mixing packed named stack arguments with an unproven cast or pair layout",
+      6
+    ],
+    [
+      "the intrinsic `volatile_load`",
+      3
+    ],
+    [
+      "the intrinsic `cttz` of a 128-bit integer",
+      2
+    ],
+    [
+      "an inline assembly optimization barrier",
+      1
+    ],
+    [
+      "the cast `float_to_int` to a 128-bit integer",
+      1
+    ],
+    [
+      "the intrinsic `ctlz` of a 128-bit integer",
+      1
+    ]
+  ],
+  "llvm_crates": [
+    [
+      "hir_ty",
+      13
+    ],
+    [
+      "hir_def",
+      7
+    ],
+    [
+      "hir_ide",
+      5
+    ],
+    [
+      "ide",
+      4
+    ],
+    [
+      "hir_expand",
+      3
+    ],
+    [
+      "lsp_server",
+      3
+    ],
+    [
+      "rust_analyzer",
+      3
+    ],
+    [
+      "base_db",
+      2
+    ],
+    [
+      "hir",
+      2
+    ],
+    [
+      "ide_assists",
+      2
+    ],
+    [
+      "ide_completion",
+      2
+    ],
+    [
+      "ide_db",
+      2
+    ],
+    [
+      "notify",
+      2
+    ],
+    [
+      "gen_lsp_types",
+      1
+    ],
+    [
+      "oorandom",
+      1
+    ],
+    [
+      "parser",
+      1
+    ],
+    [
+      "petgraph",
+      1
+    ],
+    [
+      "project_model",
+      1
+    ],
+    [
+      "ra_ap_rustc_pattern_analysis",
+      1
+    ],
+    [
+      "rayon",
+      1
+    ],
+    [
+      "rayon_core",
+      1
+    ],
+    [
+      "span",
+      1
+    ],
+    [
+      "stdx",
+      1
+    ],
+    [
+      "syntax",
+      1
+    ],
+    [
+      "tracing_core",
+      1
+    ],
+    [
+      "tracing_log",
+      1
+    ],
+    [
+      "tracing_tree",
+      1
+    ],
+    [
+      "tt",
+      1
+    ],
+    [
+      "url",
+      1
+    ],
+    [
+      "zmij",
+      1
+    ]
+  ],
+  "incomplete_refusal_units": 0,
+  "orphan_details": 0,
+  "reported_units": 67,
+  "refusals": 616,
+  "units_by_reason_count": [
+    [
+      1,
+      46
+    ],
+    [
+      2,
+      14
+    ],
+    [
+      3,
+      3
+    ],
+    [
+      4,
+      2
+    ],
+    [
+      6,
+      1
+    ],
+    [
+      9,
+      1
+    ]
+  ],
+  "freed_by_fixed": 0,
+  "reasons": [
+    {
+      "reason": "an integer of 128 bits",
+      "refusals": 132,
+      "units": 23,
+      "freed_alone": 13,
+      "crates": [
+        "hir",
+        "hir_def",
+        "hir_ide",
+        "hir_ty",
+        "ide",
+        "ide_assists",
+        "oorandom",
+        "ra_ap_rustc_pattern_analysis",
+        "rayon"
+      ],
+      "crates_freed_alone": [
+        "oorandom",
+        "ra_ap_rustc_pattern_analysis",
+        "rayon"
+      ],
+      "coverage_if_fixed": 93.80733944954129
+    },
+    {
+      "reason": "passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)",
+      "refusals": 126,
+      "units": 19,
+      "freed_alone": 7,
+      "crates": [
+        "gen_lsp_types",
+        "hir",
+        "hir_def",
+        "hir_expand",
+        "hir_ide",
+        "hir_ty",
+        "ide_assists",
+        "project_model",
+        "tracing_core",
+        "tracing_log",
+        "tracing_tree",
+        "url"
+      ],
+      "crates_freed_alone": [
+        "tracing_core",
+        "tracing_log",
+        "tracing_tree",
+        "url"
+      ],
+      "coverage_if_fixed": 93.11926605504587
+    },
+    {
+      "reason": "the ZRMIR is inconsistent: a value that is not a scalar where one belongs",
+      "refusals": 65,
+      "units": 16,
+      "freed_alone": 9,
+      "crates": [
+        "hir_ty",
+        "ide",
+        "ide_completion",
+        "lsp_server",
+        "notify",
+        "parser",
+        "span",
+        "syntax",
+        "tt"
+      ],
+      "crates_freed_alone": [
+        "notify",
+        "parser",
+        "syntax",
+        "tt"
+      ],
+      "coverage_if_fixed": 93.34862385321101
+    },
+    {
+      "reason": "mixing packed named stack arguments with an unproven cast or pair layout",
+      "refusals": 59,
+      "units": 14,
+      "freed_alone": 6,
+      "crates": [
+        "gen_lsp_types",
+        "hir_def",
+        "hir_expand",
+        "hir_ty",
+        "ide",
+        "ide_completion",
+        "project_model",
+        "rust_analyzer"
+      ],
+      "crates_freed_alone": [
+        "rust_analyzer"
+      ],
+      "coverage_if_fixed": 93.0045871559633
+    },
+    {
+      "reason": "the static `_` in the section `_`",
+      "refusals": 168,
+      "units": 14,
+      "freed_alone": 5,
+      "crates": [
+        "base_db",
+        "hir_def",
+        "hir_expand",
+        "hir_ty",
+        "ide_db",
+        "span"
+      ],
+      "crates_freed_alone": [
+        "base_db",
+        "ide_db"
+      ],
+      "coverage_if_fixed": 92.88990825688073
+    },
+    {
+      "reason": "the intrinsic `cttz` of a 128-bit integer",
+      "refusals": 11,
+      "units": 4,
+      "freed_alone": 2,
+      "crates": [
+        "hir_def",
+        "hir_ide",
+        "hir_ty",
+        "ide"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.54587155963303
+    },
+    {
+      "reason": "the intrinsic `ctlz` of a 128-bit integer",
+      "refusals": 6,
+      "units": 3,
+      "freed_alone": 1,
+      "crates": [
+        "hir_def",
+        "hir_ide",
+        "hir_ty"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.43119266055047
+    },
+    {
+      "reason": "the intrinsic `volatile_load`",
+      "refusals": 3,
+      "units": 3,
+      "freed_alone": 2,
+      "crates": [
+        "lsp_server",
+        "rayon_core",
+        "stdx"
+      ],
+      "crates_freed_alone": [
+        "stdx"
+      ],
+      "coverage_if_fixed": 92.54587155963303
+    },
+    {
+      "reason": "the cast `float_to_int` to a 128-bit integer",
+      "refusals": 5,
+      "units": 2,
+      "freed_alone": 1,
+      "crates": [
+        "hir_ty",
+        "petgraph"
+      ],
+      "crates_freed_alone": [
+        "petgraph"
+      ],
+      "coverage_if_fixed": 92.43119266055047
+    },
+    {
+      "reason": "an inline assembly optimization barrier",
+      "refusals": 9,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "passing `_`, which is not a scalar, directly",
+      "refusals": 26,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v4i32`",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v8i16`",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "the intrinsic `ctlz_nonzero` of a 128-bit integer",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "hir_ty"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "the intrinsic `saturating_add` of a 128-bit integer",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "hir_ty"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "the intrinsic `saturating_sub` of a 128-bit integer",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "hir_ty"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    },
+    {
+      "reason": "the intrinsic `volatile_store`",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "rayon_core"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 92.31651376146789
+    }
+  ]
+}
