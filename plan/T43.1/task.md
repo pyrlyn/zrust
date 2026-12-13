@@ -26,4 +26,4 @@ Execution plan:
    LLVM helper objects).
 4. Write the report with the raw summaries under `docs/perf/data/t43/`.
 
-Check: `python3 -m unittest scripts/test_zjit_coverage.py`; the report's numbers come from the committed summaries.
+Check: `python3 -m unittest discover -s scripts -p test_zjit_coverage.py`; the report's numbers come from the committed summaries.
