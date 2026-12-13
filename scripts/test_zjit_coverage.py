@@ -60,6 +60,22 @@ class CoverageFixtures(unittest.TestCase):
         self.assertEqual(result["incomplete_refusal_units"], 0)
         self.assertEqual(result["reported_units"], 1)
 
+    def test_crates_of_units(self):
+        self.assertEqual(zjit_coverage.crate_of("/t/debug/deps/memchr-0123abcd4567ef89.memchr.5f1e-cgu.0.rcgu.zrmir"), "memchr")
+        self.assertEqual(zjit_coverage.crate_of("hir_ty.hir_ty.501a0a809594ca4c-cgu.07.rcgu.zrmir"), "hir_ty")
+        self.assertEqual(zjit_coverage.crate_of("build_script_build-1234abcd.x-cgu.0.rcgu.zrmir"), "build_script_build")
+        one, two = "zrust-codegen: /d/a-0123abcd.a.1-cgu.0.rcgu.zrmir: ", "zrust-codegen: /d/b-4567cdef.b.2-cgu.3.rcgu.zrmir: "
+        log = (one + "LLVM, zjit refused it: " + ATOMIC + "\n" + one + "refused 1/2 in the unit: " + ATOMIC + "\n"
+               + one + "refused 2/2 in the unit: " + CAST + "\n" + two + "LLVM, zjit refused it: " + CAST + "\n"
+               + two + "refused 1/1 in the unit: " + CAST + "\n")
+        result = summary(log)
+        self.assertEqual(result["llvm_crates"], [("a", 1), ("b", 1)])
+        by_reason = {r["reason"]: r for r in result["reasons"]}
+        cast = by_reason["the cast `float_to_int`"]
+        self.assertEqual((cast["crates"], cast["crates_freed_alone"]), (["a", "b"], ["b"]))
+        atomic = by_reason["the intrinsic `atomic_*`"]
+        self.assertEqual((atomic["crates"], atomic["crates_freed_alone"]), (["a"], []))
+
     def test_cli_gate_accepts_complete_and_rejects_incomplete(self):
         command = [sys.executable, str(Path(zjit_coverage.__file__)), "--json", "--require-full-refusals"]
         for log, expected in ((NATIVE, 0), (FALLBACK + detail(1, 1, ATOMIC), 0),
