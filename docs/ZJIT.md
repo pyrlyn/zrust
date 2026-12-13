@@ -204,7 +204,8 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   inline assembly other than comments-only register blocks (tied outputs take their inputs; one that is not `pure,
   nomem` is a compiler barrier, written as the call of the single-thread fence helper that `compiler_fence(SeqCst)`
   calls, so it needs `--helpers`) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
-  for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
+  for exact 16-byte 4×32 and 2×64 integer/float vectors, the integer vectors of 8×8, 1×64, 4×16 and 2×32 lanes
+  (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), single-result C/Rust calls and signatures. Other vector
   layouts and sret/pair-vector combinations are refused.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
   lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
@@ -274,9 +275,11 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   type where it is not: rustc lays `std::simd::Simd<u8, 3>` out as three bytes, an aggregate without the padding of a
   vector, and such a vector is in memory lane after lane like any other (`simd` of an `adt` in the ZRMIR;
   `tests/run-pass/simd_odd_lanes.rs` for the LLVM lowering of the same). The register forms of Apple's AArch64 are used where they apply and fall
-  back to this where they do not. On AArch64 the LLVM intrinsics `llvm.aarch64.neon.umaxp.v16i8` (`vpmaxq_u8`) and
-  `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) are built the same way. `tests/run-pass/simd_lanes.rs` and
-  `tests/run-pass/neon_bytes.rs` compare every one with the operation done on arrays. With these a build of tokio's
+  back to this where they do not. On AArch64 the LLVM intrinsics `llvm.aarch64.neon.umaxp.v16i8` (`vpmaxq_u8`),
+  `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) and `llvm.aarch64.neon.sqdmulh` of `v4i16`, `v8i16`, `v2i32` and `v4i32`
+  (`vqdmulh(q)_s16` / `_s32`, which zmij writes digits with) are built the same way. `tests/run-pass/simd_lanes.rs`,
+  `tests/run-pass/neon_bytes.rs` and `tests/run-pass/neon_d_vectors.rs` compare every one with the operation done on
+  arrays. With these a build of tokio's
   tests has no codegen unit left for LLVM (`docs/perf/2026-12-t33-simd-lanes.md`).
 - Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
   wide pointers.

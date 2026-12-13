@@ -1342,6 +1342,8 @@ const Body = struct {
                 if (i.bits == 64 and vector.count == 1 and layout.size == 8) break :ints .{ .v2i64, .i64x1 };
                 if (i.bits == 8 and vector.count == 16 and layout.size == 16) break :ints .{ .v2i64, .i8x16 };
                 if (i.bits == 16 and vector.count == 8 and layout.size == 16) break :ints .{ .v2i64, .i16x8 };
+                if (i.bits == 16 and vector.count == 4 and layout.size == 8) break :ints .{ .v2i64, .i16x4 };
+                if (i.bits == 32 and vector.count == 2 and layout.size == 8) break :ints .{ .v2i64, .i32x2 };
                 return null;
             },
             .float => |f| if (f.format == .f32 and vector.count == 4 and layout.size == 16) .{ .v4f32, null } else if (f.format == .f64 and vector.count == 2 and layout.size == 16) .{ .v2f64, null } else return null,
@@ -4461,6 +4463,10 @@ const Body = struct {
         if (b.u.module.target.arch == .aarch64) {
             if (std.mem.eql(u8, name, "llvm.aarch64.neon.umaxp.v16i8")) return b.neonPairwiseMax(call, name);
             if (std.mem.eql(u8, name, "llvm.aarch64.neon.tbl1.v16i8")) return b.neonTable(call, name);
+            const sqdmulh = "llvm.aarch64.neon.sqdmulh.";
+            if (std.mem.startsWith(u8, name, sqdmulh)) for ([_][]const u8{ "v4i16", "v8i16", "v2i32", "v4i32" }) |shape| {
+                if (std.mem.eql(u8, name[sqdmulh.len..], shape)) return b.neonDoublingMulHigh(call, name);
+            };
         }
         if (!std.mem.eql(u8, name, "llvm.aarch64.isb") or b.u.module.target.arch != .aarch64) {
             return b.unsupported("the LLVM intrinsic `{s}`", .{name});
@@ -5828,6 +5834,32 @@ const Body = struct {
             // All ones where `l < r`: bytes, so the difference keeps its sign.
             const less = try b.arith(.sar, try b.arith(.sub, l, r), try made.get(b, 63));
             try b.storeLane(out, lane, try b.arith(.xor, l, try b.arith(.@"and", try b.arith(.xor, l, r), less)));
+        }
+        const target = call.target orelse return b.deadEnd();
+        try b.jump(target);
+    }
+
+    /// `vqdmulh(q)_s16` / `vqdmulh(q)_s32`: in each lane, the high half of twice the product of the two signed lanes,
+    /// `(x * y) >> (bits - 1)`. Only `MIN * MIN` goes past the lane, and saturates to `MAX`.
+    fn neonDoublingMulHigh(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        if (call.args.len != 2) return b.malformed("`{s}` is passed {d} values", .{ name, call.args.len });
+        const x = try b.lanesIn(&call.args[0], name);
+        const y = try b.lanesIn(&call.args[1], name);
+        const out = try b.lanesOf(try b.placeOf(&call.destination), name);
+        try b.sameLanes(x, y, name);
+        try b.sameLanes(x, out, name);
+        if (x.stride != 2 and x.stride != 4) return b.malformed("`{s}` of lanes that are neither 16 nor 32 bits", .{name});
+        // Both lanes extended as signed, so their product, of at most 62 bits and a sign, fits a register.
+        const signed: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = x.bits(), .signed = true } }, .valid_range = null };
+        const xs = try b.loadLanes(x, signed);
+        const ys = try b.loadLanes(y, signed);
+        var made: Made = .{};
+        const max = try made.get(b, (@as(u64, 1) << @intCast(x.bits() - 1)) - 1);
+        for (xs, ys, 0..) |l, r, lane| {
+            const high = try b.arith(.sar, try b.arith(.mul, l, r), try made.get(b, x.bits() - 1));
+            // All ones where `high` is past `MAX`; then `high ^ (high ^ MAX)`, which is `MAX`.
+            const over = try b.arith(.sar, try b.arith(.sub, max, high), try made.get(b, 63));
+            try b.storeLane(out, lane, try b.arith(.xor, high, try b.arith(.@"and", try b.arith(.xor, high, max), over)));
         }
         const target = call.target orelse return b.deadEnd();
         try b.jump(target);
