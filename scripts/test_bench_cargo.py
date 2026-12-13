@@ -34,7 +34,7 @@ class CargoTrials(unittest.TestCase):
         with patch.dict(os.environ, RUSTC_WRAPPER="cache", CARGO_PROFILE_DEV_DEBUG="0",
                         CARGO_BUILD_BUILD_DIR="elsewhere", FORGE_STORE="/shared"), patch.object(
                             runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
-            _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False), self.root)
+            _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False, cross=False), self.root)
         self.assertEqual(env["RUSTUP_TOOLCHAIN"], "channel-host")
         self.assertEqual(env["CARGO_TARGET_DIR"], str(self.root / "storage/target"))
         for key in ("RUSTC_WRAPPER", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_BUILD_DIR", "FORGE_STORE"):

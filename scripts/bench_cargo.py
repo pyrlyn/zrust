@@ -95,7 +95,7 @@ def setup(tool, args, root):
                    ZRUST_CACHE_VERBOSE=str(root / "reuse"))
     if tool == "custom":
         cargo = args.custom
-    if getattr(args, "cross", False) and tool in ("zrust", "base"):
+    if args.cross and tool in ("zrust", "base"):
         env["ZRUST_OBJECT_CACHE"] = str(storage / "objects")
     if args.trace:
         env["CARGO_LOG"] = "cargo::util::rustc=trace"
@@ -122,7 +122,11 @@ def observe(log, reuse):
     active = bool(reuse.stat().st_size)
     if not artifacts:
         text = ""
-    return dict(rebuilt=artifacts, audit=backend_audit.summarize(entries if active else []),
+    elif active and len(entries) > len(artifacts):
+        # No way to match stderr to crates after a partial replay. Retain the
+        # replay flag, and avoid treating the old provider totals as live.
+        text = ""
+    return dict(rebuilt=artifacts, audit=backend_audit.summarize(entries if active and len(entries) <= len(artifacts) else []),
                 replay_possible=bool(entries and (not active or len(entries) > len(artifacts))),
                 cache=counts(reuse), warnings=[s[:200] for s in text.splitlines() if "forge: warning:" in s],
                 phases=re.findall(r"time:\s+([\d.]+).*?\s(codegen_crate|codegen_to_LLVM_IR|link_binary|run_linker|link_crate|link|total)$", text, re.M))
@@ -168,7 +172,8 @@ def trial(args, root, case, profile, tool, index):
     for step, expected, flags in steps:
         if step == "second":
             # Different absolute source and output paths, identical source bytes and store.
-            project = Path(shutil.copytree(project, root / "second"))
+            if not args.same_sources:
+                project = Path(shutil.copytree(project, root / "second"))
             env["CARGO_TARGET_DIR"] = str(storage / "second")
         reuse.write_text("")
         argv = [cargo, "build", *common, "--message-format=json-render-diagnostics", *release, *flags]
@@ -190,8 +195,9 @@ def trial(args, root, case, profile, tool, index):
         if profile == "debug" and sys.platform == "darwin":
             check = subprocess.run(["xcrun", "lldb", "-b", "-o", "breakpoint set -f main.rs -l 3",
                                     str(binary)], capture_output=True, text=True, timeout=30)
+            resolved = bool(re.search(r"main[.]rs:3(?:\D|$)", check.stdout))
             yield dict(case=case, tool=tool, profile=profile, step="breakpoint", round=index,
-                       rc=int(check.returncode != 0 or "main.rs:3" not in check.stdout), total={})
+                       rc=int(check.returncode != 0 or not resolved), total={})
         for action, options in [("test", release), ("build", [] if release else ["--release"])]:
             reuse.write_text("")
             row = measure([cargo, action, *common, *options, "--message-format=json-render-diagnostics"],
@@ -228,11 +234,14 @@ def main():
     for opt in ("forge", "base", "custom"):
         parser.add_argument("--" + opt, type=lambda p: Path(p).resolve())
     parser.add_argument("--trace", action="store_true")
-    parser.add_argument("--cross", action="store_true")
+    parser.add_argument("--cross", action="store_true", help="empty second target and shared local object store")
+    parser.add_argument("--same-sources", action="store_true", help="with --cross, keep original absolute source paths")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     if args.runs < 1 or any(t in args.tools and not getattr(args, t) for t in ("forge", "base", "custom")):
         parser.error("positive runs and paths for selected external tools required")
+    if args.same_sources and not args.cross:
+        parser.error("--same-sources requires --cross")
     if args.cross and (args.check or set(args.tools) - {"base", "zrust", "forge"}):
         parser.error("cross requires cache-capable tools without --check")
     if args.trace and set(args.tools) & {"forge", "stable"}:
@@ -246,12 +255,16 @@ def main():
     for channel in [bench_tokio.NIGHTLY_TOOLCHAIN] + ([STABLE] if set(args.tools) & {"forge", "stable"} else []):
         rc = Path(bench_tokio.toolchain_rustc(channel))
         meta["versions"][channel] = [command(rc, "-vV"), command(rc.with_name("cargo"), "-Vv")]
+    meta["command"] = dict(runs=args.runs, cases=args.cases, profiles=args.profiles, tools=args.tools,
+                           cross=args.cross, same_sources=args.same_sources, trace=args.trace, check=args.check)
     paths = [ROOT / "zig-out"]
     if args.base:
         paths.append(args.base)
     if args.forge:
         paths.append(args.forge)
         meta["forge"] = json.loads((args.forge / "manifest.json").read_text())
+        if (meta["forge"]["git_sha"], meta["forge"]["version"]) != ("3d67651fed3d7c99d6664f549d66b2c7a3504063", "v0.2.0"):
+            parser.error("expected the pinned v0.2.0 release")
     for i, path in enumerate(paths):
         for subdir in ("bin", "lib", "backend"):
             for file in (path / subdir).glob("*"):
