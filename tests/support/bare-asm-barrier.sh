@@ -44,6 +44,8 @@ grep -Fq 'inline assembly optimization barrier' "$work/strict.log"
 test ! -s "$work/strict.o"
 # With them, the barrier is the call of the single-thread fence helper, as `compiler_fence(SeqCst)` is.
 ZRUST_BACKEND=zjit "$codegen" --in "$module" --out "$work/fenced.o" --helpers "$work/helpers.o" 2>"$work/fenced.log" || { cat "$work/fenced.log" >&2; exit 1; }
-nm "$work/fenced.o" | grep -q 'U _*__zrust_atomic_singlethreadfence_seq_cst$'
-nm "$work/helpers.o" | grep -q 'T _*__zrust_atomic_singlethreadfence_seq_cst$'
+fence=__zrust_atomic_singlethreadfence_seq_cst
+# Undefined in the unit; defined in the helper object, weak where the LLVM provider writes it (ELF).
+nm "$work/fenced.o" | grep -Eq " U _?$fence\$" || { echo "the unit does not call $fence:" >&2; nm "$work/fenced.o" >&2; exit 1; }
+nm "$work/helpers.o" | grep -Eq " [TtWw] _?$fence\$" || { echo "the helper object does not define $fence:" >&2; nm "$work/helpers.o" >&2; exit 1; }
 printf '%s\n' 'bare asm barrier ok'
