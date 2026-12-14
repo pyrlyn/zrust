@@ -1,0 +1,44 @@
+#!/bin/sh
+# Comments-only asm must not turn into plain copies when it can affect memory.
+set -eu
+driver=$1
+codegen=$2
+source=$3
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+unset ZRUST_OBJECT_CACHE ZRUST_BACKEND ZRUST_BACKEND_AUDIT
+ZRUST_ZRMIR_ONLY=1 "$driver" rustc "$source" --crate-type=lib --edition=2024 -Cpanic=abort -Ccodegen-units=1 -O --out-dir "$work" 2>"$work/dump.log" || { cat "$work/dump.log" >&2; exit 1; }
+for candidate in "$work"/*.zrmir; do
+    if grep -q 'barrier_with_output' "$candidate"; then
+        module=$candidate
+        break
+    fi
+done
+test -n "${module:-}"
+ZRUST_BACKEND=llvm "$codegen" --in "$module" --out "$work/optimized.ll" --emit=llvm-ir
+grep -Fq 'asm sideeffect "", "~{memory}"' "$work/optimized.ll"
+grep -Fq 'asm sideeffect "", "r,~{memory}"' "$work/optimized.ll"
+grep -Fq 'store i64 11' "$work/optimized.ll"
+grep -Fq 'store i64 22' "$work/optimized.ll"
+# Run the backend selection with an unoptimized module so auto actually tries zjit first.
+mkdir "$work/unoptimized"
+ZRUST_ZRMIR_ONLY=1 "$driver" rustc "$source" --crate-type=lib --edition=2024 -Cpanic=abort -Ccodegen-units=1 --out-dir "$work/unoptimized" 2>"$work/dump.log" || { cat "$work/dump.log" >&2; exit 1; }
+module=
+for candidate in "$work/unoptimized"/*.zrmir; do
+    if grep -q 'barrier_with_output' "$candidate"; then
+        module=$candidate
+        break
+    fi
+done
+test -n "$module"
+ZRUST_BACKEND=auto ZRUST_BACKEND_AUDIT=1 "$codegen" --in "$module" --out "$work/auto.o" 2>"$work/auto.log"
+grep -Fq 'llvm_compile=1' "$work/auto.log"
+test -s "$work/auto.o"
+# Strict zjit cannot reproduce the effects and must not emit an object from ordinary copies.
+if ZRUST_BACKEND=zjit "$codegen" --in "$module" --out "$work/strict.o" 2>"$work/strict.log"; then
+    echo 'strict zjit silently removed an inline assembly optimization barrier' >&2
+    exit 1
+fi
+grep -Fq 'inline assembly optimization barrier' "$work/strict.log"
+test ! -s "$work/strict.o"
+printf '%s\n' 'bare asm barrier ok'

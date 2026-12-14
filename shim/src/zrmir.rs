@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 pub const MAGIC: &str = "ZRMIR";
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 pub type FileId = u32;
 pub type SpanId = u32;
@@ -954,6 +954,10 @@ pub enum TerminatorKind {
     },
     InlineAsm {
         template: String,
+        /// The template assembles to nothing and every operand is a register (§10 of `docs/ZRMIR.md`).
+        instruction_free: bool,
+        /// Only a pure, nomem block may be replaced by ordinary copies without an optimization barrier.
+        can_elide: bool,
         operands: Vec<InlineAsmOperand>,
         options: String,
         line_spans: String,

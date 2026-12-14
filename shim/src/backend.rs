@@ -15,6 +15,7 @@ use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_data_structures::jobserver::{self, Acquired};
+use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
@@ -225,7 +226,10 @@ impl CodegenBackend for ZrustBackend {
         // A dump keeps the names of the types for its readers; a build prints only those a report needs.
         let naming = if keep { encode::TypeNaming::Printed } else { encode::TypeNaming::Deferred };
         let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
-            let encoded = rustc_public::rustc_internal::run(tcx, || {
+            // Without visible paths: they come from `visible_parent_map`, which walks the modules of every crate, so
+            // a unit that printed one would depend on the public items of all of them, and a new `pub fn` anywhere
+            // upstream would recompile every unit. rustc's own code generators name items by their definition paths too.
+            let encoded = rustc_public::rustc_internal::run(tcx, || with_no_visible_paths!({
                 let mut shared = encode::CrateCache::new(naming);
                 for (position, &(index, tracking)) in fresh_units.iter().enumerate() {
                     let cgu = &codegen_units[index];
@@ -252,7 +256,7 @@ impl CodegenBackend for ZrustBackend {
                     let methods = allocator_shim_contents(tcx, *kind);
                     each(fresh_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
                 }
-            });
+            }));
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
         let helper_args = |command: &mut Command| {
@@ -621,6 +625,9 @@ fn save_work_products(
     work_products
 }
 
+/// How long a crate waits for the tokens a jobserver it cannot ask without blocking says are free.
+const TOKEN_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// The threads `zrust-codegen` may run, and the jobserver tokens that pay for all of them but the first.
 struct Threads {
     count: usize,
@@ -654,10 +661,36 @@ fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
             Ok(Some(token)) => tokens.push(token),
             Ok(None) => break,
             // A jobserver of inherited pipes cannot be asked without blocking (Cargo's on macOS). It says how many
-            // tokens it has, which another process may take first, so `acquire` may wait for the next to come back.
+            // tokens it has, but another process may take them first, and a blocking `acquire` then waits for one to
+            // come back: crates that each hold some tokens while waiting for more never give any back, and the whole
+            // build stops. So the tokens are asked for through a helper thread and waited for only briefly.
             Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
                 let free = client.available().unwrap_or(0).min(wanted - tokens.len());
-                tokens.extend((0..free).map_while(|_| client.acquire().ok()));
+                if free == 0 {
+                    break;
+                }
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let Ok(helper) = client.into_helper_thread(move |token| {
+                    let _ = sender.send(token);
+                }) else {
+                    break;
+                };
+                for _ in 0..free {
+                    helper.request_token();
+                }
+                let deadline = std::time::Instant::now() + TOKEN_WAIT;
+                while tokens.len() < wanted {
+                    let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                    match receiver.recv_timeout(left) {
+                        Ok(Ok(token)) => tokens.push(token),
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                // Dropping the helper cancels the requests still pending; a token it took meanwhile is one all the
+                // same, and one past `wanted` goes back to the jobserver when it is dropped here.
+                drop(helper);
+                tokens.extend(receiver.try_iter().filter_map(Result::ok));
+                tokens.truncate(wanted);
                 break;
             }
             // Fewer threads are a slower build, not a wrong one.

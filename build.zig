@@ -106,14 +106,23 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    jit.root_module.addImport("llvm_c", llvm_c.createModule());
-    jit.root_module.addLibraryPath(.{ .cwd_relative = llvm.lib_dir });
-    jit.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
-    jit.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
-    b.installArtifact(jit);
-    b.getInstallStep().dependOn(&b.addInstallArtifact(jit, .{
+    // It links what it runs itself, on zjit's executable memory: no LLVM.
+    jit.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    // The GDB JIT interface's symbols, without debug info: a debug map stab of them misleads LLDB (src/jit/gdb_jit.zig).
+    const gdb_jit = b.addObject(.{
+        .name = "gdb_jit",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/jit/gdb_jit.zig"), .target = target, .optimize = optimize, .strip = true }),
+    });
+    jit.root_module.addObject(gdb_jit);
+    const install_jit = b.addInstallArtifact(jit, .{});
+    const install_jit_ld = b.addInstallArtifact(jit, .{
         .dest_sub_path = b.fmt("zrust-jit-ld{s}", .{target.result.exeFileExt()}),
-    }).step);
+    });
+    b.getInstallStep().dependOn(&install_jit.step);
+    b.getInstallStep().dependOn(&install_jit_ld.step);
+    const jit_step = b.step("jit", "Build only the JIT mode's runner and linker (zrust-jit, zrust-jit-ld)");
+    jit_step.dependOn(&install_jit.step);
+    jit_step.dependOn(&install_jit_ld.step);
 
     const shim = installShim(b);
 
@@ -143,6 +152,21 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
+
+    // The runner's linker: objects, archives, relocations, thread-locals, unwind info (src/jit/).
+    const jit_link_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/jit/link.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    jit_link_tests.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    jit_link_tests.root_module.addObject(gdb_jit);
+    const run_jit_link_tests = b.addRunArtifact(jit_link_tests);
+    test_step.dependOn(&run_jit_link_tests.step);
+    b.step("test-jit-link", "Run the unit tests of the JIT mode's linker").dependOn(&run_jit_link_tests.step);
 
     // The driver's choice of the crates rustc compiles incrementally.
     const incremental_tests = b.addTest(.{
@@ -260,7 +284,40 @@ pub fn build(b: *std.Build) void {
     addLlvmOnDemandTests(b, test_step, codegen, target);
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
-    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        test_step.dependOn(addJitModeTest(b, "jit_mode.rs", &.{"-Ztls-model=emulated"},
+            \\args ["one", "two"]
+            \\tls 42 1
+            \\std tls 1
+            \\cleanup caught true
+            \\drop caught true
+            \\run again with ["x"]
+            \\
+        ));
+        // Native thread-locals: initial values in every thread, destructors at thread exit.
+        test_step.dependOn(addJitModeTest(b, "jit_tls.rs", &.{},
+            \\drop 1
+            \\thread 1: 12
+            \\drop 2
+            \\thread 2: 13
+            \\drop 3
+            \\thread 3: 14
+            \\main: 21
+            \\
+        ));
+        // With debug info: a panic across an rlib's codegen units, and LLDB at a source line of JIT-ed code.
+        const debug_unwind = b.addSystemCommand(&.{"sh"});
+        debug_unwind.addFileArg(b.path("tests/support/jit-debug-unwind.sh"));
+        debug_unwind.addFileArg(b.graph.path(.install_bin, "zrust"));
+        debug_unwind.addFileArg(b.path("tests/jit/unwind_dep.rs"));
+        debug_unwind.addFileArg(b.path("tests/jit/unwind_main.rs"));
+        debug_unwind.step.dependOn(b.getInstallStep());
+        debug_unwind.has_side_effects = true;
+        debug_unwind.expectStdOutEqual("jit debug and unwind ok\n");
+        debug_unwind.expectExitCode(0);
+        b.step("test-jit-debug-unwind", "Check JIT mode with debug info: unwinding across codegen units, LLDB breakpoints").dependOn(&debug_unwind.step);
+        test_step.dependOn(&debug_unwind.step);
+    }
     test_step.dependOn(addIncrementalHelpersTest(b));
 
     const helpers = b.addSystemCommand(&.{"sh"});
@@ -274,6 +331,19 @@ pub fn build(b: *std.Build) void {
     helpers.expectExitCode(0);
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+    if (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64) {
+        const barrier = b.addSystemCommand(&.{"sh"});
+        barrier.addFileArg(b.path("tests/support/bare-asm-barrier.sh"));
+        barrier.addFileArg(b.graph.path(.install_bin, "zrust"));
+        barrier.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        barrier.addFileArg(b.path("tests/support/bare-asm-barrier.rs"));
+        barrier.step.dependOn(b.getInstallStep());
+        barrier.has_side_effects = true;
+        barrier.expectStdOutMatch("bare asm barrier ok");
+        barrier.expectExitCode(0);
+        b.step("test-bare-asm-barrier", "Preserve LLVM inline assembly barriers and refuse them in strict zjit").dependOn(&barrier.step);
+        test_step.dependOn(&barrier.step);
+    }
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
         const retention = b.addSystemCommand(&.{"sh"});
         retention.addFileArg(b.path("tests/support/macho-linker-retention.sh"));
@@ -1118,6 +1188,35 @@ fn addLlvmOnDemandTests(
     b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
     step.dependOn(&segregation.step);
 
+    if (b.graph.host.result.os.tag != .windows) {
+        const api_reuse = b.addSystemCommand(&.{"sh"});
+        api_reuse.addFileArg(b.path("tests/support/upstream-api-reuse.sh"));
+        api_reuse.addFileArg(b.graph.path(.install_bin, "zrust"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_dep.rs"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_main.rs"));
+        api_reuse.step.dependOn(b.getInstallStep());
+        api_reuse.has_side_effects = true;
+        api_reuse.expectStdOutMatch("upstream api reuse ok");
+        api_reuse.expectExitCode(0);
+        b.step("test-upstream-api-reuse", "Keep the units of a dependent crate after a new public item upstream").dependOn(&api_reuse.step);
+        step.dependOn(&api_reuse.step);
+    }
+
+    if (b.graph.host.result.os.tag == .macos) {
+        const salt_memo = b.addSystemCommand(&.{"sh"});
+        salt_memo.addFileArg(b.path("tests/support/salt-memo.sh"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        salt_memo.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+        salt_memo.step.dependOn(b.getInstallStep());
+        salt_memo.has_side_effects = true;
+        salt_memo.expectStdErrMatch(dump_warning);
+        salt_memo.expectStdOutMatch("salt memo ok");
+        salt_memo.expectExitCode(0);
+        b.step("test-salt-memo", "Recall cache salts only while the files and environment they came from are unchanged").dependOn(&salt_memo.step);
+        step.dependOn(&salt_memo.step);
+    }
+
     const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
     lone_version.addFileArg(lone);
     lone_version.addArg("--version");
@@ -1214,28 +1313,22 @@ fn addZjitObjectCacheTest(b: *std.Build) *std.Build.Step {
     return &run.step;
 }
 
-/// A program built in JIT mode, into several codegen units, and run through the launcher `zrust-jit-ld` wrote.
-fn addJitModeTest(b: *std.Build) *std.Build.Step {
-    const compile = addZrustRustc(b, "zrust jit_mode.rs in JIT mode", b.path("tests/jit/jit_mode.rs"), &.{
-        "--edition=2021", "-Ztls-model=emulated", "-Cprefer-dynamic", "-Ccodegen-units=8",
+/// A program of `tests/jit/` built in JIT mode, into several codegen units, and run through the launcher
+/// `zrust-jit-ld` wrote with the arguments `one two`.
+fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []const u8, stdout: []const u8) *std.Build.Step {
+    const compile = addZrustRustc(b, "zrust " ++ name ++ " in JIT mode", b.path("tests/jit/" ++ name), &.{
+        "--edition=2021", "-Cprefer-dynamic", "-Ccodegen-units=8",
     });
+    compile.addArgs(extra);
     compile.addPrefixedFileArg("-Clinker=", b.graph.path(.install_bin, "zrust-jit-ld"));
     compile.addArg("-o");
-    const launcher = compile.addOutputFileArg("jit_mode");
+    const launcher = compile.addOutputFileArg(name[0 .. name.len - ".rs".len]);
     compile.expectExitCode(0);
 
-    const run = std.Build.Step.Run.create(b, "run jit_mode.rs through zrust-jit");
+    const run = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit");
     run.addFileArg(launcher);
     run.addArgs(&.{ "one", "two" });
-    run.expectStdOutEqual(
-        \\args ["one", "two"]
-        \\tls 42 1
-        \\std tls 1
-        \\cleanup caught true
-        \\drop caught true
-        \\run again with ["x"]
-        \\
-    );
+    run.expectStdOutEqual(stdout);
     return &run.step;
 }
 

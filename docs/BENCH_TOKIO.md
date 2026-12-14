@@ -279,8 +279,9 @@ the runs. Wall and CPU are medians.
   shared). This is the shared artifact cache across target directories that Cargo offers today. The frontend cache
   ([`FRONTEND_CACHE.md`](FRONTEND_CACHE.md)) is the zrust-level version of it.
 - **JIT mode** ([`ZJIT.md`](ZJIT.md#jit-mode-opt-in)): no test executable is linked. 186 of the 190 test executables
-  pass, with 1,584 tests. The 4 others (`net_bind_resource`, `process_issue_2174`, `process_stdin_shutdown`,
-  `task_blocking`) abort on a panic that crosses zjit frames of several objects of tokio; see the limitation there.
+  passed, with 1,584 tests. The 4 others (`net_bind_resource`, `process_issue_2174`, `process_stdin_shutdown`,
+  `task_blocking`) aborted on a panic that crossed zjit frames of several objects of tokio. Since T41 the runner
+  works around the JITLink bug behind it, and all 190 pass (see Unwinding there).
   Every run of a test pays the JIT link, which this table does not count. The target directory is 349 MB, because
   the launchers replace 144 linked executables.
 - **Single harness** (`scripts/single_harness.py`): the integration tests become modules of 8 test crates, built

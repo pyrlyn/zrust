@@ -23,7 +23,16 @@ test -n "$fallback"
 marks() { grep -rlF 'zrust-object-cache-llvm-mark' "$work/cache" | wc -l | tr -d ' '; }
 test "$(marks)" = 1
 ZRUST_BACKEND=auto "$codegen" --in "$fallback" --out "$work/auto-warm.o" 2>"$work/auto-warm.log"
-grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 llvm_load=1 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=1' "$work/auto-warm.log"
+# The hit loads LLVM for the salt of its entry, unless that salt is remembered (macOS, once the installed files have
+# settled: `tests/support/salt-memo.sh` proves when).
+loaded='llvm_load=1 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=1'
+recalled='llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0'
+warm=$(grep '^zrust-backend-audit-v1:' "$work/auto-warm.log")
+case $(uname -s):$warm in
+"Darwin:zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 $recalled") ;;
+*":zrust-backend-audit-v1: success=1 units=1 native=0 cache=1 $loaded") ;;
+*) echo "unexpected warm fallback hit: $warm" >&2; exit 1 ;;
+esac
 cmp "$work/auto.o" "$work/auto-warm.o"
 test "$(marks)" = 1
 # A mark without its LLVM object (trimmed, say) is a miss that LLVM compiles again, to the same object.
