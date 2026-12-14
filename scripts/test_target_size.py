@@ -8,6 +8,11 @@ import target_size
 
 
 class StorageEstimateTest(unittest.TestCase):
+    def test_missing_target_is_not_zero_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(FileNotFoundError):
+                target_size.storage_estimate(Path(root) / "missing")
+
     def test_hardlinks_duplicates_chunks_and_symlinks(self):
         chunk = b"a" * target_size.COMPRESSION_CHUNK
         other = b"b" * target_size.COMPRESSION_CHUNK

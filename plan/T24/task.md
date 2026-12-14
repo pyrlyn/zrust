@@ -63,3 +63,9 @@ APFS clones can share physical blocks, so acknowledge accounting uncertainty and
 The first PR adds the measurement foundation. Runtime/storage changes must follow evidence.
 
 Initial measured results: [T24 storage experiments](../../docs/perf/2026-12-t24-storage.md).
+
+## Review plan for #51
+
+Test missing or unreadable inputs to the storage estimator. Measure unique logical bytes and
+allocated blocks on cold, unchanged, edited and reverted builds. Run Tokio and step through a
+source breakpoint after rebuilding.

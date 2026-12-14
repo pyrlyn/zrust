@@ -141,13 +141,18 @@ def print_compressible(root):
             print(f"{compressed[k] / MB:8.1f} MB compressed {content[k] / MB:8.1f} MB of content ({ratio:.2f}x)  {k}")
 
 
+def raise_walk_error(error):
+    # A partial inventory can falsely appear to meet the storage budget.
+    raise error
+
+
 def storage_estimate(root):
     """Read-only payload estimates; no files are replaced and no compressed store is created."""
     seen_inodes = set()
     seen_files = set()
     seen_chunks = set()
     rows = collections.defaultdict(collections.Counter)
-    for directory, dirs, names in os.walk(root, followlinks=False):
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=raise_walk_error):
         dirs.sort()
         for name in sorted(names):
             path = os.path.join(directory, name)
