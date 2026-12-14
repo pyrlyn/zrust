@@ -25,3 +25,8 @@ Execution plan:
 3. `tests/support/darwin-packed-named.sh`: the narrow cast control keeps its refusal.
 
 Check: `mise run ci`; the rust-analyzer refusal report of T43.1 with T43.2–T43.5.
+
+Review plan for #83
+
+Test a pair split between x7 and the stack with a trailing byte and aligned word.
+Link the stock caller to a native callee and vice versa after integrating #82.

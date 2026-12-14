@@ -48,3 +48,10 @@ pub fn pair_stack(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, smal
 pub fn pair_option(after: Option<i128>, scale: i64) -> Option<i128> {
     after.map(|after| after.wrapping_mul(scale as i128))
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn split_pair(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, pair: (u16, i16), byte: u8, tail: u64) -> u64 {
+    a ^ b ^ c ^ d ^ e ^ f ^ g ^ pair.0 as u64 ^ ((pair.1 as i64 as u64) << 16) ^ ((byte as u64) << 32) ^ tail
+}

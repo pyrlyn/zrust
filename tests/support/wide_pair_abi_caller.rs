@@ -5,6 +5,8 @@ mod types;
 pub use types::*;
 
 unsafe extern "Rust" {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn split_pair(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, pair: (u16, i16), byte: u8, tail: u64) -> u64;
     fn pair_odd(before: u64, id: SigId, after: u64) -> u64;
     fn pair_sret(before: u64, id: SigId) -> SigId;
     fn pair_both(before: u64, pair: Both) -> u128;
@@ -48,6 +50,12 @@ fn main() {
         let expected = stack_digest(words[0], words[1], words[2], line, flag, small, mixed, tail);
         let got = unsafe { pair_stack(words[0], words[1], words[2], black_box(line), black_box(flag), black_box(small), black_box(mixed), black_box(tail)) };
         assert!(got == expected);
+    }
+    // x7 holds the first half. The second starts the stack area, followed by a byte and padding.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let got = unsafe { split_pair(1, 2, 3, 4, 5, 6, 7, black_box((0xfedc, -17)), 0xab, hi) };
+        assert_eq!(got, 0xfedc ^ ((-17i64 as u64) << 16) ^ (0xabu64 << 32) ^ hi);
     }
     println!("wide Rust pair interop ok");
 }
