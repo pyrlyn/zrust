@@ -16,20 +16,23 @@ no zjit code lives in this repository.
 | `auto` (default) | zjit for an unoptimized object (`-C opt-level=0`, `--emit=obj`); LLVM for anything optimized, for `--emit=llvm-ir`, and for a unit zjit refuses |
 | `llvm` | LLVM for every unit, as before T18 |
 | `zjit` | zjit for every unit; a unit zjit refuses, or an optimized one, is an error naming the reason |
-| `zjit-debug` | `zjit` for every crate built with debug assertions, unoptimized whatever opt level it asks for; `auto` for the others |
+| `zjit-debug` | strict ZJIT for dev/test and LLVM for release/bench |
 
 Any other value is an error. `-O` and release builds therefore stay on LLVM unless `ZRUST_BACKEND=zjit` asks for
 the impossible, which is refused.
 
-**`zjit-debug`** is the strict debug path (T42), read by the shim, which hands each crate's `zrust-codegen` `zjit`
-or `auto`. Cargo does not tell rustc which profile it builds, so debug assertions stand for it: they are on in the
-dev and test profiles and in their per-package overrides, and off in release, bench and the build scripts of a
-release build. A debug crate then has no LLVM at all: a unit zjit refuses fails the build with the crate, the unit,
-the function and the reason. A debug crate that asks for an opt level (rust-analyzer's dev profile sets
-`opt-level = 3` for eight of its dependencies) is encoded with `opt_level: none` and compiled by zjit, with a
-warning that names it. Release crates are compiled as under `auto`: LLVM for every optimized unit, and the same
-refusal of `-C lto` as without the flag. A release profile that turns debug assertions on counts as debug.
-`zig build test-debug-backend` checks both sides.
+**`zjit-debug`** selects the backend for the entire Cargo profile, including build scripts and
+package overrides. The driver uses the profile directory in Cargo's unit output path. A dev or test
+unit that requests optimization gets an explicit warning and unoptimized ZJIT code. Unsupported
+units stop the build. Release and bench keep their requested optimization on LLVM, even when
+assertions are enabled or a package requests level zero. LTO remains unsupported.
+
+Cargo does not pass custom profile ancestry to rustc. Set `ZRUST_CARGO_PROFILE=quick=dev`
+for `--profile quick` or `ZRUST_CARGO_PROFILE=ship=release` for `--profile ship`.
+An unknown profile fails with a diagnostic. Use a fresh target when changing backend settings,
+since Cargo can reuse entire crates without invoking the driver. Standalone rustc uses ZJIT at
+optimization level zero and LLVM at other levels. Assertions do not select a provider.
+Run `zig build test-debug-backend` to exercise the matrix.
 
 **The fallback is per codegen unit.** zjit compiles a whole unit or nothing: the first construct it cannot compile
 refuses the unit with a reason that names the function, the block and the statement (`refuse, never approximate`),

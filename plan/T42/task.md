@@ -29,3 +29,8 @@ zjit unoptimized, with a warning naming them; tests for both sides; LTO behaviou
    (no debug assertions) builds through LLVM; `-O -C debug-assertions` builds with zjit and warns; `-C lto=fat`
    gives the same error under `zjit-debug` and `auto`.
 4. Docs: `docs/ZJIT.md` (the table of values), the driver's help text.
+
+## Review plan for #81
+
+Exercise Cargo profile directories with inverted assertions, package overrides and a refusal.
+Use the resolved provider for incremental identity. Verify native and LLVM audit counts separately.

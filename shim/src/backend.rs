@@ -63,7 +63,7 @@ const SIZE_FILE_ENV: &str = "ZRUST_CRATE_SIZE_FILE";
 const BODY_SIZE: usize = 100;
 /// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
 const BACKEND_ENV: &str = "ZRUST_BACKEND";
-/// The value of `ZRUST_BACKEND` that only the shim knows: zjit alone for debug crates, `auto` for the others.
+/// The value of `ZRUST_BACKEND` that only the shim knows: zjit alone for debug crates, `llvm` for the others.
 const DEBUG_BACKEND: &str = "zjit-debug";
 /// The file in an incremental session directory that says which ZRust made its work products.
 const IDENTITY_FILE: &str = "zrust-backend-identity";
@@ -152,7 +152,7 @@ impl CodegenBackend for ZrustBackend {
         let outputs = tcx.output_filenames(());
         let cpu = self.target_cpu(tcx.sess);
         let zrmir_only = is_set(ZRMIR_ONLY_ENV);
-        let identity = tcx.dep_graph.is_fully_enabled().then(backend_identity);
+        let identity = tcx.dep_graph.is_fully_enabled().then(|| backend_identity(backend));
         // Under `-C incremental` rustc can tell which units nothing they are made of has changed in since the last
         // compilation: their object files are taken from its incremental directory, and neither encoded nor compiled.
         // rustc does not know what ZRust made those objects with, so they are only taken from a session that recorded
@@ -509,7 +509,7 @@ fn codegen_llvm_library(codegen: &Path) -> Option<PathBuf> {
 /// bytes of the shim, of `zrust-codegen` and of the library with its LLVM half, and the code generator asked for. A
 /// rebuilt ZRust or another `ZRUST_BACKEND` makes the work products of earlier sessions unusable. A file that cannot
 /// be read counts as empty.
-fn backend_identity() -> String {
+fn backend_identity(provider: Option<&str>) -> String {
     let shim = std::env::args().find_map(|arg| arg.strip_prefix(CODEGEN_BACKEND_FLAG).map(PathBuf::from));
     let codegen = std::env::var_os(CODEGEN_ENV).map(PathBuf::from);
     let codegen_llvm = codegen.as_deref().and_then(codegen_llvm_library);
@@ -528,6 +528,7 @@ fn backend_identity() -> String {
             (&[] as &[u8]).hash(&mut hasher);
         }
     }
+    provider.hash(&mut hasher);
     std::env::var(BACKEND_ENV).unwrap_or_default().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
@@ -743,18 +744,18 @@ fn report_cache(line: &str) {
     let _ = file.and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
 }
 
-/// Whether `ZRUST_BACKEND=zjit-debug` makes this crate zjit's alone. Cargo does not tell rustc its profile, so debug
-/// assertions stand for it: on in the dev and test profiles and their per-package overrides, off in release, in
-/// bench and in the build scripts of a release build.
+/// The driver identifies Cargo dev units before package overrides can obscure
+/// the profile. Standalone rustc has only its effective optimization level.
 pub(crate) fn zjit_debug(sess: &Session) -> bool {
-    sess.opts.debug_assertions && std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND)
+    (is_set("ZRUST_DEV_UNIT") || sess.opts.optimize == OptLevel::No)
+        && std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND)
 }
 
 /// The `ZRUST_BACKEND` this crate's `zrust-codegen` gets in place of `zjit-debug`, which it does not know; `None`
 /// leaves it what the environment says.
 fn codegen_backend(sess: &Session) -> Option<&'static str> {
     if std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND) {
-        Some(if zjit_debug(sess) { "zjit" } else { "auto" })
+        Some(if zjit_debug(sess) { "zjit" } else { "llvm" })
     } else {
         None
     }

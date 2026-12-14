@@ -1712,11 +1712,20 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     addDebugBackendTests(b, step);
 }
 
-/// `ZRUST_BACKEND=zjit-debug`: zjit alone for a crate with debug assertions, LLVM as `auto` has it for the others.
+/// `ZRUST_BACKEND=zjit-debug`: strict debug and LLVM release independent of debug assertions.
 fn addDebugBackendTests(b: *std.Build, all: *std.Build.Step) void {
     const step = b.step("test-debug-backend", "Make debug crates zjit's alone and leave release crates to LLVM under ZRUST_BACKEND=zjit-debug");
     all.dependOn(step);
     const wide_cast = b.path("tests/zjit-refusals/wide_cast.rs");
+    const profiles = b.addSystemCommand(&.{"sh"});
+    profiles.addFileArg(b.path("tests/support/debug-profiles.sh"));
+    profiles.addFileArg(b.graph.path(.install_bin, "zrust"));
+    profiles.addFileArg(wide_cast);
+    profiles.step.dependOn(b.getInstallStep());
+    profiles.has_side_effects = true;
+    profiles.expectStdOutMatch("profile matrix ok");
+    profiles.expectExitCode(0);
+    step.dependOn(&profiles.step);
     const debug = addZrustRustc(b, "refuse a debug unit zjit cannot compile under ZRUST_BACKEND=zjit-debug", wide_cast, &.{"--edition=2024"});
     debug.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
     debug.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
@@ -1741,13 +1750,12 @@ fn addDebugBackendTests(b: *std.Build, all: *std.Build.Step) void {
     release_run.expectStdOutEqual("-2\n");
     step.dependOn(&release_run.step);
 
-    const optimized = addZrustRustc(b, "compile an optimized debug crate with zjit under ZRUST_BACKEND=zjit-debug", b.path("tests/run-pass/hello.rs"), &.{ "--edition=2024", "-O", "-C", "debug-assertions" });
+    const optimized = addZrustRustc(b, "keep an optimized standalone crate on LLVM under ZRUST_BACKEND=zjit-debug", b.path("tests/run-pass/hello.rs"), &.{ "--edition=2024", "-O", "-C", "debug-assertions" });
     optimized.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
     optimized.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
     optimized.addArg("-o");
     const optimized_exe = optimized.addOutputFileArg("hello");
-    optimized.expectStdErrMatch("warning: zrust: `hello` asks for `-C opt-level=3`; under ZRUST_BACKEND=zjit-debug zjit compiles it unoptimized");
-    optimized.expectStdErrMatch("native=2 cache=0 llvm_load=0 llvm_compile=0");
+    optimized.expectStdErrMatch("native=0 cache=0 llvm_load=1 llvm_compile=2");
     optimized.expectExitCode(0);
     const optimized_run = std.Build.Step.Run.create(b, "run hello built optimized with debug assertions under ZRUST_BACKEND=zjit-debug");
     optimized_run.addFileArg(optimized_exe);
