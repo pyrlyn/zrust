@@ -44,6 +44,11 @@ Without them: 872 units, 805 on zjit (92.3%). `ZRUST_BACKEND=zjit` stops with ex
 notify, oorandom, petgraph, ra-ap-rustc_pattern_analysis, rayon, rayon-core, rowan, rustc-hash (twice), the build
 script of serde, smol_str, text-size, tracing-core, tracing-log, tracing-tree and zmij.
 
+The strict run failed. Its verbose JSON covers only 474 observed native completions.
+The audit counted 520 requested units, 490 native compilations and zero LLVM compilations.
+The remaining 30 have no successful compilation recorded. The 100% share in the verbose subset
+cannot establish build success or LSP functionality.
+
 616 refusals in the 67 units. Columns:
 
 - **units**: the units the reason appears in.
@@ -88,4 +93,4 @@ No refusal is left for 128-bit integers, volatile access or inconsistent ZRMIR. 
 | zmij: passing a non-scalar directly | 1 | 26 |
 | zmij: NEON `sqdmulh` | 1 | 2 |
 
-`plan/T43/done.md` gives the numbers after the remaining fixes.
+A successful strict build and a working LSP session remain unverified here.

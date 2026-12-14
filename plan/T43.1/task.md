@@ -27,3 +27,8 @@ Execution plan:
 4. Write the report with the raw summaries under `docs/perf/data/t43/`.
 
 Check: `python3 -m unittest discover -s scripts -p test_zjit_coverage.py`; the report's numbers come from the committed summaries.
+
+Review plan for #84
+
+Exercise repeated units, Windows paths and partial refusal logs in the coverage fixtures.
+Check the observations against backend audit totals and run the coverage suite and local CI.

@@ -40,6 +40,21 @@ class CoverageFixtures(unittest.TestCase):
         self.assertEqual(result["freed_by_fixed"], 0)
         self.assertEqual(len(result["reasons"]), 1)
 
+    def test_partial_crate_cannot_be_freed(self):
+        result = summary(FALLBACK + detail(1, 1, ATOMIC) + FALLBACK)
+        self.assertEqual(result["reasons"][0]["crates_freed_alone"], [])
+
+    def test_windows_path_and_reason_suffix(self):
+        self.assertEqual(zjit_coverage.crate_of(r"C:\x.y\deps\foo-1234abcd.foo.zrmir"), "foo")
+        result = summary(PREFIX + "LLVM, zjit refused it: zjit\n")
+        self.assertEqual((result["zjit"], result["llvm"]), (0, 1))
+
+    def test_unknown_outcomes_block_coverage_gate(self):
+        command = [sys.executable, zjit_coverage.__file__, "--min-coverage", "100"]
+        for line in ("skipped", ATOMIC, "refused ?/2 in the unit: bad"):
+            process = subprocess.run(command, input=NATIVE + PREFIX + line, text=True, capture_output=True)
+            self.assertEqual(process.returncode, 1, line)
+
     def test_duplicate_and_inconsistent_numbering(self):
         for malformed in (detail(1, 2, ATOMIC) + detail(1, 2, CAST),
                           detail(1, 2, ATOMIC) + detail(2, 3, CAST), detail(1, 0, ATOMIC)):
