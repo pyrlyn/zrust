@@ -1502,24 +1502,30 @@ const Body = struct {
         return kind.primitive == .int and kind.primitive.int.bits == wide_bits;
     }
 
-    /// The Rust ABI of a 32-byte scalar pair of (u128, i32), such as signal-hook-registry's SigId.
-    /// Stock Apple AArch64 and Linux x86-64 pass this as three consecutive GP registers, including at
-    /// an odd GP index. Other layouts, conventions, targets, stack placements and pair returns are
-    /// deliberately not selected here. The return of this Rust type is indirect, not a three-reg result.
-    fn wideRustPairArg(b: *const Body, arg: *const schema.ArgAbi, pair: Passed.Pair, conv: schema.CallConv) bool {
+    /// Whether a scalar pair of the Rust ABI has a 128-bit integer for a half (`signal-hook-registry`'s `(u128, i32)`
+    /// `SigId`, `Option<i128>`, `(u128, u128)`). rustc makes two values of a pair and LLVM passes each as an argument
+    /// of its own: a 128-bit half in the next two integer registers, the other half in one, in order. On Apple's
+    /// AArch64 and on Linux x86-64 no register is skipped to align the wide half, as `tests/support/wide-pair-abi.sh`
+    /// checks against stock rustc; other targets would skip one on AAPCS64 and are not selected. Such a pair is
+    /// returned in memory (it is more than two registers), so this is only ever an argument.
+    fn wideRustPairArg(b: *const Body, pair: Passed.Pair, conv: schema.CallConv) bool {
         const target = b.u.module.target;
         if (conv != .rust or !((target.arch == .aarch64 and target.format == .macho) or
             (target.arch == .x86_64 and target.format == .elf))) return false;
-        if (!isWide(pair.a) or pair.a.primitive.int.signed or
-            pair.b.primitive != .int or pair.b.primitive.int.bits != 32 or !pair.b.primitive.int.signed) return false;
-        const layout = b.u.layoutOf(arg.layout);
-        return layout.size == 32 and layout.@"align" == 16 and pair.b_offset == 16 and
-            arg.mode == .pair and arg.mode.pair.a.ext == .none and arg.mode.pair.b.ext == .none;
+        return isWide(pair.a) or isWide(pair.b);
     }
 
-    fn wideRustPairFits(b: *const Body, gp: usize) codegen.Error!void {
+    /// Refuses a wide pair passed after `gp` integer registers that does not fit the argument registers (zjit lays out
+    /// no such pair on the stack), or with a float half (whose register class nothing here has checked).
+    fn wideRustPairFits(b: *const Body, pair: Passed.Pair, gp: usize) codegen.Error!void {
+        if (isFloat(pair.a) or isFloat(pair.b)) return b.unsupported("passing a pair of a 128-bit integer and a float", .{});
         const regs: usize = if (b.u.module.target.arch == .aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
-        if (gp + 3 > regs) return b.unsupported("passing a wide scalar pair on the stack", .{});
+        if (gp + wideHalfRegs(pair.a) + wideHalfRegs(pair.b) > regs) return b.unsupported("passing a wide scalar pair on the stack", .{});
+    }
+
+    /// The integer registers a half of a wide pair takes.
+    fn wideHalfRegs(half: schema.Scalar) usize {
+        return if (isWide(half)) 2 else 1;
     }
 
     /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it: AAPCS64
@@ -1614,12 +1620,15 @@ const Body = struct {
                 .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), b.directShape(arg, kind)),
                 .vector => |v| try b.markVector(try b.param(v.ty), v.shape),
                 .pair => |pair| {
-                    if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
+                    if (b.wideRustPairArg(pair, b.fn_abi.conv)) {
                         const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
-                        try b.wideRustPairFits(gpCount(b.params.items) - @intFromBool(sret_apart));
-                        _ = try b.param(.i64);
-                        _ = try b.param(.i64);
-                        _ = try b.paramOf(.i64, .legacy(true));
+                        try b.wideRustPairFits(pair, gpCount(b.params.items) - @intFromBool(sret_apart));
+                        for ([2]schema.Scalar{ pair.a, pair.b }) |half| {
+                            if (isWide(half)) {
+                                _ = try b.param(.i64);
+                                _ = try b.param(.i64);
+                            } else _ = try b.paramOf(.i64, .legacy(narrowInt(half)));
+                        }
                     } else {
                         _ = try b.paramOf(try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
                         _ = try b.paramOf(try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
@@ -1809,9 +1818,10 @@ const Body = struct {
             .vector => |v| try b.storeVector(place, v, first),
             .wide => try b.storeHalves(place.addr, .{ first, first + 1 }),
             .pair => |pair| {
-                if (b.wideRustPairArg(arg, pair, b.fn_abi.conv)) {
-                    try b.storeHalves(place.addr, .{ first, first + 1 });
-                    try b.storeScalar(.{ .v = first + 2, .kind = pair.b }, place.addr.offset(pair.b_offset), pair.b);
+                if (b.wideRustPairArg(pair, b.fn_abi.conv)) {
+                    const second = first + @as(VReg, @intCast(wideHalfRegs(pair.a)));
+                    try b.storeWideHalf(first, pair.a, place.addr);
+                    try b.storeWideHalf(second, pair.b, place.addr.offset(pair.b_offset));
                 } else try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = first + 1, .kind = pair.b });
             },
             .cast => |cast| try b.fromCast(first, cast.unit, cast.count, place.addr, layout.size),
@@ -1820,6 +1830,12 @@ const Body = struct {
             .indirect => try b.copyBytes(place.addr, .{ .base = .{ .vreg = first } }, layout.size),
         }
         return place;
+    }
+
+    /// Stores a half of a wide pair from its registers, the first of them `first`.
+    fn storeWideHalf(b: *Body, first: VReg, half: schema.Scalar, into: Addr) codegen.Error!void {
+        if (isWide(half)) return b.storeHalves(into, .{ first, first + 1 });
+        try b.storeScalar(.{ .v = first, .kind = half }, into, half);
     }
 
     /// Stores the registers of a `cast` pass mode into a value of `size` bytes.
@@ -2534,6 +2550,84 @@ const Body = struct {
         }
     }
 
+    /// `saturating_add` / `saturating_sub` of 128-bit integers: the checked result, or the end of the type it went
+    /// past (for a signed one, the sign of `y` says which).
+    fn wideSaturating(b: *Body, op: schema.BinOp, x: Wide, y: Wide, into: Addr) codegen.Error!void {
+        const overflowed = try b.wideChecked(op, x, y, into);
+        const zero = try b.constant(0);
+        const clamp = b.label();
+        const join = b.label();
+        try b.goIf(.ne, overflowed, zero, clamp, join);
+        try b.bind(clamp);
+        const max: [2]i64 = if (x.signed) .{ -1, std.math.maxInt(i64) } else .{ -1, -1 };
+        const min: [2]i64 = if (x.signed) .{ 0, std.math.minInt(i64) } else .{ 0, 0 };
+        if (x.signed) {
+            const negative = b.label();
+            const positive = b.label();
+            try b.goIf(.lt, y.halves[1], zero, negative, positive);
+            try b.bind(positive);
+            try b.storeHalves(into, try b.wideConstant(if (op == .add) max else min));
+            try b.goTo(join);
+            try b.bind(negative);
+            try b.storeHalves(into, try b.wideConstant(if (op == .add) min else max));
+        } else try b.storeHalves(into, try b.wideConstant(if (op == .add) max else min));
+        try b.goTo(join);
+        try b.bind(join);
+    }
+
+    fn wideConstant(b: *Body, words: [2]i64) codegen.Error![2]VReg {
+        return .{ try b.constant(words[0]), try b.constant(words[1]) };
+    }
+
+    /// A float as a 128-bit integer the way Rust's `as` does it (`floatToInt`): 0 for NaN, the ends of the type past
+    /// them, and compiler-rt's conversion toward zero in between.
+    fn floatToWide(b: *Body, from: Value, signed: bool, into: Addr) codegen.Error!void {
+        const t = try b.tyOf(from.kind);
+        const float = t.asIr();
+        const name: []const u8 = switch (t) {
+            .f32 => if (signed) "__fixsfti" else "__fixunssfti",
+            .f64 => if (signed) "__fixdfti" else "__fixunsdfti",
+            else => return b.malformed("the cast `float_to_int` of a value that is not a scalar float", .{}),
+        };
+        // Powers of two, exact in either float width: at or past the first, the largest value; before the second
+        // (below -2^127, or at -1 and below for an unsigned result, which truncates to 0 above it), the smallest.
+        const upper = try b.floatConst(t, std.math.ldexp(@as(f64, 1), if (signed) 127 else 128));
+        const lowest = try b.floatConst(t, if (signed) -std.math.ldexp(@as(f64, 1), 127) else -1.0);
+        const max: [2]i64 = if (signed) .{ -1, std.math.maxInt(i64) } else .{ -1, -1 };
+        const min: [2]i64 = if (signed) .{ 0, std.math.minInt(i64) } else .{ 0, 0 };
+        const zero = try b.constant(0);
+        const join = b.label();
+        const nan = b.vreg();
+        try b.emit(.{ .fcmp = .{ .cond = .ne, .ty = float, .dst = nan, .a = from.v, .b = from.v } });
+        try b.storeHalves(into, try b.wideConstant(.{ 0, 0 }));
+        const not_nan = b.label();
+        try b.goIf(.ne, nan, zero, join, not_nan);
+        try b.bind(not_nan);
+        const too_big = b.vreg();
+        try b.emit(.{ .fcmp = .{ .cond = .ge, .ty = float, .dst = too_big, .a = from.v, .b = upper } });
+        const not_above = b.label();
+        const above = b.label();
+        try b.goIf(.ne, too_big, zero, above, not_above);
+        try b.bind(above);
+        try b.storeHalves(into, try b.wideConstant(max));
+        try b.goTo(join);
+        try b.bind(not_above);
+        const too_small = b.vreg();
+        // -2^127 itself converts exactly; an unsigned result is 0 from -1 down.
+        try b.emit(.{ .fcmp = .{ .cond = if (signed) .lt else .le, .ty = float, .dst = too_small, .a = from.v, .b = lowest } });
+        const inside = b.label();
+        const below = b.label();
+        try b.goIf(.ne, too_small, zero, below, inside);
+        try b.bind(below);
+        try b.storeHalves(into, try b.wideConstant(min));
+        try b.goTo(join);
+        try b.bind(inside);
+        _ = try b.u.named(name);
+        try b.storeHalves(into, try b.emitCall(.{ .name = name }, &.{from.v}, .{ .ret2 = .i64 }));
+        try b.goTo(join);
+        try b.bind(join);
+    }
+
     fn castFromWide(b: *Body, into: Place, kind: schema.CastKind, wide: Wide, to: schema.Scalar) codegen.Error!void {
         const lo, const hi = wide.halves;
         switch (kind) {
@@ -2595,6 +2689,7 @@ const Body = struct {
         const operand = try b.read(&cast.operand);
         if (try b.wideIn(operand)) |wide| return b.castFromWide(into, cast.kind, wide, to);
         if (isWide(to)) {
+            if (cast.kind == .float_to_int) return b.floatToWide(try b.scalarIn(operand, .float), to.primitive.int.signed, into.addr);
             if (cast.kind != .int_to_int) return b.unsupported("the cast `{s}` to a 128-bit integer", .{@tagName(cast.kind)});
             const from = try b.scalarIn(operand, null);
             if (isFloat(from.kind)) return b.malformed("the cast `int_to_int` of a float", .{});
@@ -3877,7 +3972,7 @@ const Body = struct {
                 const passed = try b.scalarIn(value.value, null);
                 if (!std.meta.eql(passed.kind.primitive, kind.primitive)) return b.malformed("a variadic argument of another kind than its ABI names", .{});
                 try args.add(u.arena, passed.v, .i64);
-            } else try b.passArgument(&args, arg, value, if (call.callee == .direct) fn_abi.conv else null);
+            } else try b.passArgument(&args, arg, value, fn_abi.conv);
         }
         if (call.caller_location) |*location| {
             const arg = &fn_abi.args[passing.items.len];
@@ -3956,7 +4051,7 @@ const Body = struct {
     }
 
     /// Appends what a call passes for one argument, in the form its pass mode asks for.
-    fn passArgument(b: *Body, args: *Args, arg: *const schema.ArgAbi, passing: Passing, direct_conv: ?schema.CallConv) codegen.Error!void {
+    fn passArgument(b: *Body, args: *Args, arg: *const schema.ArgAbi, passing: Passing, conv: schema.CallConv) codegen.Error!void {
         const arena = b.u.arena;
         const layout = b.u.layoutOf(arg.layout);
         switch (try b.classify(arg)) {
@@ -3974,13 +4069,16 @@ const Body = struct {
             },
             .pair => |pair| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                if (direct_conv != null and b.wideRustPairArg(arg, pair, direct_conv.?)) {
-                    try b.wideRustPairFits(args.gp_before + gpCount(args.tys.items));
-                    const lo, const hi = try b.halves(place.addr);
-                    const second = try b.loadScalar(place.addr.offset(pair.b_offset), pair.b);
-                    try args.add(arena, lo, .i64);
-                    try args.add(arena, hi, .i64);
-                    try args.addOf(arena, second.v, .i64, .legacy(true));
+                if (b.wideRustPairArg(pair, conv)) {
+                    try b.wideRustPairFits(pair, args.gp_before + gpCount(args.tys.items));
+                    for ([2]schema.Scalar{ pair.a, pair.b }, [2]u64{ 0, pair.b_offset }) |half, offset| {
+                        const at = place.addr.offset(offset);
+                        if (isWide(half)) {
+                            const lo, const hi = try b.halves(at);
+                            try args.add(arena, lo, .i64);
+                            try args.add(arena, hi, .i64);
+                        } else try args.addOf(arena, (try b.loadScalar(at, half)).v, .i64, .legacy(narrowInt(half)));
+                    }
                 } else {
                     const first, const second = try b.loadPair(place.addr, pair);
                     try args.addOf(arena, first.v, try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
@@ -4197,6 +4295,24 @@ const Body = struct {
             result = try b.arith(.@"or", down, up);
         }
         return result;
+    }
+
+    /// The trailing zeros of a register: the ones of `!x & (x - 1)`; of 0 that is all 64.
+    fn trailingZeros(b: *Body, x: VReg) codegen.Error!VReg {
+        return b.popCount(try b.arith(.@"and", try b.arithImm(.xor, x, -1), try b.arithImm(.sub, x, 1)));
+    }
+
+    /// The leading zeros of a register: the bits from the highest one set down, smeared and counted, taken from 64.
+    fn leadingZeros(b: *Body, x: VReg) codegen.Error!VReg {
+        var smeared = x;
+        var shift: i64 = 1;
+        while (shift < 64) : (shift *= 2) smeared = try b.arith(.@"or", smeared, try b.arithImm(.shr, smeared, shift));
+        return b.arith(.sub, try b.constant(64), try b.popCount(smeared));
+    }
+
+    /// All ones when a register is 0, else 0: a mask that keeps a value only then.
+    fn allOnesIfZero(b: *Body, x: VReg) codegen.Error!VReg {
+        return b.arith(.sub, try b.constant(0), try b.compare(.eq, x, try b.constant(0)));
     }
 
     /// The smaller of a count and `limit`.
@@ -4663,13 +4779,16 @@ const Body = struct {
                 try b.write(destination, .{ .scalar = .{ .v = quotient, .kind = left.kind } });
             },
             .saturating_add, .saturating_sub => {
-                // As for the bit counts below: a 128-bit integer is two halves in memory, which `saturating` is not
-                // built for, so it is a refusal rather than inconsistent ZRMIR.
                 const first = try b.read(&args[0]);
-                if (first == .memory) return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                const op: schema.BinOp = if (known == .saturating_add) .add else .sub;
+                if (try b.wideIn(first)) |x| {
+                    const y = try b.wideFrom(try b.read(&args[1]), x.signed);
+                    try b.wideSaturating(op, x, y, destination.addr);
+                    return b.afterCall(call);
+                }
                 const left = try b.scalarIn(first, .int);
                 const right = try b.scalarOf(&args[1], .int);
-                const saturated = try b.saturating(if (known == .saturating_add) .add else .sub, left, right);
+                const saturated = try b.saturating(op, left, right);
                 try b.write(destination, .{ .scalar = saturated });
             },
             // Whether the bytes of two values of a type without padding are the same: `memcmp` of its size is 0.
@@ -4729,12 +4848,20 @@ const Body = struct {
             .bitreverse, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero => {
                 const value = try b.read(&args[0]);
                 const counted = if (value == .memory) wide_count: {
-                    // Population count is additive over disjoint halves. The sign bit is just a bit.
-                    if (known == .ctpop) {
-                        const wide = (try b.wideIn(value)) orelse return b.unsupported("the intrinsic `{s}` of a non-scalar value", .{name});
-                        break :wide_count try b.arith(.add, try b.popCount(wide.halves[0]), try b.popCount(wide.halves[1]));
-                    }
-                    return b.unsupported("the intrinsic `{s}` of a 128-bit integer", .{name});
+                    const wide = (try b.wideIn(value)) orelse return b.unsupported("the intrinsic `{s}` of a non-scalar value", .{name});
+                    const lo, const hi = wide.halves;
+                    break :wide_count switch (known) {
+                        // Population count is additive over disjoint halves. The sign bit is just a bit.
+                        .ctpop => try b.arith(.add, try b.popCount(lo), try b.popCount(hi)),
+                        // The bits of each half reversed, and the halves swapped.
+                        .bitreverse => {
+                            try b.storeHalves(destination.addr, .{ try b.bitReverse(hi, 64), try b.bitReverse(lo, 64) });
+                            return b.afterCall(call);
+                        },
+                        // The count of the low half, which is 64 when it is 0; then those of the high half go on it.
+                        .cttz, .cttz_nonzero => try b.arith(.add, try b.trailingZeros(lo), try b.arith(.@"and", try b.trailingZeros(hi), try b.allOnesIfZero(lo))),
+                        else => try b.arith(.add, try b.leadingZeros(hi), try b.arith(.@"and", try b.leadingZeros(lo), try b.allOnesIfZero(hi))),
+                    };
                 } else narrow_count: {
                     const operand = try b.scalarIn(value, .int);
                     const info = try b.intInfo(operand.kind);
@@ -4743,15 +4870,9 @@ const Body = struct {
                     break :narrow_count switch (known) {
                         .bitreverse => try b.bitReverse(x, info.bits),
                         .ctpop => try b.popCount(x),
-                        // The trailing zeros are the ones of `!x & (x - 1)`; of 0 that is all 64, the width of the type.
-                        .cttz, .cttz_nonzero => try b.atMost(try b.popCount(try b.arith(.@"and", try b.arithImm(.xor, x, -1), try b.arithImm(.sub, x, 1))), info.bits),
-                        // The bits from the highest one set down, counted, taken from the width of the type.
-                        else => leading: {
-                            var smeared = x;
-                            var shift: i64 = 1;
-                            while (shift < 64) : (shift *= 2) smeared = try b.arith(.@"or", smeared, try b.arithImm(.shr, smeared, shift));
-                            break :leading try b.arith(.sub, try b.constant(info.bits), try b.popCount(smeared));
-                        },
+                        // Of 0 the count is 64, cut to the width of the type.
+                        .cttz, .cttz_nonzero => try b.atMost(try b.trailingZeros(x), info.bits),
+                        else => try b.arith(.sub, try b.leadingZeros(x), try b.constant(64 - @as(i64, info.bits))),
                     };
                 };
                 try b.write(destination, .{ .scalar = .{ .v = counted, .kind = try b.scalarAt(destination, "a bit count") } });
@@ -4882,6 +5003,11 @@ const Body = struct {
                 }
             },
         }
+        try b.afterCall(call);
+    }
+
+    /// Goes on after a call of an intrinsic: to the block it returns to, or nowhere when it does not return.
+    fn afterCall(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call")) codegen.Error!void {
         const target = call.target orelse return b.deadEnd();
         try b.jump(target);
     }

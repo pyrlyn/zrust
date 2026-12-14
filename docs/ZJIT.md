@@ -226,8 +226,9 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
   size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
-  mixed shapes are still refused. A 128-bit integer that would go on the stack.
-- Casts between floats and 128-bit integers; `bitreverse` and non-population bit counts of 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
+  mixed shapes are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
+  half that would, or whose other half is a float.
+- Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
@@ -245,8 +246,13 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 - **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
 - **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters.
 - **128-bit integers**: two halves in memory, add and subtract with the carry, compare, shift, multiply and divide
-  through compiler-rt (`__multi3`, `__udivti3`, ...), checked operations, casts to and from 64-bit integers, `switch`
-  on them, passed in two registers (an even pair on AArch64, but the next two whatever their numbers on Apple's AArch64, as rustc does there; `tests/run-pass/wide_args.rs` checks both directions against LLVM).
+  through compiler-rt (`__multi3`, `__udivti3`, ...), checked and saturating operations, casts to and from 64-bit
+  integers and from and to floats (`__fixdfti` and the like, behind the checks that make Rust's casts saturate),
+  bit counts and `bitreverse` from those of the halves, `switch` on them, passed in two registers (an even pair on
+  AArch64, but the next two whatever their numbers on Apple's AArch64, as rustc does there;
+  `tests/run-pass/wide_args.rs` checks both directions against LLVM). A Rust ABI scalar pair with one or two 128-bit
+  halves (`Option<i128>`, `(u128, u128)`, `(bool, u128)`) passes each half as rustc does, on Apple's AArch64 and
+  x86-64 Linux (`tests/run-pass/wide_ops.rs`, and `tests/support/wide-pair-abi.sh` against stock rustc objects).
   An enum whose tag is a niche of a 128-bit integer (`Option<NonZero<u128>>`) is read and written in both halves
   (`tests/run-pass/wide_niche.rs`).
 - **SIMD, from scalar operations.** A vector lives in memory and is in a register only where a call passes it, so an

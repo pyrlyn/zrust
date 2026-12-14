@@ -20,13 +20,13 @@ fn printed(x: i32) -> i32 {
 static SECTIONED: u32 = 5;
 
 
-/// Two refusals in one body: floats cast to 128-bit integers, signed and unsigned.
+/// Two refusals in one body: pointers cast to 128-bit integers, signed and unsigned.
 /// (The line and the columns of this function's body are part of what the test expects.)
 #[inline(never)]
-fn two_refusals(x: f64, y: f64) -> (i128, u128) {
+fn two_refusals(x: &u8, y: &u8) -> (i128, u128) {
     // The casts are the first two statements of the body, on line 29.
     //
-    (x as i128, y as u128)
+    (x as *const u8 as i128, y as *const u8 as u128)
 }
 
 /// The now-supported intrinsic `bswap`, in `core`'s `u32::swap_bytes`, alongside the refusals.
@@ -35,15 +35,16 @@ fn swapped(a: u32) -> u32 {
     a.swap_bytes()
 }
 
-/// Trailing zeros of a 128-bit integer: `cttz` is still limited to 64 bits (unlike `ctpop`).
+/// A 128-bit integer cast to a pointer.
 #[inline(never)]
-fn zeros(x: u128) -> u32 {
-    x.trailing_zeros()
+fn pointer(address: u128) -> *const u8 {
+    address as *const u8
 }
 
 fn main() {
-    let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
+    let (here, there) = (black_box(1u8), black_box(2u8));
+    let (signed, unsigned) = two_refusals(&here, &there);
     let sum = swapped(black_box(0x0102_0304));
-    let bits = zeros(black_box(u128::MAX - 1));
-    println!("{} {} {} {} {} {}", printed(black_box(-12)), black_box(SECTIONED), sum, signed, unsigned, bits);
+    let same = pointer(black_box(unsigned)) == &there as *const u8;
+    println!("{} {} {} {} {}", printed(black_box(-12)), black_box(SECTIONED), sum, (signed != 0) as u8, same as u8);
 }
