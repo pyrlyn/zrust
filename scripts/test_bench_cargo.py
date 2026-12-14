@@ -145,6 +145,8 @@ class CargoTrials(unittest.TestCase):
             ignored.mkdir()
             (ignored / "config.toml").write_text("local, not pinned")
         commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run([*git, "update-index", "--assume-unchanged", "file with spaces.txt"], check=True)
+        (repo / "file with spaces.txt").write_text("local")
         destination = self.root / "copy"
         with patch.dict(cargo_external.RUST_ANALYZER, commit=commit):
             cargo_external.create(destination, repo)

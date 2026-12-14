@@ -26,3 +26,8 @@ Execution plan:
    for the debug body edit.
 
 Check: each subtask's A/B in `docs/perf/t40/`, and `mise run ci` green.
+
+Review plan for #75
+
+Verify that ignored files and hidden worktree edits cannot enter the benchmark.
+Run the pinned external case, then check version and LSP responses separately.

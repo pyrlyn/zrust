@@ -1,8 +1,8 @@
 """External workspaces for scripts/bench_cargo.py, pinned by commit. See docs/perf/cargo.md."""
-import os
+import io
 from pathlib import Path
 import re
-import shutil
+import tarfile
 import subprocess
 
 # rust-analyzer at its weekly release tag 2026-12-07: about 40 workspace crates and 300 dependencies.
@@ -33,15 +33,12 @@ def create(root: Path, source: Path):
         raise ValueError(f"{source} is at {head}, not the pinned {RUST_ANALYZER['commit']}")
     if git("status", "--porcelain"):
         raise ValueError(f"{source} has local changes")
-    # Copy only paths tracked by the pinned commit. Git status omits ignored files, which must
-    # not sneak in and change the benchmark (e.g. a locally ignored .cargo/config.toml).
-    tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", head], cwd=source)
+    # Status can hide tracked changes (assume-unchanged) and the worktree may
+    # change after the check. Read bytes and modes from the verified tree.
+    archive = subprocess.check_output(["git", "archive", "--format=tar", head], cwd=source)
     root.mkdir()
-    for raw in tracked.split(b"\0")[:-1]:
-        relative = os.fsdecode(raw)
-        destination = root / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source / relative, destination, follow_symlinks=False)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as snapshot:
+        snapshot.extractall(root, filter="data")
 
 
 def sequence(root: Path, edits: int):
