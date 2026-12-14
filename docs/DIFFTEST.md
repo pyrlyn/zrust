@@ -121,7 +121,7 @@ comment that names the seed and the configuration.
 | Program | Configuration | Bug | Regression test |
 | --- | --- | --- | --- |
 | `1:2`, before the generator drew `bit_intrinsics` per program | `llvm-O2`, and `zjit-O0-mir2` on the reduced program | rustc's MIR optimizer turns `a[i]` with a constant `i` into a constant-index projection even when `i` is out of bounds, behind the bounds check that always panics. Both code generators rejected the projection as inconsistent ZRMIR, so zrust did not compile a program stock rustc compiles | `tests/run-pass/const_index_out_of_bounds.rs` |
-| `2:143` | `zjit-O0` (all three zjit configurations); hidden by the fallback in `auto-O0` | zjit's inline `saturating_add`/`saturating_sub` read a 128-bit operand as a scalar and blamed the ZRMIR instead of refusing it | `tests/zjit-refusals/wide_saturating.rs` |
+| `2:143` | `zjit-O0` (all three zjit configurations); hidden by the fallback in `auto-O0` | zjit's inline `saturating_add`/`saturating_sub` read a 128-bit operand as a scalar and blamed the ZRMIR instead of refusing it | `tests/zjit-refusals/wide_saturating.rs` (since T43.4 `tests/run-pass/wide_ops.rs`) |
 
 Each fix is a pull request of its own. The runs, what keeps units on LLVM and what the harness costs are in
 [`perf/2026-12-t26-difftest.md`](perf/2026-12-t26-difftest.md).

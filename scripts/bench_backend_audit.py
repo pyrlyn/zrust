@@ -40,8 +40,8 @@ CASES = (
     Case("hello-native", "tests/run-pass/hello.rs", "zjit", "0", "native"),
     Case("hello-optimized", "tests/run-pass/hello.rs", "auto", "2", "llvm"),
     Case("hello-optimized-strict", "tests/run-pass/hello.rs", "zjit", "2", "refuse"),
-    Case("wide-cast-mixed", "tests/zjit-refusals/wide_cast.rs", "auto", "0", "fallback"),
-    Case("wide-cast-strict", "tests/zjit-refusals/wide_cast.rs", "zjit", "0", "refuse"),
+    Case("variadic-call-mixed", "tests/zjit-refusals/variadic_call.rs", "auto", "0", "fallback"),
+    Case("variadic-call-strict", "tests/zjit-refusals/variadic_call.rs", "zjit", "0", "refuse"),
     *((Case("wide-rust-pair-arg-native", "tests/run-pass/wide_pair_arg.rs", "zjit", "0", "native"),)
       if ((platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64")) or
           (platform.system() == "Linux" and platform.machine() == "x86_64")) else ()),

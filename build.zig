@@ -1179,7 +1179,7 @@ fn addLlvmOnDemandTests(
     segregation.addFileArg(b.path("tests/support/cache-provider-segregation.sh"));
     segregation.addFileArg(b.graph.path(.install_bin, "zrust"));
     segregation.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
-    segregation.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+    segregation.addFileArg(b.path("tests/zjit-refusals/variadic_call.rs"));
     segregation.step.dependOn(b.getInstallStep());
     segregation.has_side_effects = true;
     segregation.expectStdErrMatch(dump_warning);
@@ -1188,12 +1188,26 @@ fn addLlvmOnDemandTests(
     b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
     step.dependOn(&segregation.step);
 
+    if (b.graph.host.result.os.tag != .windows) {
+        const api_reuse = b.addSystemCommand(&.{"sh"});
+        api_reuse.addFileArg(b.path("tests/support/upstream-api-reuse.sh"));
+        api_reuse.addFileArg(b.graph.path(.install_bin, "zrust"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_dep.rs"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_main.rs"));
+        api_reuse.step.dependOn(b.getInstallStep());
+        api_reuse.has_side_effects = true;
+        api_reuse.expectStdOutMatch("upstream api reuse ok");
+        api_reuse.expectExitCode(0);
+        b.step("test-upstream-api-reuse", "Keep the units of a dependent crate after a new public item upstream").dependOn(&api_reuse.step);
+        step.dependOn(&api_reuse.step);
+    }
+
     if (b.graph.host.result.os.tag == .macos) {
         const salt_memo = b.addSystemCommand(&.{"sh"});
         salt_memo.addFileArg(b.path("tests/support/salt-memo.sh"));
         salt_memo.addFileArg(b.graph.path(.install_bin, "zrust"));
         salt_memo.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
-        salt_memo.addFileArg(b.path("tests/zjit-refusals/wide_cast.rs"));
+        salt_memo.addFileArg(b.path("tests/zjit-refusals/variadic_call.rs"));
         salt_memo.step.dependOn(b.getInstallStep());
         salt_memo.has_side_effects = true;
         salt_memo.expectStdErrMatch(dump_warning);
@@ -1593,27 +1607,16 @@ fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
 
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
 fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cpu.Arch) void {
-    // zjit has no casts between floats and 128-bit integers.
-    const refused = b.path("tests/zjit-refusals/wide_cast.rs");
+    // zjit makes no C-variadic calls, but for those of integers alone on Apple ARM64.
+    const refused = b.path("tests/zjit-refusals/variadic_call.rs");
     const flags: []const []const u8 = &.{};
-    const strict = addZrustRustc(b, "refuse a float-to-i128 cast under ZRUST_BACKEND=zjit", refused, flags);
+    const strict = addZrustRustc(b, "refuse a C-variadic call of a float under ZRUST_BACKEND=zjit", refused, flags);
     strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     strict.addArg("-o");
-    _ = strict.addOutputFileArg("wide_cast");
-    strict.expectStdErrMatch("is not supported by zjit");
-    strict.expectStdErrMatch("the cast `float_to_int` to a 128-bit integer");
+    _ = strict.addOutputFileArg("variadic_call");
+    strict.expectStdErrMatch("a C-variadic function is not supported by zjit");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
-
-    // Saturating arithmetic of 128-bit integers: refused by name, not blamed on the ZRMIR.
-    const saturating = addZrustRustc(b, "refuse 128-bit saturating arithmetic under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/wide_saturating.rs"), flags);
-    saturating.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
-    saturating.addArg("-o");
-    _ = saturating.addOutputFileArg("wide_saturating");
-    saturating.expectStdErrMatch("of a 128-bit integer is not supported by zjit");
-    saturating.expectStdErrMatch("the intrinsic `saturating_");
-    saturating.expectExitCode(1);
-    step.dependOn(&saturating.step);
 
     const volatile_fill = addZrustRustc(b, "refuse a volatile fill of memory under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/volatile_set_memory.rs"), flags);
     volatile_fill.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
@@ -1626,7 +1629,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
-    _ = fallback.addOutputFileArg("wide_cast");
+    _ = fallback.addOutputFileArg("variadic_call");
     fallback.expectStdErrMatch("LLVM, zjit refused it: ");
     fallback.expectExitCode(0);
     step.dependOn(&fallback.step);
@@ -1641,11 +1644,10 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     report.expectStdErrMatch("refused 1/");
     report.expectStdErrMatch("a C-variadic function is not supported by zjit");
     report.expectStdErrMatch("SECTIONED` in the section `");
-    report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
-    report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
+    report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:6: the cast `pointer_expose_address` to a 128-bit integer");
+    report.expectStdErrMatch("12two_refusals` bb0[3] at tests/zjit-refusals/many.rs:29:30: the cast `pointer_expose_address` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
-    // Once blamed on the ZRMIR ("a value that is not a scalar where one belongs").
-    report.expectStdErrMatch("the intrinsic `cttz` of a 128-bit integer is not supported by zjit");
+    report.expectStdErrMatch("the cast `pointer_with_exposed_provenance` of a 128-bit integer is not supported by zjit");
     report.expectExitCode(0);
     const log = report.captureStdErr(.{});
     const coverage = b.addSystemCommand(&.{"python3"});
@@ -1654,7 +1656,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     coverage.setStdIn(.{ .lazy_path = log });
     coverage.expectStdOutMatch("zjit share: 50.0%");
     coverage.expectStdOutMatch("units by number of distinct reasons: 4: 1");
-    coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
+    coverage.expectStdOutMatch("the cast `pointer_expose_address` to a 128-bit integer");
     coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);
     step.dependOn(&coverage.step);
@@ -1675,7 +1677,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     const units = std.Build.Step.Run.create(b, "check that zjit compiles zjit_side and LLVM llvm_side");
     units.addArgs(&.{
         "sh", "-c",
-        \\grep -q 'llvm_side.*the cast `float_to_int` to a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
+        \\grep -q 'llvm_side.*the cast `pointer_with_exposed_provenance` of a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
         ,
         "sh",
     });
