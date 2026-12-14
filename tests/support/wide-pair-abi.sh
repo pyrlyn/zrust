@@ -37,7 +37,7 @@ for source in "$spill" "$other"; do
     fi
     case "$source" in
         *spill*) grep -q 'passing a wide scalar pair on the stack' "$work/$name-strict.log" ;;
-        *) grep -q 'an integer of 128 bits' "$work/$name-strict.log" ;;
+        *) grep -q 'passing a pair of a 128-bit integer and a float' "$work/$name-strict.log" ;;
     esac
     grep -Fq 'zrust-backend-audit-v1: success=0 units=2 native=1 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/$name-strict.log"
     ZRUST_BACKEND=auto "$driver" rustc --edition=2024 -Ccodegen-units=1 -Copt-level=0 "$source" -o "$work/$name-mixed" 2>"$work/$name-mixed.log"
