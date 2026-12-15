@@ -14,6 +14,7 @@ unsafe extern "Rust" {
     fn pair_tail(tail: Tail, scale: i64) -> Option<i128>;
     fn pair_option(after: Option<i128>, scale: i64) -> Option<i128>;
     fn pair_stack(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, small: Option<i8>, mixed: Mixed, tail: u8) -> u64;
+    fn cast_stack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, rgb: Rgb, two: [u8; 2], halves: [u16; 2], six: [u8; 6], again: Rgb, tail: u8, seven: [u8; 7]) -> u64;
 }
 
 fn main() {
@@ -49,6 +50,14 @@ fn main() {
     ] {
         let expected = stack_digest(words[0], words[1], words[2], line, flag, small, mixed, tail);
         let got = unsafe { pair_stack(words[0], words[1], words[2], black_box(line), black_box(flag), black_box(small), black_box(mixed), black_box(tail)) };
+        assert!(got == expected);
+    }
+    for seed in [0x0102_0304_0506_0708_u64, u64::MAX] {
+        let s = black_box(seed).to_le_bytes();
+        let (rgb, two, halves) = (Rgb(s[0], s[1], s[2]), [s[3], !s[4]], [seed as u16, (seed >> 48) as u16]);
+        let (six, again, seven) = ([s[5], s[6], s[7], s[0], s[1], s[2]], Rgb(!s[0], s[7], s[3]), [s[6], s[5], s[4], s[3], s[2], s[1], !s[7]]);
+        let expected = cast_digest(1, 2, 3, 4, 5, 6, seed, rgb, two, halves, six, again, s[2] ^ 0x5a, seven);
+        let got = unsafe { cast_stack(1, 2, 3, 4, 5, 6, seed, black_box(rgb), black_box(two), black_box(halves), black_box(six), black_box(again), black_box(s[2] ^ 0x5a), black_box(seven)) };
         assert!(got == expected);
     }
     // x7 holds the first half. The second starts the stack area, followed by a byte and padding.

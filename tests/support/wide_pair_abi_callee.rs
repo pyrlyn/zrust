@@ -45,6 +45,12 @@ pub fn pair_stack(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, smal
 
 #[unsafe(no_mangle)]
 #[inline(never)]
+pub fn cast_stack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, rgb: Rgb, two: [u8; 2], halves: [u16; 2], six: [u8; 6], again: Rgb, tail: u8, seven: [u8; 7]) -> u64 {
+    cast_digest(a, b, c, d, e, f, g, rgb, two, halves, six, again, tail, seven)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
 pub fn pair_option(after: Option<i128>, scale: i64) -> Option<i128> {
     after.map(|after| after.wrapping_mul(scale as i128))
 }

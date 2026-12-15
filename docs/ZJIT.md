@@ -3,9 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 26e0726](https://github.com/pyrlyn/zjit/commit/26e07266a4e2ba81d14268d8ac2ddd3aeadaab02)
-(the merge of pyrlyn/zjit#121, volatile loads and stores; it includes #107–#112 for the opaque vector shapes and the
-packed narrow argument ABI, and #120's `JitImage`);
+[pyrlyn/zjit merge d86baaf](https://github.com/pyrlyn/zjit/commit/d86baaf94a5fd5c87bbf72f9bc8bec9e8684c711)
+(the merge of pyrlyn/zjit#122, the `.init_array` and `__mod_init_func` sections; it includes #121's volatile loads and
+stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
 ## Which code generator runs
@@ -220,15 +220,19 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
   size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
   pairs, each at its own scalar's size and alignment (`tests/support/wide-pair-abi.sh` checks `&str`, `Option<u32>`,
-  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc). Narrow cast stack layouts,
-  and a cast spilled beside a packed argument, are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
+  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc), and for a cast to one
+  integer register, in the slot of that integer rounded up to a power of two (`i24` and `i32` in 4 bytes, `i48` in 8;
+  the same script checks Rust ABI arrays and structs of 2 to 7 bytes, `darwin-packed-named.sh` a C struct passed as
+  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
   half that would, or whose other half is a float.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
-- Link sections, `#[used(linker)]`, protected visibility, extern-weak linkage, `-C debuginfo` with line directives only
-  and DWARF versions other than 4.
+- Link sections other than the loader's initializers, `#[used(linker)]`, protected visibility, extern-weak linkage,
+  `-C debuginfo` with line directives only and DWARF versions other than 4. An array of function pointers in
+  `__DATA,__mod_init_func` (Mach-O) or `.init_array` (ELF), as the `ctor` crate places them, is written to that
+  section (`tests/run-pass/initializers.rs`); anything else there is refused (`tests/zjit-refusals/initializer_data.rs`).
 
 What zjit compiles since T20, with the features of pyrlyn/zjit#88 (indirect calls, pair and in-memory results,
 stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local storage):
