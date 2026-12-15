@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 3
-readiness: 70%
+readiness: 85%
 agent: Anthropic / claude-opus-5-5
 ---
 
@@ -27,3 +27,7 @@ main scenario, and a change for each part ZRust can shorten, with its A/B.
 4. Debug the result under LLDB in both modes; fix what keeps a JIT-mode program from being debugged the way Cargo
    leaves it (`zrust-jit target/debug/<program>`).
 5. Follow-ups from what the split shows, each with an A/B.
+   - The native runner's in-memory link, the largest part ZRust owns in the T46 split (268 ms): presized symbol
+     tables, inputs mapped, parsed and their names hashed on several threads, sections copied and relocated on them.
+     A/B of the old and new runner on one build, and through `scripts/bench_lsp.py --native-base`
+     (`docs/perf/t45/runner-link.md`).

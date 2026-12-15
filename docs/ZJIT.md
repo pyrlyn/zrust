@@ -415,7 +415,10 @@ How it works:
   page-offset pairs, GOT loads, pointers, differences and thread-local accesses. It builds one `__unwind_info` for the
   whole image from the objects' compact unwind entries (DWARF-mode entries for functions with only an FDE) and hands
   it with `__eh_frame` to libunwind (`__unw_add_find_dynamic_unwind_sections`). Then it runs the static constructors
-  (`__mod_init_func`) and calls `main` with the program's arguments.
+  (`__mod_init_func`) and calls `main` with the program's arguments. Mapping and parsing the inputs (every object
+  member of an archive among them, since a program loads most of them), hashing the names they define, and copying
+  and relocating the sections run on up to 8 threads; the inputs are still added, and archive members still loaded,
+  in the order above ([T45](perf/t45/runner-link.md)).
 - **Thread-locals**: each native one is a TLV descriptor whose thunk is the runner's: like dyld's `tlv_get_addr`, it
   keeps every register but `x0` and returns this thread's copy, made from the template on the thread's first access
   and freed by a pthread key destructor when the thread ends, after the variables' own destructors (pthread runs
