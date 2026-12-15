@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -88,3 +89,88 @@ class CargoTrials(unittest.TestCase):
     def test_timings(self):
         text = "time: 0.005; rss: 42MB  run_linker\ntime: 1.234; rss: 10MB  parse_crate"
         self.assertEqual(runner.phases(text), [["0.005", "run_linker"]])
+
+    def test_rust_analyzer_edits_are_each_visible(self):
+        import cargo_external
+        path, old, _ = cargo_external.RUST_ANALYZER["body"]
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(f"fn fmt() {{\n        {old}\n}}\n")
+        (self.root / cargo_external.RUST_ANALYZER["api"]).parent.mkdir(parents=True)
+        (self.root / cargo_external.RUST_ANALYZER["api"]).write_text("pub struct S;\n")
+        steps = []
+        for name, marker, _ in cargo_external.sequence(self.root, 3):
+            steps.append((name, marker))
+            if name == "body":
+                self.assertIn(f'"{{}}{marker}"', (self.root / path).read_text())
+        self.assertEqual(steps, [("clean", ""), ("noop", ""), ("body", "-zr1"), ("body", "-zr2"), ("body", "-zr3"),
+                                 ("api", "-zr3")])
+        self.assertIn("pub fn zrust_bench_api", (self.root / cargo_external.RUST_ANALYZER["api"]).read_text())
+
+    def test_rust_analyzer_version_oracle(self):
+        import cargo_external
+        cargo_external.check_version(b"rust-analyzer 0.0.0-zr2 (abc 2026-12-07)\n", "-zr2")
+        cargo_external.check_version(b"rust-analyzer 0.0.0\n", "")
+        for stdout, marker in [(b"rust-analyzer 0.0.0-zr1\n", "-zr2"), (b"rust-analyzer 0.0.0-zr1\n", ""),
+                               (b"rust-analyzer 0.0.0\n", "-zr1"), (b"", "")]:
+            with self.assertRaises(RuntimeError):
+                cargo_external.check_version(stdout, marker)
+
+    def test_external_source_is_the_pinned_checkout_itself(self):
+        import cargo_external
+        repo = self.root / "repo"
+        (repo / "sub").mkdir(parents=True)
+        (repo / "sub" / "f").write_text("x")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q", str(repo)], check=True)
+        subprocess.run([*git, "-C", str(repo), "add", "."], check=True)
+        subprocess.run([*git, "-C", str(repo), "commit", "-qm", "c"], check=True)
+        with self.assertRaisesRegex(ValueError, "not the pinned"):
+            cargo_external.create(self.root / "copy", repo)
+        with self.assertRaisesRegex(ValueError, "not the top"):
+            cargo_external.create(self.root / "copy", repo / "sub")
+        self.assertFalse((self.root / "copy").exists())
+
+    def test_external_source_excludes_ignored_inputs(self):
+        import cargo_external
+        repo = self.root / "repo"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (repo / ".gitignore").write_text(".cargo/\ntarget/\n")
+        (repo / "file with spaces.txt").write_text("pinned")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "pinned"], check=True)
+        for directory in (".cargo", "target"):
+            ignored = repo / directory
+            ignored.mkdir()
+            (ignored / "config.toml").write_text("local, not pinned")
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run([*git, "update-index", "--assume-unchanged", "file with spaces.txt"], check=True)
+        (repo / "file with spaces.txt").write_text("local")
+        destination = self.root / "copy"
+        with patch.dict(cargo_external.RUST_ANALYZER, commit=commit):
+            cargo_external.create(destination, repo)
+        self.assertEqual((destination / "file with spaces.txt").read_text(), "pinned")
+        self.assertTrue((destination / ".gitignore").exists())
+        for directory in (".git", ".cargo", "target"):
+            self.assertFalse((destination / directory).exists())
+
+    def test_breakpoint_resolved_by_location(self):
+        import cargo_external
+        file, line, function = cargo_external.RUST_ANALYZER["breakpoint"]
+        listing = (
+            "1: file = 'version.rs', line = 28, exact_match = 0, locations = 2\n"
+            "  1.1: where = rust-analyzer`project_model::toolchain_info::version::get + 1028 at version.rs:28:9\n"
+            f"  1.2: where = rust-analyzer`{function} + 28 at version.rs:28:9, address = 0x1, unresolved\n")
+        self.assertTrue(runner.breakpoint_resolved(listing, file, line, function))
+        # Only the other crate's file: the line exists, but not in the function the edits change.
+        self.assertFalse(runner.breakpoint_resolved(listing.rsplit("  1.2", 1)[0], file, line, function))
+        self.assertFalse(runner.breakpoint_resolved("Breakpoint 1: 5 locations.\n", file, line, function))
+        self.assertFalse(runner.breakpoint_resolved("  1.1: where = x`main + 4 at main.rs:30:5\n", "main.rs", 3))
+        self.assertTrue(runner.breakpoint_resolved("  1.1: where = x`main + 4 at main.rs:3:5\n", "main.rs", 3))
+
+    def test_no_version_manager_shims(self):
+        with patch.dict(os.environ, PATH="/home/u/.local/share/mise/shims:/usr/bin"), patch.object(
+                runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            _, env = runner.setup("nightly", SimpleNamespace(sdk=None, trace=False, cross=False), self.root)
+        self.assertEqual(env["PATH"], "/rust/channel-host/bin:/usr/bin")
