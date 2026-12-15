@@ -1641,6 +1641,15 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
         step.dependOn(&initializer.step);
     }
 
+    // Past zjit's 64 arguments: refused by name, not as a broken ZRMIR.
+    const seventy = addZrustRustc(b, "refuse a signature of 70 arguments under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/seventy_args.rs"), flags);
+    seventy.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    seventy.addArg("-o");
+    _ = seventy.addOutputFileArg("seventy_args");
+    seventy.expectStdErrMatch("a call or a signature with more arguments than zjit takes is not supported by zjit");
+    seventy.expectExitCode(1);
+    step.dependOn(&seventy.step);
+
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");

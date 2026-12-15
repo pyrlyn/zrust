@@ -259,7 +259,9 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 - **Results in memory** (`sret`: `x8` on AArch64, the first argument on x86-64) and **pairs of scalars** in two
   registers, either way, also of mixed kinds (an integer and a float).
 - **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
-- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters.
+- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters, up to 64
+  registers' worth (zjit's `max_args`; `tests/run-pass/many_args.rs` has an 18-field constructor of `Option`s and
+  calls of 20 scalars). More is refused by name (`tests/zjit-refusals/seventy_args.rs`).
 - **128-bit integers**: two halves in memory, add and subtract with the carry, compare, shift, multiply and divide
   through compiler-rt (`__multi3`, `__udivti3`, ...), checked and saturating operations, casts to and from 64-bit
   integers and from and to floats (`__fixdfti` and the like, behind the checks that make Rust's casts saturate),
