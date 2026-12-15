@@ -88,6 +88,55 @@ works on demand: one resident process for all crates, which passes their
 metadata on in memory and analyses a function body only when something asks
 for it. That is a change of rustc, not of the code generator.
 
+## From a prepared set: 8.96 s median, 11.89 s p95
+
+An empty target and a clean checkout with one edited crate. A
+[prepared set](../../CARGO_SETS.md) supplies compiled dependencies, and
+Cargo confirms each of them by its own fingerprint. 20 rounds in rotating
+order, [raw rows](prepared-cold.csv):
+
+| In place before the build | Compiler calls | Install p50 | Cargo p50 | Total p50 | Total p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Third-party packages | 36 | 0.29 | 37.56 | 38.26 | 41.28 |
+| Every package but the edited one | 2 | 0.40 | 8.53 | **8.96** | **11.89** |
+| Control: the target of the row above, same edit | 0 | | 0.32 | 0.73 | 1.50 |
+
+The install is part of Cargo's column. The control reuses the finished
+project and is not a cold start.
+
+**No cold scenario is under 3 s.** In the best one two compilations are
+left, the library of rust-analyzer and its program. An instrumented build
+of it spent 6.98 s in rustc for the library and 0.65 s for the program
+([passes](prepared-phases.csv)): 2.08 s in lowering and code generation,
+1.97 s collecting the items to generate and 1.50 s in analysis, on a shared
+machine.
+
+This series ran under another load than the one from sources above, so the
+two are not compared with each other. Six more rounds alternate them,
+[raw rows](paired-cold.csv):
+
+| | Total p50 | Slowest of 6 |
+| --- | ---: | ---: |
+| ZRust, third-party packages prepared | 32.27 | 32.98 |
+| ZRust, from sources | 38.12 | 39.11 |
+| Stock nightly, from sources | 37.73 | 47.02 |
+
+Prepared third-party packages save 5.9 s of wall time although they save
+204 of 240 compilations: the workspace's own chain of crates takes the
+rest, and the frontend bound above allows no less than 8.9 s.
+
+Making a set is a full build and is not in these rows
+([costs](prepared.csv)): 47.3 s for the third-party packages, 1,736 files
+and 273 MB, and 44.9 s for every package but the edited one, 2,012 files
+and 751 MB. The store is local, so nothing is loaded over a network.
+
+A correct hit is not enough to trust a set. `tests/support/cargo-sets.sh`
+changes a dependency in the lockfile, features, flags, the SDK, the ZRust
+installation and an input of a build script, and puts an object of the LLVM
+backend in place of a stored one. Each is a named miss, except the input of
+the build script, where the set is used and Cargo itself compiles what
+depends on it again.
+
 ## The first definition in the real workspace
 
 The table above ends at a document symbol, which the server answers from
@@ -131,3 +180,8 @@ slowest one.
   Cargo home. The stock mode links with the system linker.
 - `cold.csv` and `units.csv` come from one run, `phases.csv` and
   `frontend.csv` from a second one, `workspace.csv` from a third.
+- The prepared rows use the installation of T47.2 and the same conditions.
+- The machine runs an antivirus that checks files when they are opened. The
+  first open of each of 1,598 newly cloned small files took 2.8 ms at a
+  time, the next ones almost nothing. This slows every mode, and it was
+  left on.

@@ -12,11 +12,14 @@ const usage =
     \\       zrust build <file.rs> [-O] [-o <output>] [rustc arguments]
     \\       zrust dump-zrmir <file.rs> [rustc arguments]
     \\       zrust cargo <build|run|test|bench> [Cargo arguments] (Apple Silicon)
+    \\       zrust cargo prepare [--external] [cargo build arguments]
     \\       zrust --version
     \\
     \\  rustc        run the pinned rustc with zrust as its code generator
     \\  build        the same, writing into `target/` unless told where to
     \\  dump-zrmir   write the ZRMIR of every codegen unit instead of compiling, and print the paths
+    \\  cargo prepare  build, then keep the dependencies for empty target directories (docs/CARGO_SETS.md);
+    \\               --external keeps no crate of the workspace
     \\
     \\Installed as `zrust-rustc`, the program is `zrust rustc`: Cargo's RUSTC.
     \\
@@ -26,6 +29,7 @@ const usage =
     \\  ZRUST_RUSTC=<path>   the rustc of the pinned nightly to run, instead of the one found when zrust was built
     \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
     \\  ZRUST_CARGO_PROFILE        custom profile mapping, e.g. quick=dev or ship=release
+    \\  ZRUST_CARGO_SETS=<dir>     where `cargo prepare` keeps its sets and `cargo build` looks for one
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
     \\

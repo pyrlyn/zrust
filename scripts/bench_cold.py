@@ -30,7 +30,12 @@ PASSES = {"macro_expand_crate": "expand", "resolve_crate": "resolve", "coherence
           "partition_and_assert_distinct_symbols": "mono", "generate_crate_metadata": "metadata",
           "codegen_crate": "codegen", "link": "link", "serialize_dep_graph": "incremental",
           "incr_comp_finalize_session_directory": "incremental", "total": "total"}
-PHASE_FIELDS = ("mode", "units", "compilations", *dict.fromkeys(PASSES.values()))
+PHASE_FIELDS = ("mode", "scenario", "units", "compilations", *dict.fromkeys(PASSES.values()))
+
+# The scenarios that start from a prepared set (docs/CARGO_SETS.md), and how each set is made.
+SETS = {"external": ["--external"], "crates": []}
+# The control: the edit of the row before it once more, in a new checkout and with the target that row left.
+CONTROL = "ready"
 
 
 def percentile(values, share):
@@ -56,13 +61,18 @@ def order(modes, index):
     return modes[index:] + modes[:index]
 
 
-def checkout(out, mode):
+def checkout(out, mode, keep_target=False):
     """A new checkout at the same path: new files with new modification times, and no target directory."""
     root = out / mode
+    kept = out / "kept-target"
+    if keep_target:
+        (root / "target").rename(kept)
     if root.exists():
         shutil.rmtree(root)
     # Not copy2: it would keep the old modification times.
     shutil.copytree(out / "snapshot", root, copy_function=shutil.copy)
+    if keep_target:
+        kept.rename(root / "target")
     return root
 
 
@@ -101,13 +111,35 @@ def breakdown(mode, data):
     return rows
 
 
-def sample(out, mode, index, config, timings=False):
+def prepare_sets(out, mode, config):
+    """Makes the sets of the unedited checkout, timed apart from the rows that use them."""
+    cmd, env, _ = config
+    rows = []
+    for scenario, flags in SETS.items():
+        root = checkout(out, mode)
+        store = out / f"{mode}-sets-{scenario}"
+        live = out / f"{mode}-prepare-{scenario}"
+        live.mkdir()
+        start = time.perf_counter()
+        with (live / "cargo").open("wb") as log:
+            subprocess.run([*cmd[:2], "prepare", *flags, *cmd[3:]], cwd=root, stdout=log, stderr=log, check=True,
+                           env=dict(env, LIVE=str(live), ZRUST_CARGO_SETS=str(store)))
+        took = time.perf_counter() - start
+        files = [path.stat().st_size for path in store.rglob("*") if path.is_file()]
+        rows.append(dict(mode=mode, scenario=scenario, seconds=round(took, 3), files=len(files), bytes=sum(files)))
+        shutil.rmtree(root)
+    return rows
+
+
+def sample(out, mode, scenario, index, config, timings=False):
     cmd, env, binary = config
-    name = f"{mode}-sources-{index}" + ("-timings" if timings else "")
+    name = f"{mode}-{scenario}-{index}" + ("-timings" if timings else "")
     live = out / name
     live.mkdir()
     env = dict(env, LIVE=str(live))
-    root = checkout(out, mode)
+    if scenario in SETS:
+        env["ZRUST_CARGO_SETS"] = str(out / f"{mode}-sets-{scenario}")
+    root = checkout(out, mode, keep_target=scenario == CONTROL)
     marker = bench_lsp.edit(root, out / "snapshot", "body", index)
     with (live / "cargo").open("wb") as log:
         start = time.perf_counter()
@@ -117,8 +149,12 @@ def sample(out, mode, index, config, timings=False):
             binary, = root.glob(str(binary.relative_to(root)))
         symbol = "probe_" + name.replace("-", "_")
         init, request, end, version = bench_lsp.probe(binary, out / "editor", marker, symbol, live / "editor")
-    row = dict(mode=mode, scenario="sources", round=index, build=built - start, init=init, request=request,
-               total=end - start, version=version, **bench_lsp.account(live, "nightly" if mode == "nightly" else "jit", "cold"))
+    installed = re.search(r"prepared Cargo set \S+: \d+ files in (\d+) ms", (live / "cargo").read_text(errors="replace"))
+    if bool(installed) != (scenario in SETS):
+        raise RuntimeError(f"{name}: {'a' if installed else 'no'} prepared set was used, see {live / 'cargo'}")
+    account = bench_lsp.account(live, "nightly" if mode == "nightly" else "jit", "noop" if scenario == CONTROL else "cold")
+    row = dict(mode=mode, scenario=scenario, round=index, install=int(installed[1]) / 1000 if installed else 0,
+               build=built - start, init=init, request=request, total=end - start, version=version, **account)
     return row, root, binary
 
 
@@ -156,14 +192,16 @@ def unit_kind(args, native):
     return "program" if values.get("--crate-type") == "bin" else "workspace crates"
 
 
-def instrument(out, mode, config):
-    """One cold build with the passes of every compilation timed. Its wall time is not comparable with the rows."""
+def instrument(out, mode, scenario, config):
+    """One build with the passes of every compilation timed. Its wall time is not comparable with the rows."""
     cmd, env, _ = config
-    (out / "phases-wrapper").write_text(PHASES_WRAPPER)
-    (out / "phases-wrapper").chmod(0o700)
-    live = out / f"{mode}-phases"
+    live = out / f"{mode}-{scenario}-phases"
     live.mkdir()
-    if mode != "nightly":
+    env = dict(env, LIVE=str(live))
+    if scenario in SETS:
+        env["ZRUST_CARGO_SETS"] = str(out / f"{mode}-sets-{scenario}")
+    elif mode != "nightly":
+        # An installation of its own, which no prepared set knows.
         tools = Path(cmd[0]).parent
         shutil.copytree(tools.parent, live / "installation")
         codegen = live / "installation/bin/zrust-codegen"
@@ -171,18 +209,23 @@ def instrument(out, mode, config):
         codegen.write_text(CODEGEN_WRAPPER)
         codegen.chmod(0o700)
         cmd = [codegen.with_name("zrust"), *cmd[1:]]
-        env = dict(env, RUSTC=str(codegen.with_name("zrust-rustc")))
+        env["RUSTC"] = str(codegen.with_name("zrust-rustc"))
     root = checkout(out, mode)
-    with (live / "cargo").open("wb") as log:
-        subprocess.run(cmd, cwd=root, stdout=log, stderr=log, check=True,
-                       env=dict(env, LIVE=str(live), RUSTC_WRAPPER=str(out / "phases-wrapper")))
+    # In place of the usual wrapper: its path is an input of a prepared set, what is in it is not.
+    wrapper = out / "wrapper"
+    wrapper.write_text(PHASES_WRAPPER)
+    try:
+        with (live / "cargo").open("wb") as log:
+            subprocess.run(cmd, cwd=root, stdout=log, stderr=log, check=True, env=env)
+    finally:
+        wrapper.write_text(bench_lsp.WRAPPER)
     shutil.rmtree(root)
     groups = {}
     # A probe of a build script has arguments but no log of a compilation.
     for path in live.glob("*.log"):
         kind = unit_kind(path.with_suffix(".args").read_text().splitlines(), mode != "nightly")
         groups.setdefault(kind, []).append(passes(path.read_text(errors="replace")))
-    rows = [dict(mode=mode, units=kind, compilations=len(group),
+    rows = [dict(mode=mode, scenario=scenario, units=kind, compilations=len(group),
                  **{phase: round(sum(p[phase] for p in group), 3) for phase in dict.fromkeys(PASSES.values())})
             for kind, group in sorted(groups.items())]
     times = live / "codegen-time"
@@ -249,6 +292,8 @@ def main():
     parser.add_argument("--base", type=Path, help="another ZRust installation to alternate with")
     parser.add_argument("--out", type=Path, required=True, help="a directory to create")
     parser.add_argument("--rounds", type=int, default=20)
+    parser.add_argument("--scenarios", default="sources", type=lambda text: text.split(","),
+                        help=f"of sources, {', '.join(SETS)} and {CONTROL}, separated by commas; {CONTROL} follows crates")
     parser.add_argument("--bound", type=int, default=0, metavar="ROUNDS", help="also time the frontend alone")
     parser.add_argument("--workspace", type=int, default=0, metavar="ROUNDS",
                         help="also time a definition in the real workspace (minutes for each)")
@@ -259,21 +304,31 @@ def main():
     # Not "base": a checkout has the name of its mode, and that directory is the base installation.
     modes = ["nightly", *(["current"] if args.base else []), "jit"]
     configs = {mode: bench_lsp.config(out, mode, native=mode != "nightly") for mode in modes}
-    rows, details = [], []
+    rows, details, prepared = [], [], []
+    # The stock build has no prepared sets, and the control needs the target of a row to follow.
+    runs = [(mode, scenario) for scenario in args.scenarios for mode in modes
+            if scenario != CONTROL and (scenario not in SETS or mode != "nightly")]
+    for mode in modes:
+        if any(m == mode and scenario in SETS for m, scenario in runs):
+            prepared += prepare_sets(out, mode, configs[mode])
+            write(out / "prepared.csv", prepared)
     for index in range(1, args.rounds + 1):
-        for mode in order(modes, index - 1):
-            row, root, _ = sample(out, mode, index, configs[mode])
-            rows.append(row)
-            write(out / "cold.csv", rows)
-            print(mode, index, round(row["total"], 3), flush=True)
+        for mode, scenario in order(runs, index - 1):
+            for step in (scenario, CONTROL) if scenario == "crates" and CONTROL in args.scenarios else (scenario,):
+                row, root, _ = sample(out, mode, step, index, configs[mode])
+                rows.append(row)
+                write(out / "cold.csv", rows)
+                print(mode, step, index, round(row["total"], 3), flush=True)
             shutil.rmtree(root)
     phases, servers = [], {}
-    for mode in modes:
-        found, cpu = instrument(out, mode, configs[mode])
+    for mode, scenario in runs:
+        found, cpu = instrument(out, mode, scenario, configs[mode])
         phases += found
         write(out / "phases.csv", phases, PHASE_FIELDS)
-        print(f"{mode}: processor time of zrust-codegen: {cpu}", flush=True)
-        _, root, binary = sample(out, mode, 0, configs[mode], timings=True)
+        if cpu:
+            print(f"{mode}: processor time of zrust-codegen: {cpu}", flush=True)
+    for mode in modes if "sources" in args.scenarios else ():
+        _, root, binary = sample(out, mode, "sources", 0, configs[mode], timings=True)
         report = max(root.glob("target/**/cargo-timings/cargo-timing-*.html"))
         data = units(report.read_text())
         details += breakdown(mode, data)
@@ -282,7 +337,7 @@ def main():
         servers[mode] = root, binary
     definitions = []
     for index in range(1, args.workspace + 1):
-        for mode in order(modes, index - 1):
+        for mode in order(list(servers), index - 1) if servers else ():
             for name, options in WORKSPACES.items():
                 definitions.append(dict(mode=mode, settings=name, round=index, **workspace(out, *servers[mode], "-zr0", options)))
                 write(out / "workspace.csv", definitions)

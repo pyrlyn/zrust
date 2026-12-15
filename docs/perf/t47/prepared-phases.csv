@@ -1,0 +1,7 @@
+mode,scenario,units,compilations,expand,resolve,analysis,mono,metadata,codegen,link,incremental,total
+jit,external,build scripts,1,0.008,0.001,0.01,0.012,0.0,0.024,0.138,0.012,0.237
+jit,external,proc macros,1,0.028,0.004,0.042,0.029,0.001,0.059,0.151,0.014,0.358
+jit,external,program,1,0.886,0.004,0.018,0.265,0.0,0.121,0.138,0.032,1.554
+jit,external,workspace crates,33,6.591,0.898,16.7,14.791,0.826,18.07,2.061,1.575,64.156
+jit,crates,program,1,0.091,0.004,0.018,0.205,0.0,0.119,0.114,0.016,0.646
+jit,crates,workspace crates,1,0.914,0.066,1.502,1.968,0.072,2.082,0.064,0.112,6.978
