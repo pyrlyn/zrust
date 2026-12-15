@@ -1,0 +1,30 @@
+units: 872  zjit: 838  LLVM: 34  zjit share: 96.1%
+
+first refusal of each unit:
+       14  the static `_` in the section `_`
+       13  passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)
+        6  mixing packed named stack arguments with an unproven cast or pair layout
+        1  an inline assembly optimization barrier
+
+crates with a unit on LLVM (19): hir_def (5), hir_ty (5), hir_expand (3), rust_analyzer (3), base_db (2), hir_ide (2), ide_db (2), gen_lsp_types (1), hir (1), ide (1), ide_assists (1), ide_completion (1), project_model (1), span (1), tracing_core (1), tracing_log (1), tracing_tree (1), url (1), zmij (1)
+
+every refusal: 390 in 34 units
+units by number of distinct reasons: 1: 22, 2: 8, 3: 3, 4: 1
+
+   units  refusals  freed alone  zjit share if fixed  crates  crates freed alone  reason
+      19       126           10                97.2%      12                   7  passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)
+      14        59            6                96.8%       8                   3  mixing packed named stack arguments with an unproven cast or pair layout
+      14       168            6                96.8%       6                   3  the static `_` in the section `_`
+       1         9            0                96.1%       1                   0  an inline assembly optimization barrier
+       1        26            0                96.1%       1                   0  passing `_`, which is not a scalar, directly
+       1         1            0                96.1%       1                   0  the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v4i32`
+       1         1            0                96.1%       1                   0  the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v8i16`
+
+crates of each reason:
+  passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape): gen_lsp_types, hir, hir_def, hir_expand, hir_ide, hir_ty, ide_assists, project_model, tracing_core, tracing_log, tracing_tree, url
+  mixing packed named stack arguments with an unproven cast or pair layout: gen_lsp_types, hir_def, hir_expand, hir_ty, ide, ide_completion, project_model, rust_analyzer
+  the static `_` in the section `_`: base_db, hir_def, hir_expand, hir_ty, ide_db, span
+  an inline assembly optimization barrier: zmij
+  passing `_`, which is not a scalar, directly: zmij
+  the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v4i32`: zmij
+  the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v8i16`: zmij

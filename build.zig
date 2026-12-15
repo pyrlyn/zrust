@@ -341,7 +341,7 @@ pub fn build(b: *std.Build) void {
         barrier.has_side_effects = true;
         barrier.expectStdOutMatch("bare asm barrier ok");
         barrier.expectExitCode(0);
-        b.step("test-bare-asm-barrier", "Preserve LLVM inline assembly barriers and refuse them in strict zjit").dependOn(&barrier.step);
+        b.step("test-bare-asm-barrier", "Preserve inline assembly barriers in LLVM and as a compiler fence in zjit").dependOn(&barrier.step);
         test_step.dependOn(&barrier.step);
     }
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {

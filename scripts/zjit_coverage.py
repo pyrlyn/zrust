@@ -8,7 +8,10 @@ build) and summarizes it:
 * the first refusal of each unit, grouped by reason (all that `ZRUST_ZJIT_VERBOSE=1` prints);
 * with `ZRUST_ZJIT_VERBOSE=2`, every refusal: how many there are of each reason, in how many units, how many units
   have more than one reason, and how many units each reason keeps on LLVM alone, which fixing that reason would
-  move to zjit (and the share zjit would then have).
+  move to zjit (and the share zjit would then have);
+* the crates with a unit on LLVM, and for each reason the crates it is found in and the crates it alone keeps from
+  being all zjit's. A unit's crate is the first part of its file name (`memchr-0123abcd.memchr.5f1e-cgu.0.rcgu.zrmir`
+  is `memchr`'s), as rustc names the files of a codegen unit.
 
 A reason is the refusal with the names in it (types, symbols, files) replaced by `_`. A name that is a lowercase
 identifier is a kind, not a name, and stays: an intrinsic, a cast, an operator, a calling convention. The families of
@@ -43,7 +46,7 @@ import re
 import sys
 import typing
 
-PREFIX = r"^zrust-codegen: (?P<unit>.+?): "
+PREFIX = r"^zrust-codegen: (?P<unit>(?:(?!: ).)+): "
 UNIT_ZJIT = re.compile(PREFIX + r"zjit$")
 UNIT_LLVM = re.compile(PREFIX + r"LLVM, zjit refused it: (?P<reason>.*)$")
 REFUSAL = re.compile(
@@ -63,6 +66,8 @@ KIND = re.compile(r"^[a-z][a-z0-9_.]*$")
 # Intrinsics that only a feature of zjit as a whole would let through, one reason for each family.
 FAMILIES = ("atomic_", "simd_")
 DEFAULT_TOP = 25
+# Cargo's `-C extra-filename`, which follows the crate's name in the files of its units.
+EXTRA_FILENAME = re.compile(r"-[0-9a-f]{8,}$")
 PERCENT = 100
 
 
@@ -85,9 +90,16 @@ def reason_of(text: str, families: bool) -> str:
     return NAME.sub(name, text)
 
 
+def crate_of(unit: str) -> str:
+    """The crate a unit is of: the first part of its file name, without Cargo's hash."""
+    name = unit.replace("\\", "/").rsplit("/", 1)[-1].split(".", 1)[0]
+    return EXTRA_FILENAME.sub("", name)
+
+
 def read(lines: typing.Iterable[str], families: bool) -> dict:
     zjit_count = 0
     first: dict[int, str] = {}
+    crates: dict[int, str] = {}
     # Each fallback line starts a new observation; identical unit names can recur across builds. Details follow
     # their most recent fallback. Do not merge different attempts or treat a partial sequence as a complete one.
     last_fallback: dict[str, int] = {}
@@ -95,6 +107,7 @@ def read(lines: typing.Iterable[str], families: bool) -> dict:
     totals: dict[int, int] = {}
     invalid: set[int] = set()
     orphan_details = 0
+    uncertain = set()
     for line in lines:
         line = line.rstrip("\r\n")
         if match := UNIT_ZJIT.match(line):
@@ -103,10 +116,12 @@ def read(lines: typing.Iterable[str], families: bool) -> dict:
         elif match := UNIT_LLVM.match(line):
             observation = len(first)
             first[observation] = reason_of(match["reason"], families)
+            crates[observation] = crate_of(match["unit"])
             last_fallback[match["unit"]] = observation
         elif match := REFUSAL.match(line):
             observation = last_fallback.get(match["unit"])
             if observation is None:
+                uncertain.add(crate_of(match["unit"]))
                 orphan_details += 1
                 continue
             number, total = int(match["number"]), int(match["total"])
@@ -121,14 +136,20 @@ def read(lines: typing.Iterable[str], families: bool) -> dict:
                     "reason": reason_of(match["reason"], families),
                 }
             )
+        elif not SNIPPET.match(line) and (match := re.match(PREFIX, line)):
+            # Strict failures and partial records have no known provider outcome.
+            uncertain.add(crate_of(match["unit"]))
+            last_fallback.pop(match["unit"], None)
     complete = {
         observation: items
         for observation, items in refusals.items()
         if observation not in invalid and len(items) == totals.get(observation, 0)
     }
     return {
+        "uncertain": uncertain,
         "zjit": zjit_count,
         "first": first,
+        "crates": crates,
         "refusals": complete,
         "incomplete_refusals": len(first) - len(complete),
         "orphan_details": orphan_details,
@@ -145,18 +166,24 @@ def summarize(log: dict, top: int, fixed: list[str]) -> dict:
         "llvm": llvm_count,
         "coverage": PERCENT * zjit_count / total if total else 0.0,
         "first_reasons": collections.Counter(log["first"].values()).most_common(top),
+        "llvm_crates": sorted(collections.Counter(log["crates"].values()).items(), key=lambda pair: (-pair[1], pair[0])),
         "incomplete_refusal_units": log["incomplete_refusals"],
         "orphan_details": log["orphan_details"],
     }
+    if log["uncertain"]:
+        summary["uncertain_crates"] = sorted(log["uncertain"])
     refusals = log["refusals"]
+    incomplete = log["uncertain"] | {crate for unit, crate in log["crates"].items() if unit not in refusals}
     if not refusals:
         return summary
     every = collections.Counter()
     units_with = collections.Counter()
     alone = collections.Counter()
     by_count = collections.Counter()
+    crate_reasons: dict[str, set[str]] = collections.defaultdict(set)
     for unit, items in refusals.items():
         reasons = {item["reason"] for item in items}
+        crate_reasons[log["crates"][unit]] |= reasons
         every.update(item["reason"] for item in items)
         units_with.update(reasons)
         by_count[len(reasons)] += 1
@@ -178,6 +205,8 @@ def summarize(log: dict, top: int, fixed: list[str]) -> dict:
                     "refusals": count,
                     "units": units_with[reason],
                     "freed_alone": alone[reason],
+                    "crates": sorted(crate for crate, found in crate_reasons.items() if reason in found),
+                    "crates_freed_alone": sorted(crate for crate, found in crate_reasons.items() if crate not in incomplete and found == {reason}),
                     "coverage_if_fixed": PERCENT * (zjit_count + alone[reason]) / total if total else 0.0,
                 }
                 for reason, count in sorted(every.items(), key=lambda pair: (-units_with[pair[0]], pair[0]))[:top]
@@ -189,12 +218,17 @@ def summarize(log: dict, top: int, fixed: list[str]) -> dict:
 
 def report(summary: dict) -> str:
     out = [
-        f"units: {summary['units']}  zjit: {summary['zjit']}  LLVM: {summary['llvm']}  "
+        f"observed units: {summary['units']}  zjit: {summary['zjit']}  LLVM: {summary['llvm']}  "
         f"zjit share: {summary['coverage']:.1f}%",
         "",
         "first refusal of each unit:",
     ]
     out += [f"  {count:7d}  {reason}" for reason, count in summary["first_reasons"]]
+    if summary.get("uncertain_crates"):
+        out.append("unclassified records in: " + ", ".join(summary["uncertain_crates"]))
+    if summary["llvm_crates"]:
+        out += ["", f"crates with a unit on LLVM ({len(summary['llvm_crates'])}): "
+                + ", ".join(f"{crate} ({units})" for crate, units in summary["llvm_crates"])]
     if summary.get("fixed"):
         freed = summary["freed_by_fixed"]
         share = PERCENT * (summary["zjit"] + freed) / summary["units"] if summary["units"] else 0.0
@@ -212,12 +246,15 @@ def report(summary: dict) -> str:
             "units by number of distinct reasons: "
             + ", ".join(f"{reasons}: {units}" for reasons, units in summary["units_by_reason_count"]),
             "",
-            "   units  refusals  freed alone  zjit share if fixed  reason",
+            "   units  refusals  freed alone  zjit share if fixed  crates  crates freed alone  reason",
         ]
         out += [
-            f"  {r['units']:6d}  {r['refusals']:8d}  {r['freed_alone']:11d}  {r['coverage_if_fixed']:18.1f}%  {r['reason']}"
+            f"  {r['units']:6d}  {r['refusals']:8d}  {r['freed_alone']:11d}  {r['coverage_if_fixed']:18.1f}%"
+            f"  {len(r['crates']):6d}  {len(r['crates_freed_alone']):18d}  {r['reason']}"
             for r in summary["reasons"]
         ]
+        out += ["", "crates of each reason:"]
+        out += [f"  {r['reason']}: {', '.join(r['crates'])}" for r in summary["reasons"]]
     return "\n".join(out)
 
 
@@ -238,7 +275,12 @@ def main() -> int:
     if summary["units"] == 0:
         print("zjit_coverage: no unit in the log; was ZRUST_ZJIT_VERBOSE set?", file=sys.stderr)
         return 1
-    if args.require_full_refusals and (summary["incomplete_refusal_units"] or summary["orphan_details"]):
+    if (args.require_full_refusals or args.min_coverage is not None) and (
+        summary.get("uncertain_crates") or summary["orphan_details"]
+    ):
+        print("zjit_coverage: unclassified or orphan records", file=sys.stderr)
+        return 1
+    if args.require_full_refusals and summary["incomplete_refusal_units"]:
         print("zjit_coverage: incomplete level-2 refusal inventory", file=sys.stderr)
         return 1
     if args.min_coverage is not None and summary["coverage"] < args.min_coverage:
