@@ -683,13 +683,15 @@ fn addMultiCrateTests(b: *std.Build, step: *std.Build.Step) void {
         const dep_args = concat(b, pair.dep.args, &.{ "--edition", "2024", "--crate-type", "rlib", "--crate-name", "dep" });
         const dep = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/dep.rs ({s})", .{pair.name}), "tests/multi-crate/dep.rs", dep_args, pair.dep.backend);
         dep.addArg("-o");
-        const rlib = dep.addOutputFileArg("libdep.rlib");
+        // Side-effecting runs may share an output directory even for different --extern inputs.
+        // Give each pair its own library and executable so parallel rustc processes never share temporaries.
+        const rlib = dep.addOutputFileArg(b.fmt("libdep-{d}.rlib", .{index}));
 
         const main = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/main.rs ({s})", .{pair.name}), "tests/multi-crate/main.rs", concat(b, pair.main.args, &.{ "--edition", "2024" }), pair.main.backend);
         main.addArg("--extern");
         main.addPrefixedFileArg("dep=", rlib);
         main.addArg("-o");
-        const exe = main.addOutputFileArg("main");
+        const exe = main.addOutputFileArg(b.fmt("main-{d}", .{index}));
 
         const run = std.Build.Step.Run.create(b, b.fmt("run tests/multi-crate ({s})", .{pair.name}));
         run.addFileArg(exe);
@@ -1617,6 +1619,14 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     strict.expectStdErrMatch("a C-variadic function is not supported by zjit");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
+
+    const volatile_fill = addZrustRustc(b, "refuse a volatile fill of memory under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/volatile_set_memory.rs"), flags);
+    volatile_fill.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    volatile_fill.addArg("-o");
+    _ = volatile_fill.addOutputFileArg("volatile_set_memory");
+    volatile_fill.expectStdErrMatch("the intrinsic `volatile_set_memory` is not supported by zjit");
+    volatile_fill.expectExitCode(1);
+    step.dependOn(&volatile_fill.step);
 
     // The initializer section takes function pointers alone.
     for ([_]bool{ false, true }) |pointer| {

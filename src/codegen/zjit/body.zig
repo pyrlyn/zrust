@@ -829,6 +829,15 @@ const Body = struct {
         try b.emit(.{ .store = .{ .base = base, .disp = b.fit(i32, disp), .src = src, .ty = how.ty, .width = how.width } });
     }
 
+    /// A volatile load: zjit makes it one load of its width, once and in order, and never merges or drops it.
+    fn loadVolatile(b: *Body, dst: VReg, how: Access, base: VReg, disp: anytype) codegen.Error!void {
+        try b.emit(.{ .load = .{ .dst = dst, .base = base, .disp = b.fit(i32, disp), .ty = how.ty, .width = how.width, .signed = how.signed, .@"volatile" = true } });
+    }
+
+    fn storeVolatile(b: *Body, how: Access, base: VReg, disp: anytype, src: VReg) codegen.Error!void {
+        try b.emit(.{ .store = .{ .base = base, .disp = b.fit(i32, disp), .src = src, .ty = how.ty, .width = how.width, .@"volatile" = true } });
+    }
+
     fn fconst(b: *Body, dst: VReg, t: Ty, bits: u64) codegen.Error!void {
         // The bits of an `f32` are 32.
         if (t == .f32) _ = b.fit(u32, bits);
@@ -1012,6 +1021,93 @@ const Body = struct {
                 const at: i64 = @intCast(done);
                 try b.load(v, how, src_base, src_disp + at);
                 try b.store(how, dst_base, dst_disp + at, v);
+            }
+        }
+    }
+
+    /// The halves of a pair that are each one load and one store (neither a 128-bit integer).
+    fn narrowPair(layout: *const schema.Layout) ?@FieldType(schema.ValueRepr, "scalar_pair") {
+        const pair = switch (layout.repr) {
+            .scalar_pair => |pair| pair,
+            else => return null,
+        };
+        return if (isWide(pair.a) or isWide(pair.b)) null else pair;
+    }
+
+    /// `volatile_load`: what `from` holds, read volatilely, written to `into` as any value is. As rustc does, a
+    /// scalar is one access of its width and a pair one of each half; other values are copied in pieces of 8, 4, 2
+    /// and 1 bytes, as LLVM copies the volatile `memcpy` rustc makes of them, each piece read once.
+    fn volatileRead(b: *Body, into: Place, from: Place) codegen.Error!void {
+        if (from.layout.size == 0) return;
+        switch (from.layout.repr) {
+            .scalar => |repr| if (!isWide(repr.scalar)) {
+                const how, _ = try b.accessOf(repr.scalar);
+                const v = b.vreg();
+                try b.loadVolatile(v, how, from.addr.base.vreg, 0);
+                return b.write(into, .{ .scalar = .{ .v = v, .kind = repr.scalar } });
+            },
+            else => {},
+        }
+        if (narrowPair(from.layout)) |pair| {
+            const parts = [2]struct { schema.Scalar, u64 }{ .{ pair.a, 0 }, .{ pair.b, pair.b_offset } };
+            var values: [2]VReg = undefined;
+            for (parts, &values) |half, *v| {
+                const how, _ = try b.accessOf(half[0]);
+                v.* = b.vreg();
+                try b.loadVolatile(v.*, how, from.addr.base.vreg, half[1]);
+            }
+            try b.storeScalar(.{ .v = values[0], .kind = pair.a }, into.addr, pair.a);
+            return b.storeScalar(.{ .v = values[1], .kind = pair.b }, into.addr.offset(pair.b_offset), pair.b);
+        }
+        try b.volatileBytes(into.addr, from.addr, from.layout.size, .read);
+    }
+
+    /// `volatile_store`: `value` written volatilely to `into`, in the accesses `volatileRead` reads with.
+    fn volatileWrite(b: *Body, into: Place, value: Read) codegen.Error!void {
+        switch (value) {
+            .nothing => if (into.layout.size != 0) return b.malformed("a value without a size is written to a place that has one", .{}),
+            .scalar => |scalar| {
+                const kind = switch (into.layout.repr) {
+                    .scalar => |repr| repr.scalar,
+                    else => return b.malformed("a scalar is written volatilely to a place that holds none", .{}),
+                };
+                if ((isFloat(scalar.kind) or isFloat(kind)) and !std.meta.eql(scalar.kind.primitive, kind.primitive)) {
+                    return b.malformed("a value of one kind is written volatilely to a place of another", .{});
+                }
+                const how, _ = try b.accessOf(kind);
+                try b.storeVolatile(how, into.addr.base.vreg, 0, scalar.v);
+            },
+            .memory => |from| {
+                if (from.layout.size != into.layout.size) {
+                    return b.malformed("a value of {d} bytes is written volatilely to a place of {d}", .{ from.layout.size, into.layout.size });
+                }
+                if (narrowPair(into.layout)) |pair| {
+                    // Either half may be in a register (`held_pair`): each is read as any value is.
+                    const first = try b.loadScalar(from.addr, pair.a);
+                    const second = try b.loadScalar(from.addr.offset(pair.b_offset), pair.b);
+                    const first_how, _ = try b.accessOf(pair.a);
+                    const second_how, _ = try b.accessOf(pair.b);
+                    try b.storeVolatile(first_how, into.addr.base.vreg, 0, first.v);
+                    return b.storeVolatile(second_how, into.addr.base.vreg, pair.b_offset, second.v);
+                }
+                try b.volatileBytes(into.addr, from.addr, into.layout.size, .write);
+            },
+        }
+    }
+
+    /// Copies `size` bytes in pieces of 8, 4, 2 and 1 bytes, the reads (`.read`) or the writes (`.write`) volatile.
+    /// Inline whatever the size: a call of `memcpy` would make no promise about its accesses.
+    fn volatileBytes(b: *Body, into: Addr, from: Addr, size: u64, side: enum { read, write }) codegen.Error!void {
+        const src_base, const src_disp = try b.based(from);
+        const dst_base, const dst_disp = try b.based(into);
+        var done: u64 = 0;
+        for ([_]u64{ 8, 4, 2, 1 }) |bytes| {
+            const how = Access.int(bytes, false).?;
+            while (size - done >= bytes) : (done += bytes) {
+                const v = b.vreg();
+                const at: i64 = @intCast(done);
+                if (side == .read) try b.loadVolatile(v, how, src_base, src_disp + at) else try b.load(v, how, src_base, src_disp + at);
+                if (side == .write) try b.storeVolatile(how, dst_base, dst_disp + at, v) else try b.store(how, dst_base, dst_disp + at, v);
             }
         }
     }
@@ -4752,15 +4848,15 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, exact_div, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, exact_div, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes, volatile_load, unaligned_volatile_load, volatile_store, unaligned_volatile_store };
         const known = std.meta.stringToEnum(Known, name) orelse return b.simdByLanes(call, name);
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .bitreverse, .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val => 1,
-            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .exact_div, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
+            .bitreverse, .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val, .volatile_load, .unaligned_volatile_load => 1,
+            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .exact_div, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq, .volatile_store, .unaligned_volatile_store => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -5023,6 +5119,20 @@ const Body = struct {
                 };
                 const kind = try b.scalarAt(destination, "the location of a caller");
                 try b.write(destination, .{ .scalar = .{ .v = try b.locationOf(location), .kind = kind } });
+            },
+            // zjit's loads and stores need no alignment on either target, so the unaligned forms are the same code.
+            .volatile_load, .unaligned_volatile_load => {
+                const ty = try typeArg(b, intrinsic, name);
+                const layout = try b.sized(ty, "a volatile read");
+                if (layout.size != destination.layout.size) return b.malformed("`{s}` of {d} bytes into a place of {d}", .{ name, layout.size, destination.layout.size });
+                const src = try b.scalarOf(&args[0], .pointer);
+                try b.volatileRead(destination, .{ .addr = .{ .base = .{ .vreg = src.v } }, .ty = ty, .layout = layout });
+            },
+            .volatile_store, .unaligned_volatile_store => {
+                const ty = try typeArg(b, intrinsic, name);
+                const layout = try b.sized(ty, "a volatile write");
+                const dst = try b.scalarOf(&args[0], .pointer);
+                try b.volatileWrite(.{ .addr = .{ .base = .{ .vreg = dst.v } }, .ty = ty, .layout = layout }, try b.read(&args[1]));
             },
             .copy, .write_bytes => {
                 if (intrinsic.generic_args.len == 0 or intrinsic.generic_args[0] != .type) {
