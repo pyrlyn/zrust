@@ -42,11 +42,13 @@ done
 ZRUST_BACKEND=auto "$codegen" --in "$fallback" --out "$work/auto-mark.o" 2>"$work/auto-mark.log"
 grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=0 cache=0 llvm_load=1 llvm_compile=1 llvm_helpers=0 llvm_inspect=0 llvm_version=1' "$work/auto-mark.log"
 cmp "$work/auto.o" "$work/auto-mark.o"
-if ZRUST_BACKEND=zjit "$codegen" --in "$fallback" --out "$work/strict.o" 2>"$work/strict.log"; then
-    echo 'strict backend accepted a cached auto fallback' >&2
-    exit 1
-fi
-grep -q 'not supported by zjit' "$work/strict.log"
-grep -Fxq 'zrust-backend-audit-v1: success=0 units=1 native=0 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/strict.log"
-test ! -s "$work/strict.o"
+for backend in zjit zjit-debug; do
+    if ZRUST_BACKEND="$backend" "$codegen" --in "$fallback" --out "$work/strict.o" 2>"$work/strict.log"; then
+        echo 'strict backend accepted a cached auto fallback' >&2
+        exit 1
+    fi
+    grep -q 'not supported by zjit' "$work/strict.log"
+    grep -Fxq 'zrust-backend-audit-v1: success=0 units=1 native=0 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/strict.log"
+    test ! -s "$work/strict.o"
+done
 printf '%s\n' 'cache provider segregation ok'
