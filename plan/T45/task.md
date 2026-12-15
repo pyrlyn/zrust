@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 3
-readiness: 60%
+readiness: 70%
 agent: Anthropic / claude-opus-5-5
 ---
 
@@ -24,4 +24,6 @@ main scenario, and a change for each part ZRust can shorten, with its A/B.
 2. Compare the ordinary executable with JIT mode (`zrust-jit-ld`, T41/T44), which links nothing and writes no
    executable file, over 20 alternating rounds.
 3. Write `docs/perf/t45/first-result.md` with the split, the rows and the commands.
-4. Follow-ups from what the split shows, each with an A/B.
+4. Debug the result under LLDB in both modes; fix what keeps a JIT-mode program from being debugged the way Cargo
+   leaves it (`zrust-jit target/debug/<program>`).
+5. Follow-ups from what the split shows, each with an A/B.

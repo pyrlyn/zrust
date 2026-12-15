@@ -81,6 +81,29 @@ Seconds, p50 / p95, under heavier load than the run above (`nightly-aot-jit.tsv`
 
 All 100 rows succeeded and printed their own marker.
 
+## Debugging the result
+
+LLDB `lldb-2103.0.34.407` (Xcode), a breakpoint on `version.rs:28`, `run`, a backtrace, then kill; the edited build of each
+target directory above:
+
+| Tool | Breakpoint hit, source frames | Session, s |
+| --- | --- | ---: |
+| nightly executable | yes | 4.3 |
+| ZRust executable | yes | 6.9 |
+| ZRust JIT (`lldb -- zrust-jit target/.../debug/rust-analyzer`) | yes | 42 |
+
+- rust-analyzer's dev profile sets `debug = 1` (line tables), so no tool shows variables there; the T41/T44 tests
+  cover variables with `debuginfo=2`.
+- Before this change `zrust-jit target/.../debug/rust-analyzer` failed with `cannot map 0 MiB for the program`:
+  Cargo copies the launcher from `deps/` to `debug/`, away from the `<exe>.jit/` directory the runner looked for.
+  The runner now takes the manifest from the launcher's `exec` line.
+- The JIT session is slow because of how the program is shown to LLDB: one GDB JIT registration per object with
+  DWARF, 5,894 of them (the program's 134 objects and the archive members it uses, 142 MB of DWARF). Each one stops
+  the process for LLDB (11,799 stops), about 6 ms apiece. Run to the end with no breakpoint it is 38 s with the JIT
+  loader on and 1.3 s with it off; the runner's own registration costs 0.03 s, and LLDB's indexing and parsing of
+  all that DWARF about 6.5 s. An executable shows LLDB one module whose debug map points at the objects on disk,
+  read when needed; doing the same in JIT mode is a change to the runner of its own.
+
 ## Conclusions
 
 - In JIT mode a repeated rust-analyzer edit reaches a working program in 2.76 s p50 and 3.03 s p95 on the quieter
@@ -91,8 +114,8 @@ All 100 rows succeeded and printed their own marker.
   library.
 - What is left in Cargo's 2.4 s is mostly rustc's frontend on the `rust_analyzer` library (metadata, macro
   expansion, monomorphization), not code generation.
-- Debugging in JIT mode is T41/T44's (LLDB breakpoints, unwinding, `Drop`, thread-locals); it was not repeated on
-  rust-analyzer here.
+- Debugging in JIT mode works on rust-analyzer (breakpoints, source backtraces), but starting it under LLDB takes
+  42 s against 4–7 s for an executable: one debugger stop per registered object.
 
 ## Commands
 
