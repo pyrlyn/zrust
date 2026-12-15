@@ -44,8 +44,9 @@ unsafe extern "C" {
     fn zrust_named_aggregate(a: Pair, ...) -> u64;
     #[cfg(with_narrow)]
     fn zrust_narrow_named(a: i16, ...) -> u64;
-    #[cfg(with_cap)]
     fn zrust_extra_cap(a: u64, ...) -> u64;
+    #[cfg(with_cap)]
+    fn zrust_extra_sum(n: u64, ...) -> u64;
 }
 
 #[unsafe(no_mangle)]
@@ -101,9 +102,12 @@ fn main() {
     assert!(unsafe { zrust_named_aggregate(Pair { a: 1, b: 2 }, 3u64) } == 6);
     #[cfg(with_narrow)]
     assert!(unsafe { zrust_narrow_named(black_box(23i16), 19u64) } == 23);
-    #[cfg(with_cap)]
+    // Nine unnamed arguments past the eight registers: all on the stack.
     assert!(
         unsafe { zrust_extra_cap(1, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64) } == 55
     );
+    // 57 unnamed arguments: one named and 64 in all would be zjit's limit.
+    #[cfg(with_cap)]
+    assert!(unsafe { zrust_extra_sum(57, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64, 20u64, 21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 28u64, 29u64, 30u64, 31u64, 32u64, 33u64, 34u64, 35u64, 36u64, 37u64, 38u64, 39u64, 40u64, 41u64, 42u64, 43u64, 44u64, 45u64, 46u64, 47u64, 48u64, 49u64, 50u64, 51u64, 52u64, 53u64, 54u64, 55u64, 56u64, 57u64) } == 1653);
     println!("fixed C variadic ABI ok");
 }

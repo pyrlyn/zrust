@@ -22,6 +22,8 @@ Execution plan:
    indirect values on the stack), 20 scalars of both classes and several widths, and an `extern "C"` function of 20
    arguments called directly and through a pointer.
 4. `tests/zjit-refusals/seventy_args.rs` with a `build.zig` step: 70 arguments are refused by name.
+5. `tests/support/darwin-fixed-variadic.sh`: a C-variadic call with nine unnamed arguments was refused only because of
+   the old limit (more than 16 - 8); it is now checked against Clang, and the cap control is 57 unnamed arguments.
 
 Builds on T43.9 (#87, merged): the constructor passes `Option<(u8, u16)>` as a cast beside packed arguments.
 
