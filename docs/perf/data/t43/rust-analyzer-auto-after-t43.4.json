@@ -1,0 +1,243 @@
+{
+  "units": 872,
+  "zjit": 838,
+  "llvm": 34,
+  "coverage": 96.10091743119266,
+  "first_reasons": [
+    [
+      "the static `_` in the section `_`",
+      14
+    ],
+    [
+      "passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)",
+      13
+    ],
+    [
+      "mixing packed named stack arguments with an unproven cast or pair layout",
+      6
+    ],
+    [
+      "an inline assembly optimization barrier",
+      1
+    ]
+  ],
+  "llvm_crates": [
+    [
+      "hir_def",
+      5
+    ],
+    [
+      "hir_ty",
+      5
+    ],
+    [
+      "hir_expand",
+      3
+    ],
+    [
+      "rust_analyzer",
+      3
+    ],
+    [
+      "base_db",
+      2
+    ],
+    [
+      "hir_ide",
+      2
+    ],
+    [
+      "ide_db",
+      2
+    ],
+    [
+      "gen_lsp_types",
+      1
+    ],
+    [
+      "hir",
+      1
+    ],
+    [
+      "ide",
+      1
+    ],
+    [
+      "ide_assists",
+      1
+    ],
+    [
+      "ide_completion",
+      1
+    ],
+    [
+      "project_model",
+      1
+    ],
+    [
+      "span",
+      1
+    ],
+    [
+      "tracing_core",
+      1
+    ],
+    [
+      "tracing_log",
+      1
+    ],
+    [
+      "tracing_tree",
+      1
+    ],
+    [
+      "url",
+      1
+    ],
+    [
+      "zmij",
+      1
+    ]
+  ],
+  "incomplete_refusal_units": 0,
+  "orphan_details": 0,
+  "reported_units": 34,
+  "refusals": 390,
+  "units_by_reason_count": [
+    [
+      1,
+      22
+    ],
+    [
+      2,
+      8
+    ],
+    [
+      3,
+      3
+    ],
+    [
+      4,
+      1
+    ]
+  ],
+  "freed_by_fixed": 0,
+  "reasons": [
+    {
+      "reason": "passing an integer narrower than 64 bits on the stack (unproven Apple ARM64 ABI shape)",
+      "refusals": 126,
+      "units": 19,
+      "freed_alone": 10,
+      "crates": [
+        "gen_lsp_types",
+        "hir",
+        "hir_def",
+        "hir_expand",
+        "hir_ide",
+        "hir_ty",
+        "ide_assists",
+        "project_model",
+        "tracing_core",
+        "tracing_log",
+        "tracing_tree",
+        "url"
+      ],
+      "crates_freed_alone": [
+        "hir",
+        "hir_ide",
+        "ide_assists",
+        "tracing_core",
+        "tracing_log",
+        "tracing_tree",
+        "url"
+      ],
+      "coverage_if_fixed": 97.24770642201835
+    },
+    {
+      "reason": "mixing packed named stack arguments with an unproven cast or pair layout",
+      "refusals": 59,
+      "units": 14,
+      "freed_alone": 6,
+      "crates": [
+        "gen_lsp_types",
+        "hir_def",
+        "hir_expand",
+        "hir_ty",
+        "ide",
+        "ide_completion",
+        "project_model",
+        "rust_analyzer"
+      ],
+      "crates_freed_alone": [
+        "ide",
+        "ide_completion",
+        "rust_analyzer"
+      ],
+      "coverage_if_fixed": 96.78899082568807
+    },
+    {
+      "reason": "the static `_` in the section `_`",
+      "refusals": 168,
+      "units": 14,
+      "freed_alone": 6,
+      "crates": [
+        "base_db",
+        "hir_def",
+        "hir_expand",
+        "hir_ty",
+        "ide_db",
+        "span"
+      ],
+      "crates_freed_alone": [
+        "base_db",
+        "ide_db",
+        "span"
+      ],
+      "coverage_if_fixed": 96.78899082568807
+    },
+    {
+      "reason": "an inline assembly optimization barrier",
+      "refusals": 9,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 96.10091743119266
+    },
+    {
+      "reason": "passing `_`, which is not a scalar, directly",
+      "refusals": 26,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 96.10091743119266
+    },
+    {
+      "reason": "the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v4i32`",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 96.10091743119266
+    },
+    {
+      "reason": "the LLVM intrinsic `llvm.aarch64.neon.sqdmulh.v8i16`",
+      "refusals": 1,
+      "units": 1,
+      "freed_alone": 0,
+      "crates": [
+        "zmij"
+      ],
+      "crates_freed_alone": [],
+      "coverage_if_fixed": 96.10091743119266
+    }
+  ]
+}

@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 6c3c5c0](https://github.com/pyrlyn/zjit/commit/6c3c5c08065127fdf76128f4c3320d6d737fe86f)
-(the merge of pyrlyn/zjit#112 for exact opaque sign-bit reduction, including #111 equality, #110 splat/bitwise, #109 D/Q transport, #108 typed 128-bit vector ABI and #107 packed narrow argument ABI);
+[pyrlyn/zjit merge 5ba4be4](https://github.com/pyrlyn/zjit/commit/5ba4be44a197bead53db430e8dfe85c347ac515b)
+(the merge of pyrlyn/zjit#128, calls and signatures of up to 64 arguments; it includes #123's opaque vector shapes
+i16x4 and i32x2, #122's `.init_array` and `__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
 ## Which code generator runs
@@ -16,9 +17,25 @@ no zjit code lives in this repository.
 | `auto` (default) | zjit for an unoptimized object (`-C opt-level=0`, `--emit=obj`); LLVM for anything optimized, for `--emit=llvm-ir`, and for a unit zjit refuses |
 | `llvm` | LLVM for every unit, as before T18 |
 | `zjit` | zjit for every unit; a unit zjit refuses, or an optimized one, is an error naming the reason |
+| `zjit-debug` | strict ZJIT for dev/test and LLVM for release/bench |
 
 Any other value is an error. `-O` and release builds therefore stay on LLVM unless `ZRUST_BACKEND=zjit` asks for
 the impossible, which is refused.
+
+**`zjit-debug`** selects the backend for the entire Cargo profile, including build scripts and
+package overrides. The driver uses the profile directory in Cargo's unit output path. A dev or test
+unit that requests optimization gets an explicit warning and unoptimized ZJIT code. Unsupported
+units stop the build. This includes atomic helpers and cached object inspection. A target
+without native support for a required helper or reader fails with a diagnostic, even when
+all ordinary units use ZJIT. Release and bench keep their requested optimization on LLVM, even when
+assertions are enabled or a package requests level zero. LTO remains unsupported.
+
+Cargo does not pass custom profile ancestry to rustc. Set `ZRUST_CARGO_PROFILE=quick=dev`
+for `--profile quick` or `ZRUST_CARGO_PROFILE=ship=release` for `--profile ship`.
+An unknown profile fails with a diagnostic. Use a fresh target when changing backend settings,
+since Cargo can reuse entire crates without invoking the driver. Standalone rustc uses ZJIT at
+optimization level zero and LLVM at other levels. Assertions do not select a provider.
+Run `zig build test-debug-backend` to exercise the matrix.
 
 **The fallback is per codegen unit.** zjit compiles a whole unit or nothing: the first construct it cannot compile
 refuses the unit with a reason that names the function, the block and the statement (`refuse, never approximate`),
@@ -50,7 +67,8 @@ zrust-codegen: <unit>: refused 3/3 in the unit: debug info of line directives al
 [`scripts/zjit_coverage.py`](../scripts/zjit_coverage.py) reads such output on standard input (a Cargo log, or the
 standard error of a `zrust` build) and prints the units on zjit and on LLVM and zjit's share, the first refusals by reason, and from level 2:
 every refusal by reason, the units that have each reason, how many units have one, two or more distinct reasons, and
-the units each reason alone keeps on LLVM, which fixing it would move to zjit. A reason is the refusal with its names
+the units each reason alone keeps on LLVM, which fixing it would move to zjit, and the crates each reason is found in
+and alone keeps from being all zjit's (a unit's crate is the first part of its file name). A reason is the refusal with its names
 (types, symbols, files) replaced by `_`; kinds (an intrinsic, a cast, an operator) stay, and the atomic and SIMD
 intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share. For a complete level-2 refusal inventory,
 `--require-full-refusals` rejects missing, partial, or orphaned sequences; estimates of fixes count only complete
@@ -199,8 +217,11 @@ smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Atomics and fences (zjit has no atomic instructions), `f16` and `f128` (no instructions and no ABI for them),
-  inline assembly other than comments-only register blocks with `pure, nomem` (tied outputs take their inputs) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
-  for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
+  inline assembly other than comments-only register blocks (tied outputs take their inputs; one that is not `pure,
+  nomem` is a compiler barrier, written as the call of the single-thread fence helper that `compiler_fence(SeqCst)`
+  calls, so it needs `--helpers`) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
+  for exact 16-byte 4×32 and 2×64 integer/float vectors, the integer vectors of 8×8, 1×64, 4×16 and 2×32 lanes
+  (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), single-result C/Rust calls and signatures. Other vector
   layouts and sret/pair-vector combinations are refused.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
   lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
@@ -209,20 +230,26 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   shapes named below is still refused, including a call that passes a vector of some other size.
 - Intrinsics without a body other than `abort`, `assert_inhabited`, `bitreverse`, `black_box`, `bswap`, `caller_location`, `catch_unwind`,
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
-  `size_of_val`, `align_of_val` and `write_bytes`; one with a body in `core` is called or built in place (see
+  `size_of_val`, `align_of_val`, `volatile_load`, `volatile_store` (and their `unaligned_` forms) and `write_bytes`; one with a body in `core` is called or built in place (see
   "Intrinsics built in place").
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
-  size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
-  mixed shapes are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
+  size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
+  pairs, each at its own scalar's size and alignment (`tests/support/wide-pair-abi.sh` checks `&str`, `Option<u32>`,
+  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc), and for a cast to one
+  integer register, in the slot of that integer rounded up to a power of two (`i24` and `i32` in 4 bytes, `i48` in 8;
+  the same script checks Rust ABI arrays and structs of 2 to 7 bytes, `darwin-packed-named.sh` a C struct passed as
+  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
   half that would, or whose other half is a float.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
-- Link sections, `#[used(linker)]`, protected visibility, extern-weak linkage, `-C debuginfo` with line directives only
-  and DWARF versions other than 4.
+- Link sections other than the loader's initializers, `#[used(linker)]`, protected visibility, extern-weak linkage,
+  `-C debuginfo` with line directives only and DWARF versions other than 4. An array of function pointers in
+  `__DATA,__mod_init_func` (Mach-O) or `.init_array` (ELF), as the `ctor` crate places them, is written to that
+  section (`tests/run-pass/initializers.rs`); anything else there is refused (`tests/zjit-refusals/initializer_data.rs`).
 
 What zjit compiles since T20, with the features of pyrlyn/zjit#88 (indirect calls, pair and in-memory results,
 stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local storage):
@@ -233,7 +260,9 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 - **Results in memory** (`sret`: `x8` on AArch64, the first argument on x86-64) and **pairs of scalars** in two
   registers, either way, also of mixed kinds (an integer and a float).
 - **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
-- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters.
+- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters, up to 64
+  registers' worth (zjit's `max_args`; `tests/run-pass/many_args.rs` has an 18-field constructor of `Option`s and
+  calls of 20 scalars). More is refused by name (`tests/zjit-refusals/seventy_args.rs`).
 - **128-bit integers**: two halves in memory, add and subtract with the carry, compare, shift, multiply and divide
   through compiler-rt (`__multi3`, `__udivti3`, ...), checked and saturating operations, casts to and from 64-bit
   integers and from and to floats (`__fixdfti` and the like, behind the checks that make Rust's casts saturate),
@@ -244,6 +273,13 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   x86-64 Linux (`tests/run-pass/wide_ops.rs`, and `tests/support/wide-pair-abi.sh` against stock rustc objects).
   An enum whose tag is a niche of a 128-bit integer (`Option<NonZero<u128>>`) is read and written in both halves
   (`tests/run-pass/wide_niche.rs`).
+- **Volatile reads and writes** (`read_volatile`, `write_volatile`, `unaligned_volatile_load`/`_store`): zjit's
+  `volatile` loads and stores, which happen once, in program order, as one access of their width, and which zjit's
+  optimizer never merges, moves or drops. As in rustc, a scalar is one access and a pair one access of each half;
+  any other value (an aggregate, a 128-bit integer) is copied in pieces of 8, 4, 2 and 1 bytes with the volatile
+  side's pieces volatile (LLVM may lower the volatile `memcpy` rustc makes of it so), inline at any size.
+  `volatile_copy_memory`, `volatile_copy_nonoverlapping_memory` and `volatile_set_memory`, whose length is known only
+  at run time, are still refused (`tests/zjit-refusals/volatile_set_memory.rs`).
 - **SIMD, from scalar operations.** A vector lives in memory and is in a register only where a call passes it, so an
   intrinsic zjit has no vector form for is built from loads, scalar operations and stores, on every target:
   `simd_eq`, `simd_ne`, `simd_lt`, `simd_le`, `simd_gt`, `simd_ge`, `simd_and`, `simd_or`, `simd_xor`, `simd_add`,
@@ -264,9 +300,11 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   type where it is not: rustc lays `std::simd::Simd<u8, 3>` out as three bytes, an aggregate without the padding of a
   vector, and such a vector is in memory lane after lane like any other (`simd` of an `adt` in the ZRMIR;
   `tests/run-pass/simd_odd_lanes.rs` for the LLVM lowering of the same). The register forms of Apple's AArch64 are used where they apply and fall
-  back to this where they do not. On AArch64 the LLVM intrinsics `llvm.aarch64.neon.umaxp.v16i8` (`vpmaxq_u8`) and
-  `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) are built the same way. `tests/run-pass/simd_lanes.rs` and
-  `tests/run-pass/neon_bytes.rs` compare every one with the operation done on arrays. With these a build of tokio's
+  back to this where they do not. On AArch64 the LLVM intrinsics `llvm.aarch64.neon.umaxp.v16i8` (`vpmaxq_u8`),
+  `llvm.aarch64.neon.tbl1.v16i8` (`vqtbl1q_u8`) and `llvm.aarch64.neon.sqdmulh` of `v4i16`, `v8i16`, `v2i32` and `v4i32`
+  (`vqdmulh(q)_s16` / `_s32`, which zmij writes digits with) are built the same way. `tests/run-pass/simd_lanes.rs`,
+  `tests/run-pass/neon_bytes.rs` and `tests/run-pass/neon_d_vectors.rs` compare every one with the operation done on
+  arrays. With these a build of tokio's
   tests has no codegen unit left for LLVM (`docs/perf/2026-12-t33-simd-lanes.md`).
 - Coroutine states (`async fn`), trait objects after other fields (aligned at run time from the vtable), equality of
   wide pointers.
@@ -387,8 +425,9 @@ Limitations:
 
       xcrun lldb -o 'settings set plugin.jit-loader.gdb.enable on' -- zig-out/bin/zrust-jit target/.../deps/foo-hash
 
-  `zrust-jit <launcher>` runs the manifest next to the launcher; LLDB cannot debug the shell launcher itself, so an
-  IDE that starts the test executable directly does not stop in it. Source-line breakpoints resolve once the code
+  `zrust-jit <launcher>` runs the manifest the launcher names, also on the copy Cargo leaves in `target/debug/`;
+  LLDB cannot debug the shell launcher itself, so an IDE that starts the test executable directly does not stop in
+  it. Source-line breakpoints resolve once the code
   is linked (a pending breakpoint until then), and backtraces show functions, files and lines of JIT-ed frames.
   rustc's own default outside Cargo, `-C split-debuginfo=packed`, runs `dsymutil` on the launcher, which warns that
   it is not a Mach-O file; Cargo's dev profile (`unpacked`) does not.

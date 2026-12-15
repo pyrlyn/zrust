@@ -86,3 +86,11 @@ uint64_t zrust_extra_cap(uint64_t a, ...) {
     __builtin_va_end(ap);
     return a;
 }
+uint64_t zrust_extra_sum(uint64_t n, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < n; ++i) sum += __builtin_va_arg(ap, uint64_t);
+    __builtin_va_end(ap);
+    return sum;
+}

@@ -25,7 +25,7 @@ for mode in auto llvm; do
     "$work/$mode" >"$work/$mode.stdout"
     cmp "$work/stock.stdout" "$work/$mode.stdout"
 done
-for mode in with_u16x4 with_sret; do
+for mode in with_f32x2 with_sret; do
     rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-stock"
     "$work/$mode-stock" >"$work/$mode-stock.stdout"
     if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-native" 2>"$work/$mode.log"; then

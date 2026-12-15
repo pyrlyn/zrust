@@ -29,7 +29,8 @@ pub fn pair_flagged(before: u64, flagged: Flagged) -> u128 {
     before as u128 ^ if flagged.0 { flagged.1 } else { !flagged.1 }
 }
 
-// Each signature fits the six argument registers of x86-64, where zjit still refuses a wide pair on the stack.
+// Each signature with a 128-bit half fits the six argument registers of x86-64, where zjit still refuses a wide
+// pair on the stack.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn pair_tail(tail: Tail, scale: i64) -> Option<i128> {
@@ -38,6 +39,25 @@ pub fn pair_tail(tail: Tail, scale: i64) -> Option<i128> {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
+pub fn pair_stack(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, small: Option<i8>, mixed: Mixed, tail: u8) -> u64 {
+    stack_digest(a, b, c, line, flag, small, mixed, tail)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn cast_stack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, rgb: Rgb, two: [u8; 2], halves: [u16; 2], six: [u8; 6], again: Rgb, tail: u8, seven: [u8; 7]) -> u64 {
+    cast_digest(a, b, c, d, e, f, g, rgb, two, halves, six, again, tail, seven)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
 pub fn pair_option(after: Option<i128>, scale: i64) -> Option<i128> {
     after.map(|after| after.wrapping_mul(scale as i128))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn split_pair(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, pair: (u16, i16), byte: u8, tail: u64) -> u64 {
+    a ^ b ^ c ^ d ^ e ^ f ^ g ^ pair.0 as u64 ^ ((pair.1 as i64 as u64) << 16) ^ ((byte as u64) << 32) ^ tail
 }

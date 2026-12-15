@@ -22,14 +22,14 @@ for mode in stock native; do
     "$work/$mode" >"$work/$mode.stdout"
 done
 cmp "$work/stock.stdout" "$work/native.stdout"
-# The aggregate cast is intentionally outside the new named direct scalar ABI.
-rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_cast -Clink-arg="$work/probe.o" -o "$work/cast-stock"
+# A cast to an array of registers stays outside the packed named ABI.
+rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_wide_cast -Clink-arg="$work/probe.o" -o "$work/cast-stock"
 "$work/cast-stock" >"$work/cast-stock.stdout"
-if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_cast -Clink-arg="$work/probe.o" -o "$work/cast-native" 2>"$work/cast-native.log"; then
+if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_wide_cast -Clink-arg="$work/probe.o" -o "$work/cast-native" 2>"$work/cast-native.log"; then
     echo 'strict accepted an unproven mixed cast/narrow stack ABI' >&2; exit 1
 fi
-grep -Eq 'unproven Apple ARM64 ABI shape|unproven cast or pair layout' "$work/cast-native.log"
-ZRUST_BACKEND=auto "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_cast -Clink-arg="$work/probe.o" -o "$work/cast-auto" 2>"$work/cast-auto.log"
+grep -q 'mixing packed named stack arguments with an unproven cast layout' "$work/cast-native.log"
+ZRUST_BACKEND=auto "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_wide_cast -Clink-arg="$work/probe.o" -o "$work/cast-auto" 2>"$work/cast-auto.log"
 grep -Eq 'zrust-backend-audit-v1: success=1 .*llvm_compile=[1-9]' "$work/cast-auto.log"
 "$work/cast-auto" >"$work/cast-auto.stdout"
 cmp "$work/cast-stock.stdout" "$work/cast-auto.stdout"

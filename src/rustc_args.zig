@@ -5,7 +5,7 @@
 
 const std = @import("std");
 
-pub const Name = enum { codegen, crate_name, crate_type, emit, target, unstable };
+pub const Name = enum { codegen, crate_name, crate_type, emit, out_dir, target, unstable };
 
 const Spelling = struct {
     name: Name,
@@ -21,6 +21,7 @@ const spellings = [_]Spelling{
     .{ .name = .crate_name, .separate = "--crate-name", .joined = "--crate-name=" },
     .{ .name = .crate_type, .separate = "--crate-type", .joined = "--crate-type=" },
     .{ .name = .emit, .separate = "--emit", .joined = "--emit=" },
+    .{ .name = .out_dir, .separate = "--out-dir", .joined = "--out-dir=" },
     .{ .name = .target, .separate = "--target", .joined = "--target=" },
     .{ .name = .unstable, .separate = "-Z", .joined = "-Z" },
 };

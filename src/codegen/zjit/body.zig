@@ -354,9 +354,9 @@ const Ty = enum {
     }
 };
 
-/// Layout evidence for each ABI register. Only exact direct scalar stack values
-/// participate in the new packed path; existing cast/pair paths retain their refusal
-/// when narrow, and cannot mix with a new packed stack argument.
+/// Layout evidence for each ABI register. Exact direct scalars, the halves of scalar pairs and single-register casts
+/// participate in the packed path; casts of several registers retain their refusal when narrow, and cannot mix with a
+/// packed stack argument.
 const ArgShape = struct {
     narrow: bool = false,
     stack_known: bool = true,
@@ -497,15 +497,17 @@ fn personalityFirst(f: *ir.Func, name: []const u8) error{OutOfMemory}![]const u3
 /// Existing typed vectors or opt-in opaque vector carriers, never GP words.
 const Vector = struct { ty: Ty, element: schema.Scalar, count: u64, shape: ?ir.VectorShape = null };
 
+/// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
+/// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
+const Cast = struct { unit: u64, count: u64 };
+
 /// How a value travels between a caller and a callee, as `abi.Passed`.
 const Passed = union(enum) {
     ignore,
     direct: schema.Scalar,
     vector: Vector,
     pair: Pair,
-    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
-    /// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
-    cast: struct { unit: u64, count: u64 },
+    cast: Cast,
     /// In memory, by a pointer aligned to this.
     indirect: u64,
     /// A 128-bit integer: in two integer registers, low half first (on AArch64 other than Apple's an even-numbered
@@ -827,6 +829,15 @@ const Body = struct {
         try b.emit(.{ .store = .{ .base = base, .disp = b.fit(i32, disp), .src = src, .ty = how.ty, .width = how.width } });
     }
 
+    /// A volatile load: zjit makes it one load of its width, once and in order, and never merges or drops it.
+    fn loadVolatile(b: *Body, dst: VReg, how: Access, base: VReg, disp: anytype) codegen.Error!void {
+        try b.emit(.{ .load = .{ .dst = dst, .base = base, .disp = b.fit(i32, disp), .ty = how.ty, .width = how.width, .signed = how.signed, .@"volatile" = true } });
+    }
+
+    fn storeVolatile(b: *Body, how: Access, base: VReg, disp: anytype, src: VReg) codegen.Error!void {
+        try b.emit(.{ .store = .{ .base = base, .disp = b.fit(i32, disp), .src = src, .ty = how.ty, .width = how.width, .@"volatile" = true } });
+    }
+
     fn fconst(b: *Body, dst: VReg, t: Ty, bits: u64) codegen.Error!void {
         // The bits of an `f32` are 32.
         if (t == .f32) _ = b.fit(u32, bits);
@@ -1010,6 +1021,93 @@ const Body = struct {
                 const at: i64 = @intCast(done);
                 try b.load(v, how, src_base, src_disp + at);
                 try b.store(how, dst_base, dst_disp + at, v);
+            }
+        }
+    }
+
+    /// The halves of a pair that are each one load and one store (neither a 128-bit integer).
+    fn narrowPair(layout: *const schema.Layout) ?@FieldType(schema.ValueRepr, "scalar_pair") {
+        const pair = switch (layout.repr) {
+            .scalar_pair => |pair| pair,
+            else => return null,
+        };
+        return if (isWide(pair.a) or isWide(pair.b)) null else pair;
+    }
+
+    /// `volatile_load`: what `from` holds, read volatilely, written to `into` as any value is. As rustc does, a
+    /// scalar is one access of its width and a pair one of each half; other values are copied in pieces of 8, 4, 2
+    /// and 1 bytes, as LLVM copies the volatile `memcpy` rustc makes of them, each piece read once.
+    fn volatileRead(b: *Body, into: Place, from: Place) codegen.Error!void {
+        if (from.layout.size == 0) return;
+        switch (from.layout.repr) {
+            .scalar => |repr| if (!isWide(repr.scalar)) {
+                const how, _ = try b.accessOf(repr.scalar);
+                const v = b.vreg();
+                try b.loadVolatile(v, how, from.addr.base.vreg, 0);
+                return b.write(into, .{ .scalar = .{ .v = v, .kind = repr.scalar } });
+            },
+            else => {},
+        }
+        if (narrowPair(from.layout)) |pair| {
+            const parts = [2]struct { schema.Scalar, u64 }{ .{ pair.a, 0 }, .{ pair.b, pair.b_offset } };
+            var values: [2]VReg = undefined;
+            for (parts, &values) |half, *v| {
+                const how, _ = try b.accessOf(half[0]);
+                v.* = b.vreg();
+                try b.loadVolatile(v.*, how, from.addr.base.vreg, half[1]);
+            }
+            try b.storeScalar(.{ .v = values[0], .kind = pair.a }, into.addr, pair.a);
+            return b.storeScalar(.{ .v = values[1], .kind = pair.b }, into.addr.offset(pair.b_offset), pair.b);
+        }
+        try b.volatileBytes(into.addr, from.addr, from.layout.size, .read);
+    }
+
+    /// `volatile_store`: `value` written volatilely to `into`, in the accesses `volatileRead` reads with.
+    fn volatileWrite(b: *Body, into: Place, value: Read) codegen.Error!void {
+        switch (value) {
+            .nothing => if (into.layout.size != 0) return b.malformed("a value without a size is written to a place that has one", .{}),
+            .scalar => |scalar| {
+                const kind = switch (into.layout.repr) {
+                    .scalar => |repr| repr.scalar,
+                    else => return b.malformed("a scalar is written volatilely to a place that holds none", .{}),
+                };
+                if ((isFloat(scalar.kind) or isFloat(kind)) and !std.meta.eql(scalar.kind.primitive, kind.primitive)) {
+                    return b.malformed("a value of one kind is written volatilely to a place of another", .{});
+                }
+                const how, _ = try b.accessOf(kind);
+                try b.storeVolatile(how, into.addr.base.vreg, 0, scalar.v);
+            },
+            .memory => |from| {
+                if (from.layout.size != into.layout.size) {
+                    return b.malformed("a value of {d} bytes is written volatilely to a place of {d}", .{ from.layout.size, into.layout.size });
+                }
+                if (narrowPair(into.layout)) |pair| {
+                    // Either half may be in a register (`held_pair`): each is read as any value is.
+                    const first = try b.loadScalar(from.addr, pair.a);
+                    const second = try b.loadScalar(from.addr.offset(pair.b_offset), pair.b);
+                    const first_how, _ = try b.accessOf(pair.a);
+                    const second_how, _ = try b.accessOf(pair.b);
+                    try b.storeVolatile(first_how, into.addr.base.vreg, 0, first.v);
+                    return b.storeVolatile(second_how, into.addr.base.vreg, pair.b_offset, second.v);
+                }
+                try b.volatileBytes(into.addr, from.addr, into.layout.size, .write);
+            },
+        }
+    }
+
+    /// Copies `size` bytes in pieces of 8, 4, 2 and 1 bytes, the reads (`.read`) or the writes (`.write`) volatile.
+    /// Inline whatever the size: a call of `memcpy` would make no promise about its accesses.
+    fn volatileBytes(b: *Body, into: Addr, from: Addr, size: u64, side: enum { read, write }) codegen.Error!void {
+        const src_base, const src_disp = try b.based(from);
+        const dst_base, const dst_disp = try b.based(into);
+        var done: u64 = 0;
+        for ([_]u64{ 8, 4, 2, 1 }) |bytes| {
+            const how = Access.int(bytes, false).?;
+            while (size - done >= bytes) : (done += bytes) {
+                const v = b.vreg();
+                const at: i64 = @intCast(done);
+                if (side == .read) try b.loadVolatile(v, how, src_base, src_disp + at) else try b.load(v, how, src_base, src_disp + at);
+                if (side == .write) try b.storeVolatile(how, dst_base, dst_disp + at, v) else try b.store(how, dst_base, dst_disp + at, v);
             }
         }
     }
@@ -1340,6 +1438,8 @@ const Body = struct {
                 if (i.bits == 64 and vector.count == 1 and layout.size == 8) break :ints .{ .v2i64, .i64x1 };
                 if (i.bits == 8 and vector.count == 16 and layout.size == 16) break :ints .{ .v2i64, .i8x16 };
                 if (i.bits == 16 and vector.count == 8 and layout.size == 16) break :ints .{ .v2i64, .i16x8 };
+                if (i.bits == 16 and vector.count == 4 and layout.size == 8) break :ints .{ .v2i64, .i16x4 };
+                if (i.bits == 32 and vector.count == 2 and layout.size == 8) break :ints .{ .v2i64, .i32x2 };
                 return null;
             },
             .float => |f| if (f.format == .f32 and vector.count == 4 and layout.size == 16) .{ .v4f32, null } else if (f.format == .f64 and vector.count == 2 and layout.size == 16) .{ .v2f64, null } else return null,
@@ -1442,7 +1542,7 @@ const Body = struct {
 
     /// Apple ARM64 stack placement is now available for exact named direct
     /// scalars. Leave all other targets and register-only signatures unchanged.
-    /// Do not infer a packed width from a cast or a scalar pair's components.
+    /// Do not infer a packed width from a cast.
     fn stackMetas(b: *Body, tys: []const Ty, shapes: []const ArgShape, sret_apart: bool) codegen.Error![]const ir.ArgAbi {
         if (b.u.module.target.arch != .aarch64 or b.u.module.target.format != .macho) return &.{};
         var gp: usize = 0;
@@ -1469,7 +1569,7 @@ const Body = struct {
             }
             metas.?[i] = shape.meta;
         }
-        if (metas != null and legacy_spill) return b.unsupported("mixing packed named stack arguments with an unproven cast or pair layout", .{});
+        if (metas != null and legacy_spill) return b.unsupported("mixing packed named stack arguments with an unproven cast layout", .{});
         return metas orelse &.{};
     }
 
@@ -1477,24 +1577,52 @@ const Body = struct {
     /// outer type or a rounded integer register used for an aggregate cast.
     fn directShape(b: *const Body, arg: *const schema.ArgAbi, kind: schema.Scalar) ArgShape {
         const layout = b.u.layoutOf(arg.layout);
-        const bytes: u64, const meta: ir.ArgAbi = switch (kind.primitive) {
+        const bytes, const meta = scalarShape(kind) orelse return .legacy(narrowInt(kind));
+        if (layout.size != bytes or layout.@"align" != bytes) return .legacy(narrowInt(kind));
+        return .{ .narrow = meta.narrow(), .meta = meta };
+    }
+
+    /// A cast to one integer register (LLVM's `i8` ... `i64`, or `i24`, `i48` for an aggregate of 3, 5, 6 or 7 bytes,
+    /// how the Rust ABI passes one of at most 8 bytes): on the stack LLVM gives it the slot of that integer rounded up
+    /// to a power of two, which is `unit`. The bits past the value are the caller's to leave undefined, so it is read
+    /// zero-extended and `fromCast` keeps only the value. Several units are an array, whose stack layout is unproven.
+    fn castShape(cast: Cast) ArgShape {
+        if (cast.count != 1) return .legacy(cast.unit < word);
+        const width: ir.Width = switch (cast.unit) {
+            1 => .w8,
+            2 => .w16,
+            4 => .w32,
+            8 => .w64,
+            else => unreachable,
+        };
+        return .{ .narrow = width != .w64, .meta = .{ .width = width } };
+    }
+
+    /// A half of a scalar pair: rustc passes it as an argument of its own scalar type, so on the stack it takes that
+    /// type's natural size and alignment, as a direct scalar does.
+    fn pairHalfShape(kind: schema.Scalar) ArgShape {
+        _, const meta = scalarShape(kind) orelse return .legacy(narrowInt(kind));
+        return .{ .narrow = meta.narrow(), .meta = meta };
+    }
+
+    /// The natural size of a scalar and how a stack argument of it is read; null for one without a proven shape.
+    fn scalarShape(kind: schema.Scalar) ?struct { u64, ir.ArgAbi } {
+        return switch (kind.primitive) {
             .bool => .{ 1, .{ .width = .w8 } },
             .int => |int| switch (int.bits) {
                 8 => .{ 1, .{ .width = .w8, .signed = int.signed } },
                 16 => .{ 2, .{ .width = .w16, .signed = int.signed } },
                 32 => .{ 4, .{ .width = .w32, .signed = int.signed } },
                 64 => .{ 8, .{} },
-                else => return .legacy(narrowInt(kind)),
+                else => null,
             },
-            .pointer => |ptr| if (ptr.address_space == 0) .{ word, .{} } else return .legacy(false),
+            .pointer => |ptr| if (ptr.address_space == 0) .{ word, .{} } else null,
             .float => |float| switch (float.format) {
                 .f32 => .{ 4, .{} },
                 .f64 => .{ 8, .{} },
-                else => return .legacy(false),
+                else => null,
             },
         };
-        if (layout.size != bytes or layout.@"align" != bytes) return .legacy(narrowInt(kind));
-        return .{ .narrow = meta.narrow(), .meta = meta };
     }
 
     /// Whether a scalar is a 128-bit integer, which lives in memory as two halves.
@@ -1630,12 +1758,12 @@ const Body = struct {
                             } else _ = try b.paramOf(.i64, .legacy(narrowInt(half)));
                         }
                     } else {
-                        _ = try b.paramOf(try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
-                        _ = try b.paramOf(try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
+                        _ = try b.paramOf(try b.tyOf(pair.a), pairHalfShape(pair.a));
+                        _ = try b.paramOf(try b.tyOf(pair.b), pairHalfShape(pair.b));
                     }
                 },
                 .cast => |cast| for (0..cast.count) |_| {
-                    _ = try b.paramOf(.i64, .legacy(cast.unit < word));
+                    _ = try b.paramOf(.i64, castShape(cast));
                 },
                 .indirect => _ = try b.param(.i64),
                 .wide => {
@@ -3636,10 +3764,12 @@ const Body = struct {
         }
     }
 
-    /// A pure, nomem comment-only block needs no barrier; its tied outputs take their inputs unchanged.
+    /// A comment-only block: its tied outputs take their inputs unchanged. A pure, nomem one needs nothing more. Any
+    /// other is a compiler barrier, as `compiler_fence(SeqCst)` is: the call of the same single-thread fence helper,
+    /// which no memory access moves across, between the reads of the inputs and the writes of the outputs.
     fn lowerBareAsm(b: *Body, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
         if (!inline_asm.instruction_free) return b.unsupported("the terminator `inline_asm` with instructions", .{});
-        if (!inline_asm.can_elide) return b.unsupported("an inline assembly optimization barrier", .{});
+        if (!inline_asm.can_elide and !atomics.enabled) return b.unsupported("an inline assembly optimization barrier", .{});
         const target = inline_asm.destination orelse return b.unsupported("inline assembly that does not return", .{});
         const values = try b.u.arena.alloc(Read, inline_asm.operands.len);
         // Every input is read before any output is written: an output may be the place of another operand's input.
@@ -3658,6 +3788,7 @@ const Body = struct {
                 else => |value_read| value_read,
             };
         }
+        if (!inline_asm.can_elide) try b.compilerFence();
         for (inline_asm.operands, values) |*operand, value| {
             const place = operand.out_place orelse continue;
             const into = try b.placeOf(&place);
@@ -4081,13 +4212,13 @@ const Body = struct {
                     }
                 } else {
                     const first, const second = try b.loadPair(place.addr, pair);
-                    try args.addOf(arena, first.v, try b.tyOf(pair.a), .legacy(narrowInt(pair.a)));
-                    try args.addOf(arena, second.v, try b.tyOf(pair.b), .legacy(narrowInt(pair.b)));
+                    try args.addOf(arena, first.v, try b.tyOf(pair.a), pairHalfShape(pair.a));
+                    try args.addOf(arena, second.v, try b.tyOf(pair.b), pairHalfShape(pair.b));
                 }
             },
             .cast => |cast| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, .legacy(cast.unit < word));
+                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, castShape(cast));
             },
             .wide => {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
@@ -4348,6 +4479,15 @@ const Body = struct {
         return std.enums.fromInt(atomics.Ordering, value) orelse b.malformed("`{s}` with the atomic ordering {d}", .{ intrinsic.name, value });
     }
 
+    /// `compiler_fence(SeqCst)`: the call of the single-thread fence helper.
+    fn compilerFence(b: *Body) codegen.Error!void {
+        const helper: atomics.Helper = .{ .op = .singlethreadfence, .ordering = .seq_cst };
+        var buffer: [atomics.name_max]u8 = undefined;
+        atomics.registry.add(helper);
+        try atomics.registry.noteTarget(b.u.source);
+        _ = try b.callC(helper.name(&buffer), &.{}, .i64);
+    }
+
     /// An atomic intrinsic: a call of the helper that does the access (`atomics.zig`), which `zrust-codegen` writes
     /// for the crate using the native supported set or the LLVM helper provider.
     fn lowerAtomic(
@@ -4419,6 +4559,10 @@ const Body = struct {
         if (b.u.module.target.arch == .aarch64) {
             if (std.mem.eql(u8, name, "llvm.aarch64.neon.umaxp.v16i8")) return b.neonPairwiseMax(call, name);
             if (std.mem.eql(u8, name, "llvm.aarch64.neon.tbl1.v16i8")) return b.neonTable(call, name);
+            const sqdmulh = "llvm.aarch64.neon.sqdmulh.";
+            if (std.mem.startsWith(u8, name, sqdmulh)) for ([_][]const u8{ "v4i16", "v8i16", "v2i32", "v4i32" }) |shape| {
+                if (std.mem.eql(u8, name[sqdmulh.len..], shape)) return b.neonDoublingMulHigh(call, name);
+            };
         }
         if (!std.mem.eql(u8, name, "llvm.aarch64.isb") or b.u.module.target.arch != .aarch64) {
             return b.unsupported("the LLVM intrinsic `{s}`", .{name});
@@ -4710,15 +4854,15 @@ const Body = struct {
         if (std.mem.startsWith(u8, name, atomic_prefix)) {
             if (std.meta.stringToEnum(atomics.Op, name[atomic_prefix.len..])) |op| return b.lowerAtomic(call, intrinsic, op);
         }
-        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, exact_div, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes };
+        const Known = enum { abort_immediate, assert_inhabited, bitreverse, black_box, bswap, caller_location, catch_unwind, copy, ctlz, ctlz_nonzero, ctpop, cttz, cttz_nonzero, compare_bytes, raw_eq, arith_offset, exact_div, saturating_add, saturating_sub, ptr_mask, ptr_offset_from, ptr_offset_from_unsigned, simd_splat, simd_and, simd_or, simd_xor, simd_eq, simd_reduce_all, size_of_val, align_of_val, write_bytes, volatile_load, unaligned_volatile_load, volatile_store, unaligned_volatile_store };
         const known = std.meta.stringToEnum(Known, name) orelse return b.simdByLanes(call, name);
         const args = call.args;
         if (known == .catch_unwind) return b.catchUnwind(call);
         const expected: usize = switch (known) {
             .abort_immediate, .caller_location => 0,
             .catch_unwind => unreachable,
-            .bitreverse, .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val => 1,
-            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .exact_div, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq => 2,
+            .bitreverse, .black_box, .bswap, .ctlz, .ctlz_nonzero, .ctpop, .cttz, .cttz_nonzero, .simd_splat, .simd_reduce_all, .size_of_val, .align_of_val, .volatile_load, .unaligned_volatile_load => 1,
+            .ptr_mask, .ptr_offset_from, .ptr_offset_from_unsigned, .raw_eq, .arith_offset, .exact_div, .saturating_add, .saturating_sub, .simd_and, .simd_or, .simd_xor, .simd_eq, .volatile_store, .unaligned_volatile_store => 2,
             .copy, .write_bytes, .compare_bytes => 3,
             .assert_inhabited => 0,
         };
@@ -4981,6 +5125,20 @@ const Body = struct {
                 };
                 const kind = try b.scalarAt(destination, "the location of a caller");
                 try b.write(destination, .{ .scalar = .{ .v = try b.locationOf(location), .kind = kind } });
+            },
+            // zjit's loads and stores need no alignment on either target, so the unaligned forms are the same code.
+            .volatile_load, .unaligned_volatile_load => {
+                const ty = try typeArg(b, intrinsic, name);
+                const layout = try b.sized(ty, "a volatile read");
+                if (layout.size != destination.layout.size) return b.malformed("`{s}` of {d} bytes into a place of {d}", .{ name, layout.size, destination.layout.size });
+                const src = try b.scalarOf(&args[0], .pointer);
+                try b.volatileRead(destination, .{ .addr = .{ .base = .{ .vreg = src.v } }, .ty = ty, .layout = layout });
+            },
+            .volatile_store, .unaligned_volatile_store => {
+                const ty = try typeArg(b, intrinsic, name);
+                const layout = try b.sized(ty, "a volatile write");
+                const dst = try b.scalarOf(&args[0], .pointer);
+                try b.volatileWrite(.{ .addr = .{ .base = .{ .vreg = dst.v } }, .ty = ty, .layout = layout }, try b.read(&args[1]));
             },
             .copy, .write_bytes => {
                 if (intrinsic.generic_args.len == 0 or intrinsic.generic_args[0] != .type) {
@@ -5786,6 +5944,32 @@ const Body = struct {
             // All ones where `l < r`: bytes, so the difference keeps its sign.
             const less = try b.arith(.sar, try b.arith(.sub, l, r), try made.get(b, 63));
             try b.storeLane(out, lane, try b.arith(.xor, l, try b.arith(.@"and", try b.arith(.xor, l, r), less)));
+        }
+        const target = call.target orelse return b.deadEnd();
+        try b.jump(target);
+    }
+
+    /// `vqdmulh(q)_s16` / `vqdmulh(q)_s32`: in each lane, the high half of twice the product of the two signed lanes,
+    /// `(x * y) >> (bits - 1)`. Only `MIN * MIN` goes past the lane, and saturates to `MAX`.
+    fn neonDoublingMulHigh(b: *Body, call: *const @FieldType(schema.TerminatorKind, "call"), name: []const u8) codegen.Error!void {
+        if (call.args.len != 2) return b.malformed("`{s}` is passed {d} values", .{ name, call.args.len });
+        const x = try b.lanesIn(&call.args[0], name);
+        const y = try b.lanesIn(&call.args[1], name);
+        const out = try b.lanesOf(try b.placeOf(&call.destination), name);
+        try b.sameLanes(x, y, name);
+        try b.sameLanes(x, out, name);
+        if (x.stride != 2 and x.stride != 4) return b.malformed("`{s}` of lanes that are neither 16 nor 32 bits", .{name});
+        // Both lanes extended as signed, so their product, of at most 62 bits and a sign, fits a register.
+        const signed: schema.Scalar = .{ .primitive = .{ .int = .{ .bits = x.bits(), .signed = true } }, .valid_range = null };
+        const xs = try b.loadLanes(x, signed);
+        const ys = try b.loadLanes(y, signed);
+        var made: Made = .{};
+        const max = try made.get(b, (@as(u64, 1) << @intCast(x.bits() - 1)) - 1);
+        for (xs, ys, 0..) |l, r, lane| {
+            const high = try b.arith(.sar, try b.arith(.mul, l, r), try made.get(b, x.bits() - 1));
+            // All ones where `high` is past `MAX`; then `high ^ (high ^ MAX)`, which is `MAX`.
+            const over = try b.arith(.sar, try b.arith(.sub, max, high), try made.get(b, 63));
+            try b.storeLane(out, lane, try b.arith(.xor, high, try b.arith(.@"and", try b.arith(.xor, high, max), over)));
         }
         const target = call.target orelse return b.deadEnd();
         try b.jump(target);

@@ -17,6 +17,7 @@ import time
 import backend_audit
 import bench_tokio
 from bench_tokio_incremental import counts
+import cargo_external
 import cargo_fixture
 import target_size
 
@@ -91,7 +92,10 @@ def setup(tool, args, root):
     cargo = rc.with_name("cargo")
     storage = root / "storage"
     storage.mkdir()
-    env = dict(PATH=f"{rc.parent}:{os.environ['PATH']}", HOME=str(storage), TMPDIR=str(storage),
+    # A version manager's shims (mise's `cc`, for one) look up their configuration under HOME, which is the
+    # disposable storage here: a build script's link would fail on them. The real programs stay on PATH.
+    path = [p for p in os.environ["PATH"].split(os.pathsep) if "/mise/shims" not in p]
+    env = dict(PATH=os.pathsep.join([str(rc.parent), *path]), HOME=str(storage), TMPDIR=str(storage),
                RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
                RUSTUP_TOOLCHAIN=rc.parent.parent.name, CARGO_TARGET_DIR=str(storage / "target"),
                CARGO_HOME=str(root / "cargo"), CARGO_NET_OFFLINE="true", RUSTC=str(rc))
@@ -152,11 +156,15 @@ def observe(log, reuse):
                 phases=phases(text))
 
 
-def verify(binary, expected, env, root):
+def verify(binary, expected, env, root, external=False):
     start = time.perf_counter_ns()
-    actual = subprocess.run([binary, "7"], capture_output=True, env=env, cwd=root, timeout=10)
+    actual = subprocess.run([binary, "--version" if external else "7"], capture_output=True, env=env, cwd=root, timeout=10)
     runtime = (time.perf_counter_ns() - start) / 1e6
-    if actual.returncode or actual.stdout != f"{expected}\n".encode():
+    if actual.returncode:
+        raise RuntimeError(f"bad output: {actual.returncode} {actual.stdout!r}")
+    if external:
+        cargo_external.check_version(actual.stdout, expected)
+    elif actual.stdout != f"{expected}\n".encode():
         raise RuntimeError(f"bad output: {actual.returncode} {actual.stdout!r}")
     stripped = root / "stripped"
     shutil.copyfile(binary, stripped)
@@ -164,14 +172,31 @@ def verify(binary, expected, env, root):
     return dict(runtime_ms=runtime, binary=binary.stat().st_size, stripped=stripped.stat().st_size)
 
 
+def breakpoint_resolved(listing, file, line, function=None):
+    """Whether lldb's `breakpoint list` has a location of the breakpoint at `file:line`, in `function` when one is
+    named. lldb gives a breakpoint with several locations as their count alone, without a file and a line."""
+    at = re.compile(re.escape(f" at {file}:{line}") + r"(?:\D|$)")
+    return any(at.search(entry) and (function is None or function in entry) for entry in listing.splitlines())
+
+
 def trial(args, root, case, profile, tool, index):
     project = root / "project"
-    cargo_fixture.create(project, case)
+    external = case == "rust-analyzer"
+    if external:
+        cargo_external.create(project, args.project_src)
+    else:
+        cargo_fixture.create(project, case)
     cargo, env = setup(tool, args, root)
     storage = root / "storage"
     log = root / "log"
     reuse = root / "reuse"
-    if case == "tokio":
+    if external:
+        # One registry for every trial, filled before the first is timed: the dependencies of a large workspace are
+        # hundreds of crates, and fetching them is not what is measured.
+        env["CARGO_HOME"] = str(args.out / "cargo-home")
+        fetch_env = {**env, "CARGO_NET_OFFLINE": "false", "RUSTC": str(args.stock.with_name("rustc"))}
+        subprocess.run([args.stock, "fetch", "--locked"], cwd=project, check=True, env=fetch_env, capture_output=True)
+    elif case == "tokio":
         # Fetch and unpack before timing. Each tool sees the same lock and an empty target.
         fetch_env = {**env, "CARGO_NET_OFFLINE": "false", "RUSTC": str(args.stock.with_name("rustc"))}
         subprocess.run([args.stock, "fetch", "--locked"], cwd=project, check=True, env=fetch_env)
@@ -181,11 +206,13 @@ def trial(args, root, case, profile, tool, index):
     startup = measure([cargo, "--version"], project, env, storage, log)
     if startup["rc"]:
         raise RuntimeError(log.read_text()[-500:])
-    common = ["--frozen", "-j2"]
+    common = ["--frozen", f"-j{args.jobs}"]
+    if external:
+        common += ["-p", cargo_external.RUST_ANALYZER["package"], "--bin", cargo_external.RUST_ANALYZER["binary"]]
     if tool == "forge" and not args.cross:
         common.append("--no-store")
     release = ["--release"] if profile == "release" else []
-    steps = cargo_fixture.sequence(project, case)
+    steps = cargo_external.sequence(project, args.edits) if external else cargo_fixture.sequence(project, case)
     if args.cross:
         first = next(steps)
         steps = [first, ("second", *first[1:])]
@@ -210,16 +237,18 @@ def trial(args, root, case, profile, tool, index):
         if step == "second":
             row["target"] = disk(storage / "second")
         target = storage / ("second" if step == "second" else "target")
-        binary = target / ("release" if profile == "release" else "debug") / "probe"
+        name = cargo_external.RUST_ANALYZER["binary"] if external else "probe"
+        binary = target / ("release" if profile == "release" else "debug") / name
         if binary.resolve(strict=True) != binary or not binary.is_file():
             raise RuntimeError("expected a regular binary in the disposable target")
-        row.update(verify(binary, expected, env, root))
+        row.update(verify(binary, expected, env, root, external))
         yield row
     if args.check and index == 0:
         if profile == "debug" and sys.platform == "darwin":
-            check = subprocess.run(["xcrun", "lldb", "-b", "-o", "breakpoint set -f main.rs -l 3",
-                                    str(binary)], capture_output=True, text=True, timeout=30)
-            resolved = bool(re.search(r"main[.]rs:3(?:\D|$)", check.stdout))
+            file, line, function = cargo_external.RUST_ANALYZER["breakpoint"] if external else ("main.rs", 3, None)
+            check = subprocess.run(["xcrun", "lldb", "-b", "-o", f"breakpoint set -f {file} -l {line}",
+                                    "-o", "breakpoint list", str(binary)], capture_output=True, text=True, timeout=60)
+            resolved = breakpoint_resolved(check.stdout, file, line, function)
             yield dict(case=case, tool=tool, profile=profile, step="breakpoint", round=index,
                        rc=int(check.returncode != 0 or not resolved), total={})
         for action, options in [("test", release), ("build", [] if release else ["--release"])]:
@@ -280,7 +309,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True)
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--cases", nargs="+", default=["cli", "workspace"], choices=["cli", "workspace", "tokio", "large"])
+    parser.add_argument("--cases", nargs="+", default=["cli", "workspace"], choices=["cli", "workspace", "tokio", "large", "rust-analyzer"])
+    parser.add_argument("--project-src", type=lambda p: Path(p).resolve(),
+                        help="rust-analyzer checkout at the pinned commit, for --cases rust-analyzer")
+    parser.add_argument("--edits", type=int, default=20, help="body edits per rust-analyzer trial")
+    parser.add_argument("--jobs", type=int, default=2, help="cargo -j for every build")
     parser.add_argument("--profiles", nargs="+", default=["debug", "release"], choices=["debug", "release"])
     parser.add_argument("--tools", nargs="+", default=["nightly", "zrust"],
                         choices=["nightly", "zrust", "stable", "forge", "base"])
@@ -303,6 +336,8 @@ def main():
         parser.error("cross requires cache-capable tools without --check")
     if args.trace and set(args.tools) & {"forge", "stable"}:
         parser.error("trace requires nightly")
+    if ("rust-analyzer" in args.cases) != bool(args.project_src) or args.edits < 1 or args.jobs < 1:
+        parser.error("--project-src goes with --cases rust-analyzer; --edits and --jobs must be positive")
     args.sdk = bench_tokio.sdkroot()
     args.stock = Path(bench_tokio.toolchain_rustc(bench_tokio.NIGHTLY_TOOLCHAIN)).with_name("cargo")
     if args.forge:
@@ -326,7 +361,9 @@ def main():
         meta["versions"][channel] = [command(rc, "-vV"), command(rc.with_name("cargo"), "-Vv")]
     meta["command"] = dict(runs=args.runs, cases=args.cases, profiles=args.profiles, tools=args.tools,
                            cross=args.cross, same_sources=args.same_sources, trace=args.trace, check=args.check,
-                           peak=args.peak, min_free_gib=args.min_free_gib)
+                           peak=args.peak, min_free_gib=args.min_free_gib, edits=args.edits, jobs=args.jobs)
+    if args.project_src:
+        meta["project"] = dict(name="rust-analyzer", commit=cargo_external.RUST_ANALYZER["commit"])
     # Tools on different rustc frontends cannot be ranked against each other: compare each with
     # the stock LLVM of its own frontend, and treat cross-frontend differences as diagnostic.
     meta["frontends"] = {tool: frontend(tool) for tool in args.tools}
@@ -356,7 +393,9 @@ def main():
                     for tool in args.tools[offset:] + args.tools[:offset]:
                         with tempfile.TemporaryDirectory(prefix="zr-") as tmp:
                             root = Path(tmp).resolve()
-                            floor = args.min_free_gib if args.min_free_gib is not None else (12 if case == "large" else 6)
+                            floor = args.min_free_gib if args.min_free_gib is not None else dict(large=12).get(case, 6)
+                            if case == "rust-analyzer":
+                                floor = args.min_free_gib if args.min_free_gib is not None else 20
                             if shutil.disk_usage(root).free < floor * GIB:
                                 raise SystemExit("insufficient free space for this workload")
                             for row in trial(args, root, case, profile, tool, i):

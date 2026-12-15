@@ -341,7 +341,7 @@ pub fn build(b: *std.Build) void {
         barrier.has_side_effects = true;
         barrier.expectStdOutMatch("bare asm barrier ok");
         barrier.expectExitCode(0);
-        b.step("test-bare-asm-barrier", "Preserve LLVM inline assembly barriers and refuse them in strict zjit").dependOn(&barrier.step);
+        b.step("test-bare-asm-barrier", "Preserve inline assembly barriers in LLVM and as a compiler fence in zjit").dependOn(&barrier.step);
         test_step.dependOn(&barrier.step);
     }
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
@@ -683,13 +683,15 @@ fn addMultiCrateTests(b: *std.Build, step: *std.Build.Step) void {
         const dep_args = concat(b, pair.dep.args, &.{ "--edition", "2024", "--crate-type", "rlib", "--crate-name", "dep" });
         const dep = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/dep.rs ({s})", .{pair.name}), "tests/multi-crate/dep.rs", dep_args, pair.dep.backend);
         dep.addArg("-o");
-        const rlib = dep.addOutputFileArg("libdep.rlib");
+        // Side-effecting runs may share an output directory even for different --extern inputs.
+        // Give each pair its own library and executable so parallel rustc processes never share temporaries.
+        const rlib = dep.addOutputFileArg(b.fmt("libdep-{d}.rlib", .{index}));
 
         const main = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/main.rs ({s})", .{pair.name}), "tests/multi-crate/main.rs", concat(b, pair.main.args, &.{ "--edition", "2024" }), pair.main.backend);
         main.addArg("--extern");
         main.addPrefixedFileArg("dep=", rlib);
         main.addArg("-o");
-        const exe = main.addOutputFileArg("main");
+        const exe = main.addOutputFileArg(b.fmt("main-{d}", .{index}));
 
         const run = std.Build.Step.Run.create(b, b.fmt("run tests/multi-crate ({s})", .{pair.name}));
         run.addFileArg(exe);
@@ -1322,14 +1324,33 @@ fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []con
     compile.addArgs(extra);
     compile.addPrefixedFileArg("-Clinker=", b.graph.path(.install_bin, "zrust-jit-ld"));
     compile.addArg("-o");
-    const launcher = compile.addOutputFileArg(name[0 .. name.len - ".rs".len]);
+    const launcher = compile.addOutputFileArg("runner's " ++ name[0 .. name.len - ".rs".len]);
     compile.expectExitCode(0);
 
     const run = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit");
     run.addFileArg(launcher);
     run.addArgs(&.{ "one", "two" });
     run.expectStdOutEqual(stdout);
-    return &run.step;
+
+    // Cargo copies the launcher away from the objects it keeps; a debugger runs `zrust-jit <launcher>` on the copy.
+    const moved = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit from a copy of its launcher");
+    moved.addArgs(&.{
+        "sh", "-ec",
+        \\d=$(mktemp -d)
+        \\trap 'rm -r "$d"' EXIT
+        \\cp "$2" "$d/manifest"
+        \\mkdir "$d/manifest.jit"
+        \\touch "$d/manifest.jit/manifest"
+        \\"$1" "$d/manifest" one two
+        ,
+        "sh",
+    });
+    moved.addFileArg(b.graph.path(.install_bin, "zrust-jit"));
+    moved.addFileArg(launcher);
+    moved.step.dependOn(b.getInstallStep());
+    moved.expectStdOutEqual(stdout);
+    moved.step.dependOn(&run.step);
+    return &moved.step;
 }
 
 /// Units reused under `-C incremental` call the atomic helpers of the previous session: a second compilation of
@@ -1581,7 +1602,7 @@ fn linkageNameForm(b: *std.Build, function: []const u8, form: LinkageNameForm) [
 /// build and in that of one zjit refuses.
 fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     const simd = b.path("tests/zjit-refusals/simd_by_value.rs");
-    const simd_refusal = "passing `std::simd::Simd<u16, 4>`, which is not a scalar, directly is not supported by zjit";
+    const simd_refusal = "passing `std::simd::Simd<f32, 2>`, which is not a scalar, directly is not supported by zjit";
     const named_strict = addZrustRustc(b, "name the type of a refusal that fails the build", simd, &.{});
     named_strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     named_strict.addArg("-o");
@@ -1617,6 +1638,36 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     strict.expectStdErrMatch("a C-variadic function is not supported by zjit");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
+
+    const volatile_fill = addZrustRustc(b, "refuse a volatile fill of memory under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/volatile_set_memory.rs"), flags);
+    volatile_fill.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    volatile_fill.addArg("-o");
+    _ = volatile_fill.addOutputFileArg("volatile_set_memory");
+    volatile_fill.expectStdErrMatch("the intrinsic `volatile_set_memory` is not supported by zjit");
+    volatile_fill.expectExitCode(1);
+    step.dependOn(&volatile_fill.step);
+
+    // The initializer section takes function pointers alone.
+    for ([_]bool{ false, true }) |pointer| {
+        const name = if (pointer) "initializer_data_pointer" else "initializer_data";
+        const initializer = addZrustRustc(b, b.fmt("refuse {s} under ZRUST_BACKEND=zjit", .{name}), b.path("tests/zjit-refusals/initializer_data.rs"), flags);
+        initializer.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+        if (pointer) initializer.addArgs(&.{ "--cfg", "pointer" });
+        initializer.addArg("-o");
+        _ = initializer.addOutputFileArg(name);
+        initializer.expectStdErrMatch("among the initializers that is not an array of function pointers is not supported by zjit");
+        initializer.expectExitCode(1);
+        step.dependOn(&initializer.step);
+    }
+
+    // Past zjit's 64 arguments: refused by name, not as a broken ZRMIR.
+    const seventy = addZrustRustc(b, "refuse a signature of 70 arguments under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/seventy_args.rs"), flags);
+    seventy.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+    seventy.addArg("-o");
+    _ = seventy.addOutputFileArg("seventy_args");
+    seventy.expectStdErrMatch("a call or a signature with more arguments than zjit takes is not supported by zjit");
+    seventy.expectExitCode(1);
+    step.dependOn(&seventy.step);
 
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
@@ -1693,9 +1744,71 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     unknown.setEnvironmentVariable("ZRUST_BACKEND", "cranelift");
     unknown.addArg("-o");
     _ = unknown.addOutputFileArg("exit42");
-    unknown.expectStdErrMatch("ZRUST_BACKEND is `cranelift`, and is one of auto, llvm and zjit");
+    unknown.expectStdErrMatch("ZRUST_BACKEND is `cranelift`, and is one of auto, llvm, zjit and zjit-debug");
     unknown.expectExitCode(1);
     step.dependOn(&unknown.step);
+
+    addDebugBackendTests(b, step);
+}
+
+/// `ZRUST_BACKEND=zjit-debug`: strict debug and LLVM release independent of debug assertions.
+fn addDebugBackendTests(b: *std.Build, all: *std.Build.Step) void {
+    const step = b.step("test-debug-backend", "Make debug crates zjit's alone and leave release crates to LLVM under ZRUST_BACKEND=zjit-debug");
+    all.dependOn(step);
+    const variadic_call = b.path("tests/zjit-refusals/variadic_call.rs");
+    const profiles = b.addSystemCommand(&.{"sh"});
+    profiles.addFileArg(b.path("tests/support/debug-profiles.sh"));
+    profiles.addFileArg(b.graph.path(.install_bin, "zrust"));
+    profiles.addFileArg(variadic_call);
+    profiles.step.dependOn(b.getInstallStep());
+    profiles.has_side_effects = true;
+    profiles.expectStdOutMatch("profile matrix ok");
+    profiles.expectExitCode(0);
+    step.dependOn(&profiles.step);
+    const debug = addZrustRustc(b, "refuse a debug unit zjit cannot compile under ZRUST_BACKEND=zjit-debug", variadic_call, &.{"--edition=2024"});
+    debug.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
+    debug.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
+    debug.addArg("-o");
+    _ = debug.addOutputFileArg("variadic_call");
+    debug.expectStdErrMatch("could not compile the crate `variadic_call`");
+    debug.expectStdErrMatch("-cgu.0.rcgu.zrmir: `_RNvC");
+    debug.expectStdErrMatch("a C-variadic function is not supported by zjit");
+    debug.expectStdErrMatch("llvm_load=0 llvm_compile=0");
+    debug.expectExitCode(1);
+    step.dependOn(&debug.step);
+
+    const release = addZrustRustc(b, "leave a release crate to LLVM under ZRUST_BACKEND=zjit-debug", variadic_call, &.{ "--edition=2024", "-O" });
+    release.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
+    release.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
+    release.addArg("-o");
+    const release_exe = release.addOutputFileArg("variadic_call");
+    release.expectStdErrMatch("native=0 cache=0 llvm_load=1 llvm_compile=2");
+    release.expectExitCode(0);
+    const release_run = std.Build.Step.Run.create(b, "run variadic_call built for release under ZRUST_BACKEND=zjit-debug");
+    release_run.addFileArg(release_exe);
+    release_run.expectStdOutEqual("-2\n");
+    step.dependOn(&release_run.step);
+
+    const optimized = addZrustRustc(b, "keep an optimized standalone crate on LLVM under ZRUST_BACKEND=zjit-debug", b.path("tests/run-pass/hello.rs"), &.{ "--edition=2024", "-O", "-C", "debug-assertions" });
+    optimized.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
+    optimized.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
+    optimized.addArg("-o");
+    const optimized_exe = optimized.addOutputFileArg("hello");
+    optimized.expectStdErrMatch("native=0 cache=0 llvm_load=1 llvm_compile=2");
+    optimized.expectExitCode(0);
+    const optimized_run = std.Build.Step.Run.create(b, "run hello built optimized with debug assertions under ZRUST_BACKEND=zjit-debug");
+    optimized_run.addFileArg(optimized_exe);
+    optimized_run.expectStdOutEqual("hello\n");
+    step.dependOn(&optimized_run.step);
+
+    // The release path keeps what it does with LTO: ZRust runs none, and says so as it does under `auto`.
+    const lto = addZrustRustc(b, "refuse -C lto=fat under ZRUST_BACKEND=zjit-debug as under auto", b.path("tests/run-pass/exit42.rs"), &.{ "-O", "-C", "lto=fat", "-C", "panic=abort" });
+    lto.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
+    lto.addArg("-o");
+    _ = lto.addOutputFileArg("exit42");
+    lto.expectStdErrMatch("zrust: `-C lto=fat` is not supported");
+    lto.expectExitCode(1);
+    step.dependOn(&lto.step);
 }
 
 fn addRun(
@@ -1737,7 +1850,7 @@ fn addFailingCodegenTest(b: *std.Build, shim: Shim, zrmir_only: bool) *std.Build
     } else {
         rustc.setName("fail the build when a module is not compiled");
         rustc.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
-        rustc.expectStdErrMatch("error: zrust: false could not compile the crate");
+        rustc.expectStdErrMatch("error: zrust: false could not compile the crate `");
     }
     rustc.expectExitCode(1);
     return &rustc.step;

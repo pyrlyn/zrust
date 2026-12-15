@@ -1,17 +1,22 @@
 use std::hint::black_box;
 #[repr(C)]
 pub struct Big { a: i64, b: i64, c: i64 }
-#[cfg(with_cast)]
+// rustc passes it as one `i64`: an 8-byte stack slot, then the `i8` packed after it.
 #[repr(C)]
-struct Tiny { a: u8, b: u8, c: u8 }
+pub struct Tiny { a: u8, b: u8, c: u8 }
+// rustc passes it as `[2 x i64]`, an array whose Apple stack layout zjit does not prove.
+#[cfg(with_wide_cast)]
+#[repr(C)]
+struct Twelve { a: u32, b: u32, c: u32 }
 
 type PackedFn = unsafe extern "C" fn(i64,i64,i64,i64,i64,i64,i64,i64,i8,u8,i16,u16,i32,u32) -> Big;
 unsafe extern "C" {
     fn c_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i8,j:u8,k:i16,l:u16,m:i32,n:u32) -> Big;
     fn c_bool(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:bool,j:u8,k:u64) -> u64;
     fn c_check_rust() -> i32;
-    #[cfg(with_cast)]
     fn c_cast(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,t:Tiny,i:i8) -> i64;
+    #[cfg(with_wide_cast)]
+    fn c_twelve(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,t:Twelve,i:i8) -> i64;
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i8,j:u8,k:i16,l:u16,m:i32,n:u32) -> Big {
@@ -20,6 +25,10 @@ pub extern "C" fn rust_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_bool(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:bool,j:u8,k:u64) -> u64 {
     (a+b+c+d+e+f+g+h) as u64 + if i {1000} else {0} + j as u64*7+k
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_cast(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,t:Tiny,i:i8) -> i64 {
+    a+b+c+d+e+f+g+h+t.a as i64*1000+t.b as i64*10+t.c as i64+i as i64
 }
 #[inline(never)]
 fn indirect(f:PackedFn) -> Big {
@@ -38,7 +47,8 @@ fn main() {
         assert!(x==rust_bool(one,2,3,4,5,6,7,8,b,201,0xFEDCBA9876543210));
     }
     assert!(unsafe { c_check_rust() }==0);
-    #[cfg(with_cast)]
     assert!(unsafe { c_cast(one,2,3,4,5,6,7,8,Tiny{a:11,b:22,c:33},-5) }==11284);
+    #[cfg(with_wide_cast)]
+    assert!(unsafe { c_twelve(one,2,3,4,5,6,7,8,Twelve{a:11,b:22,c:33},-5) }==11284);
     println!("packed named stack ABI ok");
 }

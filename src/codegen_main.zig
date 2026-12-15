@@ -40,6 +40,7 @@ const usage =
     \\  ZRUST_BACKEND=auto|llvm|zjit   the code generator: `auto`, the default, writes an unoptimized object file
     \\                                 with zjit and anything else with LLVM, and gives LLVM a module zjit refuses;
     \\                                 `zjit` makes that refusal an error
+    \\  ZRUST_BACKEND=zjit-debug      strict native units, helper objects and object inspection
     \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
     \\  ZRUST_ZJIT_VERBOSE=2           also list every refusal of a module zjit refused, with its place and ZRMIR
     \\  ZRUST_BACKEND_AUDIT=1         report native/cache and LLVM provider requests for each codegen process
@@ -272,8 +273,10 @@ pub fn main(init: std.process.Init) !u8 {
     options.verify_each = verify == .each;
 
     const backend_name = init.environ_map.get("ZRUST_BACKEND") orelse "auto";
-    options.backend = std.meta.stringToEnum(codegen.Backend, backend_name) orelse {
-        std.debug.print("zrust-codegen: ZRUST_BACKEND is `{s}`, and is one of auto, llvm and zjit\n", .{backend_name});
+    const strict_debug = std.mem.eql(u8, backend_name, "zjit-debug");
+    if (strict_debug) llvm_library.disableForStrictDebug();
+    options.backend = if (strict_debug) .zjit else std.meta.stringToEnum(codegen.Backend, backend_name) orelse {
+        std.debug.print("zrust-codegen: ZRUST_BACKEND is `{s}`, and is one of auto, llvm, zjit and zjit-debug\n", .{backend_name});
         return 2;
     };
     const verbosity: Verbosity = .of(init.environ_map.get("ZRUST_ZJIT_VERBOSE"));
