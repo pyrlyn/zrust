@@ -354,8 +354,9 @@ const Ty = enum {
     }
 };
 
-/// Layout evidence for each ABI register. Exact direct scalars and the halves of scalar pairs participate in the
-/// packed path; cast paths retain their refusal when narrow, and cannot mix with a packed stack argument.
+/// Layout evidence for each ABI register. Exact direct scalars, the halves of scalar pairs and single-register casts
+/// participate in the packed path; casts of several registers retain their refusal when narrow, and cannot mix with a
+/// packed stack argument.
 const ArgShape = struct {
     narrow: bool = false,
     stack_known: bool = true,
@@ -496,15 +497,17 @@ fn personalityFirst(f: *ir.Func, name: []const u8) error{OutOfMemory}![]const u3
 /// Existing typed vectors or opt-in opaque vector carriers, never GP words.
 const Vector = struct { ty: Ty, element: schema.Scalar, count: u64, shape: ?ir.VectorShape = null };
 
+/// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
+/// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
+const Cast = struct { unit: u64, count: u64 };
+
 /// How a value travels between a caller and a callee, as `abi.Passed`.
 const Passed = union(enum) {
     ignore,
     direct: schema.Scalar,
     vector: Vector,
     pair: Pair,
-    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
-    /// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
-    cast: struct { unit: u64, count: u64 },
+    cast: Cast,
     /// In memory, by a pointer aligned to this.
     indirect: u64,
     /// A 128-bit integer: in two integer registers, low half first (on AArch64 other than Apple's an even-numbered
@@ -1481,6 +1484,22 @@ const Body = struct {
         return .{ .narrow = meta.narrow(), .meta = meta };
     }
 
+    /// A cast to one integer register (LLVM's `i8` ... `i64`, or `i24`, `i48` for an aggregate of 3, 5, 6 or 7 bytes,
+    /// how the Rust ABI passes one of at most 8 bytes): on the stack LLVM gives it the slot of that integer rounded up
+    /// to a power of two, which is `unit`. The bits past the value are the caller's to leave undefined, so it is read
+    /// zero-extended and `fromCast` keeps only the value. Several units are an array, whose stack layout is unproven.
+    fn castShape(cast: Cast) ArgShape {
+        if (cast.count != 1) return .legacy(cast.unit < word);
+        const width: ir.Width = switch (cast.unit) {
+            1 => .w8,
+            2 => .w16,
+            4 => .w32,
+            8 => .w64,
+            else => unreachable,
+        };
+        return .{ .narrow = width != .w64, .meta = .{ .width = width } };
+    }
+
     /// A half of a scalar pair: rustc passes it as an argument of its own scalar type, so on the stack it takes that
     /// type's natural size and alignment, as a direct scalar does.
     fn pairHalfShape(kind: schema.Scalar) ArgShape {
@@ -1646,7 +1665,7 @@ const Body = struct {
                     }
                 },
                 .cast => |cast| for (0..cast.count) |_| {
-                    _ = try b.paramOf(.i64, .legacy(cast.unit < word));
+                    _ = try b.paramOf(.i64, castShape(cast));
                 },
                 .indirect => _ = try b.param(.i64),
                 .wide => {
@@ -4101,7 +4120,7 @@ const Body = struct {
             },
             .cast => |cast| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, .legacy(cast.unit < word));
+                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, castShape(cast));
             },
             .wide => {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
