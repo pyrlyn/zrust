@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 6c3c5c0](https://github.com/pyrlyn/zjit/commit/6c3c5c08065127fdf76128f4c3320d6d737fe86f)
-(the merge of pyrlyn/zjit#112 for exact opaque sign-bit reduction, including #111 equality, #110 splat/bitwise, #109 D/Q transport, #108 typed 128-bit vector ABI and #107 packed narrow argument ABI);
+[pyrlyn/zjit merge d86baaf](https://github.com/pyrlyn/zjit/commit/d86baaf94a5fd5c87bbf72f9bc8bec9e8684c711)
+(the merge of pyrlyn/zjit#122, the `.init_array` and `__mod_init_func` sections; it includes #121's volatile loads and
+stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
 ## Which code generator runs
@@ -244,8 +245,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
   emulated): zjit reaches a thread-local only with the call of the dynamic models.
-- Link sections, `#[used(linker)]`, protected visibility, extern-weak linkage, `-C debuginfo` with line directives only
-  and DWARF versions other than 4.
+- Link sections other than the loader's initializers, `#[used(linker)]`, protected visibility, extern-weak linkage,
+  `-C debuginfo` with line directives only and DWARF versions other than 4. An array of function pointers in
+  `__DATA,__mod_init_func` (Mach-O) or `.init_array` (ELF), as the `ctor` crate places them, is written to that
+  section (`tests/run-pass/initializers.rs`); anything else there is refused (`tests/zjit-refusals/initializer_data.rs`).
 
 What zjit compiles since T20, with the features of pyrlyn/zjit#88 (indirect calls, pair and in-memory results,
 stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local storage):
