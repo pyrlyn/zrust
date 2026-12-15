@@ -4,12 +4,14 @@ const build_options = @import("build_options");
 const executable_exports = @import("executable_exports.zig");
 const incremental = @import("incremental.zig");
 
+const cargo = @import("cargo.zig");
 const cli = @import("rustc_args.zig");
 
 const usage =
     \\usage: zrust rustc <rustc arguments>
     \\       zrust build <file.rs> [-O] [-o <output>] [rustc arguments]
     \\       zrust dump-zrmir <file.rs> [rustc arguments]
+    \\       zrust cargo <build|run|test|bench> [Cargo arguments] (Apple Silicon)
     \\       zrust --version
     \\
     \\  rustc        run the pinned rustc with zrust as its code generator
@@ -66,6 +68,7 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return 0;
     }
+    if (std.mem.eql(u8, command, "cargo")) return cargo.run(init, rest);
     if (std.mem.eql(u8, command, "rustc")) {
         return runRustc(init, rest, .{ .replace = true });
     }
@@ -147,7 +150,7 @@ fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool 
 }
 
 /// Runs the pinned rustc with the shim as its backend. Returns rustc's exit code, unless rustc replaces this process.
-fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: RustcOptions) !u8 {
+fn runRustc(init: std.process.Init, supplied: []const []const u8, options: RustcOptions) !u8 {
     const arena = init.arena.allocator();
 
     // The shim and the code generator are installed next to this binary, and rustc needs both by absolute path:
@@ -167,7 +170,8 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     });
 
     var environ = try init.environ_map.clone(arena);
-    if (!try selectProfile(rustc_args, &environ)) return 2;
+    if (!try selectProfile(supplied, &environ)) return 2;
+    const rustc_args = try cargo.targetArgs(arena, supplied, bin_dir, &environ);
     try environ.put("ZRUST_CODEGEN", codegen);
     if (options.zrmir_only) try environ.put("ZRUST_ZRMIR_ONLY", "1");
 
