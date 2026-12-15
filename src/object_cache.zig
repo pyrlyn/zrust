@@ -395,7 +395,7 @@ const CloneError = error{
 /// volume. One call that copies no data, where a copy opens the object just written, writes it again under a temporary
 /// name and renames it. The clone shares the blocks of its source from the start, so no reader sees part of it; and it
 /// is a file of its own, unlike a hard link: writing to either leaves the other as it was. `dest` must not exist.
-fn cloneFile(source_dir: std.Io.Dir, source: []const u8, dest_dir: std.Io.Dir, dest: []const u8) CloneError!void {
+pub fn cloneFile(source_dir: std.Io.Dir, source: []const u8, dest_dir: std.Io.Dir, dest: []const u8) CloneError!void {
     if (comptime !builtin.os.tag.isDarwin()) return error.Unavailable;
     const source_z = std.posix.toPosixPath(source) catch return error.Unavailable;
     const dest_z = std.posix.toPosixPath(dest) catch return error.Unavailable;

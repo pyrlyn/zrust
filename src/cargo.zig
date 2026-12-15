@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("rustc_args.zig");
 const cache = @import("frontend_cache.zig");
+const cargo_set = @import("cargo_set.zig");
 const options = @import("build_options");
 const eql = std.mem.eql;
 const target = "aarch64-apple-darwin";
@@ -41,11 +42,46 @@ fn namespace(init: std.process.Init, bin: []const u8) ![]const u8 {
     return std.fs.path.join(arena, &.{ root, try std.fmt.allocPrint(arena, "zrust-{x}", .{key[0..16]}) });
 }
 
-pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
-    const release = optimized(args) orelse {
-        std.debug.print("usage: zrust cargo <build|run|test|bench> [--release] [Cargo arguments] (standard profiles only)\n", .{});
+/// The most Cargo says about one build in JSON.
+const messages_limit = 1 << 30;
+
+/// Builds as `zrust cargo build` would and keeps the units of the dependencies as a set (`cargo_set.zig`).
+fn prepare(init: std.process.Init, argv: []const []const u8, env: *std.process.Environ.Map, dir: []const u8, args: []const []const u8, external: bool) !u8 {
+    const arena = init.arena.allocator();
+    const json: []const []const u8 = &.{"--message-format=json-render-diagnostics"};
+    var child = std.process.spawn(init.io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ argv, json }),
+        .environ_map = env,
+        .stdout = .pipe,
+    }) catch |err| {
+        std.debug.print("zrust: cannot run Cargo: {s}\n", .{@errorName(err)});
         return 2;
     };
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(init.io, &buffer);
+    const messages = try reader.interface.allocRemaining(arena, .limited(messages_limit));
+    switch (try child.wait(init.io)) {
+        .exited => |code| if (code != 0) return code,
+        else => return 1,
+    }
+    return cargo_set.save(arena, init.io, env, dir, args, messages, external);
+}
+
+pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
+    const preparing = supplied.len != 0 and eql(u8, supplied[0], "prepare");
+    const external = preparing and supplied.len > 1 and eql(u8, supplied[1], "--external");
+    const args = if (preparing)
+        try std.mem.concat(init.arena.allocator(), []const u8, &.{ &.{"build"}, supplied[if (external) 2 else 1..] })
+    else
+        supplied;
+    const release = optimized(args) orelse {
+        std.debug.print("usage: zrust cargo <build|run|test|bench|prepare [--external]> [--release] [Cargo arguments] (standard profiles only)\n", .{});
+        return 2;
+    };
+    if (preparing and release) {
+        std.debug.print("zrust cargo prepare keeps native dev units only\n", .{});
+        return 2;
+    }
     if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) {
         std.debug.print("zrust cargo requires the Apple Silicon native runner\n", .{});
         return 2;
@@ -57,6 +93,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
     try env.put("ZRUST_BACKEND", if (release) "llvm" else "zjit-debug");
     _ = env.swapRemove(mode);
     var extra: []const []const u8 = &.{};
+    var native_dir: ?[]const u8 = null;
     if (!release) {
         for (args[1..]) |arg| {
             if (eql(u8, arg, "--")) break;
@@ -68,15 +105,26 @@ pub fn run(init: std.process.Init, args: []const []const u8) !u8 {
             }
         }
         const dir = try namespace(init, bin);
+        native_dir = dir;
         try env.put("CARGO_TARGET_DIR", dir);
         try env.put("CARGO_BUILD_BUILD_DIR", dir);
         try env.put(mode, "1");
         if (env.get("ZRUST_INCREMENTAL") == null) try env.put("ZRUST_INCREMENTAL", "always");
+        // A new checkout has new modification times: what the sources hold decides whether a unit is fresh.
+        try env.put("CARGO_UNSTABLE_CHECKSUM_FRESHNESS", "true");
+        try env.put("CARGO_BUILD_FINGERPRINT", "content");
         extra = &.{"--target=" ++ target};
     }
     const argv = try std.mem.concat(arena, []const u8, &.{
         &.{ "rustup", "run", options.rust_toolchain, "cargo", args[0] }, extra, args[1..],
     });
+    if (native_dir) |dir| {
+        if (preparing) return prepare(init, argv, &env, dir, args[1..], external);
+        // A set only saves time. Whatever goes wrong with one leaves a build without it.
+        cargo_set.install(arena, init.io, &env, dir, args[1..]) catch |err| {
+            std.debug.print("zrust: no prepared Cargo set: {s}\n", .{@errorName(err)});
+        };
+    }
     const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &env });
     std.debug.print("zrust: cannot run Cargo: {s}\n", .{@errorName(err)});
     return 2;
