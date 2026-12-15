@@ -30,7 +30,8 @@ Raw rows: `rust-analyzer-raw.jsonl` (the list of rebuilt crates replaced by its 
 
 ## Results
 
-Seconds, p50 / p95, wall time until Cargo finishes and the binary prints the version its edit expects.
+Seconds, p50 / p95, for the Cargo command alone (`ms`). The harness then runs the binary
+and verifies the version marker. That separate time (`runtime_ms`) is excluded from the table.
 
 | Tool | Clean | No-op | Body edit | API edit | `cargo test` | Switch to `--release` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -62,10 +63,25 @@ All 472 rows succeeded. lldb resolved a breakpoint at `version.rs:28` in `Versio
 
 ## Conclusion
 
-- ZRust is not faster than nightly or Forge on rust-analyzer today. Body edits are within noise of each other for
-  all four tools (about 2.8 s p50); clean builds are slower than nightly by about 4.5 s; the API edit is the
-  largest gap, 6.45 s against 3.85 s for nightly and 4.93 s for Forge.
-- Forge runs on stable 1.100.1 and ZRust on nightly-2026-11-24, so the frontends differ and the two are not
-  ranked against each other directly (`direct_ranking: false` in the host file); nightly is ZRust's baseline.
+- Against its own nightly baseline, ZRust took about 4.5 s longer for the median clean build.
+  The median API edit took 6.45 s against 3.85 s. These observations predate T40.4.
+- Forge uses stable 1.100.1 and has its own stable baseline. The frontends differ
+  (`direct_ranking: false` in the host file), so cross-frontend rankings are unsupported.
 - These are ahead-of-time debug builds on the mixed path. They say nothing yet about a ZJIT-only debug build or
   JIT mode, which T42–T46 cover.
+
+
+## Checkout and LSP verification
+
+A separate Apple Silicon smoke run at `87cfc9f5` used the pinned source commit above.
+All 2399 tracked paths in the extracted snapshot matched the Git blob IDs, including
+the symlink targets. The frozen dev build with incremental compilation disabled
+recorded 814 native units and 94 LLVM compilations in 238 successful codegen invocations.
+The binary printed `rust-analyzer 0.0.0`. After LSP initialization and opening a Rust file,
+`textDocument/documentSymbol` returned the expected function `smoke_symbol`. The server
+acknowledged shutdown and exited successfully. This verifies the mixed provider only.
+
+The incremental harness also completed a separate one-round smoke with two jobs and one
+body edit. Clean, no-op, body and API steps each passed their version check. An earlier
+three-job attempt timed out checking the no-op version under load. Neither run is part
+of the historical timing table.
