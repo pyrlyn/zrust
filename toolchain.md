@@ -8,6 +8,7 @@
 | LLVM 22.1.8 (`llvm-config`, headers, `libLLVM-22`) | mise (`conda:llvmdev` in `mise.toml`), Linux and macOS only | Code generation in `zrust-codegen` (linked by `libzrust_codegen_llvm`, the library it loads when a build needs LLVM); the same major version Zig 0.17.1 is built against | https://github.com/llvm/llvm-project |
 | rustc, cargo `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | mise (`rust` in `mise.toml`; the same pin is in `rust-toolchain.toml`) | Frontend and middle end that load the shim; builds the shim against `rustc_private` crates. A dated nightly with `rustc-dev` is only distributed through rustup, which mise's rust backend uses | https://github.com/rust-lang/rust |
 | rustup | installed by mise's rust backend when missing | `zig build` asks it for the pinned nightly's rustc (`rustup which`), which the `zrust` driver starts by path | https://github.com/rust-lang/rustup |
+| Vim 9.1 with +channel and +job | system Vim on Apple Silicon | The optional LSP benchmark opens a real editor buffer | https://github.com/vim/vim |
 | python3 | host `PATH` (the benchmarks and smoke checks need only the standard library) | `mise run bench-tokio`, `bench-tokio-incremental`, `single-harness`, `zjit-coverage`, `target-size`, `difftest` and `tests/support/docs.py` | https://github.com/python/cpython |
 
 ## mise
