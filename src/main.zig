@@ -4,6 +4,8 @@ const build_options = @import("build_options");
 const executable_exports = @import("executable_exports.zig");
 const incremental = @import("incremental.zig");
 
+const cli = @import("rustc_args.zig");
+
 const usage =
     \\usage: zrust rustc <rustc arguments>
     \\       zrust build <file.rs> [-O] [-o <output>] [rustc arguments]
@@ -18,6 +20,8 @@ const usage =
     \\
     \\Environment:
     \\  ZRUST_RUSTC=<path>   the rustc of the pinned nightly to run, instead of the one found when zrust was built
+    \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
+    \\  ZRUST_CARGO_PROFILE        custom profile mapping, e.g. quick=dev or ship=release
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
     \\
@@ -91,6 +95,57 @@ const RustcOptions = struct {
     replace: bool = false,
 };
 
+// Cargo's profile directory is shared by the graph, even for optimized dev
+// dependencies and unoptimized host tools in a release build.
+fn cargoProfile(dir: []const u8) ?[]const u8 {
+    const parent = std.fs.path.dirname(dir) orelse return null;
+    const leaf = std.fs.path.basename(dir);
+    // Pinned Cargo writes <profile>/build/<package>/<hash>/out.
+    if (std.mem.eql(u8, leaf, "out")) {
+        const package = std.fs.path.dirname(parent) orelse return null;
+        const build = std.fs.path.dirname(package) orelse return null;
+        if (!std.mem.eql(u8, std.fs.path.basename(build), "build")) return null;
+        return std.fs.path.basename(std.fs.path.dirname(build) orelse return null);
+    }
+    if (std.mem.eql(u8, leaf, "deps") or std.mem.eql(u8, leaf, "examples"))
+        return std.fs.path.basename(parent);
+    if (std.mem.eql(u8, std.fs.path.basename(parent), "build"))
+        return std.fs.path.basename(std.fs.path.dirname(parent) orelse return null);
+    return null;
+}
+
+fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool {
+    if (!std.mem.eql(u8, env.get("ZRUST_BACKEND") orelse "", "zjit-debug")) return true;
+    _ = env.swapRemove("ZRUST_DEV_UNIT");
+    if (env.get("CARGO_PKG_NAME") == null) return true;
+    var dir: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < args.len) {
+        const option = cli.optionAt(args, index) orelse {
+            index += 1;
+            continue;
+        };
+        if (option.name == .out_dir) dir = option.value;
+        index += option.args;
+    }
+    // Cargo also queries rustc for target information without compiling a unit.
+    const out = dir orelse return true;
+    const profile = cargoProfile(out) orelse {
+        std.debug.print("zrust: cannot determine Cargo profile from --out-dir {s}\n", .{out});
+        return false;
+    };
+    const mode = if (std.mem.eql(u8, profile, "debug")) "dev" else if (std.mem.eql(u8, profile, "release")) "release" else cli.namedValue(env.get("ZRUST_CARGO_PROFILE") orelse "", profile) orelse "";
+    if (std.mem.eql(u8, mode, "dev")) {
+        try env.put("ZRUST_DEV_UNIT", "1");
+    } else if (std.mem.eql(u8, mode, "release")) {
+        try env.put("ZRUST_BACKEND", "llvm");
+    } else {
+        std.debug.print("zrust: set ZRUST_CARGO_PROFILE={s}=dev or {s}=release for this custom profile\n", .{ profile, profile });
+        return false;
+    }
+    return true;
+}
+
 /// Runs the pinned rustc with the shim as its backend. Returns rustc's exit code, unless rustc replaces this process.
 fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: RustcOptions) !u8 {
     const arena = init.arena.allocator();
@@ -112,6 +167,7 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     });
 
     var environ = try init.environ_map.clone(arena);
+    if (!try selectProfile(rustc_args, &environ)) return 2;
     try environ.put("ZRUST_CODEGEN", codegen);
     if (options.zrmir_only) try environ.put("ZRUST_ZRMIR_ONLY", "1");
 

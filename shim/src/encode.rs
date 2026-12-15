@@ -322,7 +322,8 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
                     None => "rust_eh_personality".to_string(),
                 }
             }),
-            opt_level: match sess.opts.optimize {
+            // A debug crate is compiled by zjit, which writes only unoptimized code, whatever level it asks for.
+            opt_level: match if crate::backend::zjit_debug(sess) { OptLevel::No } else { sess.opts.optimize } {
                 OptLevel::No => z::OptLevel::None,
                 OptLevel::Less => z::OptLevel::Less,
                 OptLevel::More => z::OptLevel::More,

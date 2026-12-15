@@ -44,6 +44,16 @@ var library: Library = undefined;
 /// Why there is no library, once `state` says so.
 var unavailable: []const u8 = "";
 
+// Set before any worker starts. Unit selection alone cannot prevent the helper
+// writer and the object reader from loading LLVM independently.
+var strict_debug = false;
+
+pub fn disableForStrictDebug() void {
+    strict_debug = true;
+    unavailable = "strict debug requires native object inspection and code generation; LLVM is disabled";
+    state.store(.unavailable, .release);
+}
+
 /// What the library and the reason it is missing live in: both last as long as the process.
 const forever = std.heap.page_allocator;
 
@@ -309,6 +319,7 @@ pub fn writeHelpers(
     path: []const u8,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!void {
+    if (strict_debug) return codegen.fail(diagnostic, arena, "this atomic helper set is not supported by zjit in strict debug", .{});
     backend_audit.current.record(.llvm_helpers);
     if (!registry.hasTarget()) return codegen.fail(diagnostic, arena, "atomic helpers without a target", .{});
     const loaded = try need(io, arena, diagnostic);
@@ -327,6 +338,7 @@ pub fn addHelpersOf(
     registry: *atomics.Registry,
     path: []const u8,
 ) error{ OutOfMemory, Unreadable, Unavailable }!usize {
+    if (strict_debug) return error.Unavailable;
     backend_audit.current.record(.llvm_inspect);
     const loaded = try get(io);
     const turn: Turn = .take(io, loaded);
