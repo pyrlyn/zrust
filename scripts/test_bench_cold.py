@@ -58,6 +58,8 @@ class ColdBenchmark(unittest.TestCase):
             root = bench_cold.checkout(out, "jit")
             self.assertGreater((root / "lib.rs").stat().st_mtime, 1)
             self.assertFalse((root / "target").exists())
+            (root / "target").mkdir()
+            self.assertTrue((bench_cold.checkout(out, "jit", keep_target=True) / "target").exists())
 
     def test_summary_keeps_scenarios_and_modes_apart(self):
         rows = [dict(scenario=s, mode=m, rustc=2, build=v, total=v + 1) for s, m, v in
