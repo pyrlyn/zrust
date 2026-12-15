@@ -1693,7 +1693,7 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     unknown.setEnvironmentVariable("ZRUST_BACKEND", "cranelift");
     unknown.addArg("-o");
     _ = unknown.addOutputFileArg("exit42");
-    unknown.expectStdErrMatch("ZRUST_BACKEND is `cranelift`, and is one of auto, llvm and zjit");
+    unknown.expectStdErrMatch("ZRUST_BACKEND is `cranelift`, and is one of auto, llvm, zjit and zjit-debug");
     unknown.expectExitCode(1);
     step.dependOn(&unknown.step);
 

@@ -63,7 +63,7 @@ const SIZE_FILE_ENV: &str = "ZRUST_CRATE_SIZE_FILE";
 const BODY_SIZE: usize = 100;
 /// The code generator `zrust-codegen` is asked for; part of what made an object file (`backend_identity`).
 const BACKEND_ENV: &str = "ZRUST_BACKEND";
-/// The value of `ZRUST_BACKEND` that only the shim knows: zjit alone for debug crates, `llvm` for the others.
+/// Strict debug includes helper objects, so the code generator must see the full mode.
 const DEBUG_BACKEND: &str = "zjit-debug";
 /// The file in an incremental session directory that says which ZRust made its work products.
 const IDENTITY_FILE: &str = "zrust-backend-identity";
@@ -751,11 +751,10 @@ pub(crate) fn zjit_debug(sess: &Session) -> bool {
         && std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND)
 }
 
-/// The `ZRUST_BACKEND` this crate's `zrust-codegen` gets in place of `zjit-debug`, which it does not know; `None`
-/// leaves it what the environment says.
+/// Standalone optimized builds retain LLVM even when assertions are enabled.
 fn codegen_backend(sess: &Session) -> Option<&'static str> {
     if std::env::var(BACKEND_ENV).is_ok_and(|value| value == DEBUG_BACKEND) {
-        Some(if zjit_debug(sess) { "zjit" } else { "llvm" })
+        Some(if zjit_debug(sess) { DEBUG_BACKEND } else { "llvm" })
     } else {
         None
     }

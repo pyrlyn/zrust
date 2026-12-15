@@ -24,7 +24,9 @@ the impossible, which is refused.
 **`zjit-debug`** selects the backend for the entire Cargo profile, including build scripts and
 package overrides. The driver uses the profile directory in Cargo's unit output path. A dev or test
 unit that requests optimization gets an explicit warning and unoptimized ZJIT code. Unsupported
-units stop the build. Release and bench keep their requested optimization on LLVM, even when
+units stop the build. This includes atomic helpers and cached object inspection. A target
+without native support for a required helper or reader fails with a diagnostic, even when
+all ordinary units use ZJIT. Release and bench keep their requested optimization on LLVM, even when
 assertions are enabled or a package requests level zero. LTO remains unsupported.
 
 Cargo does not pass custom profile ancestry to rustc. Set `ZRUST_CARGO_PROFILE=quick=dev`
