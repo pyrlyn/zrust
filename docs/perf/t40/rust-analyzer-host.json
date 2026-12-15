@@ -1,0 +1,101 @@
+{
+ "revision": "c04496f545d7171929c120522bc2d1bab153971e",
+ "host": "Darwin arm64",
+ "linker": "@(#)PROGRAM:ld PROJECT:ld-27106.1",
+ "versions": {
+  "nightly-2026-11-24": [
+   "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: aarch64-apple-darwin\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+   "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)\nrelease: 1.102.0-nightly\ncommit-hash: ae8f06eb41b8c4a534d0f280f1b9d287f45ead73\ncommit-date: 2026-11-21\nhost: aarch64-apple-darwin\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.7.1 (sys:0.4.90+curl-8.21.0 system ssl:(SecureTransport) LibreSSL/3.3.6)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Mac OS 27.0.1 [64-bit]"
+  ],
+  "1.100.1": [
+   "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: aarch64-apple-darwin\nrelease: 1.100.1\nLLVM version: 23.1.5",
+   "cargo 1.100.1 (3acc79c0c 2026-11-05)\nrelease: 1.100.1\ncommit-hash: 3acc79c0c841844675bc53a605922dbfc441e750\ncommit-date: 2026-11-05\nhost: aarch64-apple-darwin\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.7.1 (sys:0.4.90+curl-8.21.0 system ssl:(SecureTransport) LibreSSL/3.3.6)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Mac OS 27.0.1 [64-bit]"
+  ]
+ },
+ "tools": {
+  "0/bin/zrust-jit": [
+   556120,
+   "a31429de9a8f3028fb95b8160bf548d36965ee722a30c2c84ee3aa277ab1b205"
+  ],
+  "0/bin/zrust": [
+   570904,
+   "ebcf51bd34e23e34f9aab27cf9646d3eeb33353b6c4dffbffe1eed0ea22287e0"
+  ],
+  "0/bin/zrust-jit-ld": [
+   556120,
+   "a31429de9a8f3028fb95b8160bf548d36965ee722a30c2c84ee3aa277ab1b205"
+  ],
+  "0/bin/zrust-rustc": [
+   570904,
+   "ebcf51bd34e23e34f9aab27cf9646d3eeb33353b6c4dffbffe1eed0ea22287e0"
+  ],
+  "0/bin/zrust-codegen": [
+   2993328,
+   "942deb9f2daebc3af1f094f8eb7337176d4d73034e99cfb9c15ffd63610bb076"
+  ],
+  "0/lib/libzrust_shim.dylib": [
+   1488976,
+   "703ec436039070a3ab4722a0bed320b4f3be70f1ea194151fccc1a1eed190ec8"
+  ],
+  "0/lib/libzrust_codegen_llvm.dylib": [
+   1493288,
+   "ed66e03fb2ea4d2a9733326c620abcff5cc5e690fd86264bcf2fea93809318cf"
+  ],
+  "1/bin/forge": [
+   21495960,
+   "c86887921f09b6483533945a908d5934efc00e293037da102b6cc72492177906"
+  ],
+  "1/backend/librustc_codegen_forge.dylib": [
+   14960160,
+   "043f9a98e17dcc913c08a1428507797ef8a827dbae4cc24a73f3776b9edcb797"
+  ]
+ },
+ "command": {
+  "runs": 5,
+  "cases": [
+   "rust-analyzer"
+  ],
+  "profiles": [
+   "debug"
+  ],
+  "tools": [
+   "nightly",
+   "zrust",
+   "forge",
+   "stable"
+  ],
+  "cross": false,
+  "same_sources": false,
+  "trace": false,
+  "check": true,
+  "peak": false,
+  "min_free_gib": 10.0,
+  "edits": 20,
+  "jobs": 16
+ },
+ "project": {
+  "name": "rust-analyzer",
+  "commit": "ab4c80c6aaef780c7f046b53bf5ecb54be4715ea"
+ },
+ "frontends": {
+  "nightly": "nightly-2026-11-24",
+  "zrust": "nightly-2026-11-24",
+  "forge": "1.100.1",
+  "stable": "1.100.1"
+ },
+ "direct_ranking": false,
+ "forge": {
+  "name": "forge",
+  "version": "v0.2.0",
+  "channel": "stable",
+  "git_sha": "3d67651fed3d7c99d6664f549d66b2c7a3504063",
+  "rustc_toolchain": "1.100.1",
+  "rustc_toolchains": [
+   "1.100.1",
+   "1.99.1",
+   "nightly-2026-11-13"
+  ],
+  "target": "aarch64-apple-darwin",
+  "built_at": "2026-12-11T10:36:42Z"
+ }
+}
