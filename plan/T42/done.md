@@ -2,7 +2,7 @@
 
 Merged as PR #81 (`1988133`), behind `ZRUST_BACKEND=zjit-debug`; the default is still `auto`.
 
-- The shim gives a debug crate's `zrust-codegen` `ZRUST_BACKEND=zjit` and every other crate `llvm`, so release builds
+- The shim gives a debug crate's `zrust-codegen` `ZRUST_BACKEND=zjit-debug` and every other crate `llvm`, so release builds
   use no zjit and keep their `-C lto` refusal. The driver tells dev units of Cargo from their output directory
   (`ZRUST_DEV_UNIT`), so a dev profile's per-package `opt-level` does not turn them into release units; rustc run
   directly falls back on its opt level.

@@ -21,8 +21,8 @@ main scenario, and a change for each part ZRust can shorten, with its A/B.
 1. Split one body edit of rust-analyzer `ab4c80c` (debug, `-j16`, ZRust from main): Cargo's own time, each rustc
    run (a `RUSTC_WRAPPER` that times them and asks the `rust_analyzer` crates for `-Ztime-passes`), and the first
    run of the result, then a second run of the same file.
-2. Compare the ordinary executable with JIT mode (`zrust-jit-ld`, T41/T44), which links nothing and writes no
-   executable file, over 20 alternating rounds.
+2. Compare the ordinary executable with JIT mode (`zrust-jit-ld`, T41/T44), which writes a launcher and maps the program objects
+   in memory, over 20 alternating rounds.
 3. Write `docs/perf/t45/first-result.md` with the split, the rows and the commands.
 4. Debug the result under LLDB in both modes; fix what keeps a JIT-mode program from being debugged the way Cargo
    leaves it (`zrust-jit target/debug/<program>`).
