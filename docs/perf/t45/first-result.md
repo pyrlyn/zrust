@@ -109,6 +109,29 @@ All 90 rows built, answered the hover with the right signature and printed their
 `lsp-api.tsv`). Within the hover column, about 0.5 s is the server's own work after `initialize` in every tool; the
 rest is the launch.
 
+### Where JIT mode's Cargo time goes
+
+Three body edits in JIT mode under the timing wrapper (Cargo 2.2–2.4 s after the first):
+
+| Part | Seconds |
+| --- | ---: |
+| rustc, `rust_analyzer` library | 1.23–1.38 |
+| — `generate_crate_metadata` | 0.31 |
+| — macro expansion | 0.24 |
+| — monomorphization collector | 0.16 |
+| — `codegen_crate` (ZRMIR and zjit) | 0.13 |
+| — dependency graph and result cache | 0.25 |
+| — partitioning, finishing codegen | 0.17 |
+| rustc, `rust-analyzer` binary | 0.35–0.41 |
+| — `link` (`zrust-jit-ld`: manifest, hard links, launcher) | 0.07–0.10 |
+| — `codegen_crate` | 0.07 |
+| three probe runs of rustc, every build | 0.12–0.16 |
+| the rest of Cargo | ~0.4 |
+
+The probe runs are Cargo's: it kept no `.rustc_info.json` in these target directories and asked nightly the same
+three questions on every build. Of the 2.2–2.4 s, the parts ZRust runs (code generation, the JIT "link") are about
+0.3 s; the rest is rustc's frontend and incremental bookkeeping, and Cargo.
+
 ## Debugging the result
 
 LLDB `lldb-2103.0.34.407` (Xcode), a breakpoint on `version.rs:28`, `run`, a backtrace, then kill; the edited build of each
