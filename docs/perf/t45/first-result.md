@@ -84,6 +84,31 @@ Seconds, p50 / p95, under heavier load than the run above (`nightly-aot-jit.tsv`
 
 All 100 rows succeeded and printed their own marker.
 
+## To the first LSP answer
+
+The version check shows the build is fresh; it does not show the edited server working. Here the first launch after
+each edit starts the new rust-analyzer as a language server on a small Cargo project (`lsp_probe.py`): `initialize`,
+`didOpen` of `src/main.rs`, then a hover on a call of a local function, sent once the server reports itself
+quiescent and repeated until it answers with that function's signature. The probe turns off the sysroot, build
+scripts, proc macros, cache priming and check on save, so the time is the server's start and first analysis, not
+the indexing of `std`. `--version` runs after the hover only to check the build is the edit's.
+
+Seconds, p50 / p95 (nearest rank), nightly, ZRust executable and ZRust JIT alternating in each round, load average
+3–6. Cargo is the build; the total is Cargo plus the hover answer, all on the same row:
+
+| Edit | Tool | Cargo | `initialize` answered | Hover answered | Edit to the hover |
+| --- | --- | ---: | ---: | ---: | ---: |
+| body, 20 rounds | nightly | 3.18 / 3.28 | 2.84 / 6.10 | 3.31 / 6.57 | 6.51 / 9.88 |
+| body, 20 rounds | ZRust executable | 3.14 / 3.25 | 2.72 / 4.43 | 3.24 / 4.96 | 6.41 / 9.63 |
+| body, 20 rounds | ZRust JIT | 2.53 / 2.57 | 0.35 / 0.47 | 0.85 / 0.95 | **3.36 / 3.46** |
+| API, 10 rounds | nightly | 3.29 / 3.40 | 2.86 / 5.21 | 3.34 / 5.70 | 6.62 / 9.10 |
+| API, 10 rounds | ZRust executable | 3.31 / 3.37 | 2.75 / 3.48 | 3.28 / 4.01 | 6.60 / 7.34 |
+| API, 10 rounds | ZRust JIT | 2.68 / 2.75 | 0.35 / 0.37 | 0.85 / 0.87 | **3.51 / 3.58** |
+
+All 90 rows built, answered the hover with the right signature and printed their own marker (`lsp-body.tsv`,
+`lsp-api.tsv`). Within the hover column, about 0.5 s is the server's own work after `initialize` in every tool; the
+rest is the launch.
+
 ## Debugging the result
 
 LLDB `lldb-2103.0.34.407` (Xcode), a breakpoint on `version.rs:28`, `run`, a backtrace, then kill; the edited build of each
@@ -110,6 +135,9 @@ target directory above:
 
 ## Conclusions
 
+- Edit to the first LSP answer in JIT mode: 3.36 s p50 and 3.46 s p95 for body edits, 3.51 / 3.58 s for API edits,
+  against 6.4–6.6 s p50 for nightly and ZRust's executable. The 5 s p95 goal is met; the 3 s p50 goal is missed by
+  about 0.4 s, nearly all of it Cargo (2.5–2.7 s).
 - The JIT version check took 2.76 s p50 and 3.03 s p95 in the 20-round body-edit series. Under heavier
   load its p50 was 3.40 s for body edits and 3.35 s for API edits. The 3 s p50 goal was exceeded in that
   series. The 5 s p95 goal was also exceeded for body edits. These data cannot establish time to a working LSP.
@@ -139,3 +167,18 @@ CARGO_TARGET_DIR=$T/jit RUSTFLAGS="-C prefer-dynamic -C linker=$ZRUST/bin/zrust-
 
 The rustc split used `RUSTC_WRAPPER` set to a script that runs `"$@"`, adds `-Ztime-passes` when `--crate-name` is
 `rust_analyzer`, and appends the crate name and the elapsed time of each run to a log.
+
+The LSP rounds ran `python3 lsp_probe.py <rust-analyzer> <project>` from the project, a Cargo package `probe` with an
+empty `[workspace]` and this `src/main.rs`:
+
+```rust
+/// The answer the probe asks rust-analyzer about.
+fn answer() -> u32 {
+    42
+}
+
+fn main() {
+    let n = answer();
+    let _ = n;
+}
+```
