@@ -25,6 +25,25 @@ class ColdBenchmark(unittest.TestCase):
         self.assertEqual([u["i"] for u in bench_cold.critical_path(data)], [0, 1, 2])
         self.assertEqual(bench_cold.breakdown("jit", data)[0]["codegen"], 3)
 
+    def test_collected_items_are_not_counted_twice(self):
+        line = "time:   {}; rss:   1MB ->   2MB (   +1MB)\t{}\n".format
+        library = "".join(line(*p) for p in [("1.0", "monomorphization_collector_graph_walk"), ("0.5", "partition_and_assert_distinct_symbols"),
+                                             ("2.0", "generate_crate_metadata"), ("3.0", "codegen_crate"), ("9.0", "unknown_pass")])
+        phases = bench_cold.passes(library)
+        self.assertEqual((phases["mono"], phases["metadata"], phases["codegen"]), (1.5, 0.5, 3.0))
+        program = line("1.0", "monomorphization_collector_graph_walk") + line("3.0", "codegen_crate")
+        self.assertEqual(bench_cold.passes(program)["codegen"], 2.0)
+
+    def test_compilations_are_told_apart(self):
+        kind = lambda text: bench_cold.unit_kind(text.split(), True)
+        self.assertEqual(kind("--crate-name build_script_build --crate-type bin"), "build scripts")
+        self.assertEqual(kind("--crate-name a --crate-type proc-macro"), "proc macros")
+        self.assertEqual(kind("--crate-name syn --crate-type lib --cap-lints allow"), "host libraries")
+        self.assertEqual(kind("--crate-name libc --crate-type lib --target t --cap-lints allow"), "third-party crates")
+        self.assertEqual(kind("--crate-name hir --crate-type lib --target t"), "workspace crates")
+        self.assertEqual(bench_cold.unit_kind("--crate-name syn --crate-type lib --cap-lints allow".split(), False), "third-party crates")
+        self.assertEqual(kind("--crate-name app --crate-type bin --target t"), "program")
+
     def test_report_data_is_read_up_to_its_end(self):
         self.assertEqual(bench_cold.units('x const UNIT_DATA = [{"name": "a];b"}];\nconst OTHER = [];'), [{"name": "a];b"}])
 
