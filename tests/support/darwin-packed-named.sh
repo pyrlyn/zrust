@@ -28,7 +28,7 @@ rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-unit
 if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_cast -Clink-arg="$work/probe.o" -o "$work/cast-native" 2>"$work/cast-native.log"; then
     echo 'strict accepted an unproven mixed cast/narrow stack ABI' >&2; exit 1
 fi
-grep -Eq 'unproven Apple ARM64 ABI shape|unproven cast or pair layout' "$work/cast-native.log"
+grep -Eq 'unproven Apple ARM64 ABI shape|unproven cast layout' "$work/cast-native.log"
 ZRUST_BACKEND=auto "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_cast -Clink-arg="$work/probe.o" -o "$work/cast-auto" 2>"$work/cast-auto.log"
 grep -Eq 'zrust-backend-audit-v1: success=1 .*llvm_compile=[1-9]' "$work/cast-auto.log"
 "$work/cast-auto" >"$work/cast-auto.stdout"

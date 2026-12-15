@@ -216,7 +216,9 @@ smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Atomics and fences (zjit has no atomic instructions), `f16` and `f128` (no instructions and no ABI for them),
-  inline assembly other than comments-only register blocks with `pure, nomem` (tied outputs take their inputs) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
+  inline assembly other than comments-only register blocks (tied outputs take their inputs; one that is not `pure,
+  nomem` is a compiler barrier, written as the call of the single-thread fence helper that `compiler_fence(SeqCst)`
+  calls, so it needs `--helpers`) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
   for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
   layouts and sret/pair-vector combinations are refused.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
@@ -231,8 +233,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
-  size/alignment (including bool and signed/unsigned 8/16/32-bit integers). Cast/pair stack layouts and unsupported
-  mixed shapes are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
+  size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
+  pairs, each at its own scalar's size and alignment (`tests/support/wide-pair-abi.sh` checks `&str`, `Option<u32>`,
+  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc). Narrow cast stack layouts,
+  and a cast spilled beside a packed argument, are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
   half that would, or whose other half is a float.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
