@@ -10,6 +10,8 @@ typedef int8_t I8 __attribute__((vector_size(8)));
 typedef Q(uint8_t) Q8;
 typedef Q(uint16_t) Q16;
 typedef uint16_t U16X4 __attribute__((vector_size(8)));
+typedef int32_t I32X2 __attribute__((vector_size(8)));
+typedef float F32X2 __attribute__((vector_size(8)));
 struct big { uint64_t a,b,c; };
 extern U32 rust_u32(U32 a,U32 b);
 extern U64 rust_u64(U64 a,U64 b);
@@ -30,11 +32,15 @@ Q8 c_q8(Q8 v) { return v; }
 Q16 c_q16(Q16 v) { return v; }
 I8 c_i8(I8 v) { return v; }
 U16X4 c_u16x4(U16X4 v) { return v; }
+I32X2 c_i32x2(I32X2 v) { return v; }
+F32X2 c_f32x2(F32X2 v) { return v; }
 extern D8 rust_d8(D8);
 extern D1 rust_d1(D1);
 extern Q8 rust_q8(Q8);
 extern Q16 rust_q16(Q16);
 extern I8 rust_i8(I8);
+extern U16X4 rust_u16x4(U16X4);
+extern I32X2 rust_i32x2(I32X2);
 extern D1 rust_opaque_stack(float,float,float,float,float,float,float,float,float,D1,Q8,float,uint64_t);
 D1 c_opaque_stack(float a,float b,float c,float d,float e,float f,float g,float h,float x,D1 y,Q8 z,float zz,uint64_t k) {
     return y+(D1){(uint64_t)(a+b+c+d+e+f+g+h+x+zz)+z[0]+z[15]+k};
@@ -84,6 +90,10 @@ int c_check_rust(void) {
     for(unsigned i=0;i<8;i++) if(q16r[i]!=q16[i]) return 9;
     I8 i8={-128,127,-2,3,-4,5,-6,7}, i8r=rust_i8(i8);
     for(unsigned i=0;i<8;i++) if(i8r[i]!=i8[i]) return 10;
+    U16X4 u16x4={1,0xfffe,0x8000,7}, u16x4r=rust_u16x4(u16x4);
+    for(unsigned i=0;i<4;i++) if(u16x4r[i]!=u16x4[i]) return 14;
+    I32X2 i32x2={INT32_MIN,-7}, i32x2r=rust_i32x2(i32x2);
+    for(unsigned i=0;i<2;i++) if(i32x2r[i]!=i32x2[i]) return 15;
     D1 got=rust_opaque_stack(0,1,2,3,4,5,6,7,8.25f,d1,q8,9.5f,53);
     D1 want=c_opaque_stack(0,1,2,3,4,5,6,7,8.25f,d1,q8,9.5f,53);
     if(got[0]!=want[0]) return 11;

@@ -5,10 +5,10 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         // The code generator of unoptimized builds (`src/codegen/zjit.zig`, docs/ZJIT.md):
-        // exact merge of pyrlyn/zjit#122, initializer sections (T43.6; includes #114–#121).
+        // exact merge of pyrlyn/zjit#123, opaque vector shapes i16x4 and i32x2 (T43.8; includes #114–#122).
         .zjit = .{
-            .url = "git+https://github.com/pyrlyn/zjit#d86baaf94a5fd5c87bbf72f9bc8bec9e8684c711",
-            .hash = "zjit-0.4.0-thJb0QIHJwHYAUyDnZ2RL0JfeLp31FszOi8FK4zaTKV3",
+            .url = "git+https://github.com/pyrlyn/zjit#206e9f28a66f82bb3fce62c5f55ec148f796f48c",
+            .hash = "zjit-0.4.0-thJb0QcOJwGfvdPETR92nlvOjSsxoG7vN_0oa2GJGJO9",
         },
     },
     .paths = .{

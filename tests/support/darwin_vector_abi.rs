@@ -1,8 +1,8 @@
 #![feature(simd_ffi)]
 #![allow(improper_ctypes_definitions, improper_ctypes)]
-use std::arch::aarch64::{uint32x4_t as U32,uint64x2_t as U64,float32x4_t as F32,float64x2_t as F64,uint8x8_t as D8,uint64x1_t as D1,uint8x16_t as Q8,uint16x8_t as Q16,int8x8_t as I8};
-#[cfg(with_u16x4)]
-use std::arch::aarch64::uint16x4_t as U16X4;
+use std::arch::aarch64::{uint32x4_t as U32,uint64x2_t as U64,float32x4_t as F32,float64x2_t as F64,uint8x8_t as D8,uint64x1_t as D1,uint8x16_t as Q8,uint16x8_t as Q16,int8x8_t as I8,uint16x4_t as U16X4,int32x2_t as I32X2};
+#[cfg(with_f32x2)]
+use std::arch::aarch64::float32x2_t as F32X2;
 use std::{hint::black_box,mem::transmute};
 #[cfg(with_sret)]
 #[repr(C)]
@@ -21,7 +21,9 @@ unsafe extern "C" {
     fn c_q16(v:Q16)->Q16;
     fn c_i8(v:I8)->I8;
     fn c_opaque_stack(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,x:f32,y:D1,z:Q8,zz:f32,k:u64)->D1;
-    #[cfg(with_u16x4)] fn c_u16x4(v:U16X4)->U16X4;
+    fn c_u16x4(v:U16X4)->U16X4;
+    fn c_i32x2(v:I32X2)->I32X2;
+    #[cfg(with_f32x2)] fn c_f32x2(v:F32X2)->F32X2;
     #[cfg(with_sret)] fn c_vector_sret(v:U64)->Big;
 }
 #[unsafe(no_mangle)]
@@ -60,6 +62,10 @@ pub extern "C" fn rust_q8(v:Q8)->Q8 { v }
 pub extern "C" fn rust_q16(v:Q16)->Q16 { v }
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_i8(v:I8)->I8 { v }
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_u16x4(v:U16X4)->U16X4 { v }
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_i32x2(v:I32X2)->I32X2 { v }
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_opaque_stack(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,x:f32,y:D1,z:Q8,zz:f32,k:u64)->D1 {
     let raw:[u64;1]=unsafe{transmute(y)};
@@ -122,9 +128,13 @@ fn main() {
     let z:Q8=unsafe{transmute(q8)};
     let expected:[u64;1]=unsafe{transmute(rust_opaque_stack(0.,1.,2.,3.,4.,5.,6.,7.,8.25,y,z,9.5,53))};
     assert!(expected==unsafe{transmute::<D1,[u64;1]>(c_opaque_stack(0.,1.,2.,3.,4.,5.,6.,7.,8.25,y,z,9.5,53))});
-    #[cfg(with_u16x4)] {
-        let a=[1u16,2,3,65535];
-        assert!(unsafe{transmute::<U16X4,[u16;4]>(c_u16x4(transmute(a)))==a});
+    let u16x4=[1u16,2,0x8000,65535];
+    assert!(unsafe{transmute::<U16X4,[u16;4]>(c_u16x4(rust_u16x4(transmute(u16x4))))==u16x4});
+    let i32x2=[i32::MIN,-7];
+    assert!(unsafe{transmute::<I32X2,[i32;2]>(c_i32x2(rust_i32x2(transmute(i32x2))))==i32x2});
+    #[cfg(with_f32x2)] {
+        let a=[1.5f32,-2.25];
+        assert!(unsafe{transmute::<F32X2,[f32;2]>(c_f32x2(transmute(a)))==a});
     }
     #[cfg(with_sret)] {
         let big=unsafe{c_vector_sret(q(7,9))};assert!(big.a==7&&big.b==9&&big.c==16);
