@@ -18,6 +18,8 @@ const usage =
     \\
     \\Installed as `zrust-rustc`, the program is `zrust rustc`: Cargo's RUSTC.
     \\
+    \\  --zrust-test-dylib=<path>  use a shared libtest in strict Cargo dev tests (absolute path)
+    \\
     \\Environment:
     \\  ZRUST_RUSTC=<path>   the rustc of the pinned nightly to run, instead of the one found when zrust was built
     \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
@@ -146,6 +148,57 @@ fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool 
     return true;
 }
 
+// Use a driver flag in RUSTFLAGS so Cargo fingerprints both enabling the
+// library and changing its path. Cargo also passes it to probes, dependencies
+// and release builds. Only strict native dev tests get an extra dependency.
+fn sharedTestArgs(arena: std.mem.Allocator, args: []const []const u8, dev: bool) !?[]const []const u8 {
+    var index: ?usize = null;
+    var is_test = false;
+    var i: usize = 0;
+    while (i < args.len) {
+        if (cli.optionAt(args, i)) |option| {
+            i += option.args;
+            continue;
+        }
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--test")) is_test = true;
+        if (cli.namedValue(arg, "--zrust-test-dylib") != null) {
+            if (index != null) return null;
+            index = i;
+        }
+        i += 1;
+    }
+    const at = index orelse return args;
+    const path = cli.namedValue(args[at], "--zrust-test-dylib").?;
+    if (!std.fs.path.isAbsolute(path)) return null;
+    if (dev and is_test) {
+        const result = try arena.dupe([]const u8, args);
+        // force makes rustc include the dylib in its dependency format
+        // calculation. Keep the synthetic crate out of the extern prelude.
+        result[at] = try std.fmt.allocPrint(arena, "--extern=force,noprelude:zrust_test={s}", .{path});
+        return result;
+    }
+    return try std.mem.concat(arena, []const u8, &.{ args[0..at], args[at + 1 ..] });
+}
+
+test "share libtest only in opted-in strict test builds" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const flag = "--zrust-test-dylib=/test dir/libzrust_test.dylib";
+    const args = &[_][]const u8{ flag, "--test", "src.rs" };
+    if (builtin.os.tag != .windows) {
+        const shared = (try sharedTestArgs(arena, args, true)).?;
+        try std.testing.expectEqualStrings("--extern=force,noprelude:zrust_test=/test dir/libzrust_test.dylib", shared[0]);
+        try std.testing.expectEqualSlices([]const u8, args[1..], (try sharedTestArgs(arena, args, false)).?);
+        try std.testing.expectEqual(@as(usize, 0), (try sharedTestArgs(arena, args[0..1], true)).?.len);
+        try std.testing.expect(try sharedTestArgs(arena, &.{ flag, flag }, true) == null);
+    }
+    try std.testing.expect(try sharedTestArgs(arena, &.{"--zrust-test-dylib=relative"}, true) == null);
+    try std.testing.expectEqualSlices([]const u8, args[1..], (try sharedTestArgs(arena, args[1..], true)).?);
+}
+
 /// Runs the pinned rustc with the shim as its backend. Returns rustc's exit code, unless rustc replaces this process.
 fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: RustcOptions) !u8 {
     const arena = init.arena.allocator();
@@ -174,14 +227,24 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     // The pinned nightly's own rustc, not whatever `rustc` the directory or the environment selects: the shim is
     // built against that nightly's unstable compiler crates and loads into no other.
     const rustc = try pinnedRustc(init, arena);
+    const dev = std.mem.eql(u8, environ.get("ZRUST_BACKEND") orelse "", "zjit-debug") and
+        std.mem.eql(u8, environ.get("ZRUST_DEV_UNIT") orelse "", "1");
+    const args = try sharedTestArgs(arena, rustc_args, dev) orelse {
+        std.debug.print("zrust: use one --zrust-test-dylib=<absolute path>\n", .{});
+        return 2;
+    };
     const mode = incremental.Mode.parse(environ.get(incremental.mode_env)) orelse {
         std.debug.print("zrust: {s} is `{s}`; set it to auto, always or never\n", .{ incremental.mode_env, environ.get(incremental.mode_env).? });
         return 2;
     };
+    const selected = chooseIncremental(init.io, arena, args, mode, &environ) catch |err| switch (err) {
+        error.PackedIncrementalSession => return 2,
+        else => return err,
+    };
     const argv = try std.mem.concat(arena, []const u8, &.{
         rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
-        try executable_exports.withRule(arena, try chooseIncremental(init.io, arena, rustc_args, mode, &environ), host.os.tag.isDarwin()),
+        try executable_exports.withRule(arena, selected, host.os.tag.isDarwin()),
     });
     const shown = try std.mem.join(arena, " ", rustc);
 
@@ -215,12 +278,24 @@ fn chooseIncremental(
     // The variable is the driver's own: one inherited from elsewhere would have the shim write to a file of another
     // crate.
     _ = environ.swapRemove(incremental.size_file_env);
+    const command = incremental.Command.read(rustc_args);
+    // Do not let rustc collect a packed session as a missing cache.
+    if (command.incremental) |dir| {
+        const marker = try std.fs.path.join(arena, &.{ dir, ".zrust-packed" });
+        if (std.Io.Dir.cwd().access(io, marker, .{})) |_| {
+            std.debug.print("zrust: packed incremental data in {s}, run mise run target-sessions restore on its parent before rebuilding\n", .{dir});
+            return error.PackedIncrementalSession;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
     switch (mode) {
         .always => return rustc_args,
         .never => return incremental.without(arena, rustc_args),
         .auto => {},
     }
-    const size_file = try incremental.sizeFile(arena, rustc_args, .read(rustc_args)) orelse return rustc_args;
+    const size_file = try incremental.sizeFile(arena, rustc_args, command) orelse return rustc_args;
     try environ.put(incremental.size_file_env, size_file);
     // A file that is missing, longer than a size or not a size is a crate of unknown size.
     const recorded = std.Io.Dir.cwd().readFileAlloc(io, size_file, arena, .limited(incremental.size_read_limit)) catch null;

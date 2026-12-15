@@ -131,6 +131,14 @@ run = "python3 scripts/zbmk_bench.py smoke"
 description = "What a Cargo target directory is made of (macOS)"
 run = "python3 scripts/target_size.py"
 
+[tasks.prepare-libtest]
+description = "Create a fresh target with the pinned shared libtest for strict dev tests (Apple Silicon)"
+run = "sh scripts/prepare-libtest.sh"
+
+[tasks.target-sessions]
+description = "Pack or restore completed ZRust sessions in a private Cargo debug profile (macOS)"
+run = "python3 -B scripts/zrust_sessions.py"
+
 [tasks.test-cache-providers]
 description = "Check cold and warm native objects and strict rejection of LLVM fallback entries"
 run = "zig build -j1 test-native-cache-lone test-cache-provider-segregation"
@@ -140,8 +148,11 @@ description = "Time incremental identity checks against ZR_BENCH_DIR on macOS"
 run = "env -u RUSTUP_TOOLCHAIN cargo test --manifest-path shim/Cargo.toml --release --locked identity_cost -- --ignored --nocapture"
 
 [tasks.test-target-size]
-description = "Test the read-only target storage estimator on a fixture"
-run = "python3 -B -m unittest discover -s scripts -p test_target_size.py"
+description = "Test the storage estimator and offline ZRust session storage"
+run = [
+    "python3 -B -m unittest discover -s scripts -p test_target_size.py",
+    "python3 -B -m unittest discover -s scripts -p test_zrust_sessions.py",
+]
 
 [tasks.bench-cargo]
 description = "Interleaved disposable Cargo edit sequences"
