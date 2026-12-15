@@ -32,3 +32,13 @@ grep -q 'atomic_.*is not supported by zjit' "$work/refusal"
 # Checking modules must not copy or regenerate helpers from a previous compilation.
 "$codegen" --check --in "$unit" --helpers-from "$work/helpers.o" --helpers "$work/checked.o" > /dev/null
 test ! -e "$work/checked.o"
+
+# Unit-only native selection above permits LLVM helpers. Strict debug covers the entire build.
+if ZRUST_OBJECT_CACHE= ZRUST_BACKEND=zjit-debug ZRUST_BACKEND_AUDIT=1 "$driver" rustc "$source" -Ccodegen-units=1 -o "$work/strict" 2>"$work/strict.log"; then
+    cat "$work/strict.log" >&2
+    echo 'strict debug silently used LLVM atomic helpers' >&2
+    exit 1
+fi
+grep -q 'atomic helper set is not supported by zjit' "$work/strict.log"
+grep -q 'success=0 .*llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/strict.log"
+test ! -e "$work/strict"
