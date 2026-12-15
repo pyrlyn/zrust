@@ -1,0 +1,7 @@
+programs: 4  ok: 4
+  zjit-O0      match: 2  refused: 2
+  zjit-O0-g    match: 2  refused: 2
+  zjit-O0-mir2 match: 2  refused: 2
+  auto-O0      match: 4  units zjit 9 / LLVM 3
+  llvm-O0      match: 4
+  llvm-O2      match: 4

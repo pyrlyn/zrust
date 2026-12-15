@@ -106,14 +106,23 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    jit.root_module.addImport("llvm_c", llvm_c.createModule());
-    jit.root_module.addLibraryPath(.{ .cwd_relative = llvm.lib_dir });
-    jit.root_module.addRPath(.{ .cwd_relative = llvm.lib_dir });
-    jit.root_module.linkSystemLibrary("LLVM-" ++ llvm_major, .{ .use_pkg_config = .no });
-    b.installArtifact(jit);
-    b.getInstallStep().dependOn(&b.addInstallArtifact(jit, .{
+    // It links what it runs itself, on zjit's executable memory: no LLVM.
+    jit.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    // The GDB JIT interface's symbols, without debug info: a debug map stab of them misleads LLDB (src/jit/gdb_jit.zig).
+    const gdb_jit = b.addObject(.{
+        .name = "gdb_jit",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/jit/gdb_jit.zig"), .target = target, .optimize = optimize, .strip = true }),
+    });
+    jit.root_module.addObject(gdb_jit);
+    const install_jit = b.addInstallArtifact(jit, .{});
+    const install_jit_ld = b.addInstallArtifact(jit, .{
         .dest_sub_path = b.fmt("zrust-jit-ld{s}", .{target.result.exeFileExt()}),
-    }).step);
+    });
+    b.getInstallStep().dependOn(&install_jit.step);
+    b.getInstallStep().dependOn(&install_jit_ld.step);
+    const jit_step = b.step("jit", "Build only the JIT mode's runner and linker (zrust-jit, zrust-jit-ld)");
+    jit_step.dependOn(&install_jit.step);
+    jit_step.dependOn(&install_jit_ld.step);
 
     const shim = installShim(b);
 
@@ -144,6 +153,21 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
+    // The runner's linker: objects, archives, relocations, thread-locals, unwind info (src/jit/).
+    const jit_link_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/jit/link.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    jit_link_tests.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    jit_link_tests.root_module.addObject(gdb_jit);
+    const run_jit_link_tests = b.addRunArtifact(jit_link_tests);
+    test_step.dependOn(&run_jit_link_tests.step);
+    b.step("test-jit-link", "Run the unit tests of the JIT mode's linker").dependOn(&run_jit_link_tests.step);
+
     // The driver's choice of the crates rustc compiles incrementally.
     const incremental_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -164,6 +188,29 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(executable_exports_tests).step);
 
+    // The native atomic writer can be compiled and tested independently of the compiler or LLVM provider.
+    const atomic_object_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/atomics_native_object_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    atomic_object_tests.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    const atomic_object_run = b.addRunArtifact(atomic_object_tests);
+    b.step("test-native-atomic-object", "Test the native atomic helper object writer").dependOn(&atomic_object_run.step);
+    test_step.dependOn(&atomic_object_run.step);
+
+    // Fixed-array subslice resolution is shared and independently testable without LLVM.
+    const array_subslice_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/array_subslice_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(array_subslice_tests).step);
+
     // The code generator's own unit tests, and those of its LLVM half, linked against LLVM like the library.
     const codegen_tests = b.addTest(.{ .root_module = codegen.root_module });
     test_step.dependOn(&b.addRunArtifact(codegen_tests).step);
@@ -178,6 +225,8 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, program.name, linkage_names_program)) addLinkageNameTests(b, test_step, program, llvm_bin_dir);
     }
     addZjitRefusalTests(b, test_step, target.result.cpu.arch);
+    addLtoRefusalTests(b, test_step);
+    addMultiCrateTests(b, test_step);
 
     // The shim's own unit tests, such as those of the placeholders for type names (`shim/src/deferred_names.rs`).
     const shim_tests = addRustCommand(b, &.{ "cargo", "test", "--release", "--locked" });
@@ -235,7 +284,40 @@ pub fn build(b: *std.Build) void {
     addLlvmOnDemandTests(b, test_step, codegen, target);
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
-    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) test_step.dependOn(addJitModeTest(b));
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        test_step.dependOn(addJitModeTest(b, "jit_mode.rs", &.{"-Ztls-model=emulated"},
+            \\args ["one", "two"]
+            \\tls 42 1
+            \\std tls 1
+            \\cleanup caught true
+            \\drop caught true
+            \\run again with ["x"]
+            \\
+        ));
+        // Native thread-locals: initial values in every thread, destructors at thread exit.
+        test_step.dependOn(addJitModeTest(b, "jit_tls.rs", &.{},
+            \\drop 1
+            \\thread 1: 12
+            \\drop 2
+            \\thread 2: 13
+            \\drop 3
+            \\thread 3: 14
+            \\main: 21
+            \\
+        ));
+        // With debug info: a panic across an rlib's codegen units, and LLDB at a source line of JIT-ed code.
+        const debug_unwind = b.addSystemCommand(&.{"sh"});
+        debug_unwind.addFileArg(b.path("tests/support/jit-debug-unwind.sh"));
+        debug_unwind.addFileArg(b.graph.path(.install_bin, "zrust"));
+        debug_unwind.addFileArg(b.path("tests/jit/unwind_dep.rs"));
+        debug_unwind.addFileArg(b.path("tests/jit/unwind_main.rs"));
+        debug_unwind.step.dependOn(b.getInstallStep());
+        debug_unwind.has_side_effects = true;
+        debug_unwind.expectStdOutEqual("jit debug and unwind ok\n");
+        debug_unwind.expectExitCode(0);
+        b.step("test-jit-debug-unwind", "Check JIT mode with debug info: unwinding across codegen units, LLDB breakpoints").dependOn(&debug_unwind.step);
+        test_step.dependOn(&debug_unwind.step);
+    }
     test_step.dependOn(addIncrementalHelpersTest(b));
 
     const helpers = b.addSystemCommand(&.{"sh"});
@@ -249,6 +331,178 @@ pub fn build(b: *std.Build) void {
     helpers.expectExitCode(0);
     test_step.dependOn(&helpers.step);
     b.step("test-helpers", "Check standalone atomic helper output").dependOn(&helpers.step);
+    if (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64) {
+        const barrier = b.addSystemCommand(&.{"sh"});
+        barrier.addFileArg(b.path("tests/support/bare-asm-barrier.sh"));
+        barrier.addFileArg(b.graph.path(.install_bin, "zrust"));
+        barrier.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        barrier.addFileArg(b.path("tests/support/bare-asm-barrier.rs"));
+        barrier.step.dependOn(b.getInstallStep());
+        barrier.has_side_effects = true;
+        barrier.expectStdOutMatch("bare asm barrier ok");
+        barrier.expectExitCode(0);
+        b.step("test-bare-asm-barrier", "Preserve LLVM inline assembly barriers and refuse them in strict zjit").dependOn(&barrier.step);
+        test_step.dependOn(&barrier.step);
+    }
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const retention = b.addSystemCommand(&.{"sh"});
+        retention.addFileArg(b.path("tests/support/macho-linker-retention.sh"));
+        retention.addFileArg(b.graph.path(.install_bin, "zrust"));
+        retention.addFileArg(b.path("tests/support/macho_linker_keep.rs"));
+        retention.addFileArg(b.path("tests/support/macho_keep_macro.rs"));
+        retention.addFileArg(b.path("tests/support/macho_keep_consumer.rs"));
+        retention.addArg(llvm_bin_dir);
+        retention.step.dependOn(b.getInstallStep());
+        retention.has_side_effects = true;
+        retention.expectStdOutMatch("native Mach-O linker retention ok");
+        retention.expectExitCode(0);
+        b.step("test-macho-linker-retention", "Check native Mach-O used/linker retention and real proc macro").dependOn(&retention.step);
+        test_step.dependOn(&retention.step);
+
+        const va_fixed = b.addSystemCommand(&.{"sh"});
+        va_fixed.addFileArg(b.path("tests/support/darwin-fixed-variadic.sh"));
+        va_fixed.addFileArg(b.graph.path(.install_bin, "zrust"));
+        va_fixed.addFileArg(b.path("tests/support/darwin_fixed_variadic.c"));
+        va_fixed.addFileArg(b.path("tests/support/darwin_fixed_variadic.rs"));
+        va_fixed.addArg(llvm_bin_dir);
+        va_fixed.step.dependOn(b.getInstallStep());
+        va_fixed.has_side_effects = true;
+        va_fixed.expectStdOutMatch("darwin fixed variadic ABI ok");
+        va_fixed.expectExitCode(0);
+        b.step("test-darwin-fixed-variadic", "Check fixed-only direct C variadic call ABI and refusal controls").dependOn(&va_fixed.step);
+        test_step.dependOn(&va_fixed.step);
+
+        const packed_named = b.addSystemCommand(&.{"sh"});
+        packed_named.addFileArg(b.path("tests/support/darwin-packed-named.sh"));
+        packed_named.addFileArg(b.graph.path(.install_bin, "zrust"));
+        packed_named.addFileArg(b.path("tests/support/darwin_packed_named.c"));
+        packed_named.addFileArg(b.path("tests/support/darwin_packed_named.rs"));
+        packed_named.addArg(llvm_bin_dir);
+        packed_named.step.dependOn(b.getInstallStep());
+        packed_named.has_side_effects = true;
+        packed_named.expectStdOutMatch("darwin packed named ABI ok");
+        packed_named.expectExitCode(0);
+        b.step("test-darwin-packed-named", "Check direct packed named scalar ABI and refusal controls").dependOn(&packed_named.step);
+        test_step.dependOn(&packed_named.step);
+
+        const vector_abi = b.addSystemCommand(&.{"sh"});
+        vector_abi.addFileArg(b.path("tests/support/darwin-vector-abi.sh"));
+        vector_abi.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_abi.addFileArg(b.path("tests/support/darwin_vector_abi.c"));
+        vector_abi.addFileArg(b.path("tests/support/darwin_vector_abi.rs"));
+        vector_abi.addArg(llvm_bin_dir);
+        vector_abi.step.dependOn(b.getInstallStep());
+        vector_abi.has_side_effects = true;
+        vector_abi.expectStdOutMatch("darwin vector ABI ok");
+        vector_abi.expectExitCode(0);
+        b.step("test-darwin-vector-abi", "Check exact 128-bit native vector C ABI and refusal controls").dependOn(&vector_abi.step);
+        test_step.dependOn(&vector_abi.step);
+
+        const vector_ops = b.addSystemCommand(&.{"sh"});
+        vector_ops.addFileArg(b.path("tests/support/darwin-vector-ops.sh"));
+        vector_ops.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_ops.addFileArg(b.path("tests/support/darwin_vector_ops.rs"));
+        vector_ops.addFileArg(b.path("tests/zjit-refusals/simd_funnel.rs"));
+        vector_ops.step.dependOn(b.getInstallStep());
+        vector_ops.has_side_effects = true;
+        vector_ops.expectStdOutMatch("darwin vector ops ok");
+        vector_ops.expectExitCode(0);
+        b.step("test-darwin-vector-ops", "Check the integer SIMD register forms, the lane-by-lane fallbacks and a refusal control").dependOn(&vector_ops.step);
+        test_step.dependOn(&vector_ops.step);
+
+        const rmw = b.addSystemCommand(&.{"sh"});
+        rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        rmw.addFileArg(b.graph.path(.install_bin, "zrust"));
+        rmw.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        rmw.addFileArg(b.path("tests/run-pass/atomic_rmw_leaf.rs"));
+        rmw.addFileArg(b.path("tests/support/native_atomic_rmw_contention.rs"));
+        rmw.step.dependOn(b.getInstallStep());
+        rmw.has_side_effects = true;
+        rmw.expectStdErrMatch(dump_warning);
+        rmw.expectStdOutMatch("native atomic rmw contention ok");
+        rmw.expectExitCode(0);
+        b.step("test-native-atomic-rmw", "Run native RMW helper contention fixture").dependOn(&rmw.step);
+        test_step.dependOn(&rmw.step);
+
+        const cas = b.addSystemCommand(&.{"sh"});
+        cas.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        cas.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cas.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        cas.addFileArg(b.path("tests/run-pass/atomic_cas_leaf.rs"));
+        cas.addFileArg(b.path("tests/support/native_atomic_cas_contention.rs"));
+        cas.addArg("atomic_cxchg");
+        cas.step.dependOn(b.getInstallStep());
+        cas.has_side_effects = true;
+        cas.expectStdErrMatch(dump_warning);
+        cas.expectStdOutMatch("native atomic cas contention ok");
+        cas.expectExitCode(0);
+        b.step("test-native-atomic-cas", "Run native CAS helper contention fixture").dependOn(&cas.step);
+        test_step.dependOn(&cas.step);
+
+        const bitwise = b.addSystemCommand(&.{"sh"});
+        bitwise.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        bitwise.addFileArg(b.graph.path(.install_bin, "zrust"));
+        bitwise.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        bitwise.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
+        bitwise.addFileArg(b.path("tests/support/native_atomic_bitwise_contention.rs"));
+        bitwise.addArg("atomic_nand");
+        bitwise.step.dependOn(b.getInstallStep());
+        bitwise.has_side_effects = true;
+        bitwise.expectStdErrMatch(dump_warning);
+        bitwise.expectStdOutMatch("native atomic bitwise contention ok");
+        bitwise.expectExitCode(0);
+        b.step("test-native-atomic-bitwise", "Run native exchange and bitwise helper contention fixture").dependOn(&bitwise.step);
+        test_step.dependOn(&bitwise.step);
+
+        const symbols = b.addSystemCommand(&.{"sh"});
+        symbols.addFileArg(b.path("tests/support/native-atomic-symbols.sh"));
+        symbols.addFileArg(b.graph.path(.install_bin, "zrust"));
+        symbols.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        symbols.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
+        symbols.step.dependOn(b.getInstallStep());
+        symbols.has_side_effects = true;
+        symbols.expectStdErrMatch(dump_warning);
+        symbols.expectStdOutMatch("native atomic symbols ok");
+        symbols.expectExitCode(0);
+        b.step("test-native-atomic-symbols", "Check native helper symbol inspection with reused objects").dependOn(&symbols.step);
+        test_step.dependOn(&symbols.step);
+    }
+
+    if ((target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) or
+        (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
+    {
+        const wide_pair = b.addSystemCommand(&.{"sh"});
+        wide_pair.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        wide_pair.addFileArg(b.graph.path(.install_bin, "zrust"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_callee.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_caller.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_spill.rs"));
+        wide_pair.addFileArg(b.path("tests/support/wide_pair_abi_other.rs"));
+        wide_pair.step.dependOn(b.getInstallStep());
+        wide_pair.has_side_effects = true;
+        wide_pair.expectStdOutMatch("wide Rust pair interop ok");
+        wide_pair.expectExitCode(0);
+        b.step("test-wide-pair-abi", "Check exact wide Rust pair argument interop and refusal controls").dependOn(&wide_pair.step);
+        test_step.dependOn(&wide_pair.step);
+    }
+
+    if (target.result.cpu.arch == .aarch64) {
+        const isb = b.addSystemCommand(&.{"sh"});
+        isb.addFileArg(b.path("tests/support/native-isb.sh"));
+        isb.addFileArg(b.graph.path(.install_bin, "zrust"));
+        isb.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        isb.addFileArg(b.path("tests/run-pass/aarch64_isb.rs"));
+        isb.addFileArg(b.path("tests/zjit-refusals/isb_collision.rs"));
+        isb.addArg(llvm_bin_dir);
+        isb.addArg(if (target.result.os.tag.isDarwin()) "macho" else "elf");
+        isb.step.dependOn(b.getInstallStep());
+        isb.has_side_effects = true;
+        isb.expectStdErrMatch(dump_warning);
+        isb.expectStdOutMatch("native ISB object ok");
+        isb.expectExitCode(0);
+        b.step("test-native-isb", "Check native AArch64 ISB object, refusal and symbol collision").dependOn(&isb.step);
+        test_step.dependOn(&isb.step);
+    }
 
     test_step.dependOn(addRustcNameTest(b));
     test_step.dependOn(addMissingRustcTest(b));
@@ -405,6 +659,82 @@ fn concat(b: *std.Build, first: []const []const u8, second: []const []const u8) 
 }
 
 /// The installed driver, not the one in the cache: it finds the shim and `zrust-codegen` relative to itself.
+/// `tests/multi-crate`: a library and the program that uses it, each crate built by its own compilation, as Cargo
+/// builds them, by stock rustc and by zrust with the code generators mixed in every way a build may mix them (zjit
+/// alone, the default, LLVM's optimized builds with rustc's default units and with one, a zjit library under an
+/// LLVM program and the other way round). Every build prints what stock rustc's does.
+fn addMultiCrateTests(b: *std.Build, step: *std.Build.Step) void {
+    const Build = struct { backend: ?[]const u8, args: []const []const u8 };
+    const Pair = struct { name: []const u8, dep: Build, main: Build };
+    const zjit: Build = .{ .backend = "zjit", .args = &.{} };
+    const llvm: Build = .{ .backend = "llvm", .args = &.{} };
+    const optimized: Build = .{ .backend = null, .args = &.{"-O"} };
+    const one_unit: Build = .{ .backend = null, .args = &.{ "-O", "-C", "codegen-units=1" } };
+    const pairs = [_]Pair{
+        .{ .name = "stock rustc", .dep = .{ .backend = null, .args = &.{} }, .main = .{ .backend = null, .args = &.{} } },
+        .{ .name = "zjit alone", .dep = zjit, .main = zjit },
+        .{ .name = "zrust -O", .dep = optimized, .main = optimized },
+        .{ .name = "zrust -O, one codegen unit", .dep = one_unit, .main = one_unit },
+        .{ .name = "a zjit library, an LLVM program", .dep = zjit, .main = llvm },
+        .{ .name = "an optimized LLVM library, a zjit program", .dep = optimized, .main = zjit },
+    };
+    for (pairs, 0..) |pair, index| {
+        const stock = index == 0;
+        const dep_args = concat(b, pair.dep.args, &.{ "--edition", "2024", "--crate-type", "rlib", "--crate-name", "dep" });
+        const dep = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/dep.rs ({s})", .{pair.name}), "tests/multi-crate/dep.rs", dep_args, pair.dep.backend);
+        dep.addArg("-o");
+        const rlib = dep.addOutputFileArg("libdep.rlib");
+
+        const main = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/main.rs ({s})", .{pair.name}), "tests/multi-crate/main.rs", concat(b, pair.main.args, &.{ "--edition", "2024" }), pair.main.backend);
+        main.addArg("--extern");
+        main.addPrefixedFileArg("dep=", rlib);
+        main.addArg("-o");
+        const exe = main.addOutputFileArg("main");
+
+        const run = std.Build.Step.Run.create(b, b.fmt("run tests/multi-crate ({s})", .{pair.name}));
+        run.addFileArg(exe);
+        run.expectStdOutEqual("493e0 45 96\nOk(8) true\n");
+        run.expectExitCode(0);
+        step.dependOn(&run.step);
+    }
+}
+
+fn multiCrateCompile(b: *std.Build, stock: bool, name: []const u8, source: []const u8, args: []const []const u8, backend: ?[]const u8) *std.Build.Step.Run {
+    if (!stock) {
+        const zrust = addZrustRustc(b, name, b.path(source), args);
+        if (backend) |which| zrust.setEnvironmentVariable("ZRUST_BACKEND", which);
+        zrust.expectExitCode(0);
+        return zrust;
+    }
+    const rustc = addRustCommand(b, &.{"rustc"});
+    rustc.setName(name);
+    rustc.setCwd(b.path("."));
+    rustc.addFileArg(b.path(source));
+    rustc.addArgs(args);
+    rustc.expectExitCode(0);
+    return rustc;
+}
+
+/// `-C lto=fat` and `-C lto=thin` make rustc link a program without the objects of the crates it uses, std's
+/// included, as if LTO had put their code into the crate's own module; ZRust runs no LTO, so that link failed with
+/// undefined symbols. Now it is refused before anything is compiled, and a library, which links nothing, still builds.
+fn addLtoRefusalTests(b: *std.Build, step: *std.Build.Step) void {
+    const program = b.path("tests/run-pass/hello.rs");
+    for ([_][]const u8{ "fat", "thin" }) |lto| {
+        const refused = addZrustRustc(b, b.fmt("refuse -C lto={s} for a program", .{lto}), program, &.{ "-O", "-C", b.fmt("lto={s}", .{lto}) });
+        refused.addArg("-o");
+        _ = refused.addOutputFileArg("hello");
+        refused.expectStdErrMatch(b.fmt("zrust: `-C lto={s}` is not supported", .{lto}));
+        refused.expectExitCode(1);
+        step.dependOn(&refused.step);
+    }
+    const library = addZrustRustc(b, "build a library with -C lto=fat", program, &.{ "-O", "-C", "lto=fat", "--crate-type", "rlib", "--crate-name", "hello", "-A", "dead_code" });
+    library.addArg("-o");
+    _ = library.addOutputFileArg("libhello.rlib");
+    library.expectExitCode(0);
+    step.dependOn(&library.step);
+}
+
 fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, rustc_args: []const []const u8) *std.Build.Step.Run {
     const zrust = std.Build.Step.Run.create(b, name);
     zrust.addFileArg(b.graph.path(.install_bin, "zrust"));
@@ -424,13 +754,13 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
 /// Turns LLVM's verifier on in `zrust-codegen`, which is off by default.
 const verify_env = "ZRUST_VERIFY_IR";
 
-/// A value of `ZRUST_VERIFY_IR` other than 1 or nothing is a mistake, not a quiet "off".
+/// A value of `ZRUST_VERIFY_IR` other than 1, `each` or nothing is a mistake, not a quiet "off".
 fn addVerifyValueTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
     const run = b.addRunArtifact(codegen);
-    run.setName("refuse a ZRUST_VERIFY_IR that is not 1");
+    run.setName("refuse a ZRUST_VERIFY_IR that is not 1 or each");
     run.setEnvironmentVariable(verify_env, "yes");
     run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
-    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or leave it empty");
+    run.expectStdErrMatch("zrust-codegen: ZRUST_VERIFY_IR is `yes`; set it to 1 or each, or leave it empty");
     run.expectExitCode(2);
     return &run.step;
 }
@@ -777,21 +1107,34 @@ fn addLlvmOnDemandTests(
         object_cache: bool = false,
         /// What the standard error must say; nothing is expected of it otherwise.
         stderr: ?[]const u8 = null,
+        /// Exact versioned per-process summary for the single-unit audit fixture.
+        audit: ?[]const u8 = null,
         exit_code: u8,
     };
     for ([_]Case{
         .{ .name = "compile an unoptimized build without loading LLVM", .exit_code = 0 },
+        .{
+            .name = "audit strict native compilation without LLVM library",
+            .backend = "zjit",
+            .audit = "zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0",
+            .exit_code = 0,
+        },
+        .{
+            .name = "audit LLVM provider request even when its library is missing",
+            .backend = "llvm",
+            .stderr = ".zrmir: cannot load ",
+            .audit = "zrust-backend-audit-v1: success=0 units=1 native=0 cache=0 llvm_load=1 llvm_compile=1 llvm_helpers=0 llvm_inspect=0 llvm_version=0",
+            .exit_code = 1,
+        },
         .{
             .name = "name the missing LLVM half when a module needs LLVM",
             .backend = "llvm",
             .stderr = ".zrmir: cannot load ",
             .exit_code = 1,
         },
-        // The object cache names the LLVM in its keys, so it is what goes, and the build goes on.
         .{
-            .name = "go on without the object cache when the LLVM half is missing",
+            .name = "cache auto native objects without the LLVM half",
             .object_cache = true,
-            .stderr = "zrust-codegen: warning: ZRUST_OBJECT_CACHE is not used: cannot load ",
             .exit_code = 0,
         },
     }) |case| {
@@ -809,11 +1152,69 @@ fn addLlvmOnDemandTests(
         if (case.stderr) |text| {
             run.expectStdErrMatch(text);
             run.expectStdErrMatch(llvm_half);
-        } else {
+        } else if (case.audit == null) {
             run.expectStdErrEqual("");
+        }
+        if (case.audit) |report| {
+            run.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");
+            run.expectStdErrMatch(report);
+        } else {
+            run.removeEnvironmentVariable("ZRUST_BACKEND_AUDIT");
         }
         run.expectExitCode(case.exit_code);
         step.dependOn(&run.step);
+    }
+
+    const lone_cache = b.addSystemCommand(&.{"sh"});
+    lone_cache.addFileArg(b.path("tests/support/native-cache-lone.sh"));
+    lone_cache.addFileArg(lone);
+    lone_cache.addDirectoryArg(modules);
+    lone_cache.has_side_effects = true;
+    lone_cache.expectStdOutMatch("lone strict native cache ok");
+    lone_cache.expectExitCode(0);
+    b.step("test-native-cache-lone", "Check strict native caching with no LLVM half").dependOn(&lone_cache.step);
+    step.dependOn(&lone_cache.step);
+
+    const segregation = b.addSystemCommand(&.{"sh"});
+    segregation.addFileArg(b.path("tests/support/cache-provider-segregation.sh"));
+    segregation.addFileArg(b.graph.path(.install_bin, "zrust"));
+    segregation.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    segregation.addFileArg(b.path("tests/zjit-refusals/variadic_call.rs"));
+    segregation.step.dependOn(b.getInstallStep());
+    segregation.has_side_effects = true;
+    segregation.expectStdErrMatch(dump_warning);
+    segregation.expectStdOutMatch("cache provider segregation ok");
+    segregation.expectExitCode(0);
+    b.step("test-cache-provider-segregation", "Ensure mixed cached objects never satisfy strict native lowering").dependOn(&segregation.step);
+    step.dependOn(&segregation.step);
+
+    if (b.graph.host.result.os.tag != .windows) {
+        const api_reuse = b.addSystemCommand(&.{"sh"});
+        api_reuse.addFileArg(b.path("tests/support/upstream-api-reuse.sh"));
+        api_reuse.addFileArg(b.graph.path(.install_bin, "zrust"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_dep.rs"));
+        api_reuse.addFileArg(b.path("tests/support/upstream_api_main.rs"));
+        api_reuse.step.dependOn(b.getInstallStep());
+        api_reuse.has_side_effects = true;
+        api_reuse.expectStdOutMatch("upstream api reuse ok");
+        api_reuse.expectExitCode(0);
+        b.step("test-upstream-api-reuse", "Keep the units of a dependent crate after a new public item upstream").dependOn(&api_reuse.step);
+        step.dependOn(&api_reuse.step);
+    }
+
+    if (b.graph.host.result.os.tag == .macos) {
+        const salt_memo = b.addSystemCommand(&.{"sh"});
+        salt_memo.addFileArg(b.path("tests/support/salt-memo.sh"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust"));
+        salt_memo.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        salt_memo.addFileArg(b.path("tests/zjit-refusals/variadic_call.rs"));
+        salt_memo.step.dependOn(b.getInstallStep());
+        salt_memo.has_side_effects = true;
+        salt_memo.expectStdErrMatch(dump_warning);
+        salt_memo.expectStdOutMatch("salt memo ok");
+        salt_memo.expectExitCode(0);
+        b.step("test-salt-memo", "Recall cache salts only while the files and environment they came from are unchanged").dependOn(&salt_memo.step);
+        step.dependOn(&salt_memo.step);
     }
 
     const lone_version = std.Build.Step.Run.create(b, "name the missing LLVM half for --version");
@@ -875,7 +1276,7 @@ fn addLlvmOnDemandTests(
     }
 }
 
-/// The object cache the test of a missing LLVM half names. Nothing is ever written there: the cache stays off.
+/// The object cache the test of a missing LLVM half names. Native entries remain usable.
 const missing_half_object_cache_test_dir = ".zig-cache/zrust-object-cache-missing-half-test";
 
 /// The object cache of the zjit test below, apart from the LLVM one so that neither trims the other's entries.
@@ -912,28 +1313,22 @@ fn addZjitObjectCacheTest(b: *std.Build) *std.Build.Step {
     return &run.step;
 }
 
-/// A program built in JIT mode, into several codegen units, and run through the launcher `zrust-jit-ld` wrote.
-fn addJitModeTest(b: *std.Build) *std.Build.Step {
-    const compile = addZrustRustc(b, "zrust jit_mode.rs in JIT mode", b.path("tests/jit/jit_mode.rs"), &.{
-        "--edition=2021", "-Ztls-model=emulated", "-Cprefer-dynamic", "-Ccodegen-units=8",
+/// A program of `tests/jit/` built in JIT mode, into several codegen units, and run through the launcher
+/// `zrust-jit-ld` wrote with the arguments `one two`.
+fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []const u8, stdout: []const u8) *std.Build.Step {
+    const compile = addZrustRustc(b, "zrust " ++ name ++ " in JIT mode", b.path("tests/jit/" ++ name), &.{
+        "--edition=2021", "-Cprefer-dynamic", "-Ccodegen-units=8",
     });
+    compile.addArgs(extra);
     compile.addPrefixedFileArg("-Clinker=", b.graph.path(.install_bin, "zrust-jit-ld"));
     compile.addArg("-o");
-    const launcher = compile.addOutputFileArg("jit_mode");
+    const launcher = compile.addOutputFileArg(name[0 .. name.len - ".rs".len]);
     compile.expectExitCode(0);
 
-    const run = std.Build.Step.Run.create(b, "run jit_mode.rs through zrust-jit");
+    const run = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit");
     run.addFileArg(launcher);
     run.addArgs(&.{ "one", "two" });
-    run.expectStdOutEqual(
-        \\args ["one", "two"]
-        \\tls 42 1
-        \\std tls 1
-        \\cleanup caught true
-        \\drop caught true
-        \\run again with ["x"]
-        \\
-    );
+    run.expectStdOutEqual(stdout);
     return &run.step;
 }
 
@@ -1186,7 +1581,7 @@ fn linkageNameForm(b: *std.Build, function: []const u8, form: LinkageNameForm) [
 /// build and in that of one zjit refuses.
 fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     const simd = b.path("tests/zjit-refusals/simd_by_value.rs");
-    const simd_refusal = "passing `std::simd::Simd<f32, 4>`, which is not a scalar, directly is not supported by zjit";
+    const simd_refusal = "passing `std::simd::Simd<u16, 4>`, which is not a scalar, directly is not supported by zjit";
     const named_strict = addZrustRustc(b, "name the type of a refusal that fails the build", simd, &.{});
     named_strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     named_strict.addArg("-o");
@@ -1212,22 +1607,21 @@ fn addNamedRefusalTests(b: *std.Build, step: *std.Build.Step) void {
 
 /// zjit refuses with a named reason: under `ZRUST_BACKEND=zjit` that is the error, and by default LLVM takes over.
 fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cpu.Arch) void {
-    // zjit has no casts between floats and 128-bit integers.
-    const refused = b.path("tests/zjit-refusals/wide_cast.rs");
+    // zjit makes no C-variadic calls, but for those of integers alone on Apple ARM64.
+    const refused = b.path("tests/zjit-refusals/variadic_call.rs");
     const flags: []const []const u8 = &.{};
-    const strict = addZrustRustc(b, "refuse a float-to-i128 cast under ZRUST_BACKEND=zjit", refused, flags);
+    const strict = addZrustRustc(b, "refuse a C-variadic call of a float under ZRUST_BACKEND=zjit", refused, flags);
     strict.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
     strict.addArg("-o");
-    _ = strict.addOutputFileArg("wide_cast");
-    strict.expectStdErrMatch("is not supported by zjit");
-    strict.expectStdErrMatch("the cast `float_to_int` to a 128-bit integer");
+    _ = strict.addOutputFileArg("variadic_call");
+    strict.expectStdErrMatch("a C-variadic function is not supported by zjit");
     strict.expectExitCode(1);
     step.dependOn(&strict.step);
 
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");
     fallback.addArg("-o");
-    _ = fallback.addOutputFileArg("wide_cast");
+    _ = fallback.addOutputFileArg("variadic_call");
     fallback.expectStdErrMatch("LLVM, zjit refused it: ");
     fallback.expectExitCode(0);
     step.dependOn(&fallback.step);
@@ -1241,13 +1635,11 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     report.expectStdErrMatch("LLVM, zjit refused it: ");
     report.expectStdErrMatch("refused 1/");
     report.expectStdErrMatch("a C-variadic function is not supported by zjit");
-    report.expectStdErrMatch("the intrinsic `bswap` is not supported by zjit");
     report.expectStdErrMatch("SECTIONED` in the section `");
-    report.expectStdErrMatch("12two_refusals` bb0[0] at tests/zjit-refusals/many.rs:29:6: the cast `float_to_int` to a 128-bit integer");
-    report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:17: the cast `float_to_int` to a 128-bit integer");
+    report.expectStdErrMatch("12two_refusals` bb0[1] at tests/zjit-refusals/many.rs:29:6: the cast `pointer_expose_address` to a 128-bit integer");
+    report.expectStdErrMatch("12two_refusals` bb0[3] at tests/zjit-refusals/many.rs:29:30: the cast `pointer_expose_address` to a 128-bit integer");
     report.expectStdErrMatch("    zrmir: {\"assign\":");
-    // Once blamed on the ZRMIR ("a value that is not a scalar where one belongs").
-    report.expectStdErrMatch("the intrinsic `ctpop` of a 128-bit integer is not supported by zjit");
+    report.expectStdErrMatch("the cast `pointer_with_exposed_provenance` of a 128-bit integer is not supported by zjit");
     report.expectExitCode(0);
     const log = report.captureStdErr(.{});
     const coverage = b.addSystemCommand(&.{"python3"});
@@ -1255,8 +1647,8 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     coverage.addFileArg(b.path("scripts/zjit_coverage.py"));
     coverage.setStdIn(.{ .lazy_path = log });
     coverage.expectStdOutMatch("zjit share: 50.0%");
-    coverage.expectStdOutMatch("units by number of distinct reasons: 5: 1");
-    coverage.expectStdOutMatch("the cast `float_to_int` to a 128-bit integer");
+    coverage.expectStdOutMatch("units by number of distinct reasons: 4: 1");
+    coverage.expectStdOutMatch("the cast `pointer_expose_address` to a 128-bit integer");
     coverage.expectStdOutMatch("a C-variadic function");
     coverage.expectExitCode(0);
     step.dependOn(&coverage.step);
@@ -1275,9 +1667,12 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     const mixed_log = mixed.captureStdErr(.{});
     // `llvm_side` is refused for its cast and nothing else; `zjit_side` is not refused at all.
     const units = std.Build.Step.Run.create(b, "check that zjit compiles zjit_side and LLVM llvm_side");
-    units.addArgs(&.{ "sh", "-c",
-        \\grep -q 'llvm_side.*the cast `float_to_int` to a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
-    , "sh" });
+    units.addArgs(&.{
+        "sh", "-c",
+        \\grep -q 'llvm_side.*the cast `pointer_with_exposed_provenance` of a 128-bit integer' "$1" && ! grep -q 'zjit_side' "$1"
+        ,
+        "sh",
+    });
     units.addFileArg(mixed_log);
     units.expectExitCode(0);
     step.dependOn(&units.step);

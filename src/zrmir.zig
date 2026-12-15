@@ -30,6 +30,26 @@ pub const TypeLabel = struct {
     }
 };
 
+/// The lanes of a SIMD vector: what its layout says where that is a vector, and what its type says where it is not.
+/// rustc lays a `#[repr(simd, packed)]` type whose lane count is no power of two out as an aggregate without padding
+/// (`std::simd::Simd<u8, 3>` is three bytes), and its own code generators then take the lanes from the type. Null for
+/// a type that is no SIMD vector.
+pub fn simdLanes(module: *const schema.Module, ty: schema.TypeId, layout: *const schema.Layout) ?@FieldType(schema.ValueRepr, "vector") {
+    switch (layout.repr) {
+        .vector => |vector| return vector,
+        else => {},
+    }
+    const lanes = switch (module.types[ty.index()].kind) {
+        .adt => |adt| adt.simd orelse return null,
+        else => return null,
+    };
+    const element = module.layouts[(module.types[lanes.element.index()].layout orelse return null).index()];
+    return switch (element.repr) {
+        .scalar => |repr| .{ .element = repr.scalar, .count = lanes.count },
+        else => null,
+    };
+}
+
 /// The mangled symbol of a subprogram, which the module holds once where the subprogram is a symbol of it.
 pub fn linkageName(module: *const schema.Module, subprogram: *const schema.Subprogram) []const u8 {
     return switch (subprogram.linkage_name) {

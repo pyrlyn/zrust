@@ -26,6 +26,7 @@ pub fn optimize(
     module: llvm.LLVMModuleRef,
     machine: llvm.LLVMTargetMachineRef,
     opt_level: zrmir.schema.OptLevel,
+    verify_each: bool,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!void {
     // The unoptimized pipeline is not empty: it holds the passes a module needs to be correct, such as inlining
@@ -40,6 +41,7 @@ pub fn optimize(
     };
     const options = llvm.LLVMCreatePassBuilderOptions();
     defer llvm.LLVMDisposePassBuilderOptions(options);
+    llvm.LLVMPassBuilderOptionsSetVerifyEach(options, @intFromBool(verify_each));
     if (llvm.LLVMRunPasses(module, passes, machine, options)) |failure| {
         const message = llvm.LLVMGetErrorMessage(failure);
         defer llvm.LLVMDisposeErrorMessage(message);

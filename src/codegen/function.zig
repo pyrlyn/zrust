@@ -10,6 +10,7 @@ const llvm = @import("llvm_c");
 const codegen = @import("../codegen.zig");
 const schema = @import("../zrmir/schema.zig");
 const abi = @import("abi.zig");
+const array_subslice = @import("array_subslice.zig");
 const attributes = @import("attributes.zig");
 const consts = @import("consts.zig");
 const debuginfo = @import("debuginfo.zig");
@@ -982,8 +983,87 @@ pub const Function = struct {
                 _ = try f.callWithScalars(try l.abiOf(abort.panic), try l.functionOf(abort.panic), &.{}, .@"unreachable");
                 _ = llvm.LLVMBuildUnreachable(l.builder);
             },
-            .inline_asm => return l.unsupported("the terminator `inline_asm`", .{}),
+            .inline_asm => |*inline_asm| try f.lowerBareAsm(inline_asm),
         }
+    }
+
+    /// Comment-only assembly preserves tied values. A non-elidable block still needs an opaque LLVM barrier.
+    fn lowerBareAsm(f: *Function, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
+        const l = f.l;
+        if (!inline_asm.instruction_free) return l.unsupported("the terminator `inline_asm` with instructions", .{});
+        const target = inline_asm.destination orelse return l.unsupported("inline assembly that does not return", .{});
+        const values = try l.arena.alloc(Read, inline_asm.operands.len);
+        const escaped = try l.arena.alloc(?Address, inline_asm.operands.len);
+        @memset(escaped, null);
+        // Every input is read before any output is written: an output may be the place of another operand's input.
+        for (inline_asm.operands, values, escaped) |*operand, *value, *escaped_slot| {
+            const input = operand.in_value orelse {
+                if (operand.out_place != null) return l.unsupported("an output of inline assembly without an input", .{});
+                value.* = .nothing;
+                continue;
+            };
+            value.* = switch (try f.read(&input)) {
+                .memory => |from| copied: {
+                    const word = llvm.LLVMInt8TypeInContext(l.context);
+                    const slot = f.alloca(llvm.LLVMArrayType2(word, from.layout.size), from.layout.@"align");
+                    f.copyBytes(slot, from.address, from.layout.size);
+                    break :copied .{ .memory = .{ .address = slot, .ty = from.ty, .layout = from.layout } };
+                },
+                else => |value_read| value_read,
+            };
+            if (!inline_asm.can_elide) switch (value.*) {
+                .scalar => |scalar| {
+                    const buffer = f.alloca(llvm.LLVMTypeOf(scalar.value), 1);
+                    llvm.LLVMSetAlignment(llvm.LLVMBuildStore(l.builder, scalar.value, buffer.pointer), 1);
+                    escaped_slot.* = buffer;
+                },
+                .memory => |from| escaped_slot.* = from.address,
+                .nothing => {},
+            };
+        }
+        if (!inline_asm.can_elide) {
+            // Escape the addresses of the saved operands so LLVM cannot simplify the outputs to their inputs.
+            // A memory clobber is also required for asm with no operands. For a non-elidable nomem or readonly
+            // block the stronger clobber is conservative. One pointer per call avoids register pressure limits.
+            var barrier_emitted = false;
+            for (escaped) |slot| {
+                if (slot) |buffer| {
+                    f.bareAsmBarrier(buffer.pointer);
+                    barrier_emitted = true;
+                }
+            }
+            if (!barrier_emitted) f.bareAsmBarrier(null);
+            for (values, escaped) |*value, slot| switch (value.*) {
+                .scalar => |*scalar| {
+                    scalar.value = llvm.LLVMBuildLoad2(l.builder, llvm.LLVMTypeOf(scalar.value), slot.?.pointer, "");
+                    llvm.LLVMSetAlignment(scalar.value, 1);
+                },
+                else => {},
+            };
+        }
+        for (inline_asm.operands, values) |*operand, value| {
+            const place = operand.out_place orelse continue;
+            const into = try f.placeOf(&place);
+            const same = switch (value) {
+                .scalar => |scalar| into.layout.repr == .scalar and std.meta.eql(scalar.kind.primitive, into.layout.repr.scalar.scalar.primitive),
+                .memory => |from| from.layout.size == into.layout.size and into.layout.repr != .scalar,
+                .nothing => into.layout.size == 0,
+            };
+            if (!same) return l.unsupported("inline assembly whose output is not of its input's kind", .{});
+            try f.write(into, value);
+        }
+        _ = llvm.LLVMBuildBr(l.builder, f.blocks[target.index()]);
+    }
+
+    fn bareAsmBarrier(f: *Function, buffer: llvm.LLVMValueRef) void {
+        const l = f.l;
+        var param: llvm.LLVMTypeRef = if (buffer != null) llvm.LLVMTypeOf(buffer) else null;
+        const count: c_uint = @intFromBool(buffer != null);
+        const fn_ty = llvm.LLVMFunctionType(llvm.LLVMVoidTypeInContext(l.context), &param, count, 0);
+        const constraints: []const u8 = if (buffer != null) "r,~{memory}" else "~{memory}";
+        const barrier = llvm.LLVMGetInlineAsm(fn_ty, "", 0, constraints.ptr, constraints.len, 1, 0, llvm.LLVMInlineAsmDialectATT, 0);
+        var arg = buffer;
+        _ = llvm.LLVMBuildCall2(l.builder, fn_ty, barrier, &arg, count, "");
     }
 
     /// A failed assertion is a panic: a call of the function rustc has for the message, which does not return.
@@ -1573,8 +1653,12 @@ pub const Function = struct {
                 switch (array.count) {
                     .fixed => |count| {
                         const valid = if (constant.from_end) constant.offset != 0 and constant.offset <= count else constant.offset < count;
-                        if (!valid) return l.malformed("element {d} of an array of {d}", .{ constant.offset, count });
-                        break :at nth(l, current, array, if (constant.from_end) count - constant.offset else constant.offset);
+                        if (valid) break :at nth(l, current, array, if (constant.from_end) count - constant.offset else constant.offset);
+                        // rustc's MIR optimizer turns `a[i]` with a constant `i` into this projection whether or not
+                        // `i` is in bounds, behind the bounds check that panics when it is not: the access never runs,
+                        // but it is compiled, as rustc compiles it, from the index as it is.
+                        const index = if (constant.from_end) count -% constant.offset else constant.offset;
+                        break :at elementAt(l, current, array, llvm.LLVMConstInt(llvm.LLVMInt64TypeInContext(l.context), index, 0));
                     },
                     .carried => |len| {
                         const offset = llvm.LLVMConstInt(llvm.LLVMTypeOf(len.value), constant.offset, 0);
@@ -1587,8 +1671,13 @@ pub const Function = struct {
                 const array = try f.arrayOf(current);
                 const len = switch (array.count) {
                     .carried => |len| len,
-                    // A part of an array is an array of another length, a type the projection does not name.
-                    .fixed => return l.unsupported("a place that is a part of an array", .{}),
+                    .fixed => {
+                        const sub = array_subslice.resolve(l.source.types, l.source.layouts, current.ty, part.from, part.to, part.from_end) catch |err| return switch (err) {
+                            error.Malformed => l.malformed("invalid fixed-array subslice bounds or layout", .{}),
+                            error.Unsupported => l.unsupported("a fixed-array subslice without an exact result type", .{}),
+                        };
+                        break :kept .{ .address = current.address.offset(l, sub.offset), .ty = sub.ty, .layout = sub.layout };
+                    },
                 };
                 if (!part.from_end) return l.malformed("a part of a slice whose end is counted from its start", .{});
                 const dropped = std.math.add(u64, part.from, part.to) catch return l.malformed("a part of a slice without {d} and {d} elements", .{ part.from, part.to });

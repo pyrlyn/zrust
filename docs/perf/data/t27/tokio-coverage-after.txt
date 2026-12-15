@@ -1,0 +1,27 @@
+units: 1031  zjit: 932  LLVM: 99  zjit share: 90.4%
+
+first refusal of each unit:
+       29  passing `_`, which is not a scalar, directly
+       29  the LLVM intrinsic `llvm.aarch64.isb`
+       14  a C-variadic function
+        8  an integer of 128 bits
+        5  the intrinsic `simd_*`
+        5  passing an integer narrower than 64 bits on the stack (Apple's AArch64 packs it)
+        5  the static `_` that the linker must keep
+        2  the intrinsic `bswap`
+        2  the intrinsic `ptr_mask`
+
+every refusal: 1042 in 99 units
+units by number of distinct reasons: 1: 71, 2: 26, 3: 2
+
+   units  refusals  freed alone  zjit share if fixed  reason
+      35       533           12                91.6%  passing `_`, which is not a scalar, directly
+      30        30           29                93.2%  the LLVM intrinsic `llvm.aarch64.isb`
+      18        96           12                91.6%  a C-variadic function
+      17       292            0                90.4%  the intrinsic `simd_*`
+      11        35            4                90.8%  an integer of 128 bits
+       5        11            5                90.9%  passing an integer narrower than 64 bits on the stack (Apple's AArch64 packs it)
+       5        36            2                90.6%  the intrinsic `bswap`
+       5         5            5                90.9%  the static `_` that the linker must keep
+       2         2            2                90.6%  the intrinsic `ptr_mask`
+       1         2            0                90.4%  the intrinsic `ctpop` of a 128-bit integer

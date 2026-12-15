@@ -13,7 +13,7 @@ const zrmir = @import("../zrmir.zig");
 const schema = zrmir.schema;
 
 /// Changes whenever a function of `Api` changes what it takes, gives or means.
-const interface_version = 1;
+const interface_version = 2;
 
 /// What the two halves compare before anything else is called: a library of another build may lay out a request
 /// differently, read another ZRMIR or number the helpers otherwise.
@@ -64,6 +64,7 @@ pub const Compile = extern struct {
     /// A `codegen.Output`.
     output: c_uint,
     verify: bool,
+    verify_each: bool = false,
 };
 
 /// `schema.Target`, field for field.

@@ -1,6 +1,6 @@
-//! A cache of the object files LLVM writes, keyed by what they are made from: the bytes of a ZRMIR module and
-//! everything outside of it that decides the object (this program and its LLVM half, the LLVM that half loads, the
-//! code generator and the kind of output asked for). A module that comes again, in another compilation, another target directory or another
+//! A cache of the object files ZRust writes, keyed by what they are made from: the bytes of a ZRMIR module and
+//! everything outside of it that decides the object (the executable, backend and output capability, plus the LLVM
+//! half and its version for LLVM-capable modes). A module that comes again, in another compilation, another target directory or another
 //! checkout, is copied out of the cache instead of being compiled. `docs/ZRMIR.md` §8 describes it.
 //!
 //! The cache is off unless `ZRUST_OBJECT_CACHE` names its directory. Any number of `zrust-codegen` processes may use
@@ -52,8 +52,113 @@ pub fn salt(
     backend: []const u8,
     output: []const u8,
 ) Digest {
+    return hashParts(&.{ layout_version, program, library, llvm_version, backend, output });
+}
+
+/// Explicit strict zjit objects are always written by the native executable, never by LLVM. Its helpers are
+/// generated separately; their symbol ABI is part of this executable. Keep this namespace disjoint from every
+/// mixed/LLVM cache, including older strict keys, and distinguish obj+helpers from standalone objects.
+pub fn nativeSalt(program: []const u8, output: []const u8) Digest {
+    return hashParts(&.{ "zrust-object-cache-native-1", program, "zjit", output });
+}
+
+/// Auto can look up a natively compiled unit before loading LLVM. A refusal must
+/// never populate this namespace or the strict native one.
+pub fn autoNativeSalt(program: []const u8, output: []const u8) Digest {
+    return hashParts(&.{ "zrust-object-cache-auto-native-1", program, output });
+}
+
+/// The key of the mark `Cache.mark` leaves for a module auto sent to LLVM after zjit refused or left it, under the
+/// auto native salt. Disjoint from every object key, so a mark is never copied out as an object.
+pub fn llvmMarkKey(auto_native_salt: *const Digest, module: []const u8) Key {
+    const mark_salt = hashParts(&.{ "zrust-object-cache-auto-llvm-mark-1", auto_native_salt });
+    return key(&mark_salt, module);
+}
+
+/// What `stat` says about a file's bytes. A program that rewrites a file changes its ctime, which no one but the
+/// kernel sets, and a file put in its place has another inode; so two equal stamps of one path name the same bytes.
+pub const Stamp = struct {
+    inode: u64,
+    size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+
+    /// The stamp of `path`, or null when it cannot be had: absent, unreadable, or a file system without inodes.
+    pub fn of(io: std.Io, path: []const u8) ?Stamp {
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+        if (stat.kind != .file or stat.inode == 0) return null;
+        return .{
+            .inode = @intCast(stat.inode),
+            .size = stat.size,
+            .mtime_ns = stat.mtime.nanoseconds,
+            .ctime_ns = stat.ctime.nanoseconds,
+        };
+    }
+
+    /// Whether the file was last changed long enough ago that a change in the same tick of a coarse clock as `now`
+    /// cannot go unseen by the next stat (the "racily clean" files of git).
+    pub fn settled(stamp: Stamp, now_ns: i96) bool {
+        const margin_ns = 2 * std.time.ns_per_s;
+        return @max(stamp.mtime_ns, stamp.ctime_ns) < now_ns - margin_ns;
+    }
+};
+
+/// The question a memo answers: a salt and everything it was computed from, as file paths with their stamps. Memos
+/// spare a process the reads behind a salt (`Cache.recall`): hashing the executable, and on macOS loading LLVM for its
+/// version. The answer is the very digest a process without the memo computes, so keys are unchanged.
+pub const Question = struct {
+    hash: Hash,
+
+    pub fn init(kind: []const u8) Question {
+        var question: Question = .{ .hash = Hash.init(.{}) };
+        question.part("zrust-object-cache-memo-1");
+        question.part(kind);
+        return question;
+    }
+
+    pub fn part(question: *Question, bytes: []const u8) void {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, bytes.len, .little);
+        question.hash.update(&length);
+        question.hash.update(bytes);
+    }
+
+    /// A file the answer depends on: its path and its stamp, or that there is none (`null`), which is as much a
+    /// part of the answer when a search would have found a file there first.
+    pub fn file(question: *Question, path: []const u8, stamp: ?Stamp) void {
+        question.part(path);
+        var bytes: [1 + 8 + 8 + 12 + 12]u8 = @splat(0);
+        if (stamp) |s| {
+            bytes[0] = 1;
+            std.mem.writeInt(u64, bytes[1..9], s.inode, .little);
+            std.mem.writeInt(u64, bytes[9..17], s.size, .little);
+            std.mem.writeInt(i96, bytes[17..29], s.mtime_ns, .little);
+            std.mem.writeInt(i96, bytes[29..41], s.ctime_ns, .little);
+        }
+        question.part(&bytes);
+    }
+
+    pub fn final(question: *Question) Key {
+        var digest: Digest = undefined;
+        question.hash.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+};
+
+const memo_len = 2 * Hash.digest_length;
+
+/// The bytes of a memo: the answer, then a check over the question and the answer, so that a memo cut short by a
+/// writer that died, or written by two processes at once, is no answer at all.
+fn memoBytes(question: *const Key, answer: *const Digest) [memo_len]u8 {
+    var bytes: [memo_len]u8 = undefined;
+    bytes[0..Hash.digest_length].* = answer.*;
+    bytes[Hash.digest_length..].* = hashParts(&.{ "zrust-object-cache-memo-check-1", question, answer });
+    return bytes;
+}
+
+fn hashParts(parts: []const []const u8) Digest {
     var hash = Hash.init(.{});
-    for ([_][]const u8{ layout_version, program, library, llvm_version, backend, output }) |part| {
+    for (parts) |part| {
         // Each part is preceded by its length, so that no two different lists of parts hash the same bytes.
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, part.len, .little);
@@ -101,6 +206,8 @@ pub fn unlinkOutput(io: std.Io, path: []const u8) void {
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }
 
+const mark_data = "zrust-object-cache-llvm-mark\n";
+
 pub const Cache = struct {
     dir: std.Io.Dir,
     salt: Digest,
@@ -146,6 +253,70 @@ pub const Cache = struct {
         }
         _ = cache.hits.fetchAdd(1, .monotonic);
         return true;
+    }
+
+    /// A native miss followed by an LLVM lookup is one unit, even if both keys miss.
+    pub fn fetchFallback(cache: *Cache, io: std.Io, module_key: *const Key, out_path: []const u8) bool {
+        _ = cache.misses.fetchSub(1, .monotonic);
+        return cache.fetch(io, module_key, out_path);
+    }
+
+    /// Whether `mark` left the entry of `module_key`. Refreshes its time of use, as a hit does.
+    pub fn marked(cache: *Cache, io: std.Io, module_key: *const Key) bool {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, module_key);
+        _ = cache.dir.statFile(io, name, .{}) catch return false;
+        if (comptime builtin.os.tag != .windows) {
+            cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        }
+        return true;
+    }
+
+    /// Leaves a small entry under `module_key` that says only that it is there. Only its existence is read, so a
+    /// reader racing the write is not misled by a partial file; one that cannot be written is skipped.
+    pub fn mark(cache: *Cache, io: std.Io, module_key: *const Key) void {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, module_key);
+        cache.dir.writeFile(io, .{ .sub_path = name, .data = mark_data }) catch |first| {
+            if (first != error.FileNotFound) return;
+            cache.dir.createDirPath(io, name[0..fanout_digits]) catch return;
+            cache.dir.writeFile(io, .{ .sub_path = name, .data = mark_data }) catch return;
+        };
+        _ = cache.stored.fetchAdd(1, .monotonic);
+    }
+
+    /// The answer `remember` left for `question`. Null when there is none, or it is not whole. Refreshes its time of
+    /// use, as a hit does. Not counted as a hit or miss: those count units.
+    pub fn recall(cache: *Cache, io: std.Io, question: *const Key) ?Digest {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, question);
+        var bytes: [memo_len + 1]u8 = undefined;
+        const read = cache.dir.readFile(io, name, &bytes) catch return null;
+        if (read.len != memo_len) return null;
+        const answer: Digest = read[0..Hash.digest_length].*;
+        if (!std.mem.eql(u8, read, &memoBytes(question, &answer))) return null;
+        if (comptime builtin.os.tag != .windows) {
+            cache.dir.setTimestampsNow(io, name, .{}) catch {};
+        }
+        return answer;
+    }
+
+    /// Leaves `answer` for `question`; skipped if it cannot be written. Trimmed like any entry.
+    pub fn remember(cache: *Cache, io: std.Io, question: *const Key, answer: *const Digest) void {
+        var name_buffer: [entry_name_len]u8 = undefined;
+        const name = entryName(&name_buffer, question);
+        const bytes = memoBytes(question, answer);
+        cache.dir.writeFile(io, .{ .sub_path = name, .data = &bytes }) catch |first| {
+            if (first != error.FileNotFound) return;
+            cache.dir.createDirPath(io, name[0..fanout_digits]) catch return;
+            cache.dir.writeFile(io, .{ .sub_path = name, .data = &bytes }) catch return;
+        };
+    }
+
+    /// A fetched object whose helper set could not be recovered is unusable. Report it as a miss.
+    pub fn rejectHit(cache: *Cache) void {
+        _ = cache.hits.fetchSub(1, .monotonic);
+        _ = cache.misses.fetchAdd(1, .monotonic);
     }
 
     /// Copies the object file at `out_path`, just compiled, into the cache as the entry of `module_key`.
@@ -257,7 +428,7 @@ const testing = std.testing;
 
 test "a key depends on the module and on everything in the salt, and on nothing else" {
     const base = salt("program", "library", "22.1.8", "llvm", "obj");
-    const module = "{\"magic\":\"ZRMIR\",\"version\":11}";
+    const module = "{\"magic\":\"ZRMIR\",\"version\":12}";
     // The same inputs make the same key, in this process and in any other: the key is a pure function of them.
     try testing.expectEqualStrings(&key(&base, module), &key(&salt("program", "library", "22.1.8", "llvm", "obj"), module));
     // A file name: lowercase hex digits only.
@@ -273,6 +444,25 @@ test "a key depends on the module and on everything in the salt, and on nothing 
     };
     for (others) |other| try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&other, module)));
     try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&base, module ++ " ")));
+}
+
+test "strict native cache identity is disjoint from every LLVM-capable namespace" {
+    const program = "native executable bytes";
+    const module = "{\"magic\":\"ZRMIR\",\"version\":12}";
+    const base = nativeSalt(program, "obj");
+    try testing.expectEqual(key(&base, module), key(&nativeSalt(program, "obj"), module));
+    const other = [_]Digest{
+        autoNativeSalt(program, "obj"),
+        nativeSalt(program ++ "rebuilt", "obj"),
+        nativeSalt(program, "obj+helpers"),
+        nativeSalt(program, "llvm-ir"),
+        salt(program, "library", "22.1.8", "auto", "obj"),
+        salt(program, "library", "22.1.8", "llvm", "obj"),
+        salt(program, "library", "22.1.8", "zjit", "obj"),
+        salt(program, "", "", "zjit", "obj"),
+    };
+    for (other) |digest| try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&digest, module)));
+    try testing.expect(!std.mem.eql(u8, &key(&base, module), &key(&base, module ++ " edited")));
 }
 
 test peekOptLevel {
@@ -322,6 +512,38 @@ test "a stored object is fetched again, and a missing one is a miss" {
     try testing.expectEqual(1, cache.hits.load(.monotonic));
     try testing.expectEqual(1, cache.misses.load(.monotonic));
     try testing.expectEqual(1, cache.stored.load(.monotonic));
+    cache.rejectHit();
+    try testing.expectEqual(0, cache.hits.load(.monotonic));
+    try testing.expectEqual(2, cache.misses.load(.monotonic));
+}
+
+test "an LLVM mark is found again and never fetched as an object" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const cache_path = try std.fs.path.join(testing.allocator, &.{ root, "cache" });
+    defer testing.allocator.free(cache_path);
+    const fetched = try std.fs.path.join(testing.allocator, &.{ root, "fetched.o" });
+    defer testing.allocator.free(fetched);
+
+    var cache = Cache.open(io, cache_path, autoNativeSalt("p", "obj"), bytes_per_mib).?;
+    defer cache.close(io);
+    const mark_key = llvmMarkKey(&cache.salt, "module");
+    const object_key = key(&cache.salt, "module");
+    try testing.expect(!std.mem.eql(u8, &mark_key, &object_key));
+    try testing.expect(!std.mem.eql(u8, &mark_key, &llvmMarkKey(&cache.salt, "module edited")));
+    try testing.expect(!std.mem.eql(u8, &mark_key, &llvmMarkKey(&nativeSalt("p", "obj"), "module")));
+    try testing.expect(!cache.marked(io, &mark_key));
+    cache.mark(io, &mark_key);
+    try testing.expect(cache.marked(io, &mark_key));
+    try testing.expectEqual(1, cache.stored.load(.monotonic));
+    // The mark is not the module's object: the object key still misses.
+    try testing.expect(!cache.fetch(io, &object_key, fetched));
+    // Marking twice is harmless.
+    cache.mark(io, &mark_key);
+    try testing.expect(cache.marked(io, &mark_key));
 }
 
 test "trimming removes the least recently used entries first" {

@@ -104,6 +104,7 @@ const Validator = struct {
                 }
             },
             schema.Memory => try v.memory(value),
+            schema.Type => try v.simd(value),
             schema.Layout => try v.layout(value),
             schema.Primitive => switch (value.*) {
                 .int => |int| switch (int.bits) {
@@ -263,6 +264,33 @@ const Validator = struct {
         const found = std.meta.activeTag(v.module.symbols[id.index()].kind);
         if (found != kind) {
             return v.fail("symbol {d} is a `{s}` where a `{s}` belongs", .{ id.index(), @tagName(found), @tagName(kind) });
+        }
+    }
+
+    /// The lanes of a SIMD type are what an operation on it reads and writes, a lane at a time or all at once: they
+    /// are scalars, as many as the layout says where it is a vector, and never more than the type has bytes for.
+    fn simd(v: *Validator, value: *const schema.Type) Diagnostic.Error!void {
+        const lanes = switch (value.kind) {
+            .adt => |adt| adt.simd orelse return,
+            else => return,
+        };
+        // The tables are walked in order, so neither id is checked by now.
+        try v.reference(.types, lanes.element.index());
+        const element_layout = v.module.types[lanes.element.index()].layout orelse return v.fail("a SIMD type with lanes of a type without a layout", .{});
+        try v.reference(.layouts, element_layout.index());
+        const element = &v.module.layouts[element_layout.index()];
+        if (element.repr != .scalar) return v.fail("a SIMD type whose lanes are not scalars", .{});
+        if (lanes.count == 0) return v.fail("a SIMD type without lanes", .{});
+        const own = value.layout orelse return v.fail("a SIMD type without a layout", .{});
+        try v.reference(.layouts, own.index());
+        const whole = &v.module.layouts[own.index()];
+        const bytes = std.math.mul(u64, lanes.count, element.size) catch return v.fail("a SIMD type of {d} lanes", .{lanes.count});
+        if (bytes > whole.size) return v.fail("{d} lanes of {d} bytes in a SIMD type of {d} bytes", .{ lanes.count, element.size, whole.size });
+        switch (whole.repr) {
+            .vector => |vector| if (vector.count != lanes.count) {
+                return v.fail("a SIMD type of {d} lanes with the layout of a vector of {d}", .{ lanes.count, vector.count });
+            },
+            else => {},
         }
     }
 

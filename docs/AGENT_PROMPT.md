@@ -4,6 +4,11 @@ You are an engineering agent continuing the project **ZRust** (repository `pyrly
 
 Read this whole file before writing code. Follow the phases in order; each phase has exit criteria and verification commands. Do not skip ahead.
 
+The approved continuation of Track A is [T25](../plan/T25/task.md): own native lowering, optimization, object,
+debug and link orchestration without an external LLVM codegen dependency, while retaining rustc's analysis and
+metadata. The LLVM-based phases in this document describe the existing reference/migration path. Do not remove
+that path before T25's explicit parity gates pass. Generic incremental-storage optimization belongs to Cargo Slim.
+
 ## 0. Ground rules
 - All docs, comments, commit messages and PR text in **English**.
 - Every change goes through a **pull request** on `pyrlyn/zrust`. Never push to `main`, never force-push, never merge without the owner's explicit request and green CI.

@@ -4,7 +4,7 @@
 //! a tag is spelled exactly as in the file, and fields are declared in the order the file has them.
 
 pub const magic = "ZRMIR";
-pub const version = 11;
+pub const version = 13;
 
 /// What an id points into. `blocks`, `locals` and `scopes` belong to the body the id appears in, the rest to the module.
 pub const Table = enum {
@@ -188,7 +188,7 @@ pub const TypeKind = union(enum) {
     int: struct { width: IntWidth },
     uint: struct { width: UintWidth },
     float: struct { width: FloatWidth },
-    adt: struct { name: []const u8, kind: AdtKind, variants: []const Variant, pack: ?u64 },
+    adt: struct { name: []const u8, kind: AdtKind, variants: []const Variant, pack: ?u64, simd: ?SimdLanes },
     foreign: struct { name: []const u8 },
     array: struct { elem: TypeId, len: u64 },
     pat: struct { base: TypeId },
@@ -219,6 +219,12 @@ pub const Variant = struct {
 pub const Field = struct {
     name: []const u8,
     ty: TypeId,
+};
+
+/// The lanes of a `#[repr(simd)]` type. The layout of a packed one whose lane count is no power of two does not say.
+pub const SimdLanes = struct {
+    element: TypeId,
+    count: u64,
 };
 
 // Layouts
@@ -691,6 +697,9 @@ pub const TerminatorKind = union(enum) {
     },
     inline_asm: struct {
         template: []const u8,
+        /// The template assembles to nothing and every operand is a register: every output takes its input's value.
+        instruction_free: bool,
+        can_elide: bool,
         operands: []const InlineAsmOperand,
         options: []const u8,
         line_spans: []const u8,

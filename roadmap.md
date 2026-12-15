@@ -10,3 +10,6 @@ Approved work that is not in `plan/` yet. Phases and their exit criteria are def
   crate (the numbers are in `plan/README.md`).
 - **More of the unoptimized build on zjit** (T18 and T20, `docs/ZJIT.md`): 90% of tokio's units are on zjit. What
   keeps the rest on LLVM needs zjit itself first: atomic instructions, integer-and-float register pairs in `cast` pass modes, and SIMD vectors.
+
+The owner-approved complete native backend continuation is tracked in [T25](plan/T25/task.md). Generic
+incremental graph/query-cache storage optimization is a separate Cargo Slim project.

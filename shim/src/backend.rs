@@ -2,6 +2,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -14,14 +15,16 @@ use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_data_structures::jobserver::{self, Acquired};
+use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::OutputFilenames;
+use rustc_session::config::{Lto, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
+use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 
 use crate::{binary, deferred_names, encode, stale_objects, zrmir};
@@ -114,6 +117,13 @@ impl CodegenBackend for ZrustBackend {
         // LLVM, so code compiled as if they were on would run without them.
         if !tcx.sess.opts.cg.target_feature.is_empty() {
             tcx.dcx().fatal("zrust: `-C target-feature` is not supported yet");
+        }
+        if let Some(lto) = upstream_lto(tcx.sess, tcx.crate_types()) {
+            tcx.dcx().fatal(format!(
+                "zrust: `-C lto={lto}` is not supported: the link would leave out the code of every other crate, std \
+                 included, which LTO is meant to have brought in, and ZRust runs no LTO; build with `-C lto=off` \
+                 (Cargo: `lto = false`)"
+            ));
         }
 
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
@@ -216,7 +226,10 @@ impl CodegenBackend for ZrustBackend {
         // A dump keeps the names of the types for its readers; a build prints only those a report needs.
         let naming = if keep { encode::TypeNaming::Printed } else { encode::TypeNaming::Deferred };
         let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
-            let encoded = rustc_public::rustc_internal::run(tcx, || {
+            // Without visible paths: they come from `visible_parent_map`, which walks the modules of every crate, so
+            // a unit that printed one would depend on the public items of all of them, and a new `pub fn` anywhere
+            // upstream would recompile every unit. rustc's own code generators name items by their definition paths too.
+            let encoded = rustc_public::rustc_internal::run(tcx, || with_no_visible_paths!({
                 let mut shared = encode::CrateCache::new(naming);
                 for (position, &(index, tracking)) in fresh_units.iter().enumerate() {
                     let cgu = &codegen_units[index];
@@ -243,7 +256,7 @@ impl CodegenBackend for ZrustBackend {
                     let methods = allocator_shim_contents(tcx, *kind);
                     each(fresh_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
                 }
-            });
+            }));
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
         let helper_args = |command: &mut Command| {
@@ -400,6 +413,18 @@ impl CodegenBackend for ZrustBackend {
     }
 }
 
+/// The `-C lto` value of a crate whose link rustc would make without the objects of the crates it depends on, because
+/// it takes them to be in the module LTO made (`are_upstream_rust_objects_already_included` in rustc's
+/// `back/link.rs`, which is not public). A library of Rust code alone links nothing, so LTO asked of one is no harm.
+fn upstream_lto(sess: &Session, crate_types: &[CrateType]) -> Option<&'static str> {
+    let lto = match sess.lto() {
+        Lto::Fat => "fat",
+        Lto::Thin if !sess.opts.cg.linker_plugin_lto.enabled() => "thin",
+        Lto::Thin | Lto::ThinLocal | Lto::No => return None,
+    };
+    crate_types.iter().any(|kind| *kind != CrateType::Rlib).then_some(lto)
+}
+
 /// After a link: removes the objects earlier compilations of the crate left beside its output (`stale_objects`),
 /// where this compilation leaves its own, `objects`, there too. A file that cannot be removed is a warning: it costs
 /// disk space, not the build.
@@ -455,16 +480,56 @@ fn codegen_llvm_library(codegen: &Path) -> Option<PathBuf> {
 /// rebuilt ZRust or another `ZRUST_BACKEND` makes the work products of earlier sessions unusable. A file that cannot
 /// be read counts as empty.
 fn backend_identity() -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     let shim = std::env::args().find_map(|arg| arg.strip_prefix(CODEGEN_BACKEND_FLAG).map(PathBuf::from));
     let codegen = std::env::var_os(CODEGEN_ENV).map(PathBuf::from);
     let codegen_llvm = codegen.as_deref().and_then(codegen_llvm_library);
     let mut hasher = DefaultHasher::new();
+    let mut buffer = vec![0; 64 * 1024];
     for path in [shim, codegen, codegen_llvm] {
-        path.and_then(|path| std::fs::read(path).ok()).unwrap_or_default().hash(&mut hasher);
+        // A failed read used to contribute an empty slice. Discard any partial digest too.
+        let next = path.and_then(|path| {
+            let file = File::open(path).ok()?;
+            let length = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            hash_image(hasher.clone(), file, length, &mut buffer).ok()
+        });
+        if let Some(next) = next {
+            hasher = next;
+        } else {
+            (&[] as &[u8]).hash(&mut hasher);
+        }
     }
     std::env::var(BACKEND_ENV).unwrap_or_default().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Keep the length prefix and byte stream of a slice hash, without allocating the entire backend image.
+fn hash_image(mut hash: DefaultHasher, mut file: impl Read, size: usize, buffer: &mut [u8]) -> std::io::Result<DefaultHasher> {
+    size.hash(&mut hash);
+    let mut left = size;
+    while left > 0 {
+        let count = left.min(buffer.len());
+        file.read_exact(&mut buffer[..count])?;
+        hash.write(&buffer[..count]);
+        left -= count;
+    }
+    if file.read(&mut [0])? != 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(hash)
+}
+
+#[test]
+fn streamed_identity_matches_whole_images() {
+    let mut streamed = DefaultHasher::new();
+    let mut whole = DefaultHasher::new();
+    for bytes in [b"" as &[u8], b"abc", b"longer than two blocks of eight", b"12345678"] {
+        bytes.hash(&mut whole);
+        streamed = hash_image(streamed, bytes, bytes.len(), &mut [0; 8]).unwrap();
+        assert_eq!(streamed.finish(), whole.finish());
+    }
+    for wrong_size in [2, 4] {
+        assert!(hash_image(streamed.clone(), &b"abc"[..], wrong_size, &mut [0; 8]).is_err());
+    }
 }
 
 /// Writes the crate's size where the driver asked for it, if it did: rustc's own size estimates of the units and
@@ -560,6 +625,9 @@ fn save_work_products(
     work_products
 }
 
+/// How long a crate waits for the tokens a jobserver it cannot ask without blocking says are free.
+const TOKEN_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// The threads `zrust-codegen` may run, and the jobserver tokens that pay for all of them but the first.
 struct Threads {
     count: usize,
@@ -593,10 +661,36 @@ fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
             Ok(Some(token)) => tokens.push(token),
             Ok(None) => break,
             // A jobserver of inherited pipes cannot be asked without blocking (Cargo's on macOS). It says how many
-            // tokens it has, which another process may take first, so `acquire` may wait for the next to come back.
+            // tokens it has, but another process may take them first, and a blocking `acquire` then waits for one to
+            // come back: crates that each hold some tokens while waiting for more never give any back, and the whole
+            // build stops. So the tokens are asked for through a helper thread and waited for only briefly.
             Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
                 let free = client.available().unwrap_or(0).min(wanted - tokens.len());
-                tokens.extend((0..free).map_while(|_| client.acquire().ok()));
+                if free == 0 {
+                    break;
+                }
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let Ok(helper) = client.into_helper_thread(move |token| {
+                    let _ = sender.send(token);
+                }) else {
+                    break;
+                };
+                for _ in 0..free {
+                    helper.request_token();
+                }
+                let deadline = std::time::Instant::now() + TOKEN_WAIT;
+                while tokens.len() < wanted {
+                    let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                    match receiver.recv_timeout(left) {
+                        Ok(Ok(token)) => tokens.push(token),
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                // Dropping the helper cancels the requests still pending; a token it took meanwhile is one all the
+                // same, and one past `wanted` goes back to the jobserver when it is dropped here.
+                drop(helper);
+                tokens.extend(receiver.try_iter().filter_map(Result::ok));
+                tokens.truncate(wanted);
                 break;
             }
             // Fewer threads are a slower build, not a wrong one.
@@ -734,5 +828,33 @@ mod tests {
         assert_eq!(codegen_llvm_library(Path::new("/opt/zrust/bin/zrust-codegen")), Some(expected));
         // A stand-in named without a directory, as the tests' `false`, has no library to read.
         assert_eq!(codegen_llvm_library(Path::new("false")), None);
+    }
+}
+
+#[test]
+#[ignore = "requires ZR_BENCH_DIR naming a built macOS installation"]
+fn identity_cost() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let base = PathBuf::from(std::env::var_os("ZR_BENCH_DIR").unwrap());
+    let files = ["lib/libzrust_shim.dylib", "bin/zrust-codegen", "lib/libzrust_codegen_llvm.dylib"].map(|p| base.join(p));
+    for i in 0..18 {
+        for j in 0..2 {
+            let method = (i + j) % 2;
+            let start = std::time::Instant::now();
+            let mut hasher = DefaultHasher::new();
+            let mut buf = if method == 1 { vec![0; 65536] } else { vec![] };
+            for path in &files {
+                if method == 0 {
+                    std::fs::read(path).unwrap().hash(&mut hasher);
+                } else {
+                    let file = File::open(path).unwrap();
+                    let n = file.metadata().unwrap().len() as usize;
+                    hasher = hash_image(hasher.clone(), file, n, &mut buf).unwrap();
+                }
+            }
+            std::hint::black_box(hasher.finish());
+            println!("digest,{i},{method},{}", start.elapsed().as_nanos());
+        }
     }
 }

@@ -30,6 +30,66 @@ jobs:
       - name: Build, test and smoke-check
         run: mise run ci
 
+      # The existing build supplies the provider under test; don't rebuild it merely to measure the eight tiny fixtures.
+      - name: Native provider fixture baseline
+        run: |
+          report_dir="$RUNNER_TEMP/zrust-backend-audit"
+          status=0
+          mise run bench-backend-audit -- --out "$report_dir" || status=$?
+          if [ -f "$report_dir/report.json" ]; then cat "$report_dir/report.json"; fi
+          if [ "$status" -ne 0 ] && [ -d "$report_dir" ]; then
+            find "$report_dir" -name candidate-build.stderr -exec tail -80 {} \;
+          fi
+          exit "$status"
+
+      # Temporary measured upstream baseline on the native-backend draft only.
+      # Hosted Linux runner, no user-machine workload and no unreviewed source execution.
+      - name: Pinned reviewed upstream Rust UI baseline
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.number == 52
+        timeout-minutes: 8
+        run: |
+          report_dir="$RUNNER_TEMP/zrust-rust-ui-report"
+          checkout_dir="$RUNNER_TEMP/zrust-rust-ui-pinned"
+          status=0
+          # Hosted runners are separate, small ephemeral disks; sparse checkout is bounded.
+          mise run rust-upstream-suite -- --checkout "$checkout_dir" --out "$report_dir" --suite all-inventory --mode both --min-free-gib 4 || status=$?
+          if [ -f "$report_dir/report.json" ]; then cat "$report_dir/report.json"; fi
+          if [ "$status" -ne 0 ] && [ -f "$report_dir/report.json" ]; then
+            # Show only relevant reviewed failed diagnostics; strict capability refusals
+            # already have a distinct result and are not unexpected CI failures.
+            python3 - "$report_dir" <<'PY_LOGS'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          report = json.loads((root / 'report.json').read_text())
+          for index, row in enumerate(report['rows']):
+              for mode in ('stock', 'auto', 'zjit'):
+                  if row[mode]['status'] == 'PASS' or row[mode]['provider'] == 'strict-refused':
+                      continue
+                  folder = root / f"{index:03d}-{pathlib.Path(row['path']).stem}" / mode
+                  for name in ('build.stderr', 'run.stderr'):
+                      file = folder / name
+                      if file.is_file():
+                          print(f"{row['path']} {mode} {name}:\n{file.read_text(errors='replace')[-12000:]}")
+          PY_LOGS
+          fi
+          if { [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; } && [ -f "$report_dir/report.json" ]; then
+            # Native is still incomplete. Preserve strict-refused FAIL rows in the report,
+            # but gate the CI on stock/auto compatibility and any unexpected strict failure.
+            python3 - "$report_dir/report.json" <<'PY_GATE'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert len(report['rows']) == report['selected_cases'] == 46
+          assert report['inventory']['unreviewed_executed'] == 0
+          assert report['inventory']['not_a_test_count']
+          assert all(row['stock']['status'] == row['auto']['status'] == 'PASS' for row in report['rows'])
+          assert all(row['zjit']['status'] == 'PASS' or (row['zjit']['status'] == 'FAIL' and row['zjit']['provider'] == 'strict-refused') for row in report['rows'])
+          PY_GATE
+          else
+            # Missing report is an infrastructure failure even after a zero exit.
+            if [ "$status" -eq 0 ]; then exit 2; fi
+            exit "$status"
+          fi
+
   build-macos:
     name: build (macos-latest)
     runs-on: macos-latest

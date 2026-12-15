@@ -8,6 +8,8 @@ const std = @import("std");
 const build_options = @import("build_options");
 
 const abi = @import("llvm_abi.zig");
+const backend_audit = @import("backend_audit.zig");
+const macho_dylib = @import("macho_dylib.zig");
 const atomics = @import("atomics.zig");
 const codegen = @import("../codegen.zig");
 const zrmir = @import("../zrmir.zig");
@@ -80,15 +82,12 @@ pub fn whyUnavailable() []const u8 {
 }
 
 fn load(io: std.Io, reason: *[]const u8) error{ OutOfMemory, Unavailable }!Library {
+    backend_audit.current.record(.llvm_load);
     const program = std.process.executablePathAlloc(io, forever) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(reason, "cannot tell where zrust-codegen is, to find its LLVM half: {s}", .{@errorName(err)}),
     };
-    const path = try std.fs.path.resolve(forever, &.{
-        std.fs.path.dirname(program) orelse ".",
-        install_dir,
-        build_options.codegen_llvm_library,
-    });
+    const path = try libraryPath(forever, program);
     var opened = std.DynLib.open(path) catch |err| {
         // The loader's own words say which file is missing, the library or one it needs in turn.
         const detail: []const u8 = if (std.c.dlerror()) |text| std.mem.span(text) else @errorName(err);
@@ -111,6 +110,116 @@ fn load(io: std.Io, reason: *[]const u8) error{ OutOfMemory, Unavailable }!Libra
         };
     }
     return .{ .api = api, .path = path, .parallel = api.start() };
+}
+
+/// Where the LLVM half of the executable at `program` is installed.
+fn libraryPath(allocator: std.mem.Allocator, program: []const u8) error{OutOfMemory}![]u8 {
+    return std.fs.path.resolve(allocator, &.{
+        std.fs.path.dirname(program) orelse ".",
+        install_dir,
+        build_options.codegen_llvm_library,
+    });
+}
+
+/// The files that decide what loading the LLVM half would map, found without loading it.
+pub const Foreseen = struct {
+    library: []const u8,
+    /// Each file dyld would try for the libraries the LLVM half needs, in its order: those that are not there as
+    /// well, since one that appears there later is what dyld would map instead.
+    tried: []const []const u8,
+    /// The file dyld would map for each of those libraries, which loading must confirm (`found` in the dyld images).
+    found: []const []const u8,
+};
+
+/// What `get` would load, worked out the way dyld searches `@rpath`. Null where that cannot be told without loading:
+/// outside macOS, an image that is not a thin 64-bit Mach-O, a library none of the run paths has, or a path token
+/// this does not know. The `DYLD_` variables change the search too; the caller leaves them to loading.
+pub fn foresee(arena: std.mem.Allocator, io: std.Io) error{OutOfMemory}!?Foreseen {
+    if (comptime builtin.os.tag != .macos) return null;
+    const program = std.process.executablePathAlloc(io, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const path = try libraryPath(arena, program);
+    const library_dir = std.fs.path.dirname(path) orelse return null;
+    const program_dir = std.fs.path.dirname(program) orelse return null;
+    const half = try commandsOf(arena, io, path) orelse return null;
+    const executable = try commandsOf(arena, io, program) orelse return null;
+
+    var tried: std.ArrayList([]const u8) = .empty;
+    var found: std.ArrayList([]const u8) = .empty;
+    for (half.libraries) |name| {
+        if (std.mem.startsWith(u8, name, "@rpath/")) {
+            const leaf = name["@rpath/".len..];
+            // The run paths of the library first, then those of the executable that opens it.
+            const searches = [_]struct { []const []const u8, []const u8 }{
+                .{ half.rpaths, library_dir },
+                .{ executable.rpaths, program_dir },
+            };
+            const hit = search: for (searches) |entry| {
+                for (entry[0]) |rpath| {
+                    const dir = try expand(arena, rpath, entry[1], program_dir) orelse return null;
+                    const candidate = try std.fs.path.join(arena, &.{ dir, leaf });
+                    try tried.append(arena, candidate);
+                    if (exists(io, candidate)) break :search candidate;
+                }
+            } else return null;
+            try found.append(arena, hit);
+        } else if (name.len > 0 and name[0] == '@') {
+            const resolved = try expand(arena, name, library_dir, program_dir) orelse return null;
+            try tried.append(arena, resolved);
+            if (exists(io, resolved)) try found.append(arena, resolved);
+        } else if (!std.mem.startsWith(u8, name, "/usr/lib/") and !std.mem.startsWith(u8, name, "/System/")) {
+            // The system's own libraries are part of the OS, not of the LLVM half; any other is its own.
+            try tried.append(arena, name);
+            if (exists(io, name)) try found.append(arena, name);
+        }
+    }
+    return .{ .library = path, .tried = tried.items, .found = found.items };
+}
+
+fn exists(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+/// `@loader_path` and `@executable_path` replaced; null for any other token, which dyld may know and this does not.
+fn expand(arena: std.mem.Allocator, path: []const u8, loader_dir: []const u8, program_dir: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (path.len == 0 or path[0] != '@') return path;
+    const tokens = [_]struct { []const u8, []const u8 }{ .{ "@loader_path", loader_dir }, .{ "@executable_path", program_dir } };
+    for (tokens) |token| {
+        if (!std.mem.startsWith(u8, path, token[0])) continue;
+        const rest = path[token[0].len..];
+        if (rest.len != 0 and rest[0] != '/') return null;
+        return try std.mem.concat(arena, u8, &.{ token[1], rest });
+    }
+    return null;
+}
+
+/// The load commands of the image at `path`, read without the rest of it.
+fn commandsOf(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{OutOfMemory}!?macho_dylib.Commands {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var header: [@sizeOf(std.macho.mach_header_64)]u8 = undefined;
+    if ((file.readPositionalAll(io, &header, 0) catch return null) != header.len) return null;
+    const end = (macho_dylib.commandsEnd(&header) catch return null) orelse return null;
+    if (end > 1 << 20) return null;
+    const bytes = try arena.alloc(u8, end);
+    if ((file.readPositionalAll(io, bytes, 0) catch return null) != end) return null;
+    return macho_dylib.read(arena, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Malformed => return null,
+    };
+}
+
+test expand {
+    const arena = std.testing.allocator;
+    const loader = try expand(arena, "@loader_path/../lib", "/a/lib", "/a/bin");
+    defer arena.free(loader.?);
+    try std.testing.expectEqualStrings("/a/lib/../lib", loader.?);
+    try std.testing.expectEqualStrings("/opt/llvm/lib", (try expand(arena, "/opt/llvm/lib", "/a/lib", "/a/bin")).?);
+    try std.testing.expectEqual(null, try expand(arena, "@loader_pathx", "/a/lib", "/a/bin"));
+    try std.testing.expectEqual(null, try expand(arena, "@rpath/x", "/a/lib", "/a/bin"));
 }
 
 /// Refuses a library that says it is anything but the one this program was built with.
@@ -176,6 +285,7 @@ pub fn compile(
     options: codegen.Options,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!void {
+    backend_audit.current.record(.llvm_compile);
     const loaded = try need(io, arena, diagnostic);
     const turn: Turn = .take(io, loaded);
     defer turn.give(io);
@@ -186,6 +296,7 @@ pub fn compile(
         .out_path = .of(path),
         .output = @intFromEnum(options.output),
         .verify = options.verify,
+        .verify_each = options.verify_each,
     }, &message);
     return finish(loaded, arena, status, &message, diagnostic);
 }
@@ -198,6 +309,7 @@ pub fn writeHelpers(
     path: []const u8,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!void {
+    backend_audit.current.record(.llvm_helpers);
     if (!registry.hasTarget()) return codegen.fail(diagnostic, arena, "atomic helpers without a target", .{});
     const loaded = try need(io, arena, diagnostic);
     const turn: Turn = .take(io, loaded);
@@ -215,6 +327,7 @@ pub fn addHelpersOf(
     registry: *atomics.Registry,
     path: []const u8,
 ) error{ OutOfMemory, Unreadable, Unavailable }!usize {
+    backend_audit.current.record(.llvm_inspect);
     const loaded = try get(io);
     const turn: Turn = .take(io, loaded);
     defer turn.give(io);
@@ -231,6 +344,7 @@ pub fn addHelpersOf(
 
 /// The version of the LLVM that is loaded.
 pub fn llvmVersion(io: std.Io) error{Unavailable}!abi.LlvmVersion {
+    backend_audit.current.record(.llvm_version);
     const loaded = try get(io);
     var version: abi.LlvmVersion = .{};
     loaded.api.llvm_version(&version);
