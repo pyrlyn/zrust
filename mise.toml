@@ -157,8 +157,13 @@ description = "Check the Cargo benchmark's isolation and measurements"
 run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
 ]
 
 [tasks.bench-lsp]
 description = "Measure strict rust-analyzer edits through LSP on Apple Silicon"
 run = "python3 -B scripts/bench_lsp.py"
+
+[tasks.bench-cold]
+description = "Measure cold rust-analyzer starts through LSP on Apple Silicon"
+run = "python3 -B scripts/bench_cold.py"

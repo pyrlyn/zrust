@@ -153,6 +153,16 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
+    const cargo_set_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cargo_set.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(cargo_set_tests).step);
+
     // The runner's linker: objects, archives, relocations, thread-locals, unwind info (src/jit/).
     const jit_link_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -304,6 +314,15 @@ pub fn build(b: *std.Build) void {
         cargo_jit.expectExitCode(0);
         b.step("test-cargo-jit", "Check strict Cargo dev launches and optimized release isolation").dependOn(&cargo_jit.step);
         test_step.dependOn(&cargo_jit.step);
+        const cargo_sets = b.addSystemCommand(&.{"sh"});
+        cargo_sets.addFileArg(b.path("tests/support/cargo-sets.sh"));
+        cargo_sets.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cargo_sets.step.dependOn(b.getInstallStep());
+        cargo_sets.has_side_effects = true;
+        cargo_sets.expectStdOutMatch("prepared Cargo sets ok");
+        cargo_sets.expectExitCode(0);
+        b.step("test-cargo-sets", "Check prepared Cargo sets: hits, misses, damage and stale inputs").dependOn(&cargo_sets.step);
+        test_step.dependOn(&cargo_sets.step);
         // Native thread-locals: initial values in every thread, destructors at thread exit.
         test_step.dependOn(addJitModeTest(b, "jit_tls.rs", &.{},
             \\drop 1

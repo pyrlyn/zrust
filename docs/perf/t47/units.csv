@@ -1,0 +1,526 @@
+mode,package,version,kind,start,duration,frontend,codegen
+nightly,allocator-api2,0.2.21,todo,0.31,0.21,0.19,0.02
+nightly,once_cell,1.21.4,todo,0.31,0.15,0.13,0.02
+nightly,unicode-ident,1.0.27,todo,0.31,0.08,0.06,0.02
+nightly,libc,0.2.191,todo build-script,0.31,0.43,,
+nightly,quote,1.0.45,todo build-script,0.31,0.4,,
+nightly,autocfg,1.5.1,todo,0.31,0.2,0.12,0.08
+nightly,pin-project-lite,0.2.17,todo,0.31,0.07,0.05,0.02
+nightly,stable_deref_trait,1.2.1,todo,0.31,0.08,0.06,0.02
+nightly,scopeguard,1.2.0,todo,0.31,0.08,0.06,0.02
+nightly,smallvec,1.16.6,todo,0.31,0.13,0.11,0.02
+nightly,equivalent,1.0.2,todo,0.31,0.06,0.05,0.01
+nightly,foldhash,0.2.0,todo,0.31,0.11,0.08,0.03
+nightly,serde_core,1.0.228,todo build-script,0.31,0.4,,
+nightly,proc-macro2,1.0.106,todo build-script,0.31,0.41,,
+nightly,serde,1.0.228,todo build-script,0.31,0.55,,
+nightly,crossbeam-utils,0.8.21,todo build-script,0.31,0.39,,
+nightly,memchr,2.8.1,todo,0.37,0.27,0.2,0.07
+nightly,rayon-core,1.13.0,todo build-script,0.39,0.34,,
+nightly,rustc-hash,2.1.2,todo,0.39,0.08,0.07,0.01
+nightly,either,1.16.0,todo,0.39,0.13,0.11,0.02
+nightly,thin-vec,0.2.18,todo,0.39,0.16,0.14,0.02
+nightly,portable-atomic,1.13.1,todo build-script,0.43,0.45,,
+nightly,tracing-core,0.1.36,todo,0.45,0.3,0.2,0.1
+nightly,lock_api,0.5.0,todo,0.46,0.2,0.16,0.04
+nightly,camino,1.2.2,todo build-script,0.47,0.41,,
+nightly,memoffset,0.9.1,todo build-script,0.52,0.36,,
+nightly,hashbrown,0.17.1,todo,0.52,0.34,0.31,0.03
+nightly,boxcar,0.2.14,todo,0.52,0.14,0.1,0.04
+nightly,bitflags,2.12.1,todo,0.56,0.14,0.1,0.04
+nightly,cfg-if,1.0.4,todo,0.65,0.08,0.07,0.01
+nightly,salsa-macro-rules,0.28.6,todo,0.66,0.08,0.07,0.01
+nightly,inventory,0.3.24,todo,0.66,0.08,0.07,0.01
+nightly,itertools,0.15.0,todo,0.7,0.88,0.81,0.07
+nightly,quote,1.0.45,run-custom-build build-script (run),0.71,0.13,,
+nightly,crossbeam-utils,0.8.21,run-custom-build build-script (run),0.71,0.09,,
+nightly,serde_core,1.0.228,run-custom-build build-script (run),0.71,0.12,,
+nightly,proc-macro2,1.0.106,run-custom-build build-script (run),0.72,0.18,,
+nightly,jod-thread,1.0.0,todo,0.73,0.06,0.05,0.01
+nightly,rayon-core,1.13.0,run-custom-build build-script (run),0.73,0.08,,
+nightly,hashbrown,0.14.5,todo,0.74,0.35,0.31,0.04
+nightly,text-size,1.1.1,todo,0.74,0.1,0.06,0.04
+nightly,unicode-properties,0.1.5,todo,0.75,0.11,0.08,0.03
+nightly,libc,0.2.191,run-custom-build build-script (run),0.75,0.13,,
+nightly,fst,0.4.7,todo build-script,0.78,0.38,,
+nightly,crossbeam-utils,0.8.21,todo,0.8,0.35,0.25,0.1
+nightly,nohash-hasher,0.2.0,todo,0.81,0.09,0.08,0.01
+nightly,serde_core,1.0.228,todo,0.84,1.06,0.99,0.07
+nightly,hashlink,0.12.0,todo,0.84,0.2,0.15,0.05
+nightly,ra-ap-rustc_lexer,0.180.0,todo,0.85,0.19,0.1,0.09
+nightly,rustc-literal-escaper,0.0.8,todo,0.85,0.08,0.07,0.01
+nightly,parking_lot_core,0.9.12,todo build-script,0.86,0.4,,
+nightly,libc,0.2.191,todo,0.87,0.55,0.5,0.05
+nightly,serde,1.0.228,run-custom-build build-script (run),0.87,0.11,,
+nightly,memoffset,0.9.1,run-custom-build build-script (run),0.88,0.19,,
+nightly,camino,1.2.2,run-custom-build build-script (run),0.88,0.11,,
+nightly,portable-atomic,1.13.1,run-custom-build build-script (run),0.88,0.12,,
+nightly,proc-macro2,1.0.106,todo,0.9,0.36,0.23,0.13
+nightly,drop_bomb,0.1.5,todo,0.9,0.09,0.05,0.04
+nightly,winnow,0.7.15,todo,0.94,0.88,0.82,0.06
+nightly,rustc-hash,1.1.0,todo,0.98,0.1,0.08,0.02
+nightly,arrayvec,0.7.6,todo,0.98,0.16,0.13,0.03
+nightly,countme,3.0.1,todo,0.99,0.13,0.08,0.05
+nightly,portable-atomic,1.13.1,todo,1.0,0.24,0.22,0.02
+nightly,edition,0.0.0,todo,1.05,0.19,0.08,0.11
+nightly,lock_api,0.4.14,todo,1.05,0.17,0.14,0.03
+nightly,crossbeam-epoch,0.9.18,todo,1.07,0.2,0.15,0.05
+nightly,memoffset,0.9.1,todo,1.08,0.09,0.07,0.02
+nightly,crossbeam-queue,0.3.12,todo,1.09,0.13,0.1,0.03
+nightly,crossbeam-channel,0.5.15,todo,1.12,0.29,0.22,0.07
+nightly,smol_str,0.3.6,todo,1.15,0.23,0.13,0.1
+nightly,quote,1.0.45,todo,1.15,0.18,0.14,0.04
+nightly,fst,0.4.7,run-custom-build build-script (run),1.17,0.08,,
+nightly,intrusive-collections,0.10.1,todo,1.17,0.26,0.24,0.02
+nightly,rowan,0.18.0-alpha.2,todo,1.22,2.17,0.42,1.75
+nightly,la-arena,0.3.1,todo,1.22,0.16,0.12,0.04
+nightly,crossbeam-deque,0.8.6,todo,1.24,0.14,0.11,0.03
+nightly,log,0.4.31,todo,1.24,0.13,0.1,0.03
+nightly,fst,0.4.7,todo,1.25,0.34,0.25,0.09
+nightly,parking_lot_core,0.9.12,run-custom-build build-script (run),1.26,0.09,,
+nightly,itoa,1.0.18,todo,1.26,0.15,0.1,0.05
+nightly,zmij,1.0.21,todo build-script,1.28,0.37,,
+nightly,syn,2.0.117,todo,1.33,2.21,1.63,0.58
+nightly,syn,3.0.3,todo,1.35,2.16,1.57,0.59
+nightly,parking_lot_core,0.10.0,todo,1.38,0.2,0.12,0.08
+nightly,rayon-core,1.13.0,todo,1.38,0.39,0.26,0.13
+nightly,parking_lot_core,0.9.12,todo,1.38,0.19,0.13,0.06
+nightly,rustc-stable-hash,0.1.2,todo,1.39,0.11,0.09,0.02
+nightly,rustc_apfloat,0.2.3+llvm-462a31f5a5ab,todo build-script,1.41,0.34,,
+nightly,serde_json,1.0.150,todo build-script,1.41,0.32,,
+nightly,cov-mark,2.2.0,todo,1.43,0.15,0.08,0.07
+nightly,powerfmt,0.2.0,todo,1.43,0.15,0.1,0.05
+nightly,parking_lot,0.13.0,todo,1.5,0.22,0.14,0.08
+nightly,dashmap,6.2.1,todo,1.57,0.24,0.2,0.04
+nightly,ra-ap-rustc_hashes,0.166.0,todo,1.57,0.09,0.06,0.03
+nightly,ena,0.14.4,todo,1.58,0.15,0.13,0.02
+nightly,deranged,0.5.8,todo,1.58,0.5,0.46,0.04
+nightly,num_threads,0.1.7,todo,1.58,0.1,0.07,0.03
+nightly,num-conv,0.2.2,todo,1.59,0.13,0.09,0.04
+nightly,rayon,1.12.0,todo,1.65,1.21,1.11,0.1
+nightly,zmij,1.0.21,run-custom-build build-script (run),1.66,0.12,,
+nightly,ra-ap-rustc_ast_ir,0.166.0,todo,1.68,0.09,0.07,0.02
+nightly,lazy_static,1.5.0,todo,1.72,0.07,0.06,0.01
+nightly,time-core,0.1.8,todo,1.72,0.09,0.08,0.01
+nightly,tracing-log,0.2.0,todo,1.73,0.14,0.09,0.05
+nightly,serde_json,1.0.150,run-custom-build build-script (run),1.73,0.09,,
+nightly,rustc_apfloat,0.2.3+llvm-462a31f5a5ab,run-custom-build build-script (run),1.75,0.08,,
+nightly,foldhash,0.1.5,todo,1.77,0.1,0.07,0.03
+nightly,thread_local,1.1.9,todo,1.77,0.15,0.11,0.04
+nightly,zmij,1.0.21,todo,1.78,0.18,0.13,0.05
+nightly,sharded-slab,0.1.7,todo,1.79,0.31,0.27,0.04
+nightly,nu-ansi-term,0.50.3,todo,1.82,0.21,0.13,0.08
+nightly,ra-ap-rustc_parse_format,0.180.0,todo,1.82,0.24,0.13,0.11
+nightly,oorandom,11.1.5,todo,1.82,0.1,0.07,0.03
+nightly,fixedbitset,0.5.7,todo,1.82,0.2,0.12,0.08
+nightly,indexmap,2.14.0,todo,1.83,0.43,0.41,0.02
+nightly,semver,1.0.28,todo,1.87,0.2,0.14,0.06
+nightly,camino,1.2.2,todo,1.87,0.22,0.16,0.06
+nightly,rustc_apfloat,0.2.3+llvm-462a31f5a5ab,todo,1.9,0.3,0.25,0.05
+nightly,hashbrown,0.15.5,todo,1.92,0.34,0.3,0.04
+nightly,writeable,0.6.3,todo,1.93,0.15,0.11,0.04
+nightly,profile,0.0.0,todo,1.96,0.25,0.11,0.14
+nightly,typed-arena,2.0.2,todo,2.03,0.1,0.07,0.03
+nightly,dissimilar,1.0.11,todo,2.03,0.65,0.13,0.52
+nightly,paths,0.0.0,todo,2.06,0.2,0.1,0.1
+nightly,litemap,0.8.2,todo,2.08,0.13,0.11,0.02
+nightly,time,0.3.47,todo,2.08,0.65,0.51,0.14
+nightly,thiserror,2.0.18,todo build-script,2.08,0.46,,
+nightly,utf8_iter,1.0.4,todo,2.09,0.11,0.08,0.03
+nightly,icu_normalizer_data,2.2.0,todo build-script,2.1,0.3,,
+nightly,icu_properties_data,2.2.0,todo build-script,2.13,0.42,,
+nightly,line-index,0.1.2,todo,2.19,0.19,0.1,0.09
+nightly,thiserror,1.0.69,todo build-script,2.2,0.36,,
+nightly,pulldown-cmark,0.9.6,todo build-script,2.21,0.34,,
+nightly,objc2-core-foundation,0.3.2,todo,2.21,0.35,0.31,0.04
+nightly,anyhow,1.0.102,todo build-script,2.26,0.45,,
+nightly,serde_json,1.0.150,todo,2.26,0.73,0.44,0.29
+nightly,petgraph,0.8.3,todo,2.26,0.91,0.81,0.1
+nightly,percent-encoding,2.3.2,todo,2.39,0.15,0.09,0.06
+nightly,icu_normalizer_data,2.2.0,run-custom-build build-script (run),2.4,0.09,,
+nightly,icu_normalizer_data,2.2.0,todo,2.49,0.09,0.06,0.03
+nightly,cfg_aliases,0.2.1,todo,2.54,0.05,0.05,0.0
+nightly,icu_properties_data,2.2.0,run-custom-build build-script (run),2.54,0.08,,
+nightly,thiserror,2.0.18,run-custom-build build-script (run),2.54,0.18,,
+nightly,winnow,1.0.3,todo,2.55,0.2,0.17,0.03
+nightly,same-file,1.0.6,todo,2.55,0.13,0.06,0.07
+nightly,thiserror,1.0.69,run-custom-build build-script (run),2.56,0.16,,
+nightly,pulldown-cmark,0.9.6,run-custom-build build-script (run),2.58,0.08,,
+nightly,tracing-subscriber,0.3.23,todo,2.6,0.86,0.57,0.29
+nightly,icu_properties_data,2.2.0,todo,2.63,0.16,0.14,0.02
+nightly,walkdir,2.5.0,todo,2.66,0.2,0.11,0.09
+nightly,nix,0.31.3,todo build-script,2.68,0.48,,
+nightly,objc2-core-services,0.3.2,todo,2.69,0.08,0.07,0.01
+nightly,anyhow,1.0.102,run-custom-build build-script (run),2.71,0.17,,
+nightly,form_urlencoded,1.2.2,todo,2.72,0.14,0.08,0.06
+nightly,toolchain,0.0.0,todo,2.72,0.24,0.09,0.15
+nightly,toml_parser,1.1.2+spec-1.1.0,todo,2.73,0.39,0.24,0.15
+nightly,toml_datetime,1.1.1+spec-1.1.0,todo,2.76,0.2,0.13,0.07
+nightly,cargo-platform,0.3.3,todo,2.77,0.18,0.13,0.05
+nightly,serde_spanned,1.1.1,todo,2.79,0.13,0.09,0.04
+nightly,protobuf,3.7.2,todo build-script,2.86,0.48,,
+nightly,notify-types,2.1.0,todo,2.86,0.19,0.13,0.06
+nightly,toml_writer,1.1.1+spec-1.1.0,todo,2.87,0.17,0.13,0.04
+nightly,unicase,2.9.0,todo,2.89,0.15,0.1,0.05
+nightly,synstructure,0.14.0,todo,2.92,0.34,0.19,0.15
+nightly,anyhow,1.0.102,todo,2.96,0.22,0.15,0.07
+nightly,rust-analyzer,0.0.0,todo build-script,2.96,0.58,,
+nightly,option-ext,0.2.0,todo,2.96,0.08,0.07,0.01
+nightly,synstructure,0.13.2,todo,2.99,0.35,0.19,0.16
+nightly,pulldown-cmark,0.9.6,todo,3.04,0.53,0.42,0.11
+nightly,notify,8.2.1,todo,3.04,0.47,0.26,0.21
+nightly,toml,1.1.2+spec-1.1.0,todo,3.04,0.71,0.47,0.24
+nightly,dirs-sys,0.5.0,todo,3.05,0.12,0.08,0.04
+nightly,xflags-macros,0.3.2,todo,3.12,0.59,,
+nightly,nix,0.31.3,run-custom-build build-script (run),3.15,0.08,,
+nightly,dot,0.1.4,todo,3.17,0.17,0.1,0.07
+nightly,tracing-tree,0.4.1,todo,3.17,0.19,0.14,0.05
+nightly,dirs,6.0.0,todo,3.18,0.12,0.07,0.05
+nightly,nix,0.31.3,todo,3.23,0.73,0.56,0.17
+nightly,num_cpus,1.17.0,todo,3.26,0.1,0.08,0.02
+nightly,tenthash,1.1.0,todo,3.3,0.09,0.07,0.02
+nightly,protobuf,3.7.2,run-custom-build build-script (run),3.34,0.08,,
+nightly,base64,0.22.1,todo,3.34,0.2,0.16,0.04
+nightly,pulldown-cmark-to-cmark,10.0.4,todo,3.46,0.14,0.12,0.02
+nightly,salsa-macros,0.28.6,todo,3.51,0.92,,
+nightly,macros,0.0.0,todo,3.51,0.78,,
+nightly,tracing-attributes,0.1.31,todo,3.54,0.78,,
+nightly,zerofrom-derive,0.1.7,todo,3.54,0.78,,
+nightly,serde_derive,1.0.228,todo,3.54,1.05,,
+nightly,derive-where,1.6.1,todo,3.55,0.78,,
+nightly,yoke-derive,0.8.2,todo,3.55,0.77,,
+nightly,ra-ap-rustc_index_macros,0.166.0,todo,3.55,0.5,,
+nightly,zerovec-derive,0.11.3,todo,3.57,0.73,,
+nightly,ra-ap-rustc_type_ir_macros,0.166.0,todo,3.57,0.55,,
+nightly,displaydoc,0.2.6,todo,3.59,0.66,,
+nightly,thiserror-impl,2.0.18,todo,3.6,0.75,,
+nightly,thiserror-impl,1.0.69,todo,3.62,0.73,,
+nightly,xflags,0.3.2,todo,3.71,0.23,0.18,0.05
+nightly,rust-analyzer,0.0.0,run-custom-build build-script (run),3.75,0.13,,
+nightly,ra-ap-rustc_index,0.166.0,todo,4.05,0.31,0.31,0.0
+nightly,tracing,0.1.44,todo,4.32,0.21,0.19,0.02
+nightly,zerofrom,0.1.8,todo,4.32,0.17,0.17,0.0
+nightly,thiserror,1.0.69,todo,4.35,0.16,0.16,0.0
+nightly,thiserror,2.0.18,todo,4.35,0.16,0.16,0.0
+nightly,yoke,0.8.3,todo,4.49,0.19,0.18,0.01
+nightly,cobs,0.3.0,todo,4.5,0.08,0.06,0.02
+nightly,protobuf-support,3.7.2,todo,4.5,0.15,0.11,0.04
+nightly,ra-ap-rustc_pattern_analysis,0.166.0,todo,4.51,0.18,0.16,0.02
+nightly,process-wrap,9.1.0,todo,4.51,0.15,0.11,0.04
+nightly,ra-ap-rustc_abi,0.166.0,todo,4.51,0.25,0.21,0.04
+nightly,serde,1.0.228,todo,4.58,0.37,0.3,0.07
+nightly,protobuf,3.7.2,todo,4.61,1.66,1.05,0.61
+nightly,zerovec,0.11.6,todo,4.67,0.3,0.28,0.02
+nightly,zerotrie,0.2.4,todo,4.67,0.22,0.19,0.03
+nightly,ra-ap-rustc_type_ir,0.166.0,todo,4.72,1.4,1.25,0.15
+nightly,lsp-server,0.7.9,todo,4.89,0.25,0.16,0.09
+nightly,postcard,1.1.3,todo,4.89,0.13,0.12,0.01
+nightly,triomphe,0.1.15,todo,4.89,0.11,0.09,0.02
+nightly,cargo_metadata,0.23.1,todo,4.89,0.45,0.36,0.09
+nightly,potential_utf,0.1.5,todo,4.95,0.08,0.06,0.02
+nightly,tinystr,0.8.3,todo,4.95,0.09,0.07,0.02
+nightly,salsa,0.28.6,todo,4.98,1.89,0.95,0.94
+nightly,intern,0.0.0,todo,4.98,1.71,0.66,1.05
+nightly,icu_collections,2.2.0,todo,5.01,0.19,0.14,0.05
+nightly,icu_locale_core,2.2.0,todo,5.02,0.35,0.29,0.06
+nightly,icu_provider,2.2.0,todo,5.31,0.14,0.1,0.04
+nightly,icu_normalizer,2.2.0,todo,5.42,0.19,0.14,0.05
+nightly,icu_properties,2.2.0,todo,5.42,0.45,0.33,0.12
+nightly,scip,0.7.1,todo,5.66,0.55,0.29,0.26
+nightly,idna_adapter,1.2.2,todo,5.79,0.1,0.08,0.02
+nightly,idna,1.1.0,todo,5.87,0.35,0.17,0.18
+nightly,stdx,0.0.0,todo,5.93,0.94,0.39,0.55
+nightly,ra-ap-rustc_next_trait_solver,0.166.0,todo,5.97,0.97,0.96,0.01
+nightly,url,2.5.8,todo,6.07,0.31,0.25,0.06
+nightly,gen-lsp-types,0.11.0,todo,6.31,3.19,3.11,0.08
+nightly,parser,0.0.0,todo,6.32,0.59,0.35,0.24
+nightly,vfs,0.0.0,todo,6.32,0.59,0.25,0.34
+nightly,test-utils,0.0.0,todo,6.32,0.56,0.2,0.36
+nightly,syntax,0.0.0,todo,6.68,1.52,1.01,0.51
+nightly,vfs-notify,0.0.0,todo,6.69,0.38,0.22,0.16
+nightly,span,0.0.0,todo,7.69,0.48,0.25,0.23
+nightly,tt,0.0.0,todo,7.95,0.33,0.21,0.12
+nightly,syntax-bridge,0.0.0,todo,8.16,0.25,0.14,0.11
+nightly,cfg,0.0.0,todo,8.16,0.28,0.16,0.12
+nightly,proc-macro-api,0.0.0,todo,8.16,0.8,0.53,0.27
+nightly,mbe,0.0.0,todo,8.31,0.39,0.26,0.13
+nightly,base-db,0.0.0,todo,8.32,0.8,0.45,0.35
+nightly,project-model,0.0.0,todo,8.78,1.28,0.79,0.49
+nightly,hir-expand,0.0.0,todo,8.78,1.47,0.9,0.57
+nightly,test-fixture,0.0.0,todo,9.68,0.28,0.15,0.13
+nightly,hir-def,0.0.0,todo,9.68,5.29,3.36,1.93
+nightly,hir-ty,0.0.0,todo,13.04,9.69,6.3,3.39
+nightly,hir-ide,0.0.0,todo,19.34,1.02,0.65,0.37
+nightly,hir,0.0.0,todo,19.99,2.45,1.72,0.73
+nightly,ide-db,0.0.0,todo,21.71,2.14,1.34,0.8
+nightly,ide-diagnostics,0.0.0,todo,23.04,1.16,0.72,0.44
+nightly,ide-ssr,0.0.0,todo,23.04,0.6,0.37,0.23
+nightly,load-cargo,0.0.0,todo,23.04,0.57,0.31,0.26
+nightly,ide-completion,0.0.0,todo,23.04,1.84,1.25,0.59
+nightly,ide-assists,0.0.0,todo,23.04,4.07,2.6,1.47
+nightly,ide,0.0.0,todo,25.65,2.58,1.68,0.9
+nightly,rust-analyzer,0.0.0,todo,27.32,5.35,3.42,1.93
+nightly,rust-analyzer,0.0.0,"todo rust-analyzer ""bin""",32.68,1.45,,
+jit,libc,0.2.191,todo build-script,0.39,0.45,,
+jit,proc-macro2,1.0.106,todo build-script,0.39,0.45,,
+jit,quote,1.0.45,todo build-script,0.39,0.45,,
+jit,unicode-ident,1.0.27,todo,0.39,0.1,0.07,0.03
+jit,serde_core,1.0.228,todo build-script,0.39,0.44,,
+jit,stable_deref_trait,1.2.1,todo,0.39,0.09,0.07,0.02
+jit,once_cell,1.21.4,todo,0.4,0.17,0.12,0.05
+jit,pin-project-lite,0.2.17,todo,0.4,0.09,0.06,0.03
+jit,foldhash,0.2.0,todo,0.4,0.14,0.08,0.06
+jit,equivalent,1.0.2,todo,0.4,0.1,0.06,0.04
+jit,smallvec,1.16.6,todo,0.4,0.17,0.13,0.04
+jit,crossbeam-utils,0.8.21,todo build-script,0.4,0.43,,
+jit,allocator-api2,0.2.21,todo,0.4,0.23,0.2,0.03
+jit,serde,1.0.228,todo build-script,0.4,0.43,,
+jit,memchr,2.8.1,todo,0.4,0.28,0.23,0.05
+jit,scopeguard,1.2.0,todo,0.4,0.1,0.07,0.03
+jit,autocfg,1.5.1,todo,0.48,0.19,0.13,0.06
+jit,rustc-hash,2.1.2,todo,0.49,0.11,0.09,0.02
+jit,either,1.16.0,todo,0.5,0.17,0.13,0.04
+jit,portable-atomic,1.13.1,todo build-script,0.5,0.42,,
+jit,rayon-core,1.13.0,todo build-script,0.5,0.35,,
+jit,tracing-core,0.1.36,todo,0.54,0.32,0.23,0.09
+jit,lock_api,0.5.0,todo,0.57,0.19,0.17,0.02
+jit,thin-vec,0.2.18,todo,0.57,0.17,0.15,0.02
+jit,camino,1.2.2,todo build-script,0.6,0.34,,
+jit,hashbrown,0.17.1,todo,0.63,0.35,0.34,0.01
+jit,bitflags,2.12.1,todo,0.67,0.18,0.12,0.06
+jit,inventory,0.3.24,todo,0.68,0.09,0.06,0.03
+jit,memoffset,0.9.1,todo build-script,0.68,0.28,,
+jit,boxcar,0.2.14,todo,0.74,0.14,0.13,0.01
+jit,salsa-macro-rules,0.28.6,todo,0.76,0.11,0.09,0.02
+jit,cfg-if,1.0.4,todo,0.78,0.1,0.08,0.02
+jit,serde,1.0.228,run-custom-build build-script (run),0.83,0.39,,
+jit,crossbeam-utils,0.8.21,run-custom-build build-script (run),0.83,0.57,,
+jit,serde_core,1.0.228,run-custom-build build-script (run),0.84,0.58,,
+jit,proc-macro2,1.0.106,run-custom-build build-script (run),0.84,0.7,,
+jit,rayon-core,1.13.0,run-custom-build build-script (run),0.85,0.35,,
+jit,quote,1.0.45,run-custom-build build-script (run),0.85,0.37,,
+jit,libc,0.2.191,run-custom-build build-script (run),0.85,0.38,,
+jit,itertools,0.15.0,todo,0.85,0.81,0.75,0.06
+jit,jod-thread,1.0.0,todo,0.86,0.08,0.06,0.02
+jit,hashbrown,0.14.5,todo,0.88,0.31,0.28,0.03
+jit,text-size,1.1.1,todo,0.88,0.08,0.07,0.01
+jit,unicode-ident,1.0.27,todo,0.88,0.07,0.06,0.01
+jit,portable-atomic,1.13.1,run-custom-build build-script (run),0.92,0.31,,
+jit,camino,1.2.2,run-custom-build build-script (run),0.94,0.52,,
+jit,fst,0.4.7,todo build-script,0.94,0.2,,
+jit,unicode-properties,0.1.5,todo,0.95,0.1,0.08,0.02
+jit,memoffset,0.9.1,run-custom-build build-script (run),0.95,0.55,,
+jit,rustc-literal-escaper,0.0.8,todo,0.96,0.07,0.06,0.01
+jit,hashlink,0.12.0,todo,0.98,0.15,0.14,0.01
+jit,parking_lot_core,0.9.12,todo build-script,1.02,0.18,,
+jit,ra-ap-rustc_lexer,0.180.0,todo,1.04,0.12,0.09,0.03
+jit,fst,0.4.7,run-custom-build build-script (run),1.13,0.18,,
+jit,nohash-hasher,0.2.0,todo,1.13,0.07,0.05,0.02
+jit,winnow,0.7.15,todo,1.16,0.84,0.78,0.06
+jit,rustc-hash,1.1.0,todo,1.19,0.06,0.05,0.01
+jit,countme,3.0.1,todo,1.2,0.08,0.06,0.02
+jit,edition,0.0.0,todo,1.2,0.1,0.06,0.04
+jit,parking_lot_core,0.9.12,run-custom-build build-script (run),1.21,0.2,,
+jit,drop_bomb,0.1.5,todo,1.22,0.06,0.05,0.01
+jit,libc,0.2.191,todo,1.22,0.56,0.48,0.08
+jit,arrayvec,0.7.6,todo,1.22,0.11,0.1,0.01
+jit,portable-atomic,1.13.1,todo,1.23,0.21,0.18,0.03
+jit,lock_api,0.4.14,todo,1.25,0.16,0.11,0.05
+jit,la-arena,0.3.1,todo,1.28,0.09,0.08,0.01
+jit,smol_str,0.3.6,todo,1.28,0.16,0.11,0.05
+jit,log,0.4.31,todo,1.29,0.13,0.08,0.05
+jit,fst,0.4.7,todo,1.32,0.28,0.23,0.05
+jit,itoa,1.0.18,todo,1.33,0.11,0.07,0.04
+jit,zmij,1.0.21,todo build-script,1.37,0.33,,
+jit,crossbeam-utils,0.8.21,todo,1.4,0.26,0.21,0.05
+jit,rustc-stable-hash,0.1.2,todo,1.41,0.16,0.09,0.07
+jit,serde_json,1.0.150,todo build-script,1.41,0.36,,
+jit,serde_core,1.0.228,todo,1.42,1.09,1.02,0.07
+jit,rustc_apfloat,0.2.3+llvm-462a31f5a5ab,todo build-script,1.42,0.35,,
+jit,powerfmt,0.2.0,todo,1.44,0.16,0.1,0.06
+jit,ena,0.14.4,todo,1.44,0.16,0.12,0.04
+jit,cov-mark,2.2.0,todo,1.44,0.12,0.09,0.03
+jit,num-conv,0.2.2,todo,1.46,0.12,0.08,0.04
+jit,memoffset,0.9.1,todo,1.5,0.08,0.06,0.02
+jit,proc-macro2,1.0.106,todo,1.55,0.29,0.22,0.07
+jit,ra-ap-rustc_hashes,0.166.0,todo,1.56,0.09,0.07,0.02
+jit,intrusive-collections,0.10.1,todo,1.57,0.25,0.22,0.03
+jit,deranged,0.5.8,todo,1.59,0.48,0.44,0.04
+jit,ra-ap-rustc_ast_ir,0.166.0,todo,1.59,0.13,0.09,0.04
+jit,rowan,0.18.0-alpha.2,todo,1.59,0.54,0.4,0.14
+jit,lazy_static,1.5.0,todo,1.6,0.1,0.07,0.03
+jit,time-core,0.1.8,todo,1.6,0.13,0.11,0.02
+jit,crossbeam-epoch,0.9.18,todo,1.66,0.21,0.16,0.05
+jit,crossbeam-queue,0.3.12,todo,1.66,0.12,0.1,0.02
+jit,crossbeam-channel,0.5.15,todo,1.66,0.27,0.24,0.03
+jit,zmij,1.0.21,run-custom-build build-script (run),1.7,0.23,,
+jit,sharded-slab,0.1.7,todo,1.71,0.3,0.26,0.04
+jit,parking_lot_core,0.10.0,todo,1.72,0.18,0.13,0.05
+jit,parking_lot_core,0.9.12,todo,1.74,0.17,0.12,0.05
+jit,quote,1.0.45,todo,1.77,0.15,0.11,0.04
+jit,serde_json,1.0.150,run-custom-build build-script (run),1.78,0.19,,
+jit,num_threads,0.1.7,todo,1.78,0.08,0.06,0.02
+jit,rustc_apfloat,0.2.3+llvm-462a31f5a5ab,run-custom-build build-script (run),1.78,0.2,,
+jit,tracing-log,0.2.0,todo,1.81,0.12,0.09,0.03
+jit,crossbeam-deque,0.8.6,todo,1.84,0.13,0.09,0.04
+jit,parking_lot,0.13.0,todo,1.86,0.22,0.13,0.09
+jit,dashmap,6.2.1,todo,1.86,0.26,0.18,0.08
+jit,syn,2.0.117,todo,1.89,1.94,1.64,0.3
+jit,syn,3.0.3,todo,1.9,1.85,1.53,0.32
+jit,thread_local,1.1.9,todo,1.92,0.19,0.1,0.09
+jit,zmij,1.0.21,todo,1.93,0.19,0.13,0.06
+jit,foldhash,0.1.5,todo,1.93,0.15,0.09,0.06
+jit,rayon-core,1.13.0,todo,1.94,0.38,0.29,0.09
+jit,ra-ap-rustc_parse_format,0.180.0,todo,1.96,0.19,0.13,0.06
+jit,nu-ansi-term,0.50.3,todo,1.97,0.17,0.13,0.04
+jit,rustc_apfloat,0.2.3+llvm-462a31f5a5ab,todo,1.99,0.34,0.25,0.09
+jit,fixedbitset,0.5.7,todo,2.0,0.21,0.14,0.07
+jit,oorandom,11.1.5,todo,2.0,0.12,0.09,0.03
+jit,time,0.3.47,todo,2.07,0.63,0.54,0.09
+jit,hashbrown,0.15.5,todo,2.08,0.36,0.31,0.05
+jit,litemap,0.8.2,todo,2.09,0.19,0.14,0.05
+jit,dissimilar,1.0.11,todo,2.12,0.2,0.14,0.06
+jit,writeable,0.6.3,todo,2.12,0.17,0.13,0.04
+jit,profile,0.0.0,todo,2.12,0.25,0.09,0.16
+jit,typed-arena,2.0.2,todo,2.13,0.14,0.09,0.05
+jit,icu_properties_data,2.2.0,todo build-script,2.13,0.29,,
+jit,thiserror,2.0.18,todo build-script,2.15,0.37,,
+jit,utf8_iter,1.0.4,todo,2.16,0.18,0.1,0.08
+jit,icu_normalizer_data,2.2.0,todo build-script,2.22,0.32,,
+jit,rayon,1.12.0,todo,2.26,1.16,1.11,0.05
+jit,line-index,0.1.2,todo,2.27,0.17,0.1,0.07
+jit,thiserror,1.0.69,todo build-script,2.29,0.37,,
+jit,objc2-core-foundation,0.3.2,todo,2.32,0.37,0.33,0.04
+jit,percent-encoding,2.3.2,todo,2.32,0.13,0.09,0.04
+jit,same-file,1.0.6,todo,2.33,0.12,0.08,0.04
+jit,winnow,1.0.3,todo,2.34,0.23,0.21,0.02
+jit,pulldown-cmark,0.9.6,todo build-script,2.37,0.29,,
+jit,icu_properties_data,2.2.0,run-custom-build build-script (run),2.42,0.2,,
+jit,indexmap,2.14.0,todo,2.44,0.4,0.38,0.02
+jit,semver,1.0.28,todo,2.45,0.26,0.14,0.12
+jit,anyhow,1.0.102,todo build-script,2.45,0.36,,
+jit,camino,1.2.2,todo,2.45,0.26,0.17,0.09
+jit,cfg_aliases,0.2.1,todo,2.51,0.07,0.06,0.01
+jit,thiserror,2.0.18,run-custom-build build-script (run),2.52,0.3,,
+jit,icu_normalizer_data,2.2.0,run-custom-build build-script (run),2.53,0.19,,
+jit,toml_parser,1.1.2+spec-1.1.0,todo,2.57,0.29,0.22,0.07
+jit,nix,0.31.3,todo build-script,2.58,0.38,,
+jit,paths,0.0.0,todo,2.62,0.21,0.1,0.11
+jit,tracing-subscriber,0.3.23,todo,2.66,0.72,0.52,0.2
+jit,icu_properties_data,2.2.0,todo,2.66,0.15,0.11,0.04
+jit,thiserror,1.0.69,run-custom-build build-script (run),2.69,0.28,,
+jit,pulldown-cmark,0.9.6,run-custom-build build-script (run),2.7,0.18,,
+jit,toolchain,0.0.0,todo,2.71,0.17,0.09,0.08
+jit,objc2-core-services,0.3.2,todo,2.71,0.09,0.07,0.02
+jit,icu_normalizer_data,2.2.0,todo,2.73,0.09,0.06,0.03
+jit,toml_datetime,1.1.1+spec-1.1.0,todo,2.8,0.17,0.12,0.05
+jit,serde_spanned,1.1.1,todo,2.81,0.1,0.07,0.03
+jit,cargo-platform,0.3.3,todo,2.82,0.15,0.1,0.05
+jit,form_urlencoded,1.2.2,todo,2.82,0.11,0.07,0.04
+jit,anyhow,1.0.102,run-custom-build build-script (run),2.82,0.28,,
+jit,serde_json,1.0.150,todo,2.83,0.59,0.48,0.11
+jit,petgraph,0.8.3,todo,2.85,0.84,0.77,0.07
+jit,walkdir,2.5.0,todo,2.86,0.26,0.11,0.15
+jit,notify-types,2.1.0,todo,2.88,0.24,0.13,0.11
+jit,protobuf,3.7.2,todo build-script,2.89,0.32,,
+jit,toml_writer,1.1.1+spec-1.1.0,todo,2.91,0.18,0.12,0.06
+jit,unicase,2.9.0,todo,2.94,0.16,0.1,0.06
+jit,nix,0.31.3,run-custom-build build-script (run),2.96,0.21,,
+jit,option-ext,0.2.0,todo,2.96,0.1,0.07,0.03
+jit,xflags-macros,0.3.2,todo,2.97,0.59,,
+jit,rust-analyzer,0.0.0,todo build-script,2.98,0.57,,
+jit,pulldown-cmark,0.9.6,todo,3.06,0.55,0.42,0.13
+jit,toml,1.1.2+spec-1.1.0,todo,3.09,0.6,0.47,0.13
+jit,anyhow,1.0.102,todo,3.1,0.25,0.15,0.1
+jit,notify,8.2.1,todo,3.1,0.36,0.23,0.13
+jit,dirs-sys,0.5.0,todo,3.12,0.19,0.07,0.12
+jit,dot,0.1.4,todo,3.12,0.22,0.12,0.1
+jit,nix,0.31.3,todo,3.17,0.6,0.54,0.06
+jit,tracing-tree,0.4.1,todo,3.21,0.2,0.15,0.05
+jit,protobuf,3.7.2,run-custom-build build-script (run),3.31,0.22,,
+jit,dirs,6.0.0,todo,3.34,0.11,0.09,0.02
+jit,num_cpus,1.17.0,todo,3.35,0.1,0.08,0.02
+jit,base64,0.22.1,todo,3.38,0.25,0.18,0.07
+jit,tenthash,1.1.0,todo,3.41,0.09,0.06,0.03
+jit,synstructure,0.14.0,todo,3.45,0.31,0.23,0.08
+jit,pulldown-cmark-to-cmark,10.0.4,todo,3.5,0.19,0.16,0.03
+jit,synstructure,0.13.2,todo,3.54,0.27,0.2,0.07
+jit,rust-analyzer,0.0.0,run-custom-build build-script (run),3.55,0.2,,
+jit,xflags,0.3.2,todo,3.56,0.54,0.34,0.2
+jit,salsa-macros,0.28.6,todo,3.75,0.96,,
+jit,macros,0.0.0,todo,3.76,0.74,,
+jit,serde_derive,1.0.228,todo,3.84,1.16,,
+jit,derive-where,1.6.1,todo,3.84,0.73,,
+jit,thiserror-impl,2.0.18,todo,3.84,0.75,,
+jit,ra-ap-rustc_index_macros,0.166.0,todo,3.84,0.54,,
+jit,thiserror-impl,1.0.69,todo,3.84,0.71,,
+jit,zerofrom-derive,0.1.7,todo,3.84,0.65,,
+jit,tracing-attributes,0.1.31,todo,3.84,0.7,,
+jit,displaydoc,0.2.6,todo,3.84,0.52,,
+jit,yoke-derive,0.8.2,todo,3.84,0.67,,
+jit,ra-ap-rustc_type_ir_macros,0.166.0,todo,3.84,0.51,,
+jit,zerovec-derive,0.11.3,todo,3.84,0.76,,
+jit,ra-ap-rustc_index,0.166.0,todo,4.38,0.41,0.4,0.01
+jit,zerofrom,0.1.8,todo,4.5,0.3,0.29,0.01
+jit,tracing,0.1.44,todo,4.54,0.31,0.3,0.01
+jit,thiserror,1.0.69,todo,4.55,0.27,0.26,0.01
+jit,thiserror,2.0.18,todo,4.59,0.27,0.26,0.01
+jit,yoke,0.8.3,todo,4.79,0.29,0.28,0.01
+jit,protobuf-support,3.7.2,todo,4.81,0.16,0.12,0.04
+jit,ra-ap-rustc_abi,0.166.0,todo,4.84,0.24,0.22,0.02
+jit,ra-ap-rustc_pattern_analysis,0.166.0,todo,4.84,0.18,0.17,0.01
+jit,process-wrap,9.1.0,todo,4.86,0.15,0.11,0.04
+jit,cobs,0.3.0,todo,4.86,0.07,0.06,0.01
+jit,protobuf,3.7.2,todo,4.93,1.49,0.98,0.51
+jit,serde,1.0.228,todo,5.0,0.48,0.45,0.03
+jit,ra-ap-rustc_type_ir,0.166.0,todo,5.06,1.49,1.44,0.05
+jit,zerovec,0.11.6,todo,5.07,0.41,0.39,0.02
+jit,zerotrie,0.2.4,todo,5.07,0.34,0.32,0.02
+jit,cargo_metadata,0.23.1,todo,5.45,0.52,0.43,0.09
+jit,postcard,1.1.3,todo,5.45,0.19,0.17,0.02
+jit,lsp-server,0.7.9,todo,5.45,0.32,0.22,0.1
+jit,triomphe,0.1.15,todo,5.45,0.16,0.15,0.01
+jit,potential_utf,0.1.5,todo,5.47,0.09,0.07,0.02
+jit,tinystr,0.8.3,todo,5.47,0.1,0.08,0.02
+jit,icu_collections,2.2.0,todo,5.54,0.21,0.15,0.06
+jit,icu_locale_core,2.2.0,todo,5.55,0.38,0.31,0.07
+jit,salsa,0.28.6,todo,5.6,1.24,1.01,0.23
+jit,intern,0.0.0,todo,5.6,1.7,0.7,1.0
+jit,icu_provider,2.2.0,todo,5.86,0.16,0.14,0.02
+jit,scip,0.7.1,todo,5.91,0.34,0.22,0.12
+jit,icu_properties,2.2.0,todo,6.0,0.41,0.36,0.05
+jit,icu_normalizer,2.2.0,todo,6.0,0.24,0.15,0.09
+jit,idna_adapter,1.2.2,todo,6.36,0.1,0.07,0.03
+jit,idna,1.1.0,todo,6.43,0.22,0.15,0.07
+jit,ra-ap-rustc_next_trait_solver,0.166.0,todo,6.5,0.69,0.66,0.03
+jit,url,2.5.8,todo,6.58,0.26,0.19,0.07
+jit,stdx,0.0.0,todo,6.64,0.45,0.25,0.2
+jit,gen-lsp-types,0.11.0,todo,6.77,3.22,3.12,0.1
+jit,test-utils,0.0.0,todo,6.88,0.37,0.19,0.18
+jit,vfs,0.0.0,todo,6.88,0.38,0.2,0.18
+jit,parser,0.0.0,todo,6.88,0.44,0.28,0.16
+jit,vfs-notify,0.0.0,todo,7.08,0.39,0.2,0.19
+jit,syntax,0.0.0,todo,7.16,1.6,1.02,0.58
+jit,span,0.0.0,todo,8.19,0.56,0.32,0.24
+jit,tt,0.0.0,todo,8.55,0.36,0.23,0.13
+jit,proc-macro-api,0.0.0,todo,8.78,0.88,0.57,0.31
+jit,syntax-bridge,0.0.0,todo,8.78,0.25,0.15,0.1
+jit,cfg,0.0.0,todo,8.78,0.31,0.17,0.14
+jit,mbe,0.0.0,todo,8.94,0.49,0.29,0.2
+jit,base-db,0.0.0,todo,8.97,0.87,0.46,0.41
+jit,hir-expand,0.0.0,todo,9.43,1.68,0.98,0.7
+jit,project-model,0.0.0,todo,9.54,1.36,0.82,0.54
+jit,hir-def,0.0.0,todo,10.75,6.26,3.98,2.28
+jit,test-fixture,0.0.0,todo,10.75,0.31,0.17,0.14
+jit,hir-ty,0.0.0,todo,14.73,12.25,7.84,4.41
+jit,hir-ide,0.0.0,todo,22.57,1.41,0.9,0.51
+jit,hir,0.0.0,todo,23.98,3.48,2.54,0.94
+jit,ide-db,0.0.0,todo,26.59,2.41,1.35,1.06
+jit,ide-ssr,0.0.0,todo,27.94,0.7,0.46,0.24
+jit,ide-diagnostics,0.0.0,todo,27.94,1.54,0.87,0.67
+jit,ide-completion,0.0.0,todo,27.94,2.32,1.44,0.88
+jit,ide-assists,0.0.0,todo,27.94,4.87,2.81,2.06
+jit,load-cargo,0.0.0,todo,27.94,0.56,0.36,0.2
+jit,ide,0.0.0,todo,30.75,3.46,2.18,1.28
+jit,rust-analyzer,0.0.0,todo,32.93,6.44,3.93,2.51
+jit,rust-analyzer,0.0.0,"todo rust-analyzer ""bin""",39.37,0.68,,

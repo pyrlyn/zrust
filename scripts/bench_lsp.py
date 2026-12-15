@@ -81,7 +81,9 @@ def install(native, prefix):
         shutil.copy2(prefix / name, native / name)
 
 
-def config(out, mode, native_base=False):
+def config(out, mode, native=None):
+    """The build command of `mode`, its environment and its server. `native` runs the mode through `zrust cargo`."""
+    native = mode == "jit" if native is None else native
     rc = Path(toolchain_rustc(NIGHTLY_TOOLCHAIN))
     cmd = [rc.with_name("cargo"), "build", "--offline", "--locked", "-j16",
            "-p", CONFIG["package"], "--bin", CONFIG["binary"]]
@@ -96,8 +98,7 @@ def config(out, mode, native_base=False):
         tools = out / ("native/bin" if mode == "jit" else "base/bin")
         env.update(RUSTC=str(tools / "zrust-rustc"), ZRUST_RUSTC=str(rc),
                    ZRUST_INCREMENTAL="always", ZRUST_BACKEND="zjit-debug", ZRUST_BACKEND_AUDIT="1")
-    # A native base differs from the candidate only in its installed tools, the runner among them.
-    if mode == "jit" or (mode == "current" and native_base):
+    if native:
         cmd = [tools / "zrust", "cargo", *cmd[1:]]
         target = target / "zrust-*" / TARGET
     return cmd, env, target / "debug" / CONFIG["binary"]
@@ -196,7 +197,8 @@ def main():
     out = args.out.resolve()
     out.mkdir()
     prepare(out, args.checkout, args.prefix, args.base)
-    configs = {m: config(out, m, args.native_base) for m in MODES}
+    # A native base differs from the candidate only in its installed tools, the runner among them.
+    configs = {m: config(out, m, m == "jit" or (m == "current" and args.native_base)) for m in MODES}
     steps = [("cold", 0), ("noop", 0)] + [("body", i) for i in range(1, args.rounds + 1)]
     steps += [("api", 0), ("feature", 0), ("revert", 0)]
     with (out / "rows.csv").open("w") as stream:
