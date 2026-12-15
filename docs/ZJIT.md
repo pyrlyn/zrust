@@ -340,6 +340,43 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   address is rounded up where it is used: kept in a register, it would be live into the function's landing pads,
   which zjit refuses (the unwinder restores only the frame).
 
+## Strict Cargo builds on Apple Silicon
+
+After `mise run build`, run these commands in the Rust workspace. Point
+`zr` at the installed driver. No linker flags need to stay in the shell.
+
+```sh
+zr=/absolute/path/to/zrust/zig-out/bin/zrust
+ZRUST_BACKEND_AUDIT=1 "$zr" cargo run
+"$zr" cargo test --lib --tests
+"$zr" cargo build --release
+"$zr" cargo bench --no-run
+```
+
+The Cargo entry uses the pinned nightly. Dev and test select `zjit-debug`
+for the whole graph and pass an explicit Apple Silicon target. Target
+crates use dynamic std and executable targets use the native runner. Host
+tools keep their normal linker. Standard release and bench use LLVM and
+the ordinary Cargo layout. For custom profiles or cross compilation use
+the lower-level `RUSTC` interface above.
+
+Dev outputs live under `target/zrust-<key>/aarch64-apple-darwin/debug`
+from the invocation directory. Set `CARGO_TARGET_DIR` to change the parent.
+The key includes the target, nightly pin and the paths and contents of the
+driver, shim, code generator and runner. Replacing or moving them starts
+a fresh graph. This isolates host tools too, even if Cargo would have
+declared an existing LLVM crate fresh. Cargo fingerprints flags, features
+and dependencies within that graph. The shim checks the backend identity
+before it takes rustc work products. The default here keeps incremental
+compilation wherever Cargo requests it. `ZRUST_INCREMENTAL` can override it.
+
+Keep the installed tools, archives and launcher's adjacent files available
+when running an output. The runner supports the Mach-O inputs described
+below. Use a clean shell without overrides for the linker or compiler.
+A build script can invoke its own compiler or native tools independently.
+Cargo can replay cached audit lines. Use `ZRUST_CACHE_VERBOSE=<file>` to
+distinguish live shim activity from replay.
+
 ## JIT mode (opt-in)
 
 A test build spends a large part of its time linking: one executable per test file, each with its own copy of the
