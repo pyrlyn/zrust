@@ -1,9 +1,9 @@
 ---
-status: todo
+status: in progress
 priority: P0
 complexity: 5
-readiness: 0%
-agent:
+readiness: 90%
+agent: Claude Code / claude-fable-5-2
 ---
 
 # T47.2. Install verified dependency units into an empty target
