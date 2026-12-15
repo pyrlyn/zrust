@@ -1,0 +1,10 @@
+{
+  "units": 1031,
+  "zjit": 1031,
+  "llvm": 0,
+  "coverage": 100.0,
+  "first_reasons": [],
+  "llvm_crates": [],
+  "incomplete_refusal_units": 0,
+  "orphan_details": 0
+}
