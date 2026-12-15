@@ -294,6 +294,16 @@ pub fn build(b: *std.Build) void {
             \\run again with ["x"]
             \\
         ));
+        const cargo_jit = b.addSystemCommand(&.{"sh"});
+        cargo_jit.addFileArg(b.path("tests/support/cargo-jit.sh"));
+        cargo_jit.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cargo_jit.addFileArg(b.path("tests/zjit-refusals/variadic_call.rs"));
+        cargo_jit.step.dependOn(b.getInstallStep());
+        cargo_jit.has_side_effects = true;
+        cargo_jit.expectStdOutMatch("native Cargo profiles ok");
+        cargo_jit.expectExitCode(0);
+        b.step("test-cargo-jit", "Check strict Cargo dev launches and optimized release isolation").dependOn(&cargo_jit.step);
+        test_step.dependOn(&cargo_jit.step);
         // Native thread-locals: initial values in every thread, destructors at thread exit.
         test_step.dependOn(addJitModeTest(b, "jit_tls.rs", &.{},
             \\drop 1
@@ -1765,6 +1775,17 @@ fn addDebugBackendTests(b: *std.Build, all: *std.Build.Step) void {
     profiles.expectStdOutMatch("profile matrix ok");
     profiles.expectExitCode(0);
     step.dependOn(&profiles.step);
+    if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+        const shared = b.addSystemCommand(&.{"sh"});
+        shared.addFileArg(b.path("tests/support/shared-libtest.sh"));
+        shared.addFileArg(b.graph.path(.install_bin, "zrust"));
+        shared.addFileArg(b.path("scripts/prepare-libtest.sh"));
+        shared.step.dependOn(b.getInstallStep());
+        shared.has_side_effects = true;
+        shared.expectStdOutMatch("shared libtest ok");
+        shared.expectExitCode(0);
+        step.dependOn(&shared.step);
+    }
     const debug = addZrustRustc(b, "refuse a debug unit zjit cannot compile under ZRUST_BACKEND=zjit-debug", variadic_call, &.{"--edition=2024"});
     debug.setEnvironmentVariable("ZRUST_BACKEND", "zjit-debug");
     debug.setEnvironmentVariable("ZRUST_BACKEND_AUDIT", "1");

@@ -132,6 +132,10 @@ description = "What a Cargo target directory is made of (macOS)"
 usage = "mise run target-size -- kinds <target dir>"
 run = "python3 scripts/target_size.py"
 
+[tasks.prepare-libtest]
+description = "Create a fresh target with the pinned shared libtest for strict dev tests (Apple Silicon)"
+run = "sh scripts/prepare-libtest.sh"
+
 [tasks.test-cache-providers]
 description = "Check cold and warm native objects and strict rejection of LLVM fallback entries"
 run = "zig build -j1 test-native-cache-lone test-cache-provider-segregation"
@@ -150,4 +154,11 @@ run = "python3 -B scripts/bench_cargo.py"
 
 [tasks.test-bench-cargo]
 description = "Check the Cargo benchmark's isolation and measurements"
-run = "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py"
+run = [
+    "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
+]
+
+[tasks.bench-lsp]
+description = "Measure strict rust-analyzer edits through LSP on Apple Silicon"
+run = "python3 -B scripts/bench_lsp.py"
