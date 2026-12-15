@@ -55,7 +55,7 @@ Both runners ran the same rust-analyzer build from main `6646f72`, built once
 with `zrust cargo build`. Thirty rounds alternated the order of the runners.
 Each measured `--version` and a fresh headless Vim, server and checked LSP
 document symbol, using the T46 probe (`bench_lsp.probe`). See the
-[rows](runner-launch.csv) and [script](runner_ab.py).
+[rows](runner-launch.csv) and [script](../../../scripts/bench_runner_ab.py).
 
 | Seconds | Old runner p50 / p95 | New runner p50 / p95 |
 | --- | ---: | ---: |
@@ -127,5 +127,6 @@ zig build                                   # the candidate in zig-out
 python3 -B scripts/bench_lsp.py --checkout <rust-analyzer at ab4c80c> --base old --prefix new \
   --native-base --out <new directory> --rounds 20
 # one build, both runners: ra-old and ra-new are `exec <runner> <manifest> "$@"`
-python3 docs/perf/t45/runner_ab.py scripts <dir with ra-old, ra-new and editor/> 30
+python3 -B scripts/bench_runner_ab.py --dir <dir with ra-old, ra-new and editor/> \
+  --version "rust-analyzer 0.0.0" --rounds 30
 ```
