@@ -683,13 +683,15 @@ fn addMultiCrateTests(b: *std.Build, step: *std.Build.Step) void {
         const dep_args = concat(b, pair.dep.args, &.{ "--edition", "2024", "--crate-type", "rlib", "--crate-name", "dep" });
         const dep = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/dep.rs ({s})", .{pair.name}), "tests/multi-crate/dep.rs", dep_args, pair.dep.backend);
         dep.addArg("-o");
-        const rlib = dep.addOutputFileArg("libdep.rlib");
+        // Side-effecting runs may share an output directory even for different --extern inputs.
+        // Give each pair its own library and executable so parallel rustc processes never share temporaries.
+        const rlib = dep.addOutputFileArg(b.fmt("libdep-{d}.rlib", .{index}));
 
         const main = multiCrateCompile(b, stock, b.fmt("build tests/multi-crate/main.rs ({s})", .{pair.name}), "tests/multi-crate/main.rs", concat(b, pair.main.args, &.{ "--edition", "2024" }), pair.main.backend);
         main.addArg("--extern");
         main.addPrefixedFileArg("dep=", rlib);
         main.addArg("-o");
-        const exe = main.addOutputFileArg("main");
+        const exe = main.addOutputFileArg(b.fmt("main-{d}", .{index}));
 
         const run = std.Build.Step.Run.create(b, b.fmt("run tests/multi-crate ({s})", .{pair.name}));
         run.addFileArg(exe);
