@@ -81,7 +81,9 @@ def install(native, prefix):
         shutil.copy2(prefix / name, native / name)
 
 
-def config(out, mode):
+def config(out, mode, native=None):
+    """The build command of `mode`, its environment and its server. `native` runs the mode through `zrust cargo`."""
+    native = mode == "jit" if native is None else native
     rc = Path(toolchain_rustc(NIGHTLY_TOOLCHAIN))
     cmd = [rc.with_name("cargo"), "build", "--offline", "--locked", "-j16",
            "-p", CONFIG["package"], "--bin", CONFIG["binary"]]
@@ -96,7 +98,7 @@ def config(out, mode):
         tools = out / ("native/bin" if mode == "jit" else "base/bin")
         env.update(RUSTC=str(tools / "zrust-rustc"), ZRUST_RUSTC=str(rc),
                    ZRUST_INCREMENTAL="always", ZRUST_BACKEND="zjit-debug", ZRUST_BACKEND_AUDIT="1")
-    if mode == "jit":
+    if native:
         cmd = [tools / "zrust", "cargo", *cmd[1:]]
         target = target / "zrust-*" / TARGET
     return cmd, env, target / "debug" / CONFIG["binary"]
