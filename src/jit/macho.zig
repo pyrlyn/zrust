@@ -120,7 +120,7 @@ fn stringAt(strings: []const u8, offset: u32) []const u8 {
 
 // ---- Archives -----------------------------------------------------------------------------------------------------
 
-const ar_magic = "!<arch>\n";
+pub const ar_magic = "!<arch>\n";
 const header_len = 60;
 
 pub const Member = struct {

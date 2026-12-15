@@ -24,6 +24,9 @@ const c = struct {
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) isize;
     extern "c" fn fstat(fd: c_int, buf: *std.c.Stat) c_int;
+    const O_RDONLY = 0;
+    const PROT_READ = 1;
+    const MAP_PRIVATE = 2;
     /// `RTLD_DEFAULT`: every image the process has loaded.
     const RTLD_DEFAULT: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))));
 };
@@ -61,6 +64,8 @@ const none = std.math.maxInt(u32);
 
 const Global = struct {
     name: [:0]const u8,
+    /// The name's hash in `Linker.by_name` and `Linker.archive_symbols`.
+    hash: u64,
     definition: union(enum) {
         undefined,
         /// A symbol of an object: its index there.
@@ -93,7 +98,173 @@ const Group = enum { text, rodata, eh_frame, data, tdata, tbss, bss };
 /// A section of the image: where each loaded section goes, in the order of its group.
 const Placement = struct { object: u32, section: u32, group: Group };
 
-const Archive = struct { path: []const u8, archive: reader.Archive };
+const Archive = struct {
+    path: []const u8,
+    archive: reader.Archive,
+    /// What its members define, with the hash of each name, indexed once every archive is known.
+    table: []const reader.Definition,
+    hashes: []const u64,
+    /// Its object members, parsed ahead by `addInputs`, by offset.
+    members: []const Member = &.{},
+};
+
+/// An archive member parsed ahead, and the names of its globals.
+const Member = struct { offset: u64, object: Object, names: []const Name };
+
+fn parsedMember(members: []const Member, offset: u64) ?Member {
+    var low: usize = 0;
+    var high = members.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (members[mid].offset == offset) return members[mid];
+        if (members[mid].offset < offset) low = mid + 1 else high = mid;
+    }
+    return null;
+}
+
+/// A global's name and the hash it has in `Linker.by_name` (and `archive_symbols`), worked out before the serial
+/// part of the link looks it up.
+const Name = struct { name: [:0]const u8 = "", hash: u64 = 0 };
+
+/// Looks a key up by the hash it carries, the one the table's own context gives its name.
+const Prehashed = struct {
+    pub fn hash(_: Prehashed, key: anytype) u64 {
+        return key.hash;
+    }
+    pub fn eql(_: Prehashed, key: anytype, stored: []const u8) bool {
+        return std.mem.eql(u8, key.name, stored);
+    }
+};
+
+/// The names `Linker.addParsed` gives the globals of an object: an external symbol's own, "" for any other.
+fn globalNames(allocator: std.mem.Allocator, object: Object) Error![]Name {
+    const names = try allocator.alloc(Name, object.symbols.len);
+    for (object.symbols, names) |symbol, *name| {
+        name.* = .{};
+        const bits = symbol.n_type.bits;
+        if (bits.is_stab != 0 or !bits.ext) continue;
+        const of = object.symbolName(symbol);
+        if (of.len == 0) continue;
+        // The string table ends each name with a 0: the slice's end is one.
+        const terminated = of.ptr[0..of.len :0];
+        name.* = .{ .name = terminated, .hash = std.hash_map.hashString(terminated) };
+    }
+    return names;
+}
+
+fn hashNames(allocator: std.mem.Allocator, table: []const reader.Definition) Error![]u64 {
+    const hashes = try allocator.alloc(u64, table.len);
+    for (table, hashes) |definition, *hash| hash.* = std.hash_map.hashString(definition.name);
+    return hashes;
+}
+
+/// What an archive without a table defines, read from its members.
+fn scanMembers(allocator: std.mem.Allocator, archive: reader.Archive) Error![]reader.Definition {
+    var out: std.ArrayList(reader.Definition) = .empty;
+    var at: ?u64 = 8;
+    while (at) |offset| : (at = archive.next(offset) catch null) {
+        const member = archive.memberAt(offset) catch break;
+        if (!reader.isMachO64(member.bytes)) continue;
+        const object = Object.parse(member.name, member.bytes) catch continue;
+        for (object.symbols) |symbol| {
+            const bits = symbol.n_type.bits;
+            if (bits.is_stab == 0 and bits.ext and (bits.type == .sect or bits.type == .abs))
+                try out.append(allocator, .{ .name = object.symbolName(symbol), .member = offset });
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// An input as the threads of `addInputs` leave it. Anything missing is redone in order, where it fails with its
+/// message.
+const Prepared = struct {
+    bytes: ?[]const u8 = null,
+    object: ?Object = null,
+    names: []const Name = &.{},
+    archive: ?Archive = null,
+};
+
+fn prepare(input: Input, out: *Prepared) void {
+    const allocator = std.heap.smp_allocator;
+    const bytes = mapFile(input.path) orelse return;
+    out.bytes = bytes;
+    switch (input.kind) {
+        .object => {
+            const object = Object.parse(input.path, bytes) catch return;
+            out.names = globalNames(allocator, object) catch return;
+            out.object = object;
+        },
+        .archive => {
+            const archive = reader.Archive.open(bytes) catch return;
+            const listed = archive.symbolTable(allocator) catch return;
+            const table = listed orelse scanMembers(allocator, archive) catch return;
+            const hashes = hashNames(allocator, table) catch return;
+            // Every object member: a program loads most of them, and parsing them here keeps that off the serial link.
+            var members: std.ArrayList(Member) = .empty;
+            var at: ?u64 = if (bytes.len > reader.ar_magic.len) reader.ar_magic.len else null;
+            while (at) |offset| : (at = archive.next(offset) catch null) {
+                const member = archive.memberAt(offset) catch break;
+                if (!reader.isMachO64(member.bytes)) continue;
+                const object = Object.parse(member.name, member.bytes) catch continue;
+                const names = globalNames(allocator, object) catch return;
+                members.append(allocator, .{ .offset = offset, .object = object, .names = names }) catch return;
+            }
+            out.archive = .{ .path = input.path, .archive = archive, .table = table, .hashes = hashes, .members = members.items };
+        },
+    }
+}
+
+/// The bytes of a file, mapped read-only for the life of the process.
+fn mapFile(path: []const u8) ?[]const u8 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= buffer.len) return null;
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = 0;
+    const fd = c.open(buffer[0..path.len :0], c.O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var stat: std.c.Stat = undefined;
+    if (c.fstat(fd, &stat) != 0 or stat.size < 0) return null;
+    if (stat.size == 0) return &.{};
+    const address = c.mmap(null, @intCast(stat.size), c.PROT_READ, c.MAP_PRIVATE, fd, 0);
+    if (address == -1) return null;
+    return @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(stat.size)];
+}
+
+/// Runs `work(context, n)` for every `n` below `count`, on up to `max_threads` threads, the calling one among them,
+/// `batch` at a time. Returns the least `n` whose work failed.
+fn parallel(count: usize, batch: usize, context: anytype, comptime work: fn (@TypeOf(context), usize) bool) ?usize {
+    const none_failed = std.math.maxInt(usize);
+    const Shared = struct {
+        context: @TypeOf(context),
+        count: usize,
+        batch: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(usize) = .init(none_failed),
+
+        fn run(shared: *@This()) void {
+            while (true) {
+                const start = shared.next.fetchAdd(shared.batch, .monotonic);
+                if (start >= shared.count) return;
+                for (start..@min(start + shared.batch, shared.count)) |n| {
+                    if (!work(shared.context, n)) _ = shared.failed.fetchMin(n, .monotonic);
+                }
+            }
+        }
+    };
+    var shared: Shared = .{ .context = context, .count = count, .batch = batch };
+    var threads: [max_threads - 1]std.Thread = undefined;
+    const wanted = @min(std.Thread.getCpuCount() catch 1, max_threads, std.math.divCeil(usize, count, batch) catch 1);
+    var started: usize = 0;
+    // One that cannot be started leaves its share to the others.
+    while (started + 1 < wanted) : (started += 1) {
+        threads[started] = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch break;
+    }
+    shared.run();
+    for (threads[0..started]) |thread| thread.join();
+    const failed = shared.failed.load(.monotonic);
+    return if (failed == none_failed) null else failed;
+}
 
 pub const Linker = struct {
     gpa: std.mem.Allocator,
@@ -114,17 +285,46 @@ pub const Linker = struct {
         return error.LinkFailed;
     }
 
-    fn global(l: *Linker, name: [:0]const u8) Error!u32 {
-        const entry = try l.by_name.getOrPut(l.gpa, name);
+    fn global(l: *Linker, name: Name) Error!u32 {
+        const entry = try l.by_name.getOrPutAdapted(l.gpa, name, Prehashed{});
         if (!entry.found_existing) {
+            entry.key_ptr.* = name.name;
             entry.value_ptr.* = @intCast(l.globals.items.len);
-            try l.globals.append(l.gpa, .{ .name = name });
+            try l.globals.append(l.gpa, .{ .name = name.name, .hash = name.hash });
         }
         return entry.value_ptr.*;
     }
 
     pub fn addObject(l: *Linker, name: []const u8, bytes: []const u8) Error!void {
         const object = Object.parse(name, bytes) catch return l.fail("{s}: not a Mach-O arm64 object, or a damaged one", .{name});
+        const names = try globalNames(l.gpa, object);
+        defer l.gpa.free(names);
+        try l.addParsed(object, names);
+    }
+
+    /// Adds the program's inputs in their order. Each file is mapped, parsed and the names it defines are hashed on
+    /// several threads first, every object in an archive included; the link that follows looks the names up.
+    pub fn addInputs(l: *Linker, inputs: []const Input) Error!void {
+        const prepared = try l.gpa.alloc(Prepared, inputs.len);
+        @memset(prepared, .{});
+        // An archive is a large share of the work, and the inputs are a few hundred: one at a time.
+        _ = parallel(inputs.len, 1, .{ inputs, prepared }, struct {
+            fn work(context: struct { []const Input, []Prepared }, n: usize) bool {
+                prepare(context[0][n], &context[1][n]);
+                return true;
+            }
+        }.work);
+        for (inputs, prepared) |input, ready| {
+            const bytes = ready.bytes orelse return l.fail("cannot read `{s}`", .{input.path});
+            switch (input.kind) {
+                .object => if (ready.object) |object| try l.addParsed(object, ready.names) else try l.addObject(input.path, bytes),
+                .archive => if (ready.archive) |archive| try l.archives.append(l.gpa, archive) else try l.addArchive(input.path, bytes),
+            }
+        }
+    }
+
+    fn addParsed(l: *Linker, object: Object, names: []const Name) Error!void {
+        const name = object.name;
         const index: u32 = @intCast(l.objects.items.len);
         const globals = try l.gpa.alloc(u32, object.symbols.len);
         const addresses = try l.gpa.alloc(u64, object.sections.len);
@@ -132,11 +332,9 @@ pub const Linker = struct {
         for (object.symbols, 0..) |symbol, i| {
             globals[i] = none;
             const bits = symbol.n_type.bits;
-            if (bits.is_stab != 0 or !bits.ext) continue;
-            const name_of = object.symbolName(symbol);
+            const name_of = names[i].name;
             if (name_of.len == 0) continue;
-            // The string table ends each name with a 0: the slice's end is one.
-            const g = try l.global(name_of.ptr[0..name_of.len :0]);
+            const g = try l.global(names[i]);
             globals[i] = g;
             const entry = &l.globals.items[g];
             const weak = symbol.n_desc.weak_def_or_ref_to_weak;
@@ -182,40 +380,41 @@ pub const Linker = struct {
 
     pub fn addArchive(l: *Linker, path: []const u8, bytes: []const u8) Error!void {
         const archive = reader.Archive.open(bytes) catch return l.fail("{s}: not an archive", .{path});
-        const index: u32 = @intCast(l.archives.items.len);
-        try l.archives.append(l.gpa, .{ .path = path, .archive = archive });
         const listed = archive.symbolTable(l.gpa) catch return l.fail("{s}: a damaged symbol table", .{path});
-        const table = listed orelse try l.scanMembers(archive);
-        defer l.gpa.free(table);
-        try l.archive_symbols.ensureUnusedCapacity(l.gpa, @intCast(table.len));
-        for (table) |definition| {
-            const entry = l.archive_symbols.getOrPutAssumeCapacity(definition.name);
-            if (!entry.found_existing) entry.value_ptr.* = .{ .archive = index, .member = definition.member };
-        }
+        const table = listed orelse try scanMembers(l.gpa, archive);
+        try l.archives.append(l.gpa, .{ .path = path, .archive = archive, .table = table, .hashes = try hashNames(l.gpa, table) });
     }
 
-    /// The symbols an archive without a table defines, read from its members.
-    fn scanMembers(l: *Linker, archive: reader.Archive) Error![]reader.Definition {
-        var out: std.ArrayList(reader.Definition) = .empty;
-        var at: ?u64 = 8;
-        while (at) |offset| : (at = archive.next(offset) catch null) {
-            const member = archive.memberAt(offset) catch break;
-            if (!reader.isMachO64(member.bytes)) continue;
-            const object = Object.parse(member.name, member.bytes) catch continue;
-            for (object.symbols) |symbol| {
-                const bits = symbol.n_type.bits;
-                if (bits.is_stab == 0 and bits.ext and (bits.type == .sect or bits.type == .abs))
-                    try out.append(l.gpa, .{ .name = object.symbolName(symbol), .member = offset });
+    /// Indexes what the archives define, in their order, in tables sized for all of it at once: a program's archives
+    /// define hundreds of thousands of symbols, and growing a table hashes every name in it again.
+    fn indexArchives(l: *Linker) Error!void {
+        var total: usize = 0;
+        for (l.archives.items) |archive| total += archive.table.len;
+        try l.archive_symbols.ensureTotalCapacity(l.gpa, std.math.cast(u32, total) orelse return error.OutOfMemory);
+        // Most of what the archives define is loaded, and becomes a global.
+        const globals = std.math.cast(u32, l.globals.items.len + total) orelse return error.OutOfMemory;
+        try l.by_name.ensureTotalCapacity(l.gpa, globals);
+        try l.globals.ensureTotalCapacity(l.gpa, globals);
+        for (l.archives.items, 0..) |archive, index| {
+            for (archive.table, archive.hashes) |definition, hash| {
+                const entry = l.archive_symbols.getOrPutAssumeCapacityAdapted(.{ .name = definition.name, .hash = hash }, Prehashed{});
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = definition.name;
+                    entry.value_ptr.* = .{ .archive = @intCast(index), .member = definition.member };
+                }
             }
+            l.archives.items[index].table = &.{};
+            l.archives.items[index].hashes = &.{};
         }
-        return out.toOwnedSlice(l.gpa);
     }
 
     /// Loads the archive members that define what is still undefined, until nothing more is found.
     pub fn resolveArchives(l: *Linker, arena: std.mem.Allocator) Error!void {
+        try l.indexArchives();
         while (l.pending.pop()) |g| {
             if (l.globals.items[g].definition != .undefined) continue;
-            const found = l.archive_symbols.get(l.globals.items[g].name) orelse continue;
+            const wanted = l.globals.items[g];
+            const found = l.archive_symbols.getAdapted(Name{ .name = wanted.name, .hash = wanted.hash }, Prehashed{}) orelse continue;
             const key = .{ found.archive, found.member };
             if ((try l.loaded_members.getOrPut(l.gpa, key)).found_existing) continue;
             const archive = l.archives.items[found.archive];
@@ -223,7 +422,11 @@ pub const Linker = struct {
                 return l.fail("{s}: a damaged member at offset {d}", .{ archive.path, found.member });
             if (!reader.isMachO64(member.bytes)) continue;
             const name = try std.fmt.allocPrint(arena, "{s}({s})", .{ archive.path, member.name });
-            try l.addObject(name, member.bytes);
+            if (parsedMember(archive.members, found.member)) |parsed| {
+                var object = parsed.object;
+                object.name = name;
+                try l.addParsed(object, parsed.names);
+            } else try l.addObject(name, member.bytes);
         }
     }
 
@@ -348,12 +551,6 @@ pub const Linker = struct {
             };
         }
 
-        // The bytes, copied into the image (the code part is writable until `endWrite`), then relocated.
-        for (placements.items) |p| {
-            const loaded = l.objects.items[p.object];
-            const bytes = loaded.object.contents(p.section);
-            if (bytes.len > 0) @memcpy(@as([*]u8, @ptrFromInt(loaded.addresses[p.section]))[0..bytes.len], bytes);
-        }
         const layout: Layout = .{ .got = data_base, .stubs = code_base + stubs_at.? };
         const got = std.mem.bytesAsSlice(u64, image.data()[0 .. @as(usize, counts.got) * 8]);
         for (l.objects.items) |loaded| {
@@ -364,14 +561,7 @@ pub const Linker = struct {
             if (g.got != none) got[g.got] = g.address;
             if (g.stub != none) writeStub(layout.stubs + g.stub * stub_len, layout.got + g.got * 8);
         }
-        for (placements.items) |p| {
-            const loaded = l.objects.items[p.object];
-            const at = loaded.addresses[p.section];
-            const size: usize = @intCast(loaded.object.sections[p.section].size);
-            try l.relocate(loaded, p.section, @as([*]u8, @ptrFromInt(at))[0..size], at, layout);
-            if (reader.sectionType(loaded.object.sections[p.section]) == macho.S_NON_LAZY_SYMBOL_POINTERS)
-                try l.fillSymbolPointers(loaded, p.section);
-        }
+        try l.placeAll(image, placements.items, layout);
 
         // Thread-locals: the image's descriptors point at the runner's thunk, with the image's key and offsets into
         // its template.
@@ -413,6 +603,42 @@ pub const Linker = struct {
         const main_address = l.globals.items[main].address;
         if (main_address == 0) return l.fail("the program defines no `main`", .{});
         return .{ .image = image, .main = @ptrFromInt(main_address), .initializers = initializers.items, .layout = layout };
+    }
+
+    /// Copies every loaded section into the image and relocates it. Each section is its own work, which reads only
+    /// the linker's finished tables: a program of thousands of objects is placed on several threads.
+    fn placeAll(l: *Linker, image: pjit.JitImage.Image, placements: []const Placement, layout: Layout) Error!void {
+        const Context = struct { linker: *const Linker, image: pjit.JitImage.Image, placements: []const Placement, layout: Layout };
+        const failed = parallel(placements.len, 64, Context{ .linker = l, .image = image, .placements = placements, .layout = layout }, struct {
+            fn work(context: Context, n: usize) bool {
+                // A `MAP_JIT` image is writable only in a thread's own write window.
+                context.image.beginWrite() catch return false;
+                // Its messages are dropped: the first failure is placed again below, where it says why.
+                var quiet = context.linker.*;
+                quiet.gpa = .failing;
+                quiet.messages = .empty;
+                quiet.place(context.placements[n], context.layout) catch return false;
+                return true;
+            }
+        }.work);
+        if (failed) |n| {
+            image.beginWrite() catch return l.fail("cannot write the program's code", .{});
+            try l.place(placements[n], layout);
+            return l.fail("cannot place section {d} of {s}", .{ placements[n].section, l.objects.items[placements[n].object].object.name });
+        }
+    }
+
+    fn place(l: *Linker, p: Placement, layout: Layout) Error!void {
+        const loaded = l.objects.items[p.object];
+        const at = loaded.addresses[p.section];
+        const bytes = loaded.object.contents(p.section);
+        const size: usize = @intCast(loaded.object.sections[p.section].size);
+        const into = @as([*]u8, @ptrFromInt(at))[0..size];
+        // Zero-fill has no contents: the fresh image is zero already.
+        if (bytes.len > 0) @memcpy(into[0..bytes.len], bytes);
+        try l.relocate(loaded, p.section, into, at, layout);
+        if (reader.sectionType(loaded.object.sections[p.section]) == macho.S_NON_LAZY_SYMBOL_POINTERS)
+            try l.fillSymbolPointers(loaded, p.section);
     }
 
     /// Registers each object that has debug info with debuggers (`debug.zig`). Call after `finish`.
@@ -724,6 +950,9 @@ pub const Linker = struct {
 };
 
 const stub_len = 12;
+/// The most threads the linker reads and places its inputs on: mapping files and copying their sections stop getting
+/// faster well before a big machine's count of cores.
+const max_threads = 8;
 const max_branch = 128 << 20;
 const max_missing_listed = 20;
 /// The prefix of an emulated thread-local's control variable, with Mach-O's `_`.
