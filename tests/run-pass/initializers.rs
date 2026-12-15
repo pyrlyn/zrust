@@ -12,7 +12,7 @@ extern "C" fn first() {
 }
 
 extern "C" fn second() {
-    unsafe { *addr_of_mut!(RAN) += 10 };
+    unsafe { *addr_of_mut!(RAN) *= 11 };
 }
 
 #[used]

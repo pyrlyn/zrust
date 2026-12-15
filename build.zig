@@ -1619,13 +1619,17 @@ fn addZjitRefusalTests(b: *std.Build, step: *std.Build.Step, arch: std.Target.Cp
     step.dependOn(&strict.step);
 
     // The initializer section takes function pointers alone.
-    const initializer = addZrustRustc(b, "refuse a static of data among the initializers under ZRUST_BACKEND=zjit", b.path("tests/zjit-refusals/initializer_data.rs"), flags);
-    initializer.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
-    initializer.addArg("-o");
-    _ = initializer.addOutputFileArg("initializer_data");
-    initializer.expectStdErrMatch("among the initializers that is not an array of function pointers is not supported by zjit");
-    initializer.expectExitCode(1);
-    step.dependOn(&initializer.step);
+    for ([_]bool{ false, true }) |pointer| {
+        const name = if (pointer) "initializer_data_pointer" else "initializer_data";
+        const initializer = addZrustRustc(b, b.fmt("refuse {s} under ZRUST_BACKEND=zjit", .{name}), b.path("tests/zjit-refusals/initializer_data.rs"), flags);
+        initializer.setEnvironmentVariable("ZRUST_BACKEND", "zjit");
+        if (pointer) initializer.addArgs(&.{ "--cfg", "pointer" });
+        initializer.addArg("-o");
+        _ = initializer.addOutputFileArg(name);
+        initializer.expectStdErrMatch("among the initializers that is not an array of function pointers is not supported by zjit");
+        initializer.expectExitCode(1);
+        step.dependOn(&initializer.step);
+    }
 
     const fallback = addZrustRustc(b, "give LLVM what zjit refuses", refused, flags);
     fallback.setEnvironmentVariable("ZRUST_ZJIT_VERBOSE", "1");

@@ -344,13 +344,24 @@ pub const Unit = struct {
         u.module.addData(sym, binding, kind, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
     }
 
+    /// Each slot must point at a function entry. A data pointer has the same width and relocation count.
+    fn initializerArray(u: *const Unit, memory: *const schema.Memory, alignment: u64) bool {
+        if (alignment < pointer_bytes or memory.relocs.len == 0 or memory.bytes.len != memory.relocs.len * pointer_bytes * 2) return false;
+        // ZRMIR encodes each byte as two characters. All pointer addends must be zero.
+        for (memory.bytes) |byte| if (byte != '0') return false;
+        for (memory.relocs, 0..) |reloc, i| {
+            if (reloc.offset != i * pointer_bytes or u.source.allocs[reloc.alloc.index()] != .function) return false;
+        }
+        return true;
+    }
+
     /// Defines `sym` as entries of the loader's initializers: function pointers it calls before `main`, as the
     /// `ctor` crate places them. Anything but whole pointers is refused, since the loader reads every 8 bytes as one.
     pub fn initializers(u: *Unit, sym: u32, binding: object.Binding, memory: *const schema.Memory, alignment: u64, name: []const u8) codegen.Error!void {
-        const value = try u.contents(memory, alignment);
-        if (value.bytes.len == 0 or value.bytes.len % 8 != 0 or value.@"align" % 8 != 0 or value.relocs.len != value.bytes.len / 8) {
+        if (!u.initializerArray(memory, alignment)) {
             return u.unsupported("the static `{s}` among the initializers that is not an array of function pointers", .{name});
         }
+        const value = try u.contents(memory, alignment);
         u.module.addData(sym, binding, .init_array, value.bytes, value.@"align", value.relocs) catch |err| return u.objectFailed(err);
     }
 
