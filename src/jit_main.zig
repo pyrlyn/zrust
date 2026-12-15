@@ -52,6 +52,12 @@ const manifest_name = "manifest";
 const manifest_env = "ZRUST_JIT_MANIFEST";
 /// The environment variable that has the runner show the program to debuggers even when none runs it.
 const debug_env = "ZRUST_JIT_DEBUG";
+/// How a launcher begins, which tells it from a manifest.
+const launcher_head =
+    \\#!/bin/sh
+    \\# Written by zrust-jit-ld: this program is not linked; zrust-jit loads its objects into memory and runs it.
+;
+
 /// The permissions of the launcher: an executable script.
 const launcher_mode = 0o755;
 /// Where Apple keeps the system frameworks that `-framework` names.
@@ -79,8 +85,23 @@ pub fn main(init: std.process.Init) !u8 {
 /// The manifest a launcher stands for, so that a debugger, which cannot run the launcher's shell, can be pointed at
 /// `zrust-jit <launcher>`; any other path is the manifest itself.
 fn manifestOf(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    // What every launcher passes: no need to read it twice.
+    if (std.mem.eql(u8, std.fs.path.basename(path), manifest_name)) return path;
     const beside = try std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ path, kept_suffix, manifest_name });
-    return if (c.access(try arena.dupeSentinel(u8, beside, 0), c.F_OK) == 0) beside else path;
+    if (c.access(try arena.dupeSentinel(u8, beside, 0), c.F_OK) == 0) return beside;
+    // Cargo copies a program out of the directory rustc wrote it in, away from its kept objects: the launcher's own
+    // line still names the manifest.
+    return manifestNamedBy(readAll(arena, path) catch return path) orelse path;
+}
+
+/// The manifest the `exec` line of a launcher `link` wrote names, if `text` is one.
+fn manifestNamedBy(text: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, launcher_head)) return null;
+    const exec = std.mem.indexOf(u8, text, "\nexec '") orelse return null;
+    var quoted = std.mem.splitScalar(u8, text[exec + "\nexec '".len ..], '\'');
+    _ = quoted.next() orelse return null; // the runner
+    if (!std.mem.eql(u8, quoted.next() orelse return null, " ")) return null;
+    return quoted.next();
 }
 
 // ---- The linker -------------------------------------------------------------------------------------------------
@@ -244,12 +265,7 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     try writeAll(arena, manifest_path, manifest.items);
     const self = try absolute(arena, try selfPath(arena));
     const runner = try std.fmt.allocPrint(arena, "{s}/zrust-jit", .{std.fs.path.dirname(self) orelse "."});
-    const launcher = try std.fmt.allocPrint(arena,
-        \\#!/bin/sh
-        \\# Written by zrust-jit-ld: this program is not linked; zrust-jit loads its objects into memory and runs it.
-        \\exec '{s}' '{s}' "$@"
-        \\
-    , .{ runner, try absolute(arena, manifest_path) });
+    const launcher = try std.fmt.allocPrint(arena, launcher_head ++ "\nexec '{s}' '{s}' \"$@\"\n", .{ runner, try absolute(arena, manifest_path) });
     const out_z = try arena.dupeSentinel(u8, out, 0);
     _ = c.unlink(out_z);
     try writeAll(arena, out, launcher);

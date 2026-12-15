@@ -420,8 +420,9 @@ Limitations:
 
       xcrun lldb -o 'settings set plugin.jit-loader.gdb.enable on' -- zig-out/bin/zrust-jit target/.../deps/foo-hash
 
-  `zrust-jit <launcher>` runs the manifest next to the launcher; LLDB cannot debug the shell launcher itself, so an
-  IDE that starts the test executable directly does not stop in it. Source-line breakpoints resolve once the code
+  `zrust-jit <launcher>` runs the manifest the launcher names, also on the copy Cargo leaves in `target/debug/`;
+  LLDB cannot debug the shell launcher itself, so an IDE that starts the test executable directly does not stop in
+  it. Source-line breakpoints resolve once the code
   is linked (a pending breakpoint until then), and backtraces show functions, files and lines of JIT-ed frames.
   rustc's own default outside Cargo, `-C split-debuginfo=packed`, runs `dsymutil` on the launcher, which warns that
   it is not a Mach-O file; Cargo's dev profile (`unpacked`) does not.

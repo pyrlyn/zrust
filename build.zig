@@ -1331,7 +1331,16 @@ fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []con
     run.addFileArg(launcher);
     run.addArgs(&.{ "one", "two" });
     run.expectStdOutEqual(stdout);
-    return &run.step;
+
+    // Cargo copies the launcher away from the objects it keeps; a debugger runs `zrust-jit <launcher>` on the copy.
+    const moved = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit from a copy of its launcher");
+    moved.addArgs(&.{ "sh", "-c", "d=$(mktemp -d) && cp \"$2\" \"$d/moved\" && \"$1\" \"$d/moved\" one two; s=$?; rm -r \"$d\"; exit $s", "sh" });
+    moved.addFileArg(b.graph.path(.install_bin, "zrust-jit"));
+    moved.addFileArg(launcher);
+    moved.step.dependOn(b.getInstallStep());
+    moved.expectStdOutEqual(stdout);
+    moved.step.dependOn(&run.step);
+    return &moved.step;
 }
 
 /// Units reused under `-C incremental` call the atomic helpers of the previous session: a second compilation of
