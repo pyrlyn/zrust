@@ -56,11 +56,11 @@ APFS clones can share physical blocks, so acknowledge accounting uncertainty and
    an artifact still referenced by another compilation, debugger, or process. Count all retained cache bytes.
 5. **Metadata and remaining artifacts.** Inspect rmeta/rlib/dylib overlap and serialization/metadata compression;
    preserve compatibility with rustc and linker and use upstream format support where available.
-6. **Integrate only verified wins.** One PR per subtask with measurements, fixture tests, rollback and platform
-   limits. Re-measure the combined candidate against the same baseline, including peak storage during builds.
+6. **Integrate only verified wins.** Keep measured changes for this pass in #51 with fixtures, rollback
+   and platform limits. Re-measure the combined candidate against the same baseline, including peak storage during builds.
    If 200 MB remains unreachable under the constraints, report the measured lower bound and remaining blockers.
 
-The first PR adds the measurement foundation. Runtime/storage changes must follow evidence.
+The first commits add the measurement foundation. Runtime/storage changes must follow evidence.
 
 Initial measured results: [T24 storage experiments](../../docs/perf/2026-12-t24-storage.md).
 
@@ -69,3 +69,21 @@ Initial measured results: [T24 storage experiments](../../docs/perf/2026-12-t24-
 Test missing or unreadable inputs to the storage estimator. Measure unique logical bytes and
 allocated blocks on cold, unchanged, edited and reverted builds. Run Tokio and step through a
 source breakpoint after rebuilding.
+
+## Implementation pass on ec31b88
+
+1. Rebuild the pinned dylib workload in strict debug with Cargo incremental enabled. Count unique
+   logical bytes, allocated blocks, peak storage and timings for cold, no-op, edit and revert.
+2. Measure alternative representations for the repeated executable/object payload and the incremental
+   data. Prefer the existing linker, the system codecs and transparent reuse of intact work products.
+3. Implement the measured candidate behind an opt-in switch. Test failures, reproducibility, the full
+   executable selection, debugger, backtraces and actual reuse on a second edit. Keep cold and warm
+   measurements separate and report peak storage as well as retained size.
+
+The [implementation measurements](../../docs/perf/2026-12-t24-live.md)
+cover a shared libtest and offline packing of completed ZRust sessions.
+The first shared run measured 376.29 MB cold, 665.89 MB after revert and
+529.52 MB packed. The live objects and executables alone take 269.16 MB.
+The requested 200 MB remains open. The next experiment needs to reduce
+the retained object and executable representations while keeping the
+debug map usable and preserving incremental work products.

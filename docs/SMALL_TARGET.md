@@ -66,3 +66,68 @@ the number of test executables and the size of the library.
 With all four settings the 531 MB are executables (211 MB), object files (200 MB), `.rmeta` (51 MB), `.rlib` (35 MB)
 and shared libraries (33 MB). The object files hold the debug information; on macOS a debugger and a backtrace
 read it from them.
+
+## Sharing libtest in strict debug
+
+On Apple Silicon the pinned distribution ships the test runtime as an archive.
+Linking the same runner into 190 programs costs space even with dynamic std.
+The opt-in driver flag below makes rustc resolve one additional dylib for Cargo
+dev tests. Each harness keeps its own process, entry point, test list and
+filtering. The runtime comes from the same nightly as the tests.
+The preparation step creates a **new** target directory. Keep its location
+fixed, including the dylib and its debug objects. Use a fresh directory for
+another toolchain. The path is part of Cargo's RUSTFLAGS fingerprint.
+
+Run from the ZRust checkout with the pinned nightly active. Use an absolute
+target path without spaces for the RUSTFLAGS example. For the T24 numbers
+the scratch Tokio manifest also contains the dylib setting above.
+
+```sh
+mise run build
+export RUSTC="$PWD/zig-out/bin/zrust-rustc" ZRUST_BACKEND=zjit-debug
+export CARGO_TARGET_DIR="/absolute/path/to/new-target" CARGO_INCREMENTAL=1
+mise run prepare-libtest -- "$CARGO_TARGET_DIR"
+export RUSTFLAGS="-Zunstable-options -Cprefer-dynamic -Csymbol-mangling-version=legacy --zrust-test-dylib=$CARGO_TARGET_DIR/libzrust_test.dylib"
+cargo +nightly-2026-11-24 test --manifest-path "$TOKIO/Cargo.toml" --locked --offline -p tokio --features full --lib --tests
+mise run target-size -- kinds "$CARGO_TARGET_DIR"
+```
+
+Only Cargo `--test` invocations classified as strict dev receive the forced
+dependency. The driver consumes the flag on probes, normal libraries and
+release builds without adding the dependency. Use the ordinary environment
+and original target for release and for rollback. Missing or incompatible
+libraries are errors at link/build time. Keep the shared library available
+at run time. Custom harnesses, cross compilation and other platforms were
+outside this experiment.
+
+## Storing ZRust sessions between builds
+
+For an idle private target on the tested macOS toolchain, run these steps
+from the ZRust checkout. Packing is optional. Running and debugging existing
+binaries works while the graphs are packed. **Restore before any Cargo or
+rustc operation on that target**, including switching compilers.
+
+```sh
+mise run target-sessions -- pack "$CARGO_TARGET_DIR/debug"
+mise run target-size -- kinds "$CARGO_TARGET_DIR"
+mise run target-sessions -- restore "$CARGO_TARGET_DIR/debug"
+```
+
+Only completed sessions carrying a ZRust backend identity qualify. The tool
+takes the profile and session locks, then works one dependency graph or
+query cache at a time. A temporary copy and its original coexist during
+conversion. Allow free space for the largest file. The archive binds a
+SHA-256 digest to the relative session path, backend identity and contents.
+Packing verifies the stream against the input before publication. Restore
+recovers the exact bytes, permissions and mtime. Work products, objects,
+executables and debug maps stay in place. No external cache is required.
+
+A directory named `.zrust-packed` guards the incremental root. This driver
+rejects a compilation naming that root until restore completes. Other
+drivers and direct rustc calls do not observe this guard. After interruption,
+stop builds and rerun restore. It reconciles identical copies and refuses
+conflicting, corrupt or mismatched copies. Preserve both files when
+investigating a conflict. A hard kill may leave a temporary `.t24-*` name.
+This is a cache experiment for trusted, disposable build trees, without
+a guarantee of recovery from media failure. See the
+[T24 measurements](perf/2026-12-t24-live.md) for costs and limits.
