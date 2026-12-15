@@ -3,9 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 206e9f2](https://github.com/pyrlyn/zjit/commit/206e9f28a66f82bb3fce62c5f55ec148f796f48c)
-(the merge of pyrlyn/zjit#123, the opaque vector shapes i16x4 and i32x2; it includes #122's `.init_array` and
-`__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
+[pyrlyn/zjit merge 5ba4be4](https://github.com/pyrlyn/zjit/commit/5ba4be44a197bead53db430e8dfe85c347ac515b)
+(the merge of pyrlyn/zjit#128, calls and signatures of up to 64 arguments; it includes #123's opaque vector shapes
+i16x4 and i32x2, #122's `.init_array` and `__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
 ## Which code generator runs
@@ -260,7 +260,9 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
 - **Results in memory** (`sret`: `x8` on AArch64, the first argument on x86-64) and **pairs of scalars** in two
   registers, either way, also of mixed kinds (an integer and a float).
 - **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
-- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters.
+- **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters, up to 64
+  registers' worth (zjit's `max_args`; `tests/run-pass/many_args.rs` has an 18-field constructor of `Option`s and
+  calls of 20 scalars). More is refused by name (`tests/zjit-refusals/seventy_args.rs`).
 - **128-bit integers**: two halves in memory, add and subtract with the carry, compare, shift, multiply and divide
   through compiler-rt (`__multi3`, `__udivti3`, ...), checked and saturating operations, casts to and from 64-bit
   integers and from and to floats (`__fixdfti` and the like, behind the checks that make Rust's casts saturate),
