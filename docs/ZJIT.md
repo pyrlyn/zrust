@@ -3,9 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge d86baaf](https://github.com/pyrlyn/zjit/commit/d86baaf94a5fd5c87bbf72f9bc8bec9e8684c711)
-(the merge of pyrlyn/zjit#122, the `.init_array` and `__mod_init_func` sections; it includes #121's volatile loads and
-stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
+[pyrlyn/zjit merge 5ba4be4](https://github.com/pyrlyn/zjit/commit/5ba4be44a197bead53db430e8dfe85c347ac515b)
+(the merge of pyrlyn/zjit#128, calls and signatures of up to 64 arguments; it includes #123's opaque vector shapes
+i16x4 and i32x2, #122's `.init_array` and `__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
 ## Which code generator runs
