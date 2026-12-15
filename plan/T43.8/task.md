@@ -21,5 +21,8 @@ Execution plan:
    `(x * y) >> (bits - 1)` and saturates `MIN * MIN` to `MAX`.
 4. `tests/run-pass/neon_d_vectors.rs` (`zjit: strict`): edge values of every shape, and zmij's split of eight digits,
    each checked against scalar arithmetic.
+5. The controls that relied on `uint16x4_t` being refused: `tests/support/darwin-vector-abi.sh` checks `uint16x4_t`
+   and `int32x2_t` from and to Clang, and refuses `float32x2_t` instead; `tests/zjit-refusals/simd_by_value.rs` names
+   `Simd<f32, 2>`.
 
 Check: `mise run ci`.
