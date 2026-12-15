@@ -100,11 +100,17 @@ const RustcOptions = struct {
 fn cargoProfile(dir: []const u8) ?[]const u8 {
     const parent = std.fs.path.dirname(dir) orelse return null;
     const leaf = std.fs.path.basename(dir);
-    // Pinned Cargo writes <profile>/build/<package>/<hash>/out.
-    if (std.mem.eql(u8, leaf, "out")) {
-        const package = std.fs.path.dirname(parent) orelse return null;
-        const build = std.fs.path.dirname(package) orelse return null;
-        if (!std.mem.eql(u8, std.fs.path.basename(build), "build")) return null;
+    // Build scripts such as proc-macro2 run rustc in subdirectories of
+    // <profile>/build/<package>/<hash>/out. Even a metadata-only probe
+    // changes the features the dependency enables.
+    var cursor = dir;
+    while (std.fs.path.dirname(cursor)) |hash| : (cursor = hash) {
+        const component = std.fs.path.basename(cursor);
+        if (std.mem.eql(u8, component, "..")) return null;
+        if (!std.mem.eql(u8, component, "out")) continue;
+        const package = std.fs.path.dirname(hash) orelse break;
+        const build = std.fs.path.dirname(package) orelse break;
+        if (!std.mem.eql(u8, std.fs.path.basename(build), "build")) continue;
         return std.fs.path.basename(std.fs.path.dirname(build) orelse return null);
     }
     if (std.mem.eql(u8, leaf, "deps") or std.mem.eql(u8, leaf, "examples"))
@@ -112,6 +118,14 @@ fn cargoProfile(dir: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, std.fs.path.basename(parent), "build"))
         return std.fs.path.basename(std.fs.path.dirname(parent) orelse return null);
     return null;
+}
+
+test "build script probes inherit the profile of their Cargo unit" {
+    try std.testing.expectEqualStrings("debug", cargoProfile("target/debug/build/pkg/abc/out/probe").?);
+    try std.testing.expectEqualStrings("release", cargoProfile("target/release/build/pkg/abc/out/nested/deps").?);
+    try std.testing.expectEqualStrings("quick", cargoProfile("target/quick/build/pkg/abc/out").?);
+    try std.testing.expect(cargoProfile("target/debug/out/probe") == null);
+    try std.testing.expect(cargoProfile("target/debug/build/pkg/abc/out/../probe") == null);
 }
 
 fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool {
