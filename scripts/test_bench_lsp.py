@@ -1,8 +1,10 @@
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from bench_lsp import account, edit, CONFIG
+from bench_lsp import account, edit, CONFIG, WRAPPER
 
 
 class EditorBenchmark(unittest.TestCase):
@@ -14,6 +16,18 @@ class EditorBenchmark(unittest.TestCase):
         self.log.touch()
         self.reuse = self.root / "1.reuse"
         self.reuse.write_text("zrust: demo: reused 1 of 2 codegen units from the incremental cache\n")
+
+    def test_live_log_preserves_jobserver_fds_and_status(self):
+        wrapper = self.root / "wrapper"
+        wrapper.write_text(WRAPPER)
+        wrapper.chmod(0o700)
+        (self.root / "token").write_text("job")
+        result = subprocess.run(
+            ["sh", "-c", 'exec 3<token; exec ./wrapper "$@"', "sh", "sh", "-c",
+             "cat <&3; echo diagnostic >&2; exit 17", "sh", "--emit=link"],
+            cwd=self.root, capture_output=True, env=dict(os.environ, LIVE=str(self.root)), timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (17, b"job", b"diagnostic\n"))
+        self.assertIn(b"diagnostic\n", [p.read_bytes() for p in self.root.glob("*.log")])
 
     def test_missing_report_requires_full_reuse(self):
         with self.assertRaises(RuntimeError):

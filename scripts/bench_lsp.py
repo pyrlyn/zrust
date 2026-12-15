@@ -20,7 +20,6 @@ CONFIG = cargo_external.RUST_ANALYZER
 # Cargo may replay stderr even for fresh dependencies. Save only live rustc
 # compilations and forward diagnostics to Cargo in the original format.
 WRAPPER = """#!/bin/bash
-set -o pipefail
 suffix=
 for arg in "$@"; do
     case "$arg" in
@@ -31,8 +30,8 @@ done
 if [ -z "$suffix" ]; then exec "$@"; fi
 log=$LIVE/$$.$suffix
 export ZRUST_CACHE_VERBOSE=$LIVE/$$.reuse
-exec 3>&1
-"$@" 2>&1 >&3 | tee "$log" >&2
+# A fixed descriptor could replace one of Cargo's jobserver pipes.
+exec "$@" 2> >(tee "$log" >&2)
 """
 
 
