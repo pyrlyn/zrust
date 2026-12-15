@@ -66,7 +66,8 @@ zrust-codegen: <unit>: refused 3/3 in the unit: debug info of line directives al
 [`scripts/zjit_coverage.py`](../scripts/zjit_coverage.py) reads such output on standard input (a Cargo log, or the
 standard error of a `zrust` build) and prints the units on zjit and on LLVM and zjit's share, the first refusals by reason, and from level 2:
 every refusal by reason, the units that have each reason, how many units have one, two or more distinct reasons, and
-the units each reason alone keeps on LLVM, which fixing it would move to zjit. A reason is the refusal with its names
+the units each reason alone keeps on LLVM, which fixing it would move to zjit, and the crates each reason is found in
+and alone keeps from being all zjit's (a unit's crate is the first part of its file name). A reason is the refusal with its names
 (types, symbols, files) replaced by `_`; kinds (an intrinsic, a cast, an operator) stay, and the atomic and SIMD
 intrinsics are one reason each. `--json` prints the same as JSON, and `--min-coverage <percent>` fails below a share. For a complete level-2 refusal inventory,
 `--require-full-refusals` rejects missing, partial, or orphaned sequences; estimates of fixes count only complete
