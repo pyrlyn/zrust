@@ -301,7 +301,8 @@ def main():
     out = args.out.resolve()
     out.mkdir()
     bench_lsp.prepare(out, args.checkout, args.prefix, args.base or args.prefix)
-    modes = ["nightly", *(["base"] if args.base else []), "jit"]
+    # Not "base": a checkout has the name of its mode, and that directory is the base installation.
+    modes = ["nightly", *(["current"] if args.base else []), "jit"]
     configs = {mode: bench_lsp.config(out, mode, native=mode != "nightly") for mode in modes}
     rows, details, prepared = [], [], []
     # The stock build has no prepared sets, and the control needs the target of a row to follow.
