@@ -21,6 +21,7 @@ use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::util::Providers;
 use rustc_session::config::{Lto, OptLevel, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
@@ -28,7 +29,7 @@ use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{binary, deferred_names, encode, stale_objects, zrmir};
+use crate::{binary, collect_ahead, deferred_names, encode, stale_objects, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -76,6 +77,10 @@ pub struct ZrustBackend;
 impl CodegenBackend for ZrustBackend {
     fn name(&self) -> &'static str {
         "zrust"
+    }
+
+    fn provide(&self, providers: &mut Providers) {
+        collect_ahead::provide(providers);
     }
 
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {

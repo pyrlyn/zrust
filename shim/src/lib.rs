@@ -15,6 +15,7 @@ extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_fs_util;
 extern crate rustc_incremental;
+extern crate rustc_interface;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_public;
@@ -30,6 +31,7 @@ extern crate smallvec;
 
 mod backend;
 mod binary;
+mod collect_ahead;
 mod deferred_names;
 mod encode;
 mod stale_objects;
