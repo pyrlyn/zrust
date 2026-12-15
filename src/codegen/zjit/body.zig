@@ -3647,10 +3647,12 @@ const Body = struct {
         }
     }
 
-    /// A pure, nomem comment-only block needs no barrier; its tied outputs take their inputs unchanged.
+    /// A comment-only block: its tied outputs take their inputs unchanged. A pure, nomem one needs nothing more. Any
+    /// other is a compiler barrier, as `compiler_fence(SeqCst)` is: the call of the same single-thread fence helper,
+    /// which no memory access moves across, between the reads of the inputs and the writes of the outputs.
     fn lowerBareAsm(b: *Body, inline_asm: *const @FieldType(schema.TerminatorKind, "inline_asm")) codegen.Error!void {
         if (!inline_asm.instruction_free) return b.unsupported("the terminator `inline_asm` with instructions", .{});
-        if (!inline_asm.can_elide) return b.unsupported("an inline assembly optimization barrier", .{});
+        if (!inline_asm.can_elide and !atomics.enabled) return b.unsupported("an inline assembly optimization barrier", .{});
         const target = inline_asm.destination orelse return b.unsupported("inline assembly that does not return", .{});
         const values = try b.u.arena.alloc(Read, inline_asm.operands.len);
         // Every input is read before any output is written: an output may be the place of another operand's input.
@@ -3669,6 +3671,7 @@ const Body = struct {
                 else => |value_read| value_read,
             };
         }
+        if (!inline_asm.can_elide) try b.compilerFence();
         for (inline_asm.operands, values) |*operand, value| {
             const place = operand.out_place orelse continue;
             const into = try b.placeOf(&place);
@@ -4357,6 +4360,15 @@ const Body = struct {
     fn orderingArg(b: *const Body, intrinsic: *const @FieldType(schema.Callee, "intrinsic"), index: usize) codegen.Error!atomics.Ordering {
         const value = try b.constArg(intrinsic, index);
         return std.enums.fromInt(atomics.Ordering, value) orelse b.malformed("`{s}` with the atomic ordering {d}", .{ intrinsic.name, value });
+    }
+
+    /// `compiler_fence(SeqCst)`: the call of the single-thread fence helper.
+    fn compilerFence(b: *Body) codegen.Error!void {
+        const helper: atomics.Helper = .{ .op = .singlethreadfence, .ordering = .seq_cst };
+        var buffer: [atomics.name_max]u8 = undefined;
+        atomics.registry.add(helper);
+        try atomics.registry.noteTarget(b.u.source);
+        _ = try b.callC(helper.name(&buffer), &.{}, .i64);
     }
 
     /// An atomic intrinsic: a call of the helper that does the access (`atomics.zig`), which `zrust-codegen` writes

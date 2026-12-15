@@ -200,7 +200,9 @@ smaller. To measure them, see "Profiling the code generator" in [`BENCH_TOKIO.md
 A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 
 - Atomics and fences (zjit has no atomic instructions), `f16` and `f128` (no instructions and no ABI for them),
-  inline assembly other than comments-only register blocks with `pure, nomem` (tied outputs take their inputs) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
+  inline assembly other than comments-only register blocks (tied outputs take their inputs; one that is not `pure,
+  nomem` is a compiler barrier, written as the call of the single-thread fence helper that `compiler_fence(SeqCst)`
+  calls, so it needs `--helpers`) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
   for exact 16-byte 4×32 and 2×64 integer/float vectors, single-result C/Rust calls and signatures. Other vector
   layouts and sret/pair-vector combinations are refused.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
