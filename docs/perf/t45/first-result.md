@@ -1,8 +1,8 @@
-# T45: a repeated rust-analyzer edit, to the first working result
+# T45: a repeated rust-analyzer edit through the first version check
 
 What one debug edit of rust-analyzer costs until the edited program has run, part by part, and how JIT mode
 (`zrust-jit-ld`, T41/T44) changes it. The time counts until `rust-analyzer --version` has printed the version the
-edit wrote, not until Cargo finishes.
+edit wrote. This checks freshness and startup. It does not measure LSP readiness or exercise an editor request.
 
 ## Setup
 
@@ -42,7 +42,7 @@ ZRust's own code generation is about 0.2 s of the edit. The largest single part 
 
 ### The first run
 
-The first execution of any new executable on this machine waits for a scan, and the wait grows with the file:
+These first launches took longer than repeat launches on this machine.
 
 | File | First run | Second run |
 | --- | ---: | ---: |
@@ -51,11 +51,14 @@ The first execution of any new executable on this machine waits for a scan, and 
 | the same with one byte appended and signed again | 1.3 s | 23 ms |
 | `hello`, 0.5 MB | 0.22 s | 19 ms |
 
-The scanners running were Avast's system extension and XProtect; which of them waits is not established here. The
-wait is the same whatever compiled the file: nightly's executable pays it as ZRust's does. JIT mode writes no
-executable: the program's objects are mapped by `zrust-jit` in memory, so there is nothing new to scan.
+The timings alone cannot identify the cause. There is no trace attributing the delay to a scanner. JIT mode
+uses a launcher and maps the program's objects in memory. It also changes linkage and target flags, so these
+runs compare the complete configurations.
 
 ## Results
+
+Each p50 is the median and each p95 uses the nearest rank. Totals use the sum of both times in the same row
+before computing percentiles. All rows measure repeated edits. The first run is the launch after that edit.
 
 ### Body edit, ZRust executable against ZRust JIT, 20 alternating rounds
 
@@ -83,9 +86,10 @@ All 100 rows succeeded and printed their own marker.
 
 ## Conclusions
 
-- In JIT mode a repeated rust-analyzer edit reaches a working program in 2.76 s p50 and 3.03 s p95 on the quieter
-  run, within the plan's 3 s / 5 s; under load it was 3.35–3.40 s p50. The same edit with nightly takes 5.7–6.5 s
-  p50, most of the difference being the scan of a new 214 MB executable, which JIT mode does not write.
+- The JIT version check took 2.76 s p50 and 3.03 s p95 in the 20-round body-edit series. Under heavier
+  load its p50 was 3.40 s for body edits and 3.35 s for API edits. The 3 s p50 goal was exceeded in that
+  series. The 5 s p95 goal was also exceeded for body edits. These data cannot establish time to a working LSP.
+- In the 10-round series, the largest observed difference between nightly and JIT was the first launch.
 - These builds use `ZRUST_BACKEND=auto`: units zjit refuses on main still go to LLVM. The strict path
   (`zjit-debug`) on rust-analyzer waits for T43's open PRs; T46 repeats this measurement there, without the LLVM
   library.
