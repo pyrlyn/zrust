@@ -1324,7 +1324,7 @@ fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []con
     compile.addArgs(extra);
     compile.addPrefixedFileArg("-Clinker=", b.graph.path(.install_bin, "zrust-jit-ld"));
     compile.addArg("-o");
-    const launcher = compile.addOutputFileArg(name[0 .. name.len - ".rs".len]);
+    const launcher = compile.addOutputFileArg("runner's " ++ name[0 .. name.len - ".rs".len]);
     compile.expectExitCode(0);
 
     const run = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit");
@@ -1334,7 +1334,17 @@ fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []con
 
     // Cargo copies the launcher away from the objects it keeps; a debugger runs `zrust-jit <launcher>` on the copy.
     const moved = std.Build.Step.Run.create(b, "run " ++ name ++ " through zrust-jit from a copy of its launcher");
-    moved.addArgs(&.{ "sh", "-c", "d=$(mktemp -d) && cp \"$2\" \"$d/moved\" && \"$1\" \"$d/moved\" one two; s=$?; rm -r \"$d\"; exit $s", "sh" });
+    moved.addArgs(&.{
+        "sh", "-ec",
+        \\d=$(mktemp -d)
+        \\trap 'rm -r "$d"' EXIT
+        \\cp "$2" "$d/manifest"
+        \\mkdir "$d/manifest.jit"
+        \\touch "$d/manifest.jit/manifest"
+        \\"$1" "$d/manifest" one two
+        ,
+        "sh",
+    });
     moved.addFileArg(b.graph.path(.install_bin, "zrust-jit"));
     moved.addFileArg(launcher);
     moved.step.dependOn(b.getInstallStep());

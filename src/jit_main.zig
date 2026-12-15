@@ -79,29 +79,44 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("usage: zrust-jit <manifest | launcher> [program arguments]\n       {s} <the linker arguments rustc passes>\n", .{linker_name});
         return 2;
     }
-    return run(arena, try manifestOf(arena, args[1]), args[2..]);
+    return run(arena, args[1], args[2..]);
 }
 
-/// The manifest a launcher stands for, so that a debugger, which cannot run the launcher's shell, can be pointed at
-/// `zrust-jit <launcher>`; any other path is the manifest itself.
-fn manifestOf(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    // What every launcher passes: no need to read it twice.
-    if (std.mem.eql(u8, std.fs.path.basename(path), manifest_name)) return path;
-    const beside = try std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ path, kept_suffix, manifest_name });
-    if (c.access(try arena.dupeSentinel(u8, beside, 0), c.F_OK) == 0) return beside;
-    // Cargo copies a program out of the directory rustc wrote it in, away from its kept objects: the launcher's own
-    // line still names the manifest.
-    return manifestNamedBy(readAll(arena, path) catch return path) orelse path;
+/// A literal apostrophe closes the shell quotes, escapes the apostrophe and reopens the quotes.
+const escaped_quote = "'\\''";
+
+fn shellPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return std.mem.replaceOwned(u8, arena, path, "'", escaped_quote);
 }
 
-/// The manifest the `exec` line of a launcher `link` wrote names, if `text` is one.
-fn manifestNamedBy(text: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, text, launcher_head)) return null;
-    const exec = std.mem.indexOf(u8, text, "\nexec '") orelse return null;
-    var quoted = std.mem.splitScalar(u8, text[exec + "\nexec '".len ..], '\'');
-    _ = quoted.next() orelse return null; // the runner
-    if (!std.mem.eql(u8, quoted.next() orelse return null, " ")) return null;
-    return quoted.next();
+/// Read one path in the exact format written by link, without invoking a shell.
+fn takePath(rest: *[]const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, rest.*, "'")) return null;
+    const word = rest.*[1..];
+    var i: usize = 0;
+    while (i < word.len) {
+        if (word[i] != '\'') {
+            i += 1;
+        } else if (std.mem.startsWith(u8, word[i..], escaped_quote)) {
+            i += escaped_quote.len;
+        } else {
+            rest.* = word[i + 1 ..];
+            return word[0..i];
+        }
+    }
+    return null;
+}
+
+fn manifestNamedBy(arena: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const prefix = launcher_head ++ "\nexec ";
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    var rest = text[prefix.len..];
+    _ = takePath(&rest) orelse return null;
+    if (!std.mem.startsWith(u8, rest, " ")) return null;
+    rest = rest[1..];
+    const path = takePath(&rest) orelse return null;
+    if (!std.mem.eql(u8, rest, " \"$@\"\n")) return null;
+    return try std.mem.replaceOwned(u8, arena, path, escaped_quote, "'");
 }
 
 // ---- The linker -------------------------------------------------------------------------------------------------
@@ -265,7 +280,7 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     try writeAll(arena, manifest_path, manifest.items);
     const self = try absolute(arena, try selfPath(arena));
     const runner = try std.fmt.allocPrint(arena, "{s}/zrust-jit", .{std.fs.path.dirname(self) orelse "."});
-    const launcher = try std.fmt.allocPrint(arena, launcher_head ++ "\nexec '{s}' '{s}' \"$@\"\n", .{ runner, try absolute(arena, manifest_path) });
+    const launcher = try std.fmt.allocPrint(arena, launcher_head ++ "\nexec '{s}' '{s}' \"$@\"\n", .{ try shellPath(arena, runner), try shellPath(arena, try absolute(arena, manifest_path)) });
     const out_z = try arena.dupeSentinel(u8, out, 0);
     _ = c.unlink(out_z);
     try writeAll(arena, out, launcher);
@@ -296,9 +311,13 @@ extern fn _NSGetArgv() *[*:null]const ?[*:0]const u8;
 /// The runner links Mach-O arm64 objects (`jit/link.zig`).
 const native_runner = builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin();
 
-fn run(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []const []const u8) !u8 {
+fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const []const u8) !u8 {
     if (!native_runner) return fail("the runner links Mach-O arm64 programs: it runs on macOS arm64 only", .{});
-    const manifest = readAll(arena, manifest_path) catch return fail("cannot read the manifest `{s}`", .{manifest_path});
+    // A launcher can be named "manifest" or sit next to objects from an older build. Follow its own path.
+    const input = readAll(arena, input_path) catch return fail("cannot read the manifest or launcher '{s}'", .{input_path});
+    const named = try manifestNamedBy(arena, input);
+    const manifest_path = named orelse input_path;
+    const manifest = if (named == null) input else readAll(arena, manifest_path) catch return fail("cannot read the manifest '{s}'", .{manifest_path});
     if (c.setenv(manifest_env, try arena.dupeSentinel(u8, manifest_path, 0), 1) != 0) return fail("cannot set {s}", .{manifest_env});
 
     // The dynamic libraries first, globally: what the objects call in them is found through the process.
