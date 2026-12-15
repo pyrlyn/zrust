@@ -219,8 +219,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
   size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
   pairs, each at its own scalar's size and alignment (`tests/support/wide-pair-abi.sh` checks `&str`, `Option<u32>`,
-  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc). Narrow cast stack layouts,
-  and a cast spilled beside a packed argument, are still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
+  `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc), and for a cast to one
+  integer register, in the slot of that integer rounded up to a power of two (`i24` and `i32` in 4 bytes, `i48` in 8;
+  the same script checks Rust ABI arrays and structs of 2 to 7 bytes, `darwin-packed-named.sh` a C struct passed as
+  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
   half that would, or whose other half is a float.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
