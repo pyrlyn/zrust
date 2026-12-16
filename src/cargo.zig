@@ -136,7 +136,7 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
     return 2;
 }
 
-const Unit = struct { executable: bool = false, crate: []const u8 = "", incremental: ?[]const u8 = null };
+const Unit = struct { executable: bool = false, crate: []const u8 = "", incremental: ?[]const u8 = null, threads: bool = false };
 
 /// The native dev unit of a `zrust cargo` build that `args` compile, or null for any other compilation.
 fn nativeDevUnit(args: []const []const u8, env: *const std.process.Environ.Map) ?Unit {
@@ -149,6 +149,7 @@ fn nativeDevUnit(args: []const []const u8, env: *const std.process.Environ.Map) 
     while (i < args.len) {
         const option = cli.optionAt(args, i) orelse {
             if (eql(u8, args[i], "--test")) unit.executable = true;
+            if (std.mem.startsWith(u8, args[i], "--jobs-frontend")) unit.threads = true;
             i += 1;
             continue;
         };
@@ -156,6 +157,7 @@ fn nativeDevUnit(args: []const []const u8, env: *const std.process.Environ.Map) 
         if (option.name == .crate_type and eql(u8, option.value, "bin")) unit.executable = true;
         if (option.name == .crate_name) unit.crate = option.value;
         if (option.name == .codegen) unit.incremental = cli.namedValue(option.value, "incremental") orelse unit.incremental;
+        if (option.name == .unstable and cli.namedValue(option.value, "threads") != null) unit.threads = true;
         i += option.args;
     }
     return if (native) unit else null;
@@ -174,6 +176,8 @@ pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []con
 /// number is no input of what a unit compiles to. `recorded` is the crate's size file (`incremental.zig`), if it has one.
 pub fn frontendArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, env: *const std.process.Environ.Map, recorded: ?[]const u8) ![]const []const u8 {
     const unit = nativeDevUnit(args, env) orelse return &.{};
+    // rustc refuses the number given twice, and `trybuild` passes `-Zthreads=1` with every test it compiles.
+    if (unit.threads) return &.{};
     const chosen = env.get(frontend_jobs_env) orelse "";
     const jobs = if (chosen.len > 0) chosen else if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
     return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{jobs}) });
@@ -218,6 +222,10 @@ test "only native dev units get frontend threads, and fewer once they were compi
     try std.testing.expectEqualStrings("--jobs-frontend=1", (try frontendArgs(arena, io, &args, &env, size))[1]);
     try env.put(frontend_jobs_env, "3");
     try std.testing.expectEqualStrings("--jobs-frontend=3", (try frontendArgs(arena, io, &args, &env, size))[1]);
+    for ([_][]const []const u8{ &.{"-Zthreads=1"}, &.{ "-Z", "threads=1" }, &.{"--jobs-frontend=2"}, &.{ "--jobs-frontend", "2" } }) |own| {
+        const given = try std.mem.concat(arena, []const u8, &.{ &args, own });
+        try std.testing.expectEqual(0, (try frontendArgs(arena, io, given, &env, size)).len);
+    }
 }
 
 test "Cargo arguments stop at the program boundary" {
