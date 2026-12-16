@@ -25,13 +25,13 @@ for mode in auto llvm; do
     "$work/$mode" >"$work/$mode.stdout"
     cmp "$work/stock.stdout" "$work/$mode.stdout"
 done
-for mode in with_f32x2 with_sret; do
+for mode in with_f32x2; do
     rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-stock"
     "$work/$mode-stock" >"$work/$mode-stock.stdout"
     if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-native" 2>"$work/$mode.log"; then
         echo "strict accepted unsupported $mode vector ABI" >&2; exit 1
     fi
-    grep -Eq 'which is not a scalar, directly is not supported by zjit|combining a vector ABI call with an indirect or pair result' "$work/$mode.log"
+    grep -q 'which is not a scalar, directly is not supported by zjit' "$work/$mode.log"
     ZRUST_BACKEND=auto "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg "$mode" -Clink-arg="$work/probe.o" -o "$work/$mode-auto" 2>"$work/$mode-auto.log"
     grep -Eq 'zrust-backend-audit-v1: success=1 .*llvm_compile=[1-9]' "$work/$mode-auto.log"
     "$work/$mode-auto" >"$work/$mode-auto.stdout"

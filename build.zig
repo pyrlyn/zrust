@@ -524,6 +524,21 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&wide_pair.step);
     }
 
+    // Vectors are passed directly only in the Rust ABI of Apple's AArch64.
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const vector_abi = b.addSystemCommand(&.{"sh"});
+        vector_abi.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        vector_abi.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_abi.addFileArg(b.path("tests/support/vector_abi_callee.rs"));
+        vector_abi.addFileArg(b.path("tests/support/vector_abi_caller.rs"));
+        vector_abi.step.dependOn(b.getInstallStep());
+        vector_abi.has_side_effects = true;
+        vector_abi.expectStdOutMatch("wide Rust pair interop ok");
+        vector_abi.expectExitCode(0);
+        b.step("test-vector-abi", "Check NEON vector arguments beside indirect and pair results against stock rustc").dependOn(&vector_abi.step);
+        test_step.dependOn(&vector_abi.step);
+    }
+
     if (target.result.cpu.arch == .aarch64) {
         const isb = b.addSystemCommand(&.{"sh"});
         isb.addFileArg(b.path("tests/support/native-isb.sh"));
