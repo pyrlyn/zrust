@@ -30,6 +30,17 @@ pub fn stack_digest(a: &str, b: &str, c: &str, line: Option<u32>, flag: Flag, sm
     h.rotate_left(3) ^ tail as u64
 }
 
+// A 128-bit integer past the argument registers of Apple's AArch64: whole on the stack at a multiple of 16, with the
+// register left over unused; and one beside a float, each half in registers of its own kind.
+#[derive(Copy, Clone)]
+pub struct Weighted(pub f64, pub u128);
+#[derive(Copy, Clone)]
+pub struct Scaled(pub i128, pub f32);
+
+pub fn wide_digest(parts: &[u128]) -> u128 {
+    parts.iter().fold(0x6c62272e07bb014262b821756295c58d, |h: u128, part| (h ^ part).wrapping_mul(0x1000000000000000000013b).rotate_left(41))
+}
+
 // Aggregates of at most 8 bytes, which the Rust ABI casts to one integer of their size (`i24`, `i16`, `i32`, `i48`,
 // `i56`). Past the argument registers Apple's AArch64 gives each the slot of that integer rounded up to a power of two
 // (`[u16; 2]` a 4-aligned one, more than its own alignment), packed with the narrow scalar after them.

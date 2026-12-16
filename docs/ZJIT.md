@@ -240,8 +240,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc), and for a cast to one
   integer register, in the slot of that integer rounded up to a power of two (`i24` and `i32` in 4 bytes, `i48` in 8;
   the same script checks Rust ABI arrays and structs of 2 to 7 bytes, `darwin-packed-named.sh` a C struct passed as
-  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
-  half that would, or whose other half is a float.
+  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused.
+- A 128-bit integer past the argument registers, and a Rust ABI pair of one and a float, anywhere but on Apple's
+  AArch64. There the integer goes on the stack whole, at a multiple of 16 bytes, and the float in a floating-point
+  register (`tests/support/wide-pair-abi.sh`); only one after a vector on the stack is refused.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
