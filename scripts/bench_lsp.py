@@ -141,7 +141,8 @@ def sample(out, mode, step, index, config):
         marker = edit(root, out / "snapshot", step, index)
         subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=log, check=True)
         built = time.perf_counter()
-        if mode == "jit":
+        # A native build's directory is named by a key of its tools.
+        if "zrust-*" in binary.parts:
             binary, = root.glob(str(binary.relative_to(root)))
             with binary.open("rb") as launcher:
                 if not launcher.read(64).startswith(b"#!/bin/sh\n# Written by zrust-jit-ld"):
@@ -190,11 +191,14 @@ def main():
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=20)
+    parser.add_argument("--native-base", action="store_true",
+                        help="build the base like the candidate, through `zrust cargo` and the native runner")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir()
     prepare(out, args.checkout, args.prefix, args.base)
-    configs = {m: config(out, m) for m in MODES}
+    # A native base differs from the candidate only in its installed tools, the runner among them.
+    configs = {m: config(out, m, m == "jit" or (m == "current" and args.native_base)) for m in MODES}
     steps = [("cold", 0), ("noop", 0)] + [("body", i) for i in range(1, args.rounds + 1)]
     steps += [("api", 0), ("feature", 0), ("revert", 0)]
     with (out / "rows.csv").open("w") as stream:

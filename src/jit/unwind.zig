@@ -279,8 +279,10 @@ var registered: struct { code: []const u8 = &.{}, eh_frame: []const u8 = &.{}, u
 /// Tells libunwind where the unwind info of `code` is: `unwind_info` built against `code`'s start, and the image's
 /// `__eh_frame` (empty if none).
 pub fn register(code: []const u8, unwind_info: []const u8, eh_frame: []const u8) !void {
+    // libunwind refuses to add the same finder twice; it reads whatever is registered last.
+    const added = registered.code.len != 0;
     registered = .{ .code = code, .eh_frame = eh_frame, .unwind_info = unwind_info };
-    if (__unw_add_find_dynamic_unwind_sections(find) != 0) return error.UnwindRegistration;
+    if (!added and __unw_add_find_dynamic_unwind_sections(find) != 0) return error.UnwindRegistration;
 }
 
 fn find(address: usize, info: *DynamicSections) callconv(.c) c_int {

@@ -50,6 +50,8 @@ pub const Object = struct {
                     const symtab = std.mem.bytesToValue(macho.symtab_command, body[0..@sizeOf(macho.symtab_command)]);
                     object.symbols = std.mem.bytesAsSlice(Symbol, try slice(bytes, symtab.symoff, @as(u64, symtab.nsyms) * @sizeOf(macho.nlist_64)));
                     object.strings = try slice(bytes, symtab.stroff, symtab.strsize);
+                    // Names are read up to their 0, and passed on as 0-terminated.
+                    if (object.strings.len > 0 and object.strings[object.strings.len - 1] != 0) return error.BadObject;
                 },
                 .DYSYMTAB => {
                     if (body.len < @sizeOf(macho.dysymtab_command)) return error.BadObject;
@@ -120,7 +122,7 @@ fn stringAt(strings: []const u8, offset: u32) []const u8 {
 
 // ---- Archives -----------------------------------------------------------------------------------------------------
 
-const ar_magic = "!<arch>\n";
+pub const ar_magic = "!<arch>\n";
 const header_len = 60;
 
 pub const Member = struct {
@@ -246,7 +248,8 @@ test "archive: BSD long names, the symbol table and member walking" {
     try t.expectError(error.BadArchive, Archive.open("not an archive"));
 }
 
-fn appendMember(gpa: std.mem.Allocator, w: *std.ArrayList(u8), name: []const u8, data: []const u8) !void {
+/// Adds a member to an archive being written: tests build their archives with it.
+pub fn appendMember(gpa: std.mem.Allocator, w: *std.ArrayList(u8), name: []const u8, data: []const u8) !void {
     var header: [header_len]u8 = @splat(' ');
     const padded = std.mem.alignForward(usize, name.len, 4);
     _ = std.fmt.bufPrint(header[0..16], "#1/{d}", .{padded}) catch unreachable;
@@ -269,6 +272,17 @@ test "object: rejects what is not an arm64 relocatable object or runs past its b
     header.sizeofcmds = 0;
     const empty = try Object.parse("x", std.mem.asBytes(&header));
     try t.expectEqual(@as(usize, 0), empty.sections.len);
+    // A string table whose last name does not end.
+    var unterminated: extern struct { header: macho.mach_header_64, symtab: macho.symtab_command, strings: [4]u8 } = .{
+        .header = header,
+        .symtab = .{ .symoff = 0, .nsyms = 0, .stroff = @sizeOf(macho.mach_header_64) + @sizeOf(macho.symtab_command), .strsize = 4 },
+        .strings = "\x00_ab".*,
+    };
+    unterminated.header.ncmds = 1;
+    unterminated.header.sizeofcmds = @sizeOf(macho.symtab_command);
+    try t.expectError(error.BadObject, Object.parse("x", std.mem.asBytes(&unterminated)));
+    unterminated.strings = "\x00_a\x00".*;
+    _ = try Object.parse("x", std.mem.asBytes(&unterminated));
     header.cputype = macho.CPU_TYPE_X86_64;
     try t.expectError(error.BadObject, Object.parse("x", std.mem.asBytes(&header)));
 }
