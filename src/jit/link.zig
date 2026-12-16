@@ -231,9 +231,9 @@ fn mapFile(path: []const u8) ?[]const u8 {
     return @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(stat.size)];
 }
 
-/// Runs `work(context, n)` for every `n` below `count`, on up to `max_threads` threads, the calling one among them,
-/// `batch` at a time. Returns the least `n` whose work failed.
-fn parallel(count: usize, batch: usize, context: anytype, comptime work: fn (@TypeOf(context), usize) bool) ?usize {
+/// Runs `work(context, n)` for every `n` below `count`, on up to `limit` threads (`max_threads` at most), the calling
+/// one among them, `batch` at a time. Returns the least `n` whose work failed.
+fn parallel(limit: usize, count: usize, batch: usize, context: anytype, comptime work: fn (@TypeOf(context), usize) bool) ?usize {
     const none_failed = std.math.maxInt(usize);
     const Shared = struct {
         context: @TypeOf(context),
@@ -254,7 +254,7 @@ fn parallel(count: usize, batch: usize, context: anytype, comptime work: fn (@Ty
     };
     var shared: Shared = .{ .context = context, .count = count, .batch = batch };
     var threads: [max_threads - 1]std.Thread = undefined;
-    const wanted = @min(std.Thread.getCpuCount() catch 1, max_threads, std.math.divCeil(usize, count, batch) catch 1);
+    const wanted = @min(limit, max_threads, std.math.divCeil(usize, count, batch) catch 1);
     var started: usize = 0;
     // One that cannot be started leaves its share to the others.
     while (started + 1 < wanted) : (started += 1) {
@@ -279,6 +279,12 @@ pub const Linker = struct {
     pending: std.ArrayList(u32) = .empty,
     /// What went wrong, printed by the caller.
     messages: std.ArrayList(u8) = .empty,
+    /// How many threads to link on; null for one per core. The result does not depend on it.
+    threads: ?usize = null,
+
+    fn threadCount(l: *const Linker) usize {
+        return l.threads orelse (std.Thread.getCpuCount() catch 1);
+    }
 
     fn fail(l: *Linker, comptime format: []const u8, args: anytype) Error {
         l.messages.print(l.gpa, format ++ "\n", args) catch {};
@@ -308,7 +314,7 @@ pub const Linker = struct {
         const prepared = try l.gpa.alloc(Prepared, inputs.len);
         @memset(prepared, .{});
         // An archive is a large share of the work, and the inputs are a few hundred: one at a time.
-        _ = parallel(inputs.len, 1, .{ inputs, prepared }, struct {
+        _ = parallel(l.threadCount(), inputs.len, 1, .{ inputs, prepared }, struct {
             fn work(context: struct { []const Input, []Prepared }, n: usize) bool {
                 prepare(context[0][n], &context[1][n]);
                 return true;
@@ -609,7 +615,7 @@ pub const Linker = struct {
     /// the linker's finished tables: a program of thousands of objects is placed on several threads.
     fn placeAll(l: *Linker, image: pjit.JitImage.Image, placements: []const Placement, layout: Layout) Error!void {
         const Context = struct { linker: *const Linker, image: pjit.JitImage.Image, placements: []const Placement, layout: Layout };
-        const failed = parallel(placements.len, 64, Context{ .linker = l, .image = image, .placements = placements, .layout = layout }, struct {
+        const failed = parallel(l.threadCount(), placements.len, 64, Context{ .linker = l, .image = image, .placements = placements, .layout = layout }, struct {
             fn work(context: Context, n: usize) bool {
                 // A `MAP_JIT` image is writable only in a thread's own write window.
                 context.image.beginWrite() catch return false;
@@ -1167,4 +1173,129 @@ test "objects written by zjit: calls, stubs, GOT and page loads, data pointers, 
     var result: c_int = 0;
     (try std.Thread.spawn(.{}, Thread.run, .{ program.main, &result })).join();
     try t.expectEqual(@as(c_int, 1087), result);
+}
+
+/// What one link of `inputs` on `threads` threads gives: the objects it loaded in their order, its code and its
+/// messages. The code is position-independent, so two links of the same inputs give the same bytes.
+const Outcome = struct { objects: []const u8, code: []const u8, messages: []const u8, result: ?c_int };
+
+fn linkOn(arena: std.mem.Allocator, inputs: []const Input, threads: usize) !Outcome {
+    var linker: Linker = .{ .gpa = arena, .threads = threads };
+    const program: ?Program = linked: {
+        linker.addInputs(inputs) catch break :linked null;
+        linker.resolveArchives(arena) catch break :linked null;
+        linker.resolveDynamic() catch break :linked null;
+        break :linked linker.finish(arena) catch null;
+    };
+    var objects: std.ArrayList(u8) = .empty;
+    for (linker.objects.items) |loaded| try objects.print(arena, "{s}\n", .{loaded.object.name});
+    const argv = [_:null]?[*:0]const u8{null};
+    return .{
+        .objects = objects.items,
+        .code = if (program) |done| try arena.dupe(u8, done.image.code()) else "",
+        .messages = linker.messages.items,
+        .result = if (program) |done| done.main(1, &argv) else null,
+    };
+}
+
+/// An object that defines `name` as the IR function `body`.
+fn testObject(arena: std.mem.Allocator, name: []const u8, body: []const u8) ![]u8 {
+    var module = pjit.object.Module.init(arena, .{ .format = .macho, .arch = .aarch64 });
+    var func = try pjit.ir.parse(arena, body);
+    try module.addFunc(arena, &func, try module.symbol(name), .global);
+    return arena.dupe(u8, try module.write(arena));
+}
+
+/// Moves the first relocation of `bytes` past its section.
+fn breakRelocation(bytes: []u8) !void {
+    const object = try Object.parse("", bytes);
+    for (object.sections) |section| {
+        if (section.nreloc == 0) continue;
+        std.mem.writeInt(i32, bytes[section.reloff..][0..4], 1 << 20, .little);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "the link does not depend on its thread count: load order, code and the first error" {
+    if (comptime !tls.native) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const Files = struct {
+        fn put(dir: std.Io.Dir, at: []const u8, a: std.mem.Allocator, kind: @FieldType(Input, "kind"), name: []const u8, bytes: []const u8) !Input {
+            try dir.writeFile(t.io, .{ .sub_path = name, .data = bytes });
+            return .{ .kind = kind, .path = try std.fs.path.join(a, &.{ at, name }) };
+        }
+    };
+
+    // `main` calls the first of a chain of functions, one to an archive member, more than a thread's batch of them;
+    // the last calls `which`, which both archives define.
+    const links = 300;
+    const main_bytes = try testObject(arena, "main", "func main 2\ne:\n  v2 = call @f0 v0\n  ret v2\n");
+    const main_object = try Files.put(tmp.dir, root, arena, .object, "main.o", main_bytes);
+    var first: std.ArrayList(u8) = .empty;
+    try first.appendSlice(arena, reader.ar_magic);
+    for (0..links) |n| {
+        const callee = if (n + 1 == links) "which" else try std.fmt.allocPrint(arena, "f{d}", .{n + 1});
+        const name = try std.fmt.allocPrint(arena, "f{d}", .{n});
+        const body = try std.fmt.allocPrint(arena, "func {s} 1\ne:\n  v1 = call @{s} v0\n  v2 = add v1 v0\n  ret v2\n", .{ name, callee });
+        try reader.appendMember(arena, &first, try std.fmt.allocPrint(arena, "{s}.o", .{name}), try testObject(arena, name, body));
+    }
+    // No one needs this member: that its names do not end must not matter.
+    const unused = try testObject(arena, "unused", "func unused 1\ne:\n  ret v0\n");
+    const strings = (try Object.parse("", unused)).strings;
+    unused[@intFromPtr(strings.ptr) - @intFromPtr(unused.ptr) + strings.len - 1] = 'x';
+    try t.expectError(error.BadObject, Object.parse("", unused));
+    try reader.appendMember(arena, &first, "unused.o", unused);
+    var second = try first.clone(arena);
+    second.shrinkRetainingCapacity(reader.ar_magic.len);
+    const which = "func which 1\ne:\n  v1 = const {d}\n  ret v1\n";
+    try reader.appendMember(arena, &first, "which.o", try testObject(arena, "which", try std.fmt.allocPrint(arena, which, .{1000})));
+    try reader.appendMember(arena, &second, "which.o", try testObject(arena, "which", try std.fmt.allocPrint(arena, which, .{2000})));
+    const first_archive = try Files.put(tmp.dir, root, arena, .archive, "first.a", first.items);
+    const second_archive = try Files.put(tmp.dir, root, arena, .archive, "second.a", second.items);
+
+    // Two objects whose relocations cannot be applied, with many between them: the first is the one reported.
+    var broken = try first.clone(arena);
+    broken.shrinkRetainingCapacity(reader.ar_magic.len);
+    for (0..links) |n| {
+        const callee = if (n + 1 == links) "labs" else try std.fmt.allocPrint(arena, "f{d}", .{n + 1});
+        const name = try std.fmt.allocPrint(arena, "f{d}", .{n});
+        const bytes = try testObject(arena, name, try std.fmt.allocPrint(arena, "func {s} 1\ne:\n  v1 = call @{s} v0\n  ret v1\n", .{ name, callee }));
+        if (n == 100 or n == 290) try breakRelocation(bytes);
+        try reader.appendMember(arena, &broken, try std.fmt.allocPrint(arena, "{s}.o", .{name}), bytes);
+    }
+    const broken_archive = try Files.put(tmp.dir, root, arena, .archive, "broken.a", broken.items);
+    const damaged = try Files.put(tmp.dir, root, arena, .object, "damaged.o", "not an object");
+    const no_archive = try Files.put(tmp.dir, root, arena, .archive, "damaged.a", "not an archive");
+    const missing: Input = .{ .kind = .object, .path = "/nonexistent/missing.o" };
+
+    const cases = [_]struct { inputs: []const Input, result: ?c_int, message: []const u8 }{
+        .{ .inputs = &.{ main_object, first_archive, second_archive }, .result = 1000 + links, .message = "" },
+        .{ .inputs = &.{ second_archive, main_object, first_archive }, .result = 2000 + links, .message = "" },
+        .{ .inputs = &.{ main_object, broken_archive }, .result = null, .message = "broken.a(f100.o): a relocation at 1048576, past its section\n" },
+        .{ .inputs = &.{ main_object, missing, damaged }, .result = null, .message = "cannot read `/nonexistent/missing.o`\n" },
+        .{ .inputs = &.{ main_object, damaged, missing }, .result = null, .message = "damaged.o: not a Mach-O arm64 object, or a damaged one\n" },
+        .{ .inputs = &.{ no_archive, main_object, damaged }, .result = null, .message = "damaged.a: not an archive\n" },
+        .{ .inputs = &.{ main_object, main_object, first_archive }, .result = null, .message = "main.o\n" },
+        .{ .inputs = &.{main_object}, .result = null, .message = "undefined symbol `_f0`\n" },
+    };
+    for (cases) |case| {
+        const serial = try linkOn(arena, case.inputs, 1);
+        try t.expectEqual(case.result, serial.result);
+        try t.expect(std.mem.endsWith(u8, serial.messages, case.message));
+        for ([_]usize{ 2, 3, 8, 64 }) |threads| {
+            const outcome = try linkOn(arena, case.inputs, threads);
+            try t.expectEqual(serial.result, outcome.result);
+            try t.expectEqualStrings(serial.messages, outcome.messages);
+            try t.expectEqualStrings(serial.objects, outcome.objects);
+            try t.expectEqualSlices(u8, serial.code, outcome.code);
+        }
+    }
 }

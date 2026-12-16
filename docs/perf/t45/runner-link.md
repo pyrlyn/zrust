@@ -45,6 +45,15 @@ and hashing it. These names are read from mapped files.
   the completed linker tables. If a placement fails, it is placed again on the
   calling thread to report the first error found.
 
+The result does not depend on the number of threads. A test in `src/jit/link.zig`
+links the same inputs on 1, 2, 3, 8 and 64 requested threads (8 at most run) and
+compares the load order, the code bytes, the program's result and the messages.
+It covers two archives that define one name, a missing file, damaged inputs, a
+duplicate symbol, an undefined symbol and two sections that cannot be relocated.
+Every archive member is now parsed, also one no one needs. An object whose string
+table does not end its last name is refused, so such a member is skipped unless
+the program needs it.
+
 Counts match the old runner: 5,905 objects, 334,595 globals and 333,778 archive
 names. Phase timings after the change were about 19 ms for inputs, 35 ms for
 archive members, 4 ms for `dlsym` and 62 ms to finish.
