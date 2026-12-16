@@ -12,6 +12,8 @@ unsafe extern "Rust" {
     fn vector_option(v: uint8x16_t, scale: u64) -> Option<(u64, u64)>;
     fn vector_pair(a: u64, v: uint8x16_t, b: u64) -> (u64, u64);
     fn vector_mixed_pair(v: float32x4_t, a: u64, x: f64) -> (u64, f64);
+    fn vector_opaque_pair(a: u64, v: uint8x16_t, x: f64, w: uint16x4_t) -> (f64, u64);
+    fn vector_float_pair(x: f32, v: uint32x2_t, y: f32) -> (f32, f32);
     fn vector_small(a: u64, v: uint8x8_t, w: uint32x2_t, x: uint64x1_t, y: uint16x4_t) -> Big;
 }
 unsafe extern "C" {
@@ -33,6 +35,8 @@ fn main() {
         println!("{:x?} {:?}", vector_option(full(5), 7), vector_option(full(0), 7));
         println!("{:x?}", vector_pair(8, full(9), 10));
         println!("{:?}", vector_mixed_pair(transmute(black_box([1.5f32, -2.25, 3.75, 4.5])), 11, 0.125));
+        println!("{:x?}", vector_opaque_pair(31, full(32), 33.5, transmute(half(34))));
+        println!("{:?}", vector_float_pair(35.5, transmute(half(36)), 37.25));
         println!("{:x?}", vector_small(12, transmute(half(13)), transmute(half(14)), transmute(half(15)), transmute(half(16))));
         println!("{:x?}", vector_stack(full(17), full(18), full(19), full(20), full(21), full(22), full(23), full(24), 25.5, transmute(half(26)), full(27), 28));
         let through: fn(uint8x16_t, u64) -> Option<(u64, u64)> = black_box(|v, scale| vector_option(v, scale));
