@@ -365,34 +365,17 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
 }
 
 fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8) !native.Program {
+    var inputs: std.ArrayList(native.Input) = .empty;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
         const archive = std.mem.startsWith(u8, line, "archive ");
         if (!archive and !std.mem.startsWith(u8, line, "object ")) continue;
         const path = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
-        const bytes = mapFile(path) orelse {
-            try linker.messages.print(arena, "cannot read `{s}`\n", .{path});
-            return error.LinkFailed;
-        };
-        if (archive) try linker.addArchive(path, bytes) else try linker.addObject(path, bytes);
+        try inputs.append(arena, .{ .kind = if (archive) .archive else .object, .path = path });
     }
+    try linker.addInputs(inputs.items);
     try linker.resolveArchives(arena);
     try linker.resolveDynamic();
     return linker.finish(arena);
 }
 
-/// The bytes of a file, mapped read-only for the life of the process.
-fn mapFile(path: []const u8) ?[]const u8 {
-    var buffer: [max_path]u8 = undefined;
-    if (path.len >= buffer.len) return null;
-    @memcpy(buffer[0..path.len], path);
-    buffer[path.len] = 0;
-    const fd = c.open(buffer[0..path.len :0], c.O_RDONLY);
-    if (fd < 0) return null;
-    defer _ = c.close(fd);
-    const size = c.lseek(fd, 0, c.SEEK_END);
-    if (size <= 0) return if (size == 0) &.{} else null;
-    const address = c.mmap(null, @intCast(size), c.PROT_READ, c.MAP_PRIVATE, fd, 0);
-    if (address == -1) return null;
-    return @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(size)];
-}
