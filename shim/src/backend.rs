@@ -15,11 +15,13 @@ use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_data_structures::jobserver::{self, Acquired};
+use rustc_data_structures::sync::par_map;
 use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::util::Providers;
 use rustc_session::config::{Lto, OptLevel, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
@@ -27,7 +29,7 @@ use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{binary, deferred_names, encode, stale_objects, zrmir};
+use crate::{binary, collect_ahead, deferred_names, encode, stale_objects, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -75,6 +77,10 @@ pub struct ZrustBackend;
 impl CodegenBackend for ZrustBackend {
     fn name(&self) -> &'static str {
         "zrust"
+    }
+
+    fn provide(&self, providers: &mut Providers) {
+        collect_ahead::provide(providers);
     }
 
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {
@@ -228,12 +234,8 @@ impl CodegenBackend for ZrustBackend {
             tcx.dcx().fatal(format!("zrust: {CODEGEN_ENV} is not set; run rustc through the `zrust` driver"))
         };
 
-        // One process for the whole crate: it compiles the modules in parallel and reports on each of them, on as
-        // many threads as the jobserver has tokens for. The tokens go back when `threads` is dropped, after it exits.
         // The units taken from the incremental cache have their object already.
         let fresh: Vec<&Unit> = units.iter().filter(|unit| unit.zrmir.is_some()).collect();
-        let threads = codegen_threads(tcx.sess, fresh.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
-        let count = threads.count.to_string();
         let zrmirs = fresh.iter().filter_map(|unit| unit.zrmir.as_ref());
         let objects = fresh.iter().map(|unit| &unit.object);
         // The helpers the atomics of what zjit compiles call, if any unit has one: one more object of the crate.
@@ -246,13 +248,14 @@ impl CodegenBackend for ZrustBackend {
         // One `run` for the whole crate: rustc_public's handles are only valid inside it.
         // A dump keeps the names of the types for its readers; a build prints only those a report needs.
         let naming = if keep { encode::TypeNaming::Printed } else { encode::TypeNaming::Deferred };
-        let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
+        let encode_range = |range: std::ops::Range<usize>, with_allocator: bool, each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
             // Without visible paths: they come from `visible_parent_map`, which walks the modules of every crate, so
             // a unit that printed one would depend on the public items of all of them, and a new `pub fn` anywhere
             // upstream would recompile every unit. rustc's own code generators name items by their definition paths too.
             let encoded = rustc_public::rustc_internal::run(tcx, || with_no_visible_paths!({
                 let mut shared = encode::CrateCache::new(naming);
-                for (position, &(index, tracking)) in fresh_units.iter().enumerate() {
+                for position in range.clone() {
+                    let (index, tracking) = fresh_units[position];
                     let cgu = &codegen_units[index];
                     let mut own = encode::CrateCache::new(naming);
                     let cache = if tracked { &mut own } else { &mut shared };
@@ -273,13 +276,33 @@ impl CodegenBackend for ZrustBackend {
                     };
                     each(position, module);
                 }
-                if let Some((name, kind)) = &allocator {
+                if with_allocator && let Some((name, kind)) = &allocator {
                     let methods = allocator_shim_contents(tcx, *kind);
                     each(fresh_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
                 }
             }));
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
+        let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| encode_range(0..fresh_units.len(), true, each);
+        let encode_one = |range: std::ops::Range<usize>, with_allocator: bool| {
+            let mut unit = None;
+            encode_range(range, with_allocator, &mut |_, encoded| unit = Some(to_bytes(tcx, encoded)));
+            unit.expect("one unit")
+        };
+        // With `--jobs-frontend` the units are encoded on rustc's threads, before `zrust-codegen` asks the same
+        // jobserver for tokens: one that held them would stop the encoding it waits for.
+        let encoded: Vec<(Vec<u8>, deferred_names::Deferred<'tcx>)> = if tcx.sess.opts.jobs.frontend.is_parallel() && !keep {
+            par_map((0..fresh.len()).collect::<Vec<_>>(), |position| {
+                let allocator = position == fresh_units.len();
+                encode_one(if allocator { position..position } else { position..position + 1 }, allocator)
+            })
+        } else {
+            Vec::new()
+        };
+        // One process for the whole crate: it compiles the modules in parallel and reports on each of them, on as
+        // many threads as the jobserver has tokens for. The tokens go back when `threads` is dropped, after it exits.
+        let threads = codegen_threads(tcx.sess, fresh.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
+        let count = threads.count.to_string();
         let backend_env = |command: &mut Command| {
             if let Some(backend) = backend {
                 command.env(BACKEND_ENV, backend);
@@ -329,13 +352,17 @@ impl CodegenBackend for ZrustBackend {
             // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
             let mut names: Vec<deferred_names::Deferred<'tcx>> = Vec::with_capacity(fresh.len());
             let streamed = stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
-                encode_all(&mut |position, encoded| {
-                    let bytes = binary::to_vec(&encoded.module)
-                        .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: cannot encode ZRMIR: {error}")));
+                let mut take = |position: usize, (bytes, types): (Vec<u8>, deferred_names::Deferred<'tcx>)| {
                     send(&bytes);
-                    assert_eq!(names.len(), position, "units are encoded in the order of `fresh`");
-                    names.push(encoded.names);
-                })
+                    assert_eq!(names.len(), position, "units are sent in the order of `fresh`");
+                    names.push(types);
+                };
+                if encoded.is_empty() {
+                    encode_all(&mut |position, encoded| take(position, to_bytes(tcx, encoded)));
+                }
+                for (position, unit) in encoded.into_iter().enumerate() {
+                    take(position, unit);
+                }
             });
             // The units by the `--in` they are reported under, and the names their placeholders stand for.
             let labels: Vec<String> = fresh
@@ -774,6 +801,12 @@ fn opt_level_name(level: OptLevel) -> &'static str {
         OptLevel::Size => "s",
         OptLevel::SizeMin => "z",
     }
+}
+
+/// The binary form of a module, and the types its placeholders name.
+fn to_bytes<'tcx>(tcx: TyCtxt<'tcx>, encoded: encode::Encoded<'tcx>) -> (Vec<u8>, deferred_names::Deferred<'tcx>) {
+    let bytes = binary::to_vec(&encoded.module).unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: cannot encode ZRMIR: {error}")));
+    (bytes, encoded.names)
 }
 
 fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {

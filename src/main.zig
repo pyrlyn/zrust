@@ -259,10 +259,12 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
         std.debug.print("zrust: {s} is `{s}`; set it to auto, always or never\n", .{ incremental.mode_env, environ.get(incremental.mode_env).? });
         return 2;
     };
+    const chosen = try chooseIncremental(init.io, arena, args, mode, &environ);
     const argv = try std.mem.concat(arena, []const u8, &.{
         rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
-        try executable_exports.withRule(arena, try chooseIncremental(init.io, arena, args, mode, &environ), host.os.tag.isDarwin()),
+        try executable_exports.withRule(arena, chosen, host.os.tag.isDarwin()),
+        try cargo.frontendArgs(arena, init.io, chosen, &environ, environ.get(incremental.size_file_env)),
     });
     const shown = try std.mem.join(arena, " ", rustc);
 
@@ -285,7 +287,8 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
 }
 
 /// The arguments rustc gets: `rustc_args`, without `-C incremental` if the crate is not to be compiled incrementally
-/// (`incremental.zig`). Under `auto` the shim is told where to record the crate's size for the next compilation.
+/// (`incremental.zig`). Unless none is, the shim is told where to record the crate's size: `auto` chooses by it the next
+/// time, and the record also says that the crate was compiled before.
 fn chooseIncremental(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -297,12 +300,12 @@ fn chooseIncremental(
     // crate.
     _ = environ.swapRemove(incremental.size_file_env);
     switch (mode) {
-        .always => return rustc_args,
         .never => return incremental.without(arena, rustc_args),
-        .auto => {},
+        .always, .auto => {},
     }
     const size_file = try incremental.sizeFile(arena, rustc_args, .read(rustc_args)) orelse return rustc_args;
     try environ.put(incremental.size_file_env, size_file);
+    if (mode == .always) return rustc_args;
     // A file that is missing, longer than a size or not a size is a crate of unknown size.
     const recorded = std.Io.Dir.cwd().readFileAlloc(io, size_file, arena, .limited(incremental.size_read_limit)) catch null;
     const size = if (recorded) |text| incremental.parseSize(text) else null;
