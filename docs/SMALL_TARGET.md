@@ -99,3 +99,58 @@ and original target for release and for rollback. Missing or incompatible
 libraries are errors at link/build time. Keep the shared library available
 at run time. Custom harnesses, cross compilation and other platforms were
 outside this experiment.
+
+## Native test launchers on Apple Silicon
+
+Use a fresh target and the pinned nightly. Set `ZRUST_BACKEND=zjit-debug`
+and pass `--zrust-compact-tests` in Cargo's RUSTFLAGS. This flag selects the
+JIT linker for test harnesses only. It works independently of the shared
+libtest experiment above. Choose one layout per target. Keep the Tokio
+dylib setting for a comparison to T24.
+
+```sh
+mise install
+mise run build
+export RUSTC="$PWD/zig-out/bin/zrust-rustc"
+export ZRUST_BACKEND=zjit-debug ZRUST_BACKEND_AUDIT=1 CARGO_INCREMENTAL=1
+export CARGO_TARGET_DIR="/absolute/path/to/new-target"
+export RUSTFLAGS="-Zunstable-options -Cprefer-dynamic -Csymbol-mangling-version=legacy --zrust-compact-tests"
+cargo +nightly-2026-11-24 test --manifest-path "$TOKIO/Cargo.toml" --locked --offline -j4 -p tokio --features full --lib --tests --no-run
+mise run target-size -- kinds "$CARGO_TARGET_DIR"
+RUST_TEST_THREADS=1 cargo +nightly-2026-11-24 test --manifest-path "$TOKIO/Cargo.toml" --locked --offline -j4 -p tokio --features full --lib --tests
+```
+
+Each test retains its own executable launcher and process. The native runner
+reads the existing objects and archives. It loads the pinned dynamic std
+before dylibs that import std via @rpath. Pure Rust libraries keep their
+object files with DWARF in the rlib. Passing `-Csplit-debuginfo=off` to those
+libraries avoids loose copies alongside the archive. The debug level and
+the incremental policy are unchanged. Build scripts and proc macros still
+use their normal linker. Cargo release and bench ignore the compact flag.
+
+For LLDB, set LAUNCHER to the test program reported by Cargo. Run the
+following from the package's working directory with ZRUST_BIN set to the
+absolute path of the installation's bin directory.
+
+```sh
+xcrun lldb -b -o 'settings set plugin.jit-loader.gdb.enable on' \
+  -o 'breakpoint set -f sync_semaphore.rs -l 59' -o run -o bt -o next \
+  -o 'breakpoint disable 1' -o continue -- "$ZRUST_BIN/zrust-jit" "$LAUNCHER" --exact add_permits_open
+RUST_BACKTRACE=1 "$LAUNCHER" --exact panic_when_exceeds_maxpermits --nocapture
+```
+
+Rust's panic symbolizer cannot see anonymous JIT code. When RUST_BACKTRACE
+is nonempty and different from 0, the launcher asks Apple's system linker
+to make a temporary native image from the same objects. This costs a link
+and the space for that image in the test's .jit directory until exit.
+It requires the macOS SDK and a writable directory. It runs no compiler.
+Leave the variable unset for normal test runs. Directly invoking the runner
+under LLDB bypasses the shell and uses the JIT debug interface.
+
+This is an opt-in layout for ordinary Cargo test harnesses on macOS arm64.
+The [runner limitations](ZJIT.md) apply, including current_exe behavior.
+The temporary link supports the runner's object, archive, dylib and system
+framework inputs. Custom linker scripts and extra linker flags are outside
+this layout. The launcher needs its original installation and target paths.
+For rollback, return to the previous flags and target. No session packing,
+restoration, cache pruning or separate artifact store is involved.
