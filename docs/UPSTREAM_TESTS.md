@@ -122,6 +122,20 @@ capability refusals. The formerly failing array pattern is now strict-native
 there as well. Full Linux/macOS and Windows subset CI succeeded; unreviewed
 inventory remains 21,868 source files with zero executed.
 
+## Apple Silicon baseline
+
+All 46 reviewed cases on an Apple M3 Max, `--suite reviewed --mode both`:
+
+| | Stock | Auto | Strict |
+| --- | ---: | ---: | ---: |
+| `6a75dea`, before T48 | 46 | 46 (38 native, 3 mixed, 5 frontend-only) | 43 |
+| With T48 | 46 | 46 (41 native, 5 frontend-only) | 46 (41 native, 5 frontend-only) |
+
+The three strict failures were `enum-discriminant/discriminant_size.rs`, `repr128.rs` and
+`repr128-get-discriminant-issue-43398.rs`. All of them read the discriminant of a `repr(i128)` or `repr(u128)` enum,
+which zjit refused as "an integer of 128 bits". `tests/run-pass/wide_discriminant.rs` covers it without the checkout.
+The suite says nothing about the 21,846 files of the inventory that nobody has reviewed.
+
 ## Roadmap to broader compiler testing
 
 1. Extend the checked manifest with independently reviewed ordinary upstream

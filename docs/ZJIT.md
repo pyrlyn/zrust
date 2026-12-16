@@ -273,6 +273,7 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   x86-64 Linux (`tests/run-pass/wide_ops.rs`, and `tests/support/wide-pair-abi.sh` against stock rustc objects).
   An enum whose tag is a niche of a 128-bit integer (`Option<NonZero<u128>>`) is read and written in both halves
   (`tests/run-pass/wide_niche.rs`).
+  The discriminant of a `repr(i128)` or `repr(u128)` enum is its whole tag (`tests/run-pass/wide_discriminant.rs`).
 - **Volatile reads and writes** (`read_volatile`, `write_volatile`, `unaligned_volatile_load`/`_store`): zjit's
   `volatile` loads and stores, which happen once, in program order, as one access of their width, and which zjit's
   optimizer never merges, moves or drops. As in rustc, a scalar is one access and a pair one access of each half;
