@@ -522,6 +522,18 @@ pub fn build(b: *std.Build) void {
         wide_pair.expectExitCode(0);
         b.step("test-wide-pair-abi", "Check exact wide Rust pair argument interop and refusal controls").dependOn(&wide_pair.step);
         test_step.dependOn(&wide_pair.step);
+
+        const aggregate = b.addSystemCommand(&.{"sh"});
+        aggregate.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        aggregate.addFileArg(b.graph.path(.install_bin, "zrust"));
+        aggregate.addFileArg(b.path("tests/support/aggregate_abi_callee.rs"));
+        aggregate.addFileArg(b.path("tests/support/aggregate_abi_caller.rs"));
+        aggregate.step.dependOn(b.getInstallStep());
+        aggregate.has_side_effects = true;
+        aggregate.expectStdOutMatch("wide Rust pair interop ok");
+        aggregate.expectExitCode(0);
+        b.step("test-aggregate-abi", "Check C structs passed in several registers against stock rustc").dependOn(&aggregate.step);
+        test_step.dependOn(&aggregate.step);
     }
 
     // Vectors are passed directly only in the Rust ABI of Apple's AArch64.
