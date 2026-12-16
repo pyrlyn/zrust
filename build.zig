@@ -323,6 +323,15 @@ pub fn build(b: *std.Build) void {
         cargo_sets.expectExitCode(0);
         b.step("test-cargo-sets", "Check prepared Cargo sets: hits, misses, damage and stale inputs").dependOn(&cargo_sets.step);
         test_step.dependOn(&cargo_sets.step);
+        const generics_list = b.addSystemCommand(&.{"sh"});
+        generics_list.addFileArg(b.path("tests/support/generics-list.sh"));
+        generics_list.addFileArg(b.graph.path(.install_bin, "zrust"));
+        generics_list.step.dependOn(b.getInstallStep());
+        generics_list.has_side_effects = true;
+        generics_list.expectStdOutMatch("lists of generic functions ok");
+        generics_list.expectExitCode(0);
+        b.step("test-generics-list", "Check that libraries share generic functions through the list beside their metadata").dependOn(&generics_list.step);
+        test_step.dependOn(&generics_list.step);
         const parallel_frontend = b.addSystemCommand(&.{"sh"});
         parallel_frontend.addFileArg(b.path("tests/support/parallel-frontend.sh"));
         parallel_frontend.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));

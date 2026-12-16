@@ -29,7 +29,7 @@ use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{binary, collect_ahead, deferred_names, encode, stale_objects, zrmir};
+use crate::{binary, collect_ahead, deferred_names, early_metadata, encode, stale_objects, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -81,6 +81,7 @@ impl CodegenBackend for ZrustBackend {
 
     fn provide(&self, providers: &mut Providers) {
         collect_ahead::provide(providers);
+        early_metadata::provide(providers);
     }
 
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {
@@ -154,6 +155,7 @@ impl CodegenBackend for ZrustBackend {
         let backend = codegen_backend(tcx.sess);
 
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
+        early_metadata::write_list(tcx);
         record_size(tcx, codegen_units);
         let outputs = tcx.output_filenames(());
         let cpu = self.target_cpu(tcx.sess);

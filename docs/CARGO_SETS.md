@@ -22,7 +22,10 @@ fingerprints, proc macros, and build scripts with what they printed and wrote.
 - **The packages the build makes a program of are left out**, libraries included: a clean build always compiles
   them. Their build scripts are kept.
 - `--external` leaves out every package of the workspace.
-- Incremental sessions are left out. They hold objects of the crates being changed.
+- **rustc's incremental sessions of those packages are kept.** A clean checkout then compiles the functions an edit
+  changed, not the whole package. rustc and the shim check a session themselves: one made with other flags, another
+  rustc or another ZRust is not used. Other packages of the workspace have no session in a set, so an edit in one of
+  them compiles all of it. `--external` keeps no session.
 - Loose `.rcgu.o` files are left out. The rlib beside them has the same objects and debug information.
 
 Cargo runs with content fingerprints (`build.fingerprint = "content"`), since a new checkout has new modification
@@ -62,7 +65,8 @@ everything. An object of the LLVM backend put in place of a native one is found 
 installed for another reason, such as a full disk, is kept, and the build goes on without it. The target directory gets
 its name only once it is complete, so an interrupted build never leaves half of one.
 
-Libraries, metadata and proc macros of external packages are hard links into the store: builds that start from links
+Libraries, metadata and proc macros of external packages, and the objects and query caches of sessions, are hard
+links into the store: builds that start from links
 were 2 to 4 seconds faster than from clones, whose pages are not cached. rustc and the linker replace these files
 instead of writing into them, and the next use of the set checks them again. The rest is one APFS clone of a
 directory. Each proc macro is also mapped as code once, on the threads that check the files: the system examines a

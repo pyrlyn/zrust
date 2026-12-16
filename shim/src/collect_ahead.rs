@@ -28,6 +28,11 @@ fn collect_and_partition(tcx: TyCtxt<'_>, key: ()) -> MonoItemPartitions<'_> {
 }
 
 fn walk(tcx: TyCtxt<'_>) {
+    // The name of every generic function asks for the lists of all the crates below, and rustc reads one after another.
+    // In strict debug each is a file (`early_metadata.rs`).
+    par_for_each_in(tcx.crates(()), |&cnum| {
+        tcx.ensure_ok().exported_generic_symbols(cnum);
+    });
     // Only what the collector starts from as well: a function it never reaches may hold an error it never reports.
     let entry = tcx.entry_fn(()).map(|(id, _)| id);
     let mut level: Vec<Instance<'_>> = tcx
