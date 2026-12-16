@@ -27,8 +27,8 @@ exec /usr/bin/time -a -p -o "$LIVE/codegen-time" "$0.real" "$@"
 PASS = re.compile(r"^time:\s+([0-9.]+); rss:.*\t(\w+)$", re.M)
 PASSES = {"macro_expand_crate": "expand", "resolve_crate": "resolve", "coherence_checking": "analysis",
           "type_check_crate": "analysis", "MIR_checking": "analysis", "monomorphization_collector_graph_walk": "mono",
-          "partition_and_assert_distinct_symbols": "mono", "generate_crate_metadata": "metadata",
-          "codegen_crate": "codegen", "link": "link", "serialize_dep_graph": "incremental",
+          "zrust_collect_ahead": "mono", "partition_and_assert_distinct_symbols": "mono",
+          "generate_crate_metadata": "metadata", "codegen_crate": "codegen", "link": "link", "serialize_dep_graph": "incremental",
           "incr_comp_finalize_session_directory": "incremental", "total": "total"}
 PHASE_FIELDS = ("mode", "scenario", "units", "compilations", *dict.fromkeys(PASSES.values()))
 
@@ -235,7 +235,7 @@ def instrument(out, mode, scenario, config):
 
 def bound(out, config, rounds):
     """The least a build through this rustc can take: `cargo check` generates and links nothing but the host tools.
-    Timed from nothing, and again with every unit from outside the workspace in place."""
+    Timed from nothing, with every unit from outside the workspace in place, and with all but the edited package's."""
     cmd, env, _ = config
     cmd = [cmd[0], "check", *cmd[2:], "--target", bench_lsp.TARGET]
     rows = []
@@ -247,14 +247,15 @@ def bound(out, config, rounds):
             env = dict(env, LIVE=str(live), RUSTFLAGS=f"-Zunstable-options --jobs-frontend={jobs}")
             listed = subprocess.check_output([cmd[0], "metadata", "--offline", "--locked", "--no-deps", "--format-version=1"], cwd=root, env=env)
             own = {package["name"] for package in json.loads(listed)["packages"]}
-            for scenario in ("sources", "external"):
+            # What is removed after each: the units the next one compiles.
+            for scenario, removed in (("sources", own), ("external", {bench_lsp.CONFIG["package"]}), ("crates", set())):
                 with (live / scenario).open("wb") as log:
                     start = time.perf_counter()
                     subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=log, check=True)
                 rows.append(dict(scenario=scenario, jobs_frontend=jobs, round=index, seconds=round(time.perf_counter() - start, 3)))
                 for profile in (root / "target/debug", root / "target" / bench_lsp.TARGET / "debug"):
                     shutil.rmtree(profile / "incremental", ignore_errors=True)
-                    for name in own:
+                    for name in removed:
                         shutil.rmtree(profile / "build" / name, ignore_errors=True)
             shutil.rmtree(root)
     return rows
