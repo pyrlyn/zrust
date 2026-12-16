@@ -2192,7 +2192,12 @@ const Body = struct {
                 },
             },
             .cast => |*cast| return b.lowerCast(into, cast),
-            .discriminant => |*source| try b.discriminantOf(try b.placeOf(source), try b.scalarAt(into, "a discriminant")),
+            .discriminant => |*source| discriminant: {
+                const of = try b.placeOf(source);
+                const kind = try b.scalarAt(into, "a discriminant");
+                if (isWide(kind)) return b.storeHalves(into.addr, try b.wideDiscriminantOf(of));
+                break :discriminant try b.discriminantOf(of, kind);
+            },
             .thread_local_ref => |ref| .{ .v = try b.threadLocal(ref.symbol), .kind = try b.scalarAt(into, "the address of a static") },
             else => |*other| return b.unsupported("the rvalue `{s}`", .{@tagName(other.*)}),
         };
@@ -3533,6 +3538,28 @@ const Body = struct {
             },
             // No value of the type exists, so the code that reads one is never run.
             .empty => return .{ .v = try b.constant(0), .kind = to },
+        }
+    }
+
+    /// The discriminant of an enum whose discriminants have 128 bits (`repr(i128)`, `repr(u128)`). Such a `repr` fixes
+    /// the size of the tag and rules a niche out, so the tag is the discriminant.
+    fn wideDiscriminantOf(b: *Body, of: Place) codegen.Error![2]VReg {
+        switch (of.layout.variants) {
+            .single => |single| {
+                const variants = switch (b.u.typeOf(of.ty).kind) {
+                    .adt => |adt| adt.variants,
+                    else => return b.malformed("a 128-bit discriminant of a type that is no enum", .{}),
+                };
+                if (single.index >= variants.len) return b.malformed("`{f}` has no variant {d}", .{ b.u.typeLabel(of.ty), single.index });
+                const discr = variants[single.index].discr;
+                return b.wideConstant(.{ @bitCast(@as(u64, @truncate(discr))), @bitCast(@as(u64, @truncate(discr >> 64))) });
+            },
+            .multiple => |multiple| {
+                if (!isWide(multiple.tag) or multiple.tag_encoding != .direct) return b.unsupported("a 128-bit discriminant that is not the tag", .{});
+                return b.halves(try b.tagOf(of, multiple.tag_field, multiple.tag));
+            },
+            // No value of the type exists, so the code that reads one is never run.
+            .empty => return b.wideConstant(.{ 0, 0 }),
         }
     }
 
