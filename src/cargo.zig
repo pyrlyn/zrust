@@ -9,6 +9,12 @@ const options = @import("build_options");
 const eql = std.mem.eql;
 const target = "aarch64-apple-darwin";
 const mode = "ZRUST_CARGO_JIT";
+/// How many threads rustc's own frontend gets in each native dev unit. Unset, the driver chooses.
+const frontend_jobs_env = "ZRUST_FRONTEND_JOBS";
+/// For a unit compiled from nothing. More gained nothing on 16 cores (docs/perf/t47/results.md).
+const cold_frontend_jobs = "8";
+/// With a session to reuse little work is left to share, and the threads cost more than they save.
+const warm_frontend_jobs = "1";
 
 fn optimized(args: []const []const u8) ?bool {
     if (args.len == 0) return null;
@@ -130,12 +136,14 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
     return 2;
 }
 
-pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []const u8, env: *std.process.Environ.Map) ![]const []const u8 {
+pub fn targetArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, bin: []const u8, env: *std.process.Environ.Map) ![]const []const u8 {
     if (!eql(u8, env.get(mode) orelse "", "1") or !eql(u8, env.get("ZRUST_DEV_UNIT") orelse "", "1")) return args;
     // With an explicit Cargo target, build scripts and proc macros have no
     // --target. Keep their native executables and dynamic libraries intact.
     var native = false;
     var executable = false;
+    var crate: []const u8 = "";
+    var incremental: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) {
         const option = cli.optionAt(args, i) orelse {
@@ -145,6 +153,8 @@ pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []con
         };
         if (option.name == .target) native = eql(u8, option.value, target);
         if (option.name == .crate_type and eql(u8, option.value, "bin")) executable = true;
+        if (option.name == .crate_name) crate = option.value;
+        if (option.name == .codegen) incremental = cli.namedValue(option.value, "incremental") orelse incremental;
         i += option.args;
     }
     if (!native) return args;
@@ -152,7 +162,25 @@ pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []con
         &.{try std.fmt.allocPrint(arena, "-Clinker={s}/zrust-jit-ld", .{bin})}
     else
         &.{};
-    return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link });
+    // Only here and not in Cargo's flags: the number of threads is no input of what a unit compiles to.
+    const warm = if (incremental) |dir| hasSession(io, dir, crate) else false;
+    const jobs: []const []const u8 = &.{
+        "-Zunstable-options",
+        try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{env.get(frontend_jobs_env) orelse if (warm) warm_frontend_jobs else cold_frontend_jobs}),
+    };
+    return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link, jobs });
+}
+
+/// Whether the directory of `-C incremental` has a session of a crate of this name. rustc names the session's directory
+/// after the crate and a hash the driver cannot know, so a program counts as warm once its library of the same name is.
+fn hasSession(io: std.Io, incremental: []const u8, crate: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, incremental, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (entry.kind == .directory and entry.name.len > crate.len and std.mem.startsWith(u8, entry.name, crate) and entry.name[crate.len] == '-') return true;
+    }
+    return false;
 }
 
 test "Cargo arguments stop at the program boundary" {

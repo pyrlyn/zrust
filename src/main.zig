@@ -242,7 +242,7 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
 
     var environ = try init.environ_map.clone(arena);
     if (!try selectProfile(supplied, &environ)) return 2;
-    const rustc_args = try cargo.targetArgs(arena, supplied, bin_dir, &environ);
+    const rustc_args = try cargo.targetArgs(arena, init.io, supplied, bin_dir, &environ);
     try environ.put("ZRUST_CODEGEN", codegen);
     if (options.zrmir_only) try environ.put("ZRUST_ZRMIR_ONLY", "1");
 

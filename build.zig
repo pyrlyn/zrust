@@ -323,6 +323,15 @@ pub fn build(b: *std.Build) void {
         cargo_sets.expectExitCode(0);
         b.step("test-cargo-sets", "Check prepared Cargo sets: hits, misses, damage and stale inputs").dependOn(&cargo_sets.step);
         test_step.dependOn(&cargo_sets.step);
+        const parallel_frontend = b.addSystemCommand(&.{"sh"});
+        parallel_frontend.addFileArg(b.path("tests/support/parallel-frontend.sh"));
+        parallel_frontend.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+        parallel_frontend.step.dependOn(b.getInstallStep());
+        parallel_frontend.has_side_effects = true;
+        parallel_frontend.expectStdOutMatch("the errors are the same with eight frontend threads");
+        parallel_frontend.expectExitCode(0);
+        b.step("test-parallel-frontend", "Check that frontend threads change no object, reuse or error").dependOn(&parallel_frontend.step);
+        test_step.dependOn(&parallel_frontend.step);
         // Native thread-locals: initial values in every thread, destructors at thread exit.
         test_step.dependOn(addJitModeTest(b, "jit_tls.rs", &.{},
             \\drop 1
