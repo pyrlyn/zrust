@@ -129,7 +129,6 @@ run = "python3 scripts/zbmk_bench.py smoke"
 
 [tasks.target-size]
 description = "What a Cargo target directory is made of (macOS)"
-usage = "mise run target-size -- kinds <target dir>"
 run = "python3 scripts/target_size.py"
 
 [tasks.prepare-libtest]
