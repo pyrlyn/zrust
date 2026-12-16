@@ -23,6 +23,7 @@ const usage =
     \\
     \\Installed as `zrust-rustc`, the program is `zrust rustc`: Cargo's RUSTC.
     \\
+    \\  --zrust-compact-tests  run strict Cargo dev tests from their objects on Apple Silicon
     \\  --zrust-test-dylib=<path>  share libtest in strict Cargo dev tests (absolute path)
     \\
     \\Environment:
@@ -169,28 +170,58 @@ fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool 
     return true;
 }
 
-// Use a driver flag in RUSTFLAGS so Cargo fingerprints both enabling the
-// library and changing its path. Cargo also passes it to probes, dependencies
-// and release builds. Only strict native dev tests get an extra dependency.
-fn sharedTestArgs(arena: std.mem.Allocator, args: []const []const u8, dev: bool) !?[]const []const u8 {
+// Cargo fingerprints the choice and also forwards it to target probes and
+// host tools. Only strict native dev units use the requested test layout.
+const compact_flag = "--zrust-compact-tests";
+fn testArgs(arena: std.mem.Allocator, args: []const []const u8, dev: bool, bin: []const u8) !?[]const []const u8 {
     var index: ?usize = null;
     var is_test = false;
+    var library = false;
+    var other = false;
+    var native = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+    var linker: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) {
         if (cli.optionAt(args, i)) |option| {
+            switch (option.name) {
+                .target => native = native and std.mem.eql(u8, option.value, cargo.target),
+                .crate_type => {
+                    if (std.mem.eql(u8, option.value, "lib") or std.mem.eql(u8, option.value, "rlib")) library = true else other = true;
+                },
+                .codegen => linker = cli.namedValue(option.value, "linker") orelse linker,
+                else => {},
+            }
             i += option.args;
             continue;
         }
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--")) break;
         if (std.mem.eql(u8, arg, "--test")) is_test = true;
-        if (cli.namedValue(arg, "--zrust-test-dylib") != null) {
+        if (cli.namedValue(arg, "--zrust-test-dylib") != null or std.mem.eql(u8, arg, compact_flag)) {
             if (index != null) return null;
             index = i;
         }
         i += 1;
     }
     const at = index orelse return args;
+    if (std.mem.eql(u8, args[at], compact_flag)) {
+        var extra: []const []const u8 = &.{};
+        if (dev) {
+            if (!native) return null;
+            if (is_test) {
+                const jit = try cargo.jitLinker(arena, bin);
+                if (linker) |given| {
+                    if (!std.mem.eql(u8, given, jit["-Clinker=".len..])) return null;
+                    extra = &.{"-Clink-arg=" ++ compact_flag};
+                } else extra = &.{ jit, "-Clink-arg=" ++ compact_flag };
+            } else if (library and !other) {
+                // An rlib already contains each complete object with its DWARF.
+                // Only the archive is referenced by downstream links.
+                extra = &.{"-Csplit-debuginfo=off"};
+            }
+        }
+        return try std.mem.concat(arena, []const u8, &.{ args[0..at], args[at + 1 ..], extra });
+    }
     const path = cli.namedValue(args[at], "--zrust-test-dylib").?;
     if (!std.fs.path.isAbsolute(path)) return null;
     if (dev and is_test) {
@@ -210,14 +241,34 @@ test "share libtest only in opted-in strict test builds" {
     const flag = "--zrust-test-dylib=/test dir/libzrust_test.dylib";
     const args = &[_][]const u8{ flag, "--test", "src.rs" };
     if (builtin.os.tag != .windows) {
-        const shared = (try sharedTestArgs(arena, args, true)).?;
+        const shared = (try testArgs(arena, args, true, "/bin")).?;
         try std.testing.expectEqualStrings("--extern=force,noprelude:zrust_test=/test dir/libzrust_test.dylib", shared[0]);
-        try std.testing.expectEqualSlices([]const u8, args[1..], (try sharedTestArgs(arena, args, false)).?);
-        try std.testing.expectEqual(@as(usize, 0), (try sharedTestArgs(arena, args[0..1], true)).?.len);
-        try std.testing.expect(try sharedTestArgs(arena, &.{ flag, flag }, true) == null);
+        try std.testing.expectEqualSlices([]const u8, args[1..], (try testArgs(arena, args, false, "/bin")).?);
+        try std.testing.expectEqual(@as(usize, 0), (try testArgs(arena, args[0..1], true, "/bin")).?.len);
+        try std.testing.expect(try testArgs(arena, &.{ flag, flag }, true, "/bin") == null);
     }
-    try std.testing.expect(try sharedTestArgs(arena, &.{"--zrust-test-dylib=relative"}, true) == null);
-    try std.testing.expectEqualSlices([]const u8, args[1..], (try sharedTestArgs(arena, args[1..], true)).?);
+    try std.testing.expect(try testArgs(arena, &.{"--zrust-test-dylib=relative"}, true, "/bin") == null);
+    try std.testing.expectEqualSlices([]const u8, args[1..], (try testArgs(arena, args[1..], true, "/bin")).?);
+}
+
+test "compact tests preserve release, host tools and archive debug information" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const args = &[_][]const u8{ compact_flag, "--test", "src.rs" };
+    try std.testing.expectEqualSlices([]const u8, args[1..], (try testArgs(a, args, false, "/bin")).?);
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, compact_flag }, true, "/bin") == null);
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, "--zrust-test-dylib=/test" }, true, "/bin") == null);
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, "--target=wasm32-unknown-unknown" }, true, "/bin") == null);
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, "--test", "-Clinker=custom" }, true, "/bin") == null);
+    const linked = (try testArgs(a, args, true, "/bin")).?;
+    try std.testing.expectEqualStrings("-Clinker=/bin/zrust-jit-ld", linked[2]);
+    const mac = (try testArgs(a, &.{ compact_flag, "--crate-type=proc-macro" }, true, "/bin")).?;
+    try std.testing.expectEqual(@as(usize, 1), mac.len);
+    const lib = (try testArgs(a, &.{ compact_flag, "--crate-type", "lib", "-Cdebuginfo=2" }, true, "/bin")).?;
+    try std.testing.expectEqualStrings("-Cdebuginfo=2", lib[2]);
+    try std.testing.expectEqualStrings("-Csplit-debuginfo=off", lib[3]);
 }
 
 /// Runs the pinned rustc with the shim as its backend. Returns rustc's exit code, unless rustc replaces this process.
@@ -251,8 +302,8 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
     const rustc = try pinnedRustc(init, arena);
     const dev = std.mem.eql(u8, environ.get("ZRUST_BACKEND") orelse "", "zjit-debug") and
         std.mem.eql(u8, environ.get("ZRUST_DEV_UNIT") orelse "", "1");
-    const args = try sharedTestArgs(arena, rustc_args, dev) orelse {
-        std.debug.print("zrust: use one --zrust-test-dylib=<absolute path>\n", .{});
+    const args = try testArgs(arena, rustc_args, dev, bin_dir) orelse {
+        std.debug.print("zrust: use one --zrust-test-dylib=<absolute path> or --zrust-compact-tests (Apple Silicon, native test linker only)\n", .{});
         return 2;
     };
     const mode = incremental.Mode.parse(environ.get(incremental.mode_env)) orelse {

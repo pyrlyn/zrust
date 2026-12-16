@@ -3,6 +3,9 @@
 Phase A8 names these crates. Each was tested with stock rustc, then with strict `zrust cargo test`, which has no LLVM
 fallback, and where that stopped, with `ZRUST_BACKEND=auto` to list everything zjit refuses.
 
+With [pyrlyn/zjit#129](https://github.com/pyrlyn/zjit/pull/129) all three pass in strict mode: the last section. The
+sections before it are the state that led there.
+
 | Project | Commit | Stock | Strict | With the LLVM fallback |
 | --- | --- | ---: | --- | --- |
 | serde 1.0.230 | `0233d41` | 479 passed | **479 passed**, 87 compilations, every LLVM counter zero | not needed |
@@ -76,6 +79,35 @@ Programs by what zjit refused in them, of the 254 refused. A program can have mo
 | A wide scalar pair on the stack | 17 | 14 |
 | Packed named stack arguments beside an unproven cast | 8 | 7 |
 | A value in registers of mixed kinds | 8 | 8 |
+
+## After pyrlyn/zjit#129
+
+zjit's verifier takes a vector argument beside a result in memory or in a pair, and ZRust no longer refuses it. The
+same commits, commands and machine, ZRust at main `09e7a13` with this change:
+
+| Project | Stock | Strict | Compilations | LLVM services |
+| --- | ---: | ---: | ---: | ---: |
+| regex 1.13.2 | 1,413 passed | **1,413 passed** | 60 | 0 |
+| ripgrep 16.0.0 | 1,377 passed | **1,377 passed** | 87 | 0 |
+
+Generated programs that strict mode refuses, with no wrong result in any configuration:
+
+| Seed | Programs | At `70c6d31` | With T50 | With T50 and this change |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 300 | 81 | 49 | 11 |
+| 3 | 400 | 97 | 63 | 9 |
+| 4 | 300 | 76 | 46 | 6 |
+
+Each of the 26 that are left has one reason:
+
+| Reason | Programs |
+| --- | ---: |
+| A vector zjit has only a shape for, in a function that returns a pair with a float | 9 |
+| Packed named stack arguments beside an unproven cast | 9 |
+| A value in registers of mixed kinds | 8 |
+
+`tests/support/vector_abi_callee.rs` and `vector_abi_caller.rs` check the vectors against stock rustc on either side of
+the call, `darwin_vector_abi.rs` against Clang.
 
 ## How it was run
 

@@ -22,15 +22,15 @@ for mode in stock native; do
     "$work/$mode" >"$work/$mode.stdout"
 done
 cmp "$work/stock.stdout" "$work/native.stdout"
-# A cast to an array of registers stays outside the packed named ABI.
-rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_wide_cast -Clink-arg="$work/probe.o" -o "$work/cast-stock"
-"$work/cast-stock" >"$work/cast-stock.stdout"
-if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_wide_cast -Clink-arg="$work/probe.o" -o "$work/cast-native" 2>"$work/cast-native.log"; then
-    echo 'strict accepted an unproven mixed cast/narrow stack ABI' >&2; exit 1
+# zjit returns at most two registers; a C struct of three floats comes back in three.
+rustup run nightly-2026-11-24 rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_three_results -Clink-arg="$work/probe.o" -o "$work/three-stock"
+"$work/three-stock" >"$work/three-stock.stdout"
+if ZRUST_BACKEND=zjit "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_three_results -Clink-arg="$work/probe.o" -o "$work/three-native" 2>"$work/three-native.log"; then
+    echo 'strict accepted a result in three registers' >&2; exit 1
 fi
-grep -q 'mixing packed named stack arguments with an unproven cast layout' "$work/cast-native.log"
-ZRUST_BACKEND=auto "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_wide_cast -Clink-arg="$work/probe.o" -o "$work/cast-auto" 2>"$work/cast-auto.log"
-grep -Eq 'zrust-backend-audit-v1: success=1 .*llvm_compile=[1-9]' "$work/cast-auto.log"
-"$work/cast-auto" >"$work/cast-auto.stdout"
-cmp "$work/cast-stock.stdout" "$work/cast-auto.stdout"
+grep -q 'a value returned in 3 registers' "$work/three-native.log"
+ZRUST_BACKEND=auto "$driver" rustc "$rust_source" --edition=2024 -Ccodegen-units=1 -Copt-level=0 --cfg with_three_results -Clink-arg="$work/probe.o" -o "$work/three-auto" 2>"$work/three-auto.log"
+grep -Eq 'zrust-backend-audit-v1: success=1 .*llvm_compile=[1-9]' "$work/three-auto.log"
+"$work/three-auto" >"$work/three-auto.stdout"
+cmp "$work/three-stock.stdout" "$work/three-auto.stdout"
 printf '%s\n' 'darwin packed named ABI ok'

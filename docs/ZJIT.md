@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 5ba4be4](https://github.com/pyrlyn/zjit/commit/5ba4be44a197bead53db430e8dfe85c347ac515b)
-(the merge of pyrlyn/zjit#128, calls and signatures of up to 64 arguments; it includes #123's opaque vector shapes
+[pyrlyn/zjit merge d8e6818](https://github.com/pyrlyn/zjit/commit/d8e68183d2b519135755ca627d7714720d06342e)
+(the merge of pyrlyn/zjit#129, vector arguments beside indirect and pair results; it includes #128's calls and
+signatures of up to 64 arguments, #123's opaque vector shapes
 i16x4 and i32x2, #122's `.init_array` and `__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
@@ -221,8 +222,9 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   nomem` is a compiler barrier, written as the call of the single-thread fence helper that `compiler_fence(SeqCst)`
   calls, so it needs `--helpers`) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
   for exact 16-byte 4×32 and 2×64 integer/float vectors, the integer vectors of 8×8, 1×64, 4×16 and 2×32 lanes
-  (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), single-result C/Rust calls and signatures. Other vector
-  layouts and sret/pair-vector combinations are refused.
+  (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), in C and Rust calls and signatures, also beside a result in memory
+  or in a pair (`tests/support/vector_abi_caller.rs` checks both directions against stock rustc). Other vector layouts
+  are refused, and so are the integer vectors other than 4×32 and 2×64 in a function that returns a pair with a float.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
   lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
   included); a `simd_shuffle` whose indices are not a constant; funnel shifts, gather and scatter, and LLVM
@@ -232,7 +234,8 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val`, `volatile_load`, `volatile_store` (and their `unaligned_` forms) and `write_bytes`; one with a body in `core` is called or built in place (see
   "Intrinsics built in place").
-- `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
+- `cast` pass modes of mixed register kinds (an integer and a float in one value), a C struct returned in three or
+  four registers (`struct { float a, b, c; }` on AArch64; zjit returns at most two), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
   size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
@@ -240,7 +243,7 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc), and for a cast to one
   integer register, in the slot of that integer rounded up to a power of two (`i24` and `i32` in 4 bytes, `i48` in 8;
   the same script checks Rust ABI arrays and structs of 2 to 7 bytes, `darwin-packed-named.sh` a C struct passed as
-  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused.
+  `i64` from and to Clang), and for a cast to several words or floats, one after another at their own alignment.
 - A 128-bit integer past the argument registers, and a Rust ABI pair of one and a float, anywhere but on Apple's
   AArch64. There the integer goes on the stack whole, at a multiple of 16 bytes, and the float in a floating-point
   register (`tests/support/wide-pair-abi.sh`); only one after a vector on the stack is refused.
@@ -261,6 +264,11 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   `rust_eh_personality`. zjit writes `.eh_frame` with LSDAs on ELF and compact unwind on Mach-O.
 - **Results in memory** (`sret`: `x8` on AArch64, the first argument on x86-64) and **pairs of scalars** in two
   registers, either way, also of mixed kinds (an integer and a float).
+- **C structs in several registers**: two words in integer registers, and on AArch64 a struct of up to four `f32` or
+  `f64` in as many floating-point ones (on x86-64 one such register). On AArch64 a struct that does not fit the
+  registers left goes on the stack whole and leaves them unused (`tests/support/aggregate_abi_callee.rs`, both
+  directions against stock rustc; Clang in `darwin-packed-named.sh`). Structs of several `f32` on the stack are refused
+  anywhere but on Apple's AArch64.
 - **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
 - **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters, up to 64
   registers' worth (zjit's `max_args`; `tests/run-pass/many_args.rs` has an 18-field constructor of `Option`s and

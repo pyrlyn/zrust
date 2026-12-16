@@ -4,8 +4,9 @@ set -eu
 driver=$1
 callee=$2
 caller=$3
-spill=$4
-other=$5
+# Sources refused where they are not supported; a pair of files that has none leaves them out.
+spill=${4-}
+other=${5-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export ZRUST_BACKEND_AUDIT=1 ZRUST_CODEGEN_THREADS=1
@@ -27,7 +28,7 @@ native "$caller" -Clink-arg="$work/stock.o" -o "$work/native-caller" 2>"$work/ca
 grep -Fxq 'zrust-backend-audit-v1: success=1 units=2 native=2 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/caller-native.log"
 "$work/native-caller" >"$work/native-caller.stdout"
 cmp "$work/stock.stdout" "$work/native-caller.stdout"
-for source in "$spill" "$other"; do
+for source in ${spill:+"$spill"} ${other:+"$other"}; do
     name=$(basename "$source" .rs)
     stock "$source" -o "$work/$name-stock"
     "$work/$name-stock" >"$work/$name-stock.stdout"

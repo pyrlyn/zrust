@@ -43,6 +43,7 @@ const inline_statements_max = 256;
 const word = zjit.pointer_bytes;
 /// Integer argument registers of AAPCS64: arguments past them go on the stack.
 const gp_arg_regs_aarch64 = 8;
+const fp_arg_regs_aarch64 = 8;
 /// The bit that is the sign of a float of either width, as an integer of that width.
 const f32_sign = 0x8000_0000;
 const f64_sign: i64 = std.math.minInt(i64);
@@ -354,9 +355,9 @@ const Ty = enum {
     }
 };
 
-/// Layout evidence for each ABI register. Exact direct scalars, the halves of scalar pairs and single-register casts
-/// participate in the packed path; casts of several registers retain their refusal when narrow, and cannot mix with a
-/// packed stack argument.
+/// Layout evidence for each ABI register. Exact direct scalars, the halves of scalar pairs, single-register casts and
+/// casts to whole words or floats participate in the packed path; casts to several narrow integers retain their refusal,
+/// and cannot mix with a packed stack argument.
 const ArgShape = struct {
     narrow: bool = false,
     stack_known: bool = true,
@@ -497,9 +498,10 @@ fn personalityFirst(f: *ir.Func, name: []const u8) error{OutOfMemory}![]const u3
 /// Existing typed vectors or opt-in opaque vector carriers, never GP words.
 const Vector = struct { ty: Ty, element: schema.Scalar, count: u64, shape: ?ir.VectorShape = null };
 
-/// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
-/// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
-const Cast = struct { unit: u64, count: u64 };
+/// In `count` registers of `unit` bytes each, whatever the Rust type is made of: integer ones, or floating-point ones
+/// for a C struct of up to four floats of one format. `unit` is a power of two: an integer of 3, 5, 6 or 7 bytes has a
+/// register of the next size up.
+const Cast = struct { unit: u64, count: u64, ty: Ty = .i64 };
 
 /// How a value travels between a caller and a callee, as `abi.Passed`.
 const Passed = union(enum) {
@@ -782,17 +784,9 @@ const Body = struct {
         }
         f.sret_param = b.ret_pointer_slot != null;
         if (b.vector_shapes.items.len != 0 or f.ret_shape != null) {
-            if (f.sret_param or f.ret2_ty != null) {
-                // The external boundary remains scalar-only. Only local opaque
-                // values and normal shaped calls compose with the proven GP
-                // pair or x8 indirect-result transport.
-                const scalar_params = for (b.params.items, 0..) |t, i| {
-                    if (t.isVector() or (i < b.vector_shapes.items.len and b.vector_shapes.items[i] != null)) break false;
-                } else true;
-                if (f.ret_ty != .i64 or (f.ret2_ty orelse ir.Type.i64) != .i64 or
-                    (f.sret_param and f.ret2_ty != null) or f.ret_shape != null or !scalar_params)
-                    return b.unsupported("combining opaque vector transport with an indirect or pair function result", .{});
-            }
+            // zjit's verifier takes shapes beside a result in memory or in two integer registers, not in mixed ones.
+            if (f.ret2_ty) |second| if (f.ret_ty != .i64 or second != .i64)
+                return b.unsupported("combining opaque vector transport with a pair result that has a float", .{});
             f.vector_shapes = b.vector_shapes.items;
         }
         var symbols: ?[]const u32 = null;
@@ -1395,8 +1389,14 @@ const Body = struct {
             },
             .cast => |cast| {
                 const unit = cast.rest.unit;
-                const simple = cast.pad_i32_count == 0 and cast.rest_offset == null and cast.prefix.len == 0 and
-                    unit.kind == .integer and unit.size >= 1 and unit.size <= word;
+                const uniform = cast.pad_i32_count == 0 and cast.rest_offset == null and cast.prefix.len == 0;
+                if (uniform and unit.kind == .float and (unit.size == 4 or unit.size == 8) and cast.rest.total % unit.size == 0) {
+                    const count = cast.rest.total / unit.size;
+                    // Several are a homogeneous aggregate of AAPCS64; no other ABI here has them.
+                    if (count == 1 or b.u.module.target.arch == .aarch64)
+                        return .{ .cast = .{ .unit = unit.size, .count = count, .ty = if (unit.size == 4) .f32 else .f64 } };
+                }
+                const simple = uniform and unit.kind == .integer and unit.size >= 1 and unit.size <= word;
                 if (!simple) return b.unsupported("passing `{f}` in registers of mixed kinds", .{name});
                 if (!std.math.isPowerOfTwo(unit.size)) {
                     // An integer of 3, 5, 6 or 7 bytes (LLVM's `i24`, `i40`, ...), which is how the Rust ABI passes a
@@ -1541,8 +1541,8 @@ const Body = struct {
     }
 
     /// Apple ARM64 stack placement is now available for exact named direct
-    /// scalars. Leave all other targets and register-only signatures unchanged.
-    /// Do not infer a packed width from a cast.
+    /// scalars and casts (`castShape`). Leave all other targets and register-only
+    /// signatures unchanged.
     fn stackMetas(b: *Body, tys: []const Ty, shapes: []const ArgShape, sret_apart: bool) codegen.Error![]const ir.ArgAbi {
         if (b.u.module.target.arch != .aarch64 or b.u.module.target.format != .macho) return &.{};
         var gp: usize = 0;
@@ -1557,7 +1557,7 @@ const Body = struct {
                 break :spill gp > gp_arg_regs_aarch64;
             } else spill: {
                 fp += 1;
-                break :spill fp > 8;
+                break :spill fp > fp_arg_regs_aarch64;
             };
             if (!spilling) continue;
             legacy_spill = legacy_spill or !shape.stack_known;
@@ -1585,9 +1585,11 @@ const Body = struct {
     /// A cast to one integer register (LLVM's `i8` ... `i64`, or `i24`, `i48` for an aggregate of 3, 5, 6 or 7 bytes,
     /// how the Rust ABI passes one of at most 8 bytes): on the stack LLVM gives it the slot of that integer rounded up
     /// to a power of two, which is `unit`. The bits past the value are the caller's to leave undefined, so it is read
-    /// zero-extended and `fromCast` keeps only the value. Several units are an array, whose stack layout is unproven.
+    /// zero-extended and `fromCast` keeps only the value. Several units are an array, which `castPadding` keeps whole: on
+    /// the stack words and floats lie one after another at their own alignment, narrower integers are unproven.
     fn castShape(cast: Cast) ArgShape {
-        if (cast.count != 1) return .legacy(cast.unit < word);
+        if (cast.ty != .i64) return .{};
+        if (cast.count != 1) return if (cast.unit == word) .{} else .legacy(true);
         const width: ir.Width = switch (cast.unit) {
             1 => .w8,
             2 => .w16,
@@ -1596,6 +1598,19 @@ const Body = struct {
             else => unreachable,
         };
         return .{ .narrow = width != .w64, .meta = .{ .width = width } };
+    }
+
+    /// How many registers are left unused before a cast to several of them, after `gp_before` integer registers and the
+    /// arguments of `tys`. AAPCS64 passes such a value whole: one that does not fit the registers of its kind goes on
+    /// the stack and takes the ones left over with it. zjit would split it between the two.
+    fn castPadding(b: *const Body, gp_before: usize, tys: []const Ty, cast: Cast) codegen.Error!usize {
+        if (cast.count == 1 or b.u.module.target.arch != .aarch64) return 0;
+        const gp = gpCount(tys);
+        const left = if (cast.ty == .i64) gp_arg_regs_aarch64 -| (gp_before + gp) else fp_arg_regs_aarch64 -| (tys.len - gp);
+        if (left >= cast.count) return 0;
+        // AAPCS64 rounds the size of the aggregate up to a word there, which zjit would do to each float.
+        if (cast.ty == .f32 and !b.appleArm64()) return b.unsupported("passing a struct of several `f32` on the stack", .{});
+        return left;
     }
 
     /// A half of a scalar pair: rustc passes it as an argument of its own scalar type, so on the stack it takes that
@@ -1692,7 +1707,7 @@ const Body = struct {
         var end: u64 = 0;
         for (tys, shapes) |t, shape| {
             const taken = if (t == .i64) &gp else &fp;
-            const regs: usize = if (t == .i64) gp_arg_regs_aarch64 else 8;
+            const regs: usize = if (t == .i64) gp_arg_regs_aarch64 else fp_arg_regs_aarch64;
             if (taken.* < regs) {
                 taken.* += 1;
                 continue;
@@ -1770,10 +1785,9 @@ const Body = struct {
                 b.ret_ty = try b.tyOf(pair.a);
                 b.ret_ty2 = try b.tyOf(pair.b);
             },
-            .cast => |cast| switch (cast.count) {
-                1 => {},
-                2 => b.ret_ty2 = .i64,
-                else => return b.malformed("a value returned in {d} registers", .{cast.count}),
+            .cast => |cast| {
+                b.ret_ty = cast.ty;
+                b.ret_ty2 = try b.secondOfCast(cast);
             },
             .direct => |kind| b.ret_ty = try b.tyOf(kind),
             .vector => |v| {
@@ -1802,8 +1816,10 @@ const Body = struct {
                         at.* = if (wide and isWide(half)) try b.wideParam(apart) else try b.paramOf(try b.tyOf(half), pairHalfShape(half));
                     }
                 },
-                .cast => |cast| for (0..cast.count) |_| {
-                    _ = try b.paramOf(.i64, castShape(cast));
+                .cast => |cast| {
+                    for (0..try b.castPadding(0, b.params.items[apart..], cast)) |_| _ = try b.param(cast.ty);
+                    in.first = b.next;
+                    for (0..cast.count) |_| _ = try b.paramOf(cast.ty, castShape(cast));
                 },
                 .indirect => _ = try b.param(.i64),
                 .wide => in.first = try b.wideParam(apart),
@@ -1813,7 +1829,7 @@ const Body = struct {
             if (t.isVector()) break true;
         } else false;
         if (vector_signature) {
-            if (b.ret_pointer != null or b.ret_ty2 != null or (b.fn_abi.conv != .rust and b.fn_abi.conv != .c)) return b.unsupported("combining a vector ABI signature with an indirect or pair result or other calling convention", .{});
+            if (b.fn_abi.conv != .rust and b.fn_abi.conv != .c) return b.unsupported("a vector ABI signature of a calling convention other than C and Rust", .{});
             b.func.vector_abi = true;
         }
         b.func.param_abi = try b.stackMetas(b.params.items, b.param_shapes.items, b.ret_pointer != null);
@@ -1982,7 +1998,7 @@ const Body = struct {
                     try b.storeWideHalf(second, pair.b, place.addr.offset(pair.b_offset));
                 } else try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = second, .kind = pair.b });
             },
-            .cast => |cast| try b.fromCast(first, cast.unit, cast.count, place.addr, layout.size),
+            .cast => |cast| try b.fromCast(first, cast, place.addr, layout.size),
             // The caller made this memory for the call. It is copied into a slot all the same: the register would
             // have to live through the whole function.
             .indirect => try b.copyBytes(place.addr, .{ .base = .{ .vreg = first } }, layout.size),
@@ -1997,42 +2013,52 @@ const Body = struct {
     }
 
     /// Stores the registers of a `cast` pass mode into a value of `size` bytes.
-    fn fromCast(b: *Body, first: VReg, unit: u64, count: u64, into: Addr, size: u64) codegen.Error!void {
-        const scratch = try b.slot(unit * count, word);
+    fn fromCast(b: *Body, first: VReg, cast: Cast, into: Addr, size: u64) codegen.Error!void {
+        const total = cast.unit * cast.count;
+        const scratch = try b.slot(total, word);
         const base, const disp = try b.based(scratch);
-        const how = try b.accessOfUnit(unit);
-        for (0..count) |k| {
-            try b.store(how, base, disp + @as(i64, @intCast(k * unit)), first + @as(VReg, @intCast(k)));
+        const how = try b.accessOfUnit(cast);
+        for (0..cast.count) |k| {
+            try b.store(how, base, disp + @as(i64, @intCast(k * cast.unit)), first + @as(VReg, @intCast(k)));
         }
-        try b.copyBytes(into, scratch, @min(size, unit * count));
+        try b.copyBytes(into, scratch, @min(size, total));
     }
 
     /// Loads a value of `size` bytes into the registers of a `cast` pass mode.
-    fn toCast(b: *Body, from: Addr, unit: u64, count: u64, size: u64) codegen.Error![]VReg {
-        const total = unit * count;
+    fn toCast(b: *Body, from: Addr, cast: Cast, size: u64) codegen.Error![]VReg {
+        const total = cast.unit * cast.count;
+        const how = try b.accessOfUnit(cast);
         const scratch = try b.slot(total, word);
         // The registers may be larger than the value: what is past its end must not be read from it.
         if (size < total) {
             const zero = try b.constant(0);
             const base, const disp = try b.based(scratch);
-            const how = try b.accessOfUnit(unit);
             var done: u64 = 0;
-            while (done < total) : (done += unit) try b.store(how, base, disp + @as(i64, @intCast(done)), zero);
+            while (done < total) : (done += cast.unit) try b.store(how, base, disp + @as(i64, @intCast(done)), zero);
         }
         try b.copyBytes(scratch, from, @min(size, total));
-        const regs = try b.u.arena.alloc(VReg, count);
+        const regs = try b.u.arena.alloc(VReg, cast.count);
         const base, const disp = try b.based(scratch);
-        const how = try b.accessOfUnit(unit);
         for (regs, 0..) |*reg, k| {
             reg.* = b.vreg();
-            try b.load(reg.*, how, base, disp + @as(i64, @intCast(k * unit)));
+            try b.load(reg.*, how, base, disp + @as(i64, @intCast(k * cast.unit)));
         }
         return regs;
     }
 
     /// How a register of a `cast` pass mode is loaded and stored: the bytes of the value, not extended.
-    fn accessOfUnit(b: *const Body, unit: u64) codegen.Error!Access {
-        return Access.int(unit, false) orelse b.malformed("an integer register of {d} bytes", .{unit});
+    fn accessOfUnit(b: *const Body, cast: Cast) codegen.Error!Access {
+        if (cast.ty != .i64) return .{ .ty = cast.ty.asIr() };
+        return Access.int(cast.unit, false) orelse b.malformed("an integer register of {d} bytes", .{cast.unit});
+    }
+
+    /// The type of the second register a value of a `cast` pass mode is returned in, null if it is in one.
+    fn secondOfCast(b: *const Body, cast: Cast) codegen.Error!?Ty {
+        return switch (cast.count) {
+            1 => null,
+            2 => cast.ty,
+            else => b.unsupported("a value returned in {d} registers", .{cast.count}),
+        };
     }
 
     /// The blocks a run of the function can get to (`Function.reachable`), cleanup blocks through the calls that unwind
@@ -3876,7 +3902,7 @@ const Body = struct {
             },
             .vector => |v| try b.emit(.{ .ret = try b.loadVector(result, v) }),
             .cast => |cast| {
-                const regs = try b.toCast((try b.asMemory(result)).addr, cast.unit, cast.count, result.layout.size);
+                const regs = try b.toCast((try b.asMemory(result)).addr, cast, result.layout.size);
                 if (regs.len == 2) try b.emit(.{ .ret2 = .{ .a = regs[0], .b = regs[1] } }) else try b.emit(.{ .ret = regs[0] });
             },
             .pair => |pair| {
@@ -4093,10 +4119,9 @@ const Body = struct {
                 options.ret = try b.tyOf(pair.a);
                 options.ret2 = try b.tyOf(pair.b);
             },
-            .cast => |cast| switch (cast.count) {
-                1 => {},
-                2 => options.ret2 = .i64,
-                else => return b.malformed("a value returned in {d} registers", .{cast.count}),
+            .cast => |cast| {
+                options.ret = cast.ty;
+                options.ret2 = try b.secondOfCast(cast);
             },
         }
 
@@ -4172,7 +4197,7 @@ const Body = struct {
             if (t.isVector()) break true;
         } else false;
         if (vector_call) {
-            if (options.sret != null or options.ret2 != null or (fn_abi.conv != .rust and fn_abi.conv != .c)) return b.unsupported("combining a vector ABI call with an indirect or pair result or other calling convention", .{});
+            if (fn_abi.conv != .rust and fn_abi.conv != .c) return b.unsupported("a vector ABI call of a calling convention other than C and Rust", .{});
             b.func.vector_abi = true;
         }
         options.arg_abi = try b.stackMetas(args.tys.items, args.shapes.items, false);
@@ -4190,7 +4215,7 @@ const Body = struct {
             .pair => |pair| try b.storePair(destination.addr, pair, .{ .v = result[0], .kind = pair.a }, .{ .v = result[1], .kind = pair.b }),
             .cast => |cast| {
                 const memory = if (destination.addr.base == .held) try b.local(destination.ty) else destination;
-                try b.fromCast(result[0], cast.unit, cast.count, memory.addr, destination.layout.size);
+                try b.fromCast(result[0], cast, memory.addr, destination.layout.size);
                 if (destination.addr.base == .held) try b.write(destination, try b.readPlace(memory));
             },
             .wide => try b.storeHalves(destination.addr, result),
@@ -4273,7 +4298,10 @@ const Body = struct {
             },
             .cast => |cast| {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                for (try b.toCast(place.addr, cast.unit, cast.count, layout.size)) |reg| try args.addOf(arena, reg, .i64, castShape(cast));
+                const regs = try b.toCast(place.addr, cast, layout.size);
+                // Nothing reads what is passed in the registers left unused, so any value of the kind will do.
+                for (0..try b.castPadding(args.gp_before, args.tys.items, cast)) |_| try args.add(arena, regs[0], cast.ty);
+                for (regs) |reg| try args.addOf(arena, reg, cast.ty, castShape(cast));
             },
             .wide => {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
