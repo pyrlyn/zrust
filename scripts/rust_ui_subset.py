@@ -94,16 +94,18 @@ def sources(repository, revision):
 def select(args):
     revision = suite.load_manifest()["revision"]
     old = Subset(SUBSET.read_text() if SUBSET.exists() else "")
-    found = {}
+    found, modules = {}, set()
     for path, raw in sources(args.rust, revision):
         if b"run-pass" in raw and PATH.fullmatch(path) and eligible(raw.decode(errors="replace")):
             found[path] = hashlib.sha256(raw).hexdigest()
-    # A skipped test gives its place to the next one, so that the others stay where they were.
+            if not re.search(rb"\bfn\s+main\b", raw):  # A module of another test, which says `run-pass` all the same.
+                modules.add(path)
+    # What cannot be a test gives its place to the next one, so that the others stay where they were.
     order = sorted(found)
     chosen = []
     for path in spread(order, COUNT):
         at = order.index(path)
-        while at < len(order) and (order[at] in old.skips or order[at] in chosen):
+        while at < len(order) and (order[at] in modules or order[at] in old.skips or order[at] in chosen):
             at += 1
         if at < len(order):
             chosen.append(order[at])
@@ -112,7 +114,7 @@ def select(args):
     new.skips = old.skips
     new.fails = {path: reason for path, reason in old.fails.items() if path in chosen}
     SUBSET.write_text(new.text())
-    print(f"{len(new.cases)} of {len(found)} eligible tests")
+    print(f"{len(new.cases)} of {len(found) - len(modules)} eligible tests")
     return 0
 
 
@@ -134,6 +136,14 @@ def verdict(rows, backend, fails):
     if backend == "auto" and percent < MIN_PASS_PERCENT:
         problems.append(f"{percent:.1f}% pass, {MIN_PASS_PERCENT}% have to")
     return passed, percent, problems
+
+
+def same_every_time(text, first, again):
+    """Whether what a test prints can be compared at all. rustc's harness asks a run-pass test for its exit status only."""
+    if re.search(r"\bthread\b", text):  # The order of the lines is the scheduler's, and two runs may agree by chance.
+        return False
+    return (first["stdout"] == again["stdout"] and
+            suite.without_thread_ids(first["stderr"]) == suite.without_thread_ids(again["stderr"]))
 
 
 def why(build, execution):
@@ -178,13 +188,17 @@ def run(args):
         work = out / f"{index:03d}-{source.stem}"
         expected = suite.run_case(case, source, work / "stock", stock, None, args.timeout)
         good = suite.compiled_expected(case, expected[0]) and suite.runtime_expected(case, expected[1])
-        row = {"path": case["path"],
+        printed = good and same_every_time(text, expected[1], suite.execute(
+            [work / "stock/output"], work / "stock", suite.clean_env(), args.timeout))
+        row = {"path": case["path"], "output_compared": printed,
                "stock": {"status": "PASS" if good else "FAIL", "reason": "ok" if good else "it fails to build or run"}}
         for backend in backends:
             if not good:
                 row[backend] = suite.skip("no result to compare with")
                 continue
             candidate = suite.run_case(case, source, work / backend, [driver, "rustc"], backend, args.timeout)
+            if not printed and candidate[1]:
+                candidate = candidate[0], {**candidate[1], **{key: expected[1][key] for key in ("stdout", "stderr")}}
             row[backend] = suite.compare(case, expected, candidate, backend)
             if row[backend]["status"] != "PASS":
                 row[backend]["reason"] += why(*candidate)

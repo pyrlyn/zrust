@@ -73,6 +73,9 @@ It prints the pass rate, writes `report.json`, and fails when
 * stock rustc does not pass a test, which then does not belong in the list,
 * strict zjit gives a wrong result. A refusal is counted and does not fail the run.
 
+Like rustc's own harness it asks a test for a successful exit. What the test prints is compared with stock rustc as
+well, unless stock prints something else the second time (an address) or the source uses threads.
+
 Hosted CI runs it on Linux. `--jobs` runs several tests at a time, one by default.
 
 Nobody read the 500 sources. What stands in for that: they are rustc's own tests at the pinned commit, their digests are
@@ -80,7 +83,7 @@ in the list, and the rule of choice leaves out every source that names files, th
 C or assembly code, or another source file. The runner checks the rule again before it runs a test.
 
 The rule (`scripts/rust_ui_subset.py`) also leaves out tests with directives the runner does not support: revisions,
-auxiliary crates, flags, hosts. Of the 2,620 that remain it takes 500 at even distances in path order, whatever their
+auxiliary crates, flags, hosts. Of the 2,605 that remain it takes 500 at even distances in path order, whatever their
 result. After a change of the toolchain pin, write the list again from a rust-lang/rust repository that has the new
 commit; the notes in it are kept:
 

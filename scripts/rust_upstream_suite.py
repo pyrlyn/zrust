@@ -253,8 +253,9 @@ def accounting(case, backend, build):
     if len(entries) != 1 or build["timed_out"]:
         return "unaccounted", totals, False
     e = entries[0]
+    # LLVM may have written helpers for another unit before the refusal. It must not have compiled one.
     if (backend == "zjit" and build["rc"] != 0 and e["success"] == 0 and e["units"] > 0 and
-            all(e[key] == 0 for key in backend_audit.FIELDS[3:]) and "not supported by zjit" in text):
+            e["llvm_compile"] == e["cache"] == 0 and "not supported by zjit" in text):
         return "strict-refused", totals, True
     if (build["rc"] != 0 or e["success"] != 1 or e["units"] <= 0 or e["cache"] != 0 or
             e["native"] + e["llvm_compile"] != e["units"]):

@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 3
-readiness: 20%
+readiness: 80%
 agent: Claude Code / claude-fable-5-2
 ---
 
@@ -36,4 +36,21 @@ Done means:
 5. `docs/UPSTREAM_TESTS.md`, `roadmap.md`, `.github/workflows/ci.yml`.
 
 Out of scope: tests with several revisions, auxiliary crates or flags of their own; optimized builds; the rest of the
-2,628 tests the rule allows.
+2,605 tests the rule allows.
+
+## What the first run found
+
+Hosted Linux, `134ff2c`: 488 of 500 pass by default (97.6%) and 477 with strict zjit. Of the twelve:
+
+| Tests | Cause | What became of it |
+| --- | --- | --- |
+| `tracked-trait-obj.rs` | the caller location of a method call was the start of the expression, not the method's name | fixed in the shim; `tests/run-pass/caller_location.rs` |
+| `derive_coerce_shared.rs` | the rvalue `reborrow` was lowered nowhere | fixed in both code generators; `tests/run-pass/reborrow.rs` |
+| `intrinsic-volatile.rs` | `volatile_set_memory` and the two volatile copies were lowered nowhere | fixed with LLVM; `tests/run-pass/volatile_memory.rs`. zjit still refuses them on purpose (T43.2) |
+| `type-name.rs`, `generator_capture_no_lend.rs` | `rustc_public` panics on the type of an async or `iter!` closure | a limit of the pinned rustc, listed |
+| `unsized-parameters.rs` | arguments without a known size, an unstable feature | listed |
+| `binops.rs`, `cast-region-to-uint.rs` | they print addresses | the runner no longer compares output that stock does not repeat |
+| `spawn-fn.rs`, `task-comm-3.rs` | their threads print in any order | the same, for every source with threads |
+| two modules of other tests | they say `run-pass` and have no `main` | the rule leaves such files out |
+
+With strict zjit on x86-64 another eight stop at `llvm.x86.sse2.pause`, which the standard library's channels use.

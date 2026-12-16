@@ -42,6 +42,12 @@ class SubsetTests(unittest.TestCase):
         self.assertEqual(subset.spread(list(range(10)), 5), [0, 2, 4, 6, 8])
         self.assertEqual(subset.spread([1, 2], 5), [1, 2])
 
+    def test_only_output_that_repeats_is_compared(self):
+        printed = lambda text: {"stdout": text, "stderr": b""}
+        self.assertTrue(subset.same_every_time("fn main() {}", printed(b"a"), printed(b"a")))
+        self.assertFalse(subset.same_every_time("fn main() {}", printed(b"0x1"), printed(b"0x2")))
+        self.assertFalse(subset.same_every_time("use std::thread;", printed(b"a"), printed(b"a")))
+
     def test_gate(self):
         good = [row(A)] * 19
         self.assertEqual(subset.verdict(good, "auto", {})[2], [])

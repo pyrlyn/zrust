@@ -2,6 +2,9 @@
 # Written by `python3 scripts/rust_ui_subset.py select`; what a person adds are the two kinds of notes, and it keeps them:
 #   skip <path>: <reason>    not a test here, the next one is taken in its place
 #   fails <path>: <reason>   a known failure
+fails tests/ui/async-await/async-closures/type-name.rs: `rustc_public` of the pinned rustc panics on the type of an async closure
+fails tests/ui/iterators/generator_capture_no_lend.rs: `rustc_public` of the pinned rustc panics on the type of an `iter!` closure
+fails tests/ui/unsized-locals/unsized-parameters.rs: arguments without a known size (`unsized_fn_params`) are not supported
 d8abcd0dc2ba115f9d2547724549fe93db3ed9dcbb59eaade917c0d558cb898f  tests/ui/allocator/alloc-shrink-oob-read.rs
 d4bd62c971bf005066bd0447ee674f3c6368ba42ddd77f91ac51e9aab188c7c4  tests/ui/array-slice-vec/array_const_index-2.rs
 4f4757d604f4c9580dcbd461932680ffcde865102b7b4b26e4ecfba065d2b3ea  tests/ui/array-slice-vec/check-static-slice.rs
@@ -198,7 +201,7 @@ cdcede8cc0c91236f650eb6d4a20bc88648db97e37728010f141247e15732ac7  tests/ui/dropc
 bd85f8ca130e91a110f61c8b36b518464df287a30ce9c368fe955c4233afba43  tests/ui/dst/dst-coercions.rs
 0764041a2c6748c960a8fc1a813d61b74c8b81920e3fd7e9aa07fc34e53abf0c  tests/ui/dst/dst-irrefutable-bind.rs
 a5c1b95e5feff5f7cb6ffe15ee060d744afc9d87aa382c48fdd6933043c0db93  tests/ui/dst/match-dst-struct.rs
-a05d88e33c97be4676c3ebfad72af43ec19e750c9d8e75d127be8f389b0559ce  tests/ui/entry-point/imported_main_from_inner_mod.rs
+b683dff4633f110cab180e9b8f3b3ff62529062bf53398b558232da2858faa89  tests/ui/enum-discriminant/actually_not_an_enum-discriminant.rs
 b70361ae828016f93c7b0b3b6ca44682c157fab1e8bb136c38ae9bb080635448  tests/ui/enum-discriminant/enum-discriminant-const-eval-truncation-9837.rs
 da27ddbe29652b2a76c45ceb405c0be4c817fe56542ec1a5b871292ca50348a6  tests/ui/enum-discriminant/issue-61696.rs
 0a7b4bf67b222317d4434e8e6f5fc07849a96d7fa47bf178848e77fbbf08ba91  tests/ui/enum-discriminant/ptr_niche.rs
@@ -310,7 +313,7 @@ ec03045887561f2f0df2de9ed743a54061dfb6462de494c3c460ea26c8051d11  tests/ui/metho
 cb76c01859a2a73c072cfcb115443f6fbec3dd25a3d7771b9a17792bc8f7967c  tests/ui/mir/mir_raw_fat_ptr.rs
 1f7f9715401bd581f655d12d77b582785a26c639159f7f1332478da99f612ca0  tests/ui/mir/mir_void_return.rs
 9d147e7477d6e652d2cc64f44a37872fd292366bcde00270e88588120ed0cb97  tests/ui/modules/mod-inside-fn.rs
-a89009f5905e251a3198bec5dfbabd2be6ae54134973921b66c405632f62586c  tests/ui/modules/mod_dir_simple/test.rs
+8b86a91e12f20b689fde8233b2ecf88c063ed052c26407fe2e030fa0bf8ca821  tests/ui/modules/module-qualified-paths-basic.rs
 1815aa97be11b73b14fb1946a317aa0a9b5e4fe05332b6c58ca9bcb7fac7416c  tests/ui/modules/module-use-nested-groups.rs
 619a7792cc27ce6d1e5e709776798d140e97e4930b31ec0e06455512e6676e3b  tests/ui/move-expr/async-blocks.rs
 daad6ef1dbd7478afc9f79f03d29e693d0a43277020365785f8d8bab76642b4e  tests/ui/move-expr/move-initializer-local-bindings.rs
@@ -321,7 +324,7 @@ daad6ef1dbd7478afc9f79f03d29e693d0a43277020365785f8d8bab76642b4e  tests/ui/move-
 a6be1d63e405fe7ca6806328021475d22f8a76eed5aeaada40f12b7a7f30c23e  tests/ui/nll/issue-48070.rs
 e0b279bfd94d7c573705faf4da734aadb274f458cf9bfa0693f37ef44d395838  tests/ui/nll/issue-53123-raw-pointer-cast.rs
 281fce3c50574b6f74403670145db26db6abc0d4fc4ce210edfdf0dbe0e89115  tests/ui/nll/user-annotations/issue-55241.rs
-ef1d82c80e0c689c2ec92ad437800f21d34d3601c2c35ab701e6bd3449374f76  tests/ui/non_modrs_mods/modrs_mod/inner_foors_mod/innest.rs
+dc06b2b7d93d5148eeca5294b03227ef0bce1d97e05adc23a2b132f168c0e16e  tests/ui/numbers-arithmetic/arith-unsigned.rs
 f423e53eebac953dfef26ed3b5ca878e43d93d2b731e0a255d5f6a3936d45c4c  tests/ui/numbers-arithmetic/div-mod.rs
 e0f1faa169ba2b696459280e86d5e628b71dc8ccf6c5e18c27d36a4bd145874d  tests/ui/numbers-arithmetic/float-signature.rs
 d6298ddfc5b48c1c75d513b9e09add7b60ca69e447843c1af9f2810cf67eb8c6  tests/ui/numbers-arithmetic/i128-min-literal-parses.rs
