@@ -4,7 +4,6 @@
 // expect-stdout: wide discriminants ok
 // zjit: strict
 
-use std::collections::HashSet;
 use std::hint::black_box;
 use std::mem::{Discriminant, discriminant};
 
@@ -48,14 +47,18 @@ fn main() {
 
     assert!(of(&Signed::Low) != of(&Signed::High));
     assert!(of(&Signed::Low) == of(&Signed::Low));
-    assert_eq!(all.iter().map(of).collect::<HashSet<_>>().len(), 4);
+    for (i, x) in all.iter().enumerate() {
+        for (j, y) in all.iter().enumerate() {
+            assert!((of(x) == of(y)) == (i == j));
+        }
+    }
     assert!(narrowed(Signed::High) == (1, 1) && narrowed(Signed::Negative) == (-1, 255));
 
     assert!(of(&Carrying::Max(1)) == of(&Carrying::Max(2)));
     assert!(of(&Carrying::Same { word: 0 }) != of(&Carrying::Empty));
     match black_box(Carrying::Same { word: 7 }) {
         Carrying::Same { word } => assert_eq!(word, 7),
-        Carrying::Max(byte) => unreachable!("{byte}"),
+        Carrying::Max(byte) => panic!("{}", byte),
         Carrying::Empty => unreachable!(),
     }
     println!("wide discriminants ok");
