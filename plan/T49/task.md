@@ -2,7 +2,7 @@
 status: todo
 priority: P1
 complexity: 4
-readiness: 30%
+readiness: 60%
 agent:
 ---
 
@@ -20,7 +20,8 @@ every counter of the LLVM backend at zero.
 
 ## Plan
 
-1. `pyrlyn/zjit`: accept and lower a vector parameter or argument beside `sret` and beside a pair on AArch64; check
-   both directions against Clang, and keep the refusals that stay.
+1. `pyrlyn/zjit`: accept a vector parameter or argument beside `sret` and beside a pair on AArch64 (`typeCheck` and
+   `checkVectorShapes` in `src/core/ir.zig`; the code generator already places them); check both directions against
+   Clang, and keep the refusals that stay. A local experiment passed both crates this way (the report).
 2. Here: the new pin, the checks in `src/codegen/zjit/body.zig` and a strict run-pass program.
 3. The crates and difftest seeds 2 to 4 again, and the report.

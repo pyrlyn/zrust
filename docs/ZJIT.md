@@ -432,6 +432,7 @@ How it works:
 - **Process**: before calling `main` it points the C runtime's `argc`/`argv` (`_NSGetArgc`/`_NSGetArgv`) at the
   program's own, so `std::env::args` sees the program's arguments. It sets `ZRUST_JIT_MANIFEST`, so a program that runs
   itself again through `std::env::current_exe` (which names `zrust-jit`) is run again, not mistaken for a manifest.
+  A launcher unsets it first: a test that starts the package's binary (`CARGO_BIN_EXE_*`) would run itself instead.
 
 What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode keeps the
 objects of each test program (hard links, no extra space) and a manifest, and drops the linked executable. The machine

@@ -41,9 +41,20 @@ fn main() {
 It cannot be lifted in ZRust. The check in `src/codegen/zjit/body.zig` mirrors zjit's own: the verifier of the pinned
 `pyrlyn/zjit` (`5ba4be4`, `src/core/ir.zig`) returns `TypeMismatch` for a vector parameter or argument beside `sret`
 or a second result, and its tests hold it to that. On AArch64 the two do not compete for registers: the vector goes in
-`v0` to `v7`, the address of the result in `x8`, a pair comes back in `x0` and `x1`. What is missing is zjit's
-lowering of the combination and its proof against Clang. Then ZRust needs the new pin, both checks here lifted, and
-this table again.
+`v0` to `v7`, the address of the result in `x8`, a pair comes back in `x0` and `x1`.
+
+zjit's code generator already does that; only the verifier stands in the way. A local copy of zjit with the refusal
+lifted for parameters and arguments (a vector result beside another result stays refused), and ZRust built on it with
+its own checks lifted, gave on the same machine:
+
+| Project | Strict, experimental zjit | LLVM services |
+| --- | --- | ---: |
+| regex 1.13.2 | 1,413 passed, as stock | 0 in 60 compilations |
+| ripgrep 16.0.0 | 1,377 passed, as stock, with T51 | 0 in 87 compilations |
+
+Four functions that take vectors (of 16 and of 8 bytes, and past `v7` on the stack) and return a struct in memory or a
+pair gave the same results with stock rustc on either side of the call and with zjit on both. This is an experiment,
+not a change here: it needs a release of zjit with its own tests, and the new pin.
 
 ## The same cause leads the generated programs
 

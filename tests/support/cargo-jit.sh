@@ -36,6 +36,25 @@ test -s live
 grep -qx 43 out
 invoke test --lib --tests
 grep -q 'test result: ok' out
+# A test under the runner starts another program under it, which has to be that program and not the test again.
+mkdir tests
+cat >tests/starts.rs <<'EOF'
+use std::process::Command;
+#[test]
+fn starts_the_binary() {
+    let out = Command::new(env!("CARGO_BIN_EXE_probe")).arg("--no-flag-of-a-test").output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "43\n");
+}
+#[test]
+fn starts_itself() {
+    if std::env::var_os("STARTED").is_some() { return; }
+    let itself = std::env::current_exe().unwrap();
+    let out = Command::new(itself).args(["--exact", "starts_itself"]).env("STARTED", "1").output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().contains("1 passed"));
+}
+EOF
+invoke test --test starts
+grep -q 'test result: ok. 2 passed' out
 invoke run --release
 grep -qx 43 out
 grep -q 'native=0 .*llvm_compile=[1-9]' log
