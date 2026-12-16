@@ -60,21 +60,35 @@ archive members, 4 ms for `dlsym` and 62 ms to finish.
 
 ## A/B on one build
 
-Both runners ran the same rust-analyzer build from main `6646f72`, built once
-with `zrust cargo build`. Thirty rounds alternated the order of the runners.
+All timings in this section and the next are from the runner at `4740abb`, the
+code this change merges, against main's runner at `ab337bd`. Both ran the same
+rust-analyzer build. Thirty rounds alternated the order of the runners.
 Each measured `--version` and a fresh headless Vim, server and checked LSP
 document symbol, using the T46 probe (`bench_lsp.probe`). See the
 [rows](runner-launch.csv) and [script](../../../scripts/bench_runner_ab.py).
 
 | Seconds | Old runner p50 / p95 | New runner p50 / p95 |
 | --- | ---: | ---: |
-| `rust-analyzer --version` | 0.287 / 0.324 | 0.151 / 0.157 |
-| Launch to checked LSP answer | 0.308 / 0.350 | 0.168 / 0.181 |
-| Server start through `initialize` | 0.287 / 0.328 | 0.146 / 0.156 |
+| `rust-analyzer --version` | 0.304 / 0.320 | 0.154 / 0.159 |
+| Launch to checked LSP answer | 0.320 / 0.337 | 0.172 / 0.179 |
+| Server start through `initialize` | 0.298 / 0.313 | 0.150 / 0.156 |
 
-CPU use was about unchanged. `/usr/bin/time -l` reported 10 rust-analyzer
-`--version` runs per runner during other builds. The old runner averaged
-0.24 s user and 0.11 s sys. The new one averaged 0.16 s user and 0.18 s sys.
+The same program on runners built with a fixed thread limit, `--version`, 20
+rounds with a rotating order ([rows](runner-threads.csv)). One thread shows what
+sizing the tables once and hashing ahead give without any parallel work:
+
+| Seconds | Old runner | 1 thread | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| p50 | 0.311 | 0.240 | 0.183 | 0.158 | 0.155 |
+| p95 | 0.327 | 0.257 | 0.189 | 0.166 | 0.162 |
+
+200 launches in a row with the new runner all printed the right version, exited
+with 0 and wrote nothing to stderr.
+
+CPU and memory were measured on an earlier revision of this change, before it
+refused unterminated string tables. CPU use was about unchanged.
+`/usr/bin/time -l` reported 10 rust-analyzer `--version` runs per runner during
+other builds. The old runner averaged 0.24 s user and 0.11 s sys. The new one averaged 0.16 s user and 0.18 s sys.
 Peak RSS was 757 and 744 MiB, mostly mapped inputs. A 12-object `println!`
 program stayed below `time`'s 10 ms resolution in both, but peak RSS increased
 from 4 to 9 MiB because of worker stacks and their allocator.
@@ -90,29 +104,23 @@ remains stock nightly. Each round rotated the order. See the
 
 | Seconds | Nightly | Old runner | New runner |
 | --- | ---: | ---: | ---: |
-| Body p50 | 6.01 | 2.91 | **2.69** |
-| Body p95 | 6.20 | 3.14 | **2.91** |
-| Body save through Cargo, p50 | 3.05 | 2.51 | 2.45 |
-| Body server start through `initialize`, p50 | 2.91 | 0.384 | 0.217 |
-| No change | 4.45 | 0.79 | 0.53 |
-| Public API | 7.30 | 4.13 | 3.81 |
-| Toggle feature | 39.22 | 35.07 | 64.58 |
-| Restore sources and features | 22.16 | 18.92 | 7.20 |
+| Body p50 | 5.84 | 2.68 | **2.53** |
+| Body p95 | 6.99 | 2.77 | **2.61** |
+| Body save through Cargo, p50 | 2.87 | 2.28 | 2.30 |
+| Body server start through `initialize`, p50 | 2.93 | 0.365 | 0.212 |
+| No change | 3.75 | 0.84 | 0.55 |
+| Public API | 6.87 | 3.62 | 3.48 |
+| Toggle feature | 32.75 | 32.49 | 32.94 |
+| Restore sources and features | 10.72 | 6.35 | 5.36 |
+| Cold build, dependencies included | 39.41 | 39.73 | 39.92 |
 
-The feature toggle and restore are single observations. The candidate's 64.58 s
-feature build was the build alone: its server started in 0.72 s. The runner
-plays no part in a build, and the machine's load average was 22 at the time.
-A [second run](runner-lsp-repeat.csv) with two body edits repeated every
-step. The feature toggle took 33.57 s with the old runner and 33.24 s with the
-new one. Restoring took 4.37 and 4.19 s, and the public API edit took 3.65 and
-3.28 s. Every server start in that run stayed at 0.21–0.32 s with the new
-runner and 0.35–0.67 s with the old one.
+Only the body rows are repeated (20 edits); the others are single observations.
+The runner plays no part in a build, so this change does not shorten a cold
+build: it saves about 0.15 s each time a built program starts.
 
 Every native build compiled with zjit only. All five LLVM counters were zero,
 the driver rejected no build script probe and the editor checked each unique
-version. The machine was shared during this run, so its p50 and p95 are higher
-than the T46 run's 2.60 / 2.71 s. Compare the columns here with each other, not
-with T46.
+version.
 
 ## Not changed
 
