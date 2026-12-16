@@ -7,7 +7,7 @@ const cache = @import("frontend_cache.zig");
 const cargo_set = @import("cargo_set.zig");
 const options = @import("build_options");
 const eql = std.mem.eql;
-const target = "aarch64-apple-darwin";
+pub const target = "aarch64-apple-darwin";
 const mode = "ZRUST_CARGO_JIT";
 /// How many threads rustc's own frontend gets in each native dev unit. Unset, the driver chooses.
 const frontend_jobs_env = "ZRUST_FRONTEND_JOBS";
@@ -163,10 +163,14 @@ fn nativeDevUnit(args: []const []const u8, env: *const std.process.Environ.Map) 
     return if (native) unit else null;
 }
 
+pub fn jitLinker(arena: std.mem.Allocator, bin: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "-Clinker={s}/zrust-jit-ld", .{bin});
+}
+
 pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []const u8, env: *std.process.Environ.Map) ![]const []const u8 {
     const unit = nativeDevUnit(args, env) orelse return args;
     const link: []const []const u8 = if (unit.executable)
-        &.{try std.fmt.allocPrint(arena, "-Clinker={s}/zrust-jit-ld", .{bin})}
+        &.{try jitLinker(arena, bin)}
     else
         &.{};
     return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link });
