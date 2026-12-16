@@ -52,11 +52,12 @@ const manifest_name = "manifest";
 const manifest_env = "ZRUST_JIT_MANIFEST";
 /// The environment variable that has the runner show the program to debuggers even when none runs it.
 const debug_env = "ZRUST_JIT_DEBUG";
-/// How a launcher begins, which tells it from a manifest.
+/// How a launcher begins, which tells it from a manifest. It names the program to run, so it drops the manifest that a
+/// program started by another one inherits: the runner would take the start for the other one running itself again.
 const launcher_head =
     \\#!/bin/sh
     \\# Written by zrust-jit-ld: this program is not linked; zrust-jit loads its objects into memory and runs it.
-;
+++ "\nunset " ++ manifest_env;
 
 /// The permissions of the launcher: an executable script.
 const launcher_mode = 0o755;
@@ -378,4 +379,3 @@ fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []con
     try linker.resolveDynamic();
     return linker.finish(arena);
 }
-
