@@ -314,6 +314,8 @@ const Placer = struct {
         const file = placer.to.openFile(placer.io, path, .{}) catch return;
         defer file.close(placer.io);
         const size = file.length(placer.io) catch return;
+        // A build script can leave an empty file of that name, and the standard library takes an empty mapping for a bug.
+        if (size == 0) return;
         const image = std.posix.mmap(null, size, .{ .READ = true, .EXEC = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return;
         std.posix.munmap(image);
     }

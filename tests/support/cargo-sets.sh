@@ -20,6 +20,8 @@ vendor() {
 fn main() {
     println!("cargo:rerun-if-env-changed=DEP_INPUT");
     println!("cargo:rustc-env=DEP_VALUE={}", std::env::var("DEP_INPUT").unwrap_or("1".into()));
+    // A library in name only, which an install must not try to load.
+    std::fs::write(format!("{}/empty.dylib", std::env::var("OUT_DIR").unwrap()), "").unwrap();
 }
 RS
 }
