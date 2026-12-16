@@ -493,6 +493,8 @@ pub const Function = struct {
         const value: Value = switch (assigned.*) {
             .use => |*operand| return f.write(into, try f.read(operand)),
             .copy_for_deref => |*source| return f.write(into, try f.readPlace(try f.placeOf(source))),
+            // A copy of the bits, as in rustc. A shared reborrow has a type of its own, laid out the same.
+            .reborrow => |*reborrow| return f.lowerTransmute(into, try f.readPlace(try f.placeOf(&reborrow.place))),
             .aggregate => |*aggregate| return f.lowerAggregate(into, aggregate),
             .repeat => |*repeat| return f.lowerRepeat(into, &repeat.operand, repeat.count),
             .ref => |*ref| return f.pointerTo(into, &ref.place),

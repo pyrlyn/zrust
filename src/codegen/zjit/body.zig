@@ -132,7 +132,8 @@ const Uses = struct {
             .assign => |*assign| {
                 // A transmute stores the bits of one type as another, which takes memory: zjit has no instruction
                 // that reads a float's bits as an integer.
-                const transmuted = assign.rvalue == .cast and assign.rvalue.cast.kind == .transmute;
+                // A shared reborrow is one too: its type is not that of the place it copies.
+                const transmuted = assign.rvalue == .reborrow or (assign.rvalue == .cast and assign.rvalue.cast.kind == .transmute);
                 const context: Context = if (transmuted) .memory else if (assign.rvalue == .checked_binary_op) .checked else .written;
                 uses.place(&assign.place, context);
                 switch (assign.rvalue) {
@@ -2141,6 +2142,7 @@ const Body = struct {
         const value: Value = switch (assigned.*) {
             .use => |*operand| return b.write(into, try b.read(operand)),
             .copy_for_deref => |*source| return b.write(into, try b.readPlace(try b.placeOf(source))),
+            .reborrow => |*reborrow| return b.lowerTransmute(into, try b.readPlace(try b.placeOf(&reborrow.place))),
             .aggregate => |*aggregate| return b.lowerAggregate(into, aggregate),
             .repeat => |*repeat| return b.lowerRepeat(into, &repeat.operand, repeat.count),
             .ref => |*ref| return b.pointerTo(into, &ref.place),
