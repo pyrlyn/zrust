@@ -4,7 +4,6 @@ use std::arch::aarch64::{uint32x4_t as U32,uint64x2_t as U64,float32x4_t as F32,
 #[cfg(with_f32x2)]
 use std::arch::aarch64::float32x2_t as F32X2;
 use std::{hint::black_box,mem::transmute};
-#[cfg(with_sret)]
 #[repr(C)]
 struct Big { a:u64,b:u64,c:u64 }
 unsafe extern "C" {
@@ -24,7 +23,7 @@ unsafe extern "C" {
     fn c_u16x4(v:U16X4)->U16X4;
     fn c_i32x2(v:I32X2)->I32X2;
     #[cfg(with_f32x2)] fn c_f32x2(v:F32X2)->F32X2;
-    #[cfg(with_sret)] fn c_vector_sret(v:U64)->Big;
+    fn c_vector_sret(v:U64)->Big;
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_u32(a:U32,b:U32)->U32 {
@@ -136,8 +135,6 @@ fn main() {
         let a=[1.5f32,-2.25];
         assert!(unsafe{transmute::<F32X2,[f32;2]>(c_f32x2(transmute(a)))==a});
     }
-    #[cfg(with_sret)] {
-        let big=unsafe{c_vector_sret(q(7,9))};assert!(big.a==7&&big.b==9&&big.c==16);
-    }
+    let big=unsafe{c_vector_sret(q(7,9))};assert!(big.a==7&&big.b==9&&big.c==16);
     println!("vector ABI ok");
 }

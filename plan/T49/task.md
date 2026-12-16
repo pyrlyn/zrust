@@ -1,9 +1,9 @@
 ---
-status: todo
+status: in progress
 priority: P1
 complexity: 4
-readiness: 60%
-agent:
+readiness: 100%
+agent: Anthropic / claude-fable-5-2
 ---
 
 # T49. Build and test regex and ripgrep in strict mode
@@ -13,7 +13,8 @@ ripgrep need one thing zjit does not have: a NEON vector argument beside a resul
 `aho-corasick` uses. It is also the first reason for a refusal among generated programs
 ([report](../../docs/perf/2026-12-t49-strict-crates.md)).
 
-**Blocked** on a change in `pyrlyn/zjit` and the bump of its pin here, which need the owner's word.
+The change in `pyrlyn/zjit` is merged ([#129](https://github.com/pyrlyn/zjit/pull/129)); the owner approved it and the
+bump of its pin here.
 
 Done when `zrust cargo test --workspace` passes the same tests as stock rustc on regex 1.13.2 and ripgrep 16.0.0, with
 every counter of the LLVM backend at zero.
