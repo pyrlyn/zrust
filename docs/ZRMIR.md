@@ -781,4 +781,4 @@ What version 13 leaves out, and the phase (`docs/AGENT_PROMPT.md` §9) that need
 - **Inline assembly** is carried only as the strings `rustc_public` renders, which is not enough to generate code from, except for a block that assembles to nothing (`instruction_free`).
 - **`global_asm!`** and **scalable vectors** are errors.
 - **Coverage instrumentation** is dropped.
-- **Size.** JSON is large (49 MB for the 2000-line shim crate in a debug build); a binary encoding is planned once the format settles.
+- **Size.** JSON is large (49 MB for the 2000-line shim crate in a debug build); a build hands the binary form (§1.3) over a pipe instead.
