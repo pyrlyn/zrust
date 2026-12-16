@@ -1,9 +1,9 @@
 ---
-status: todo
+status: in progress
 priority: P1
 complexity: 4
-readiness: 0%
-agent:
+readiness: 90%
+agent: Claude Code / claude-fable-5-2
 ---
 
 # T47.3. Accelerate what the cold profile shows
