@@ -1,0 +1,30 @@
+mode,scenario,units,compilations,expand,resolve,analysis,mono,metadata,codegen,link,incremental,total
+nightly,sources,build scripts,24,0.25,0.04,0.235,0.208,0.0,0.671,25.434,0.024,27.593
+nightly,sources,proc macros,14,0.554,0.105,1.724,0.978,0.019,1.769,3.568,0.018,9.199
+nightly,sources,program,1,0.096,0.004,0.016,0.171,0.0,0.094,0.691,0.012,1.18
+nightly,sources,third-party crates,166,5.616,1.076,21.727,2.675,1.66,6.472,1.593,0.0,45.134
+nightly,sources,workspace crates,34,2.557,0.589,13.493,13.666,0.598,14.221,1.348,0.952,51.084
+current,sources,build scripts,24,0.289,0.04,0.254,0.215,0.0,2.956,5.995,0.025,10.211
+current,sources,host libraries,9,0.318,0.115,2.636,0.534,0.139,1.716,0.144,0.0,5.861
+current,sources,proc macros,14,0.861,0.161,1.911,0.975,0.014,2.053,4.057,0.026,10.549
+current,sources,program,1,0.091,0.004,0.015,0.181,0.0,0.125,0.325,0.007,0.838
+current,sources,third-party crates,158,7.088,0.95,18.175,1.979,1.596,8.615,1.484,0.0,42.04
+current,sources,workspace crates,34,2.681,0.583,15.558,12.955,0.613,17.75,1.243,1.088,54.913
+jit,sources,build scripts,24,0.282,0.033,0.231,0.197,0.0,2.26,24.848,0.087,28.489
+jit,sources,host libraries,9,0.268,0.092,2.48,0.525,0.126,1.225,0.081,0.0,4.97
+jit,sources,proc macros,14,0.588,0.107,1.644,0.987,0.015,2.548,2.874,0.006,9.02
+jit,sources,program,1,0.095,0.003,0.013,0.132,0.0,0.139,0.308,0.032,0.803
+jit,sources,third-party crates,158,6.999,0.948,17.631,1.675,1.5,8.611,1.125,0.0,40.538
+jit,sources,workspace crates,34,3.074,0.602,8.757,6.208,0.669,10.207,1.28,1.53,36.346
+current,external,build scripts,1,0.005,0.001,0.006,0.011,0.0,0.02,1.613,0.016,1.697
+current,external,proc macros,1,0.016,0.003,0.033,0.026,0.001,0.052,1.542,0.004,1.712
+current,external,program,1,0.102,0.003,0.016,0.18,0.0,0.109,0.103,0.012,0.605
+current,external,workspace crates,33,3.068,0.599,15.401,12.809,0.616,17.279,1.122,0.937,54.291
+jit,external,build scripts,1,0.006,0.001,0.009,0.016,0.0,0.034,0.344,0.005,0.45
+jit,external,proc macros,1,0.031,0.004,0.035,0.027,0.0,0.044,0.269,0.038,0.471
+jit,external,program,1,0.098,0.004,0.012,0.147,0.0,0.134,0.11,0.03,0.626
+jit,external,workspace crates,33,3.147,0.601,7.458,5.98,0.651,9.275,1.315,1.49,33.667
+current,crates,program,1,0.08,0.004,0.016,0.184,0.0,0.112,0.098,0.018,0.589
+current,crates,workspace crates,1,0.872,0.064,1.374,1.834,0.068,2.027,0.052,0.081,6.571
+jit,crates,program,1,0.079,0.004,0.013,0.144,0.0,0.135,0.096,0.035,0.596
+jit,crates,workspace crates,1,0.294,0.063,0.638,0.621,0.068,0.745,0.045,0.083,2.783

@@ -60,8 +60,8 @@ The median averages the two middle values. The p95 is the nearest rank.
 - `prepared.csv` has the time, files and bytes of each prepared set.
 - `frontend.csv` times `cargo check` with one and with eight frontend
   threads: from nothing, with every unit from outside the workspace in
-  place, and with every unit but those of the edited package. Nothing is generated or linked except the host tools, so a build
-  that runs this frontend over the same crates cannot be faster.
+  place, and with every unit but those of the edited package. Nothing is
+  generated or linked except the host tools, so a build that runs this frontend over the same crates cannot be faster.
 - `workspace.csv` times the first definition across two files of the
   rust-analyzer workspace itself, and the server's report that it is ready.
   `deferred` turns off cache priming, proc macros and build scripts in the
