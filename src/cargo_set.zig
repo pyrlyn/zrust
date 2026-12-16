@@ -305,6 +305,19 @@ const Placer = struct {
             .clone => {},
         }
         if (!eql(u8, &try hashFile(placer.io, placer.to, entry.path), &entry.hash)) return error.Corrupt;
+        if (endsWith(u8, entry.path, ".dylib")) placer.mapProcMacro(entry.path);
+    }
+
+    /// The system checks a library when it is first mapped as code, 20 to 100 ms for each one. rustc loads the proc
+    /// macros one after another and would wait for every check; here the checks run on all the threads.
+    fn mapProcMacro(placer: *Placer, path: []const u8) void {
+        const file = placer.to.openFile(placer.io, path, .{}) catch return;
+        defer file.close(placer.io);
+        const size = file.length(placer.io) catch return;
+        // A build script can leave an empty file of that name, and the standard library takes an empty mapping for a bug.
+        if (size == 0) return;
+        const image = std.posix.mmap(null, size, .{ .READ = true, .EXEC = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return;
+        std.posix.munmap(image);
     }
 
     fn work(placer: *Placer) void {

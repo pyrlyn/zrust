@@ -137,6 +137,100 @@ backend in place of a stored one. Each is a named miss, except the input of
 the build script, where the set is used and Cargo itself compiles what
 depends on it again.
 
+## New crates on more threads: 4.35 s median, 4.39 s p95
+
+T47.3 changes three things in native dev builds through `zrust cargo`:
+
+- rustc gets 8 frontend threads for a crate it has not compiled before and one
+  for a crate it has. The shim encodes codegen units on the same threads.
+- The shim asks rustc's collector queries on all of these threads before
+  rustc's own collector walks the graph.
+- The proc macros of a prepared set are mapped once while it is put in place.
+  The system examines a library at its first mapping, and rustc waited for one
+  after another.
+
+Ten rounds in rotating order, [raw rows](threads-cold.csv). `Before` is main at
+`ad44d10`. Both use the native runner with the parallel link of
+[T45](../t45/runner-link.md). With ten rows the p95 is the slowest one.
+
+| In place before the build | Stock nightly p50 / p95 | Before p50 / p95 | After p50 / p95 |
+| --- | ---: | ---: | ---: |
+| Sources of the dependencies | 40.38 / 43.01 | 38.75 / 40.87 | **23.84 / 25.13** |
+| Third-party packages | | 33.36 / 33.89 | **17.26 / 17.69** |
+| Every package but the edited one | | 8.14 / 10.45 | **4.35 / 4.39** |
+| Control: the target of the row above, same edit | | 0.51 / 0.56 | 0.52 / 0.55 |
+
+It is faster in all ten rounds of each cold scenario. Both sides compile the
+same 6,335, 5,779 and 388 codegen units, reuse none and have zero in every
+counter of the LLVM backend. Making a set is faster too
+([costs](threads-prepared.csv)): 41.1 to 26.1 s for the third-party packages,
+41.5 to 27.4 s for every package but the edited one.
+
+**No cold scenario is under 3 s.** The symbol is answered from one file. For an
+answer that needs the whole workspace, see the next section. That time is the
+server's own and is not a subject of these changes.
+
+### Step by step
+
+The total with every package but the edited one in place, except where noted.
+Compare only within a row, because the load changed between the series
+([raw rows](steps.csv)):
+
+| Step | Rounds | Without p50 | With p50 | Kept |
+| --- | ---: | ---: | ---: | --- |
+| 8 frontend threads, parallel encoding | 8 | 8.23 | 5.49 | yes |
+| Proc macros mapped during the install | 8 | 5.51 | 5.05 | yes |
+| Collector queries ahead of the collector | 8 | 4.70 | 4.23 | yes |
+| Units sent to the code generator as they are encoded | 16 | 4.52 | 4.46 | no, within the noise |
+| 8 threads for the program as well as its library | 8 | 4.25 | 4.22 | no gain of its own |
+| 8 threads for proc macros and build scripts, from sources | 5 | 24.35 | 24.84 | no |
+
+A crate counts as compiled before when the shim recorded its size, so the
+program of a new library now gets 8 threads too: it is a new crate like any
+other.
+
+### Edits and a change of features
+
+Main at `b7878a6` against this change, [raw rows](threads-edits.csv). Each
+round of the feature change starts from the same restored target and sources.
+
+| | Rounds | Before p50 / p95 | After p50 / p95 |
+| --- | ---: | ---: | ---: |
+| Body edit to the checked symbol | 20 | 2.70 / 2.78 | 2.66 / 2.78 |
+| Feature change to the checked symbol | 8 | 35.24 / 35.56 | **19.46 / 20.47** |
+
+An edit does not change: an incremental session is continued on one thread. In
+the first version a crate with other features was taken for one compiled before,
+because rustc's session directories carry only the crate's name. It is now
+recognized by its own record.
+
+### What it costs: memory
+
+With several threads the encoded units of a crate are all in memory at once. The
+peak resident memory of rustc in one build from sources, the largest crates
+([raw rows](threads-memory.csv), taken at `1e66e12`):
+
+| Crate | Before, MiB | After, MiB |
+| --- | ---: | ---: |
+| `hir_ty` | 1,479 | 2,000 |
+| `rust_analyzer` | 1,064 | 1,398 |
+| `hir_def` | 1,010 | 1,338 |
+| `ide_assists` | 725 | 977 |
+
+`ZRUST_FRONTEND_JOBS=1` goes back to one thread.
+
+### What is left
+
+With one edited package, `cargo check` of that package alone takes 1.97 s on 8
+threads and 3.22 s on one ([raw rows](threads-frontend.csv), five rounds). The
+install (0.34 s) and the launch (0.22 s) come on top, so a build that runs this
+frontend over the package and then generates code for nothing takes about 2.5 s.
+The 1.8 s above that are the collection, lowering and code generation of the
+whole library and the program. They can shrink only if functions are compiled
+when they are first called, which needs a compiler that stays alive after Cargo
+has its metadata. That is in `ideas.md` for the owner to decide. One second also
+needs a frontend that works on demand.
+
 ## The first definition in the real workspace
 
 The table above ends at a document symbol, which the server answers from
@@ -181,6 +275,8 @@ slowest one.
 - `cold.csv` and `units.csv` come from one run, `phases.csv` and
   `frontend.csv` from a second one, `workspace.csv` from a third.
 - The prepared rows use the installation of T47.2 and the same conditions.
+- The `threads-*.csv` files are from T47.3, each with the versions named beside
+  it. The sections before and after that one were measured without it.
 - The machine runs an antivirus that checks files when they are opened. The
   first open of each of 1,598 newly cloned small files took 2.8 ms at a
   time, the next ones almost nothing. This slows every mode, and it was
