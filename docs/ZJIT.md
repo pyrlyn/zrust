@@ -389,6 +389,23 @@ A build script can invoke its own compiler or native tools independently.
 Cargo can replay cached audit lines. Use `ZRUST_CACHE_VERBOSE=<file>` to
 distinguish live shim activity from replay.
 
+### Metadata before the functions
+
+rustc writes into a library's metadata which generic functions the library has compiled, so that the crates above call
+those instead of compiling their own. It knows the list only once it has collected every function, and Cargo starts the
+crates above when the metadata is there, so along a chain of crates each collection delays all that follow. For a
+library that only other crates link (`rlib`), strict debug writes the metadata with an empty list. The list follows in
+a file beside it, `lib<crate>-<hash>.zrgenerics`, and a crate above reads it when it collects its own functions
+(`shim/src/early_metadata.rs`).
+
+- The library holds a lock on the file until the list is written, and a crate above waits for it. The system drops the
+  lock when the process ends, so a library that fails holds nobody up.
+- A list that is missing or cut short counts as empty: the crate above compiles the functions itself, under names of
+  its own. Stock rustc, which does not know the file, does the same.
+- rustc's hash of the metadata does not cover the list. The list is therefore read in every incremental session, and
+  Cargo compiles the crates above again whenever it has compiled the library again.
+- `ZRUST_GENERICS_IN_METADATA=1` goes back to rustc's own way. Use a fresh target when changing it.
+
 ## JIT mode (opt-in)
 
 A test build spends a large part of its time linking: one executable per test file, each with its own copy of the
@@ -508,6 +525,8 @@ Limitations:
   relocations) and `llvm-objdump` (disassembly with relocations): Mach-O arm64 on macOS, ELF x86-64 on Linux.
 - Refusals: `ZRUST_BACKEND=zjit` on a program with an atomic names the reason, `auto` falls back on the
   same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
+- Lists of generic functions: `tests/support/generics-list.sh` builds three crates with the list in the metadata and
+  beside it and finds the same functions in each, edits one so that its list grows and shrinks, and lets one fail.
 - Generated programs ([`DIFFTEST.md`](DIFFTEST.md)): `zjit-O0` builds them with zjit alone and compares them with stock
   rustc, `auto-O0` counts the units zjit and LLVM took and why.
 - The report of every refusal: `tests/zjit-refusals/many.rs` has refusals in several functions and two in one body;

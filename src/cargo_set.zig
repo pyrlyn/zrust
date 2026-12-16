@@ -35,10 +35,10 @@ const small_file_limit = 64 * 1024 * 1024;
 
 /// Cargo arguments that say how to build and not what: they change no unit. True for those that take a value.
 const neutral_args = std.StaticStringMap(bool).initComptime(.{
-    .{ "-j", true },              .{ "--jobs", true },  .{ "--message-format", true }, .{ "--color", true },
-    .{ "--timings", false },      .{ "-v", false },     .{ "-vv", false },             .{ "--verbose", false },
-    .{ "-q", false },             .{ "--quiet", false }, .{ "--offline", false },      .{ "--locked", false },
-    .{ "--frozen", false },       .{ "--keep-going", false },
+    .{ "-j", true },         .{ "--jobs", true },        .{ "--message-format", true }, .{ "--color", true },
+    .{ "--timings", false }, .{ "-v", false },           .{ "-vv", false },             .{ "--verbose", false },
+    .{ "-q", false },        .{ "--quiet", false },      .{ "--offline", false },       .{ "--locked", false },
+    .{ "--frozen", false },  .{ "--keep-going", false },
 });
 
 /// The arguments after the subcommand and before `--` that select what is built.
@@ -62,10 +62,10 @@ fn selection(arena: Allocator, args: []const []const u8) ![]const []const u8 {
 
 /// Variables that change no unit, or that the rest of the key and the target directory stand for.
 const neutral_env = std.StaticStringMap(void).initComptime(.{
-    .{"CARGO_TARGET_DIR"},    .{"CARGO_BUILD_BUILD_DIR"}, .{"CARGO_BUILD_TARGET_DIR"}, .{"CARGO_BUILD_JOBS"},
-    .{"CARGO_LOG"},           .{"CARGO_MAKEFLAGS"},       .{"CARGO"},                  .{"RUST_LOG"},
-    .{"RUST_BACKTRACE"},      .{"RUST_TEST_THREADS"},     .{"RUST_RECURSION_COUNT"},   .{store_env},
-    .{"ZRUST_BACKEND_AUDIT"}, .{"ZRUST_CACHE_VERBOSE"},   .{"ZRUST_FRONTEND_JOBS"},    .{"ZRUST_CODEGEN_THREADS"},
+    .{"CARGO_TARGET_DIR"},    .{"CARGO_BUILD_BUILD_DIR"},     .{"CARGO_BUILD_TARGET_DIR"}, .{"CARGO_BUILD_JOBS"},
+    .{"CARGO_LOG"},           .{"CARGO_MAKEFLAGS"},           .{"CARGO"},                  .{"RUST_LOG"},
+    .{"RUST_BACKTRACE"},      .{"RUST_TEST_THREADS"},         .{"RUST_RECURSION_COUNT"},   .{store_env},
+    .{"ZRUST_BACKEND_AUDIT"}, .{"ZRUST_CACHE_VERBOSE"},       .{"ZRUST_FRONTEND_JOBS"},    .{"ZRUST_CODEGEN_THREADS"},
     .{"ZRUST_OBJECT_CACHE"},  .{"ZRUST_OBJECT_CACHE_MAX_MB"},
 });
 
@@ -221,10 +221,17 @@ const Placing = enum {
 
 const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
 
-fn linkable(path: []const u8) bool {
-    for ([_][]const u8{ ".rlib", ".rmeta", ".dylib" }) |ext| if (endsWith(u8, path, ext)) return true;
+fn endsWithAny(path: []const u8, extensions: []const []const u8) bool {
+    for (extensions) |ext| if (endsWith(u8, path, ext)) return true;
     return false;
 }
+
+/// The files of a unit of an external package that are linked.
+const linked_in_units = [_][]const u8{ ".rlib", ".rmeta", ".zrgenerics", ".dylib" };
+/// The files of an incremental session that are linked: rustc replaces them in the next session, and under `-C
+/// incremental` it gives each compilation's objects names of their own. The lock of a session and the shim's records
+/// in it are written in place.
+const linked_in_sessions = [_][]const u8{ ".o", ".bin", ".rmeta" };
 
 /// The largest files come first: hashing starts with them and no thread is left alone with one at the end.
 fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
@@ -454,7 +461,7 @@ fn cloneTree(arena: Allocator, io: std.Io, from: Dir, path: []const u8, to: []co
 const Message = struct {
     reason: []const u8,
     package_id: []const u8 = "",
-    target: struct { kind: []const []const u8 = &.{} } = .{},
+    target: struct { kind: []const []const u8 = &.{}, name: []const u8 = "" } = .{},
     filenames: []const []const u8 = &.{},
     executable: ?[]const u8 = null,
     out_dir: []const u8 = "",
@@ -470,11 +477,27 @@ fn unitOf(namespace: []const u8, path: []const u8) ?[]const u8 {
     return relative[0 .. std.mem.indexOfScalarPos(u8, relative, package + 1, '/') orelse return null];
 }
 
+/// The directory of the profile an artifact belongs to: `<target>/debug`. Programs are named where Cargo puts them for
+/// people, `<target>/debug/app` or `<target>/debug/examples/app`, and libraries by their unit.
+fn profileOf(namespace: []const u8, path: []const u8) ?[]const u8 {
+    if (unitOf(namespace, path)) |unit| return unit[0..std.mem.indexOf(u8, unit, "/build/").?];
+    if (!startsWith(u8, path, namespace) or path.len <= namespace.len + 1) return null;
+    const dir = std.fs.path.dirname(path[namespace.len + 1 ..]) orelse return null;
+    return if (eql(u8, std.fs.path.basename(dir), "examples")) std.fs.path.dirname(dir) else dir;
+}
+
 const Unit = struct { path: []const u8, external: bool };
 
-/// The units a set is made of: those of the packages the build does not make a program of, and the build scripts of
-/// all. `external_only` leaves out the workspace's own packages.
-fn select(arena: Allocator, namespace: []const u8, messages: []const u8, external_only: bool) ![]const Unit {
+/// Where rustc keeps the incremental sessions of a crate: `directory` has one subdirectory for each way the crate is
+/// compiled, named `<crate>-<hash>`.
+const Sessions = struct { directory: []const u8, crate: []const u8 };
+
+const Selection = struct { units: []const Unit, sessions: []const Sessions };
+
+/// What a set is made of: the units of the packages the build does not make a program of, the build scripts of all,
+/// and the incremental sessions of the packages it does make a program of. `external_only` leaves out the workspace's
+/// own packages.
+fn select(arena: Allocator, namespace: []const u8, messages: []const u8, external_only: bool) !Selection {
     var parsed: std.ArrayList(Message) = .empty;
     var lines = std.mem.tokenizeScalar(u8, messages, '\n');
     while (lines.next()) |line| {
@@ -488,20 +511,31 @@ fn select(arena: Allocator, namespace: []const u8, messages: []const u8, externa
         if (message.executable != null and !isBuildScript(message)) try programs.put(arena, message.package_id, {});
     }
     var out: std.ArrayList(Unit) = .empty;
+    var sessions: std.ArrayList(Sessions) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (parsed.items) |message| {
         const ran = eql(u8, message.reason, "build-script-executed");
         if (!ran and !eql(u8, message.reason, "compiler-artifact")) continue;
         const external = !startsWith(u8, message.package_id, "path+");
         if (!external and external_only) continue;
-        if (!ran and !isBuildScript(message) and programs.contains(message.package_id)) continue;
+        if (!ran and !isBuildScript(message) and programs.contains(message.package_id)) {
+            if (message.filenames.len == 0) continue;
+            const profile = profileOf(namespace, message.filenames[0]) orelse continue;
+            const crate = try arena.dupe(u8, message.target.name);
+            std.mem.replaceScalar(u8, crate, '-', '_');
+            const found: Sessions = .{ .directory = try std.fmt.allocPrint(arena, "{s}/incremental", .{profile}), .crate = crate };
+            for (sessions.items) |known| {
+                if (eql(u8, known.directory, found.directory) and eql(u8, known.crate, found.crate)) break;
+            } else try sessions.append(arena, found);
+            continue;
+        }
         for (if (ran) &.{message.out_dir} else message.filenames) |path| {
             const unit = unitOf(namespace, path) orelse continue;
             if ((try seen.getOrPut(arena, unit)).found_existing) continue;
             try out.append(arena, .{ .path = unit, .external = external });
         }
     }
-    return out.items;
+    return .{ .units = out.items, .sessions = sessions.items };
 }
 
 fn isBuildScript(message: Message) bool {
@@ -516,24 +550,24 @@ const shared_files = [_][]const u8{ ".rustc_info.json", "CACHEDIR.TAG" };
 /// The two trees of a set being made.
 const Trees = struct { units: Dir, libraries: Dir };
 
-/// Copies a unit into the set. The loose objects beside an rlib are left out: the rlib holds them too, with their
+/// Copies the directory `root` into the set. The loose objects beside an rlib are left out: the rlib holds them too, with their
 /// debug information, and that is where the native runner reads them.
-fn keepUnit(arena: Allocator, io: std.Io, from: Dir, to: Trees, unit: Unit, entries: *std.ArrayList(Entry)) !void {
+fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []const u8, linked: []const []const u8, entries: *std.ArrayList(Entry)) !void {
     const before = entries.items.len;
     errdefer entries.shrinkRetainingCapacity(before);
-    var dir = try from.openDir(io, unit.path, .{ .iterate = true });
+    var dir = try from.openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
-    try to.units.createDirPath(io, unit.path);
+    try to.units.createDirPath(io, root);
     var walker = try dir.walk(arena);
     defer walker.deinit();
     while (try walker.next(io)) |found| {
-        const path = try std.fs.path.join(arena, &.{ unit.path, found.path });
+        const path = try std.fs.path.join(arena, &.{ root, found.path });
         if (std.mem.indexOfScalar(u8, path, '\n') != null) return error.Unsupported;
         switch (found.kind) {
             .directory => try to.units.createDirPath(io, path),
             .file => {
                 if (endsWith(u8, path, ".rcgu.o")) continue;
-                if (unit.external and linkable(path)) {
+                if (endsWithAny(path, linked)) {
                     try to.libraries.createDirPath(io, std.fs.path.dirname(path).?);
                     try keepFile(arena, io, from, to.libraries, path, .link, entries);
                 } else try keepFile(arena, io, from, to.units, path, .clone, entries);
@@ -550,6 +584,27 @@ fn keepFile(arena: Allocator, io: std.Io, from: Dir, to: Dir, path: []const u8, 
     try entries.append(arena, .{ .placing = placing, .size = stat.size, .hash = try hashFile(io, to, path), .path = path });
 }
 
+/// Copies the incremental sessions of a crate into the set. A build without them compiles the whole crate for an edit
+/// of one function. A session says itself which rustc, flags and ZRust it was made with, and those that find it
+/// different do not use it.
+fn keepSessions(arena: Allocator, io: std.Io, from: Dir, to: Trees, sessions: Sessions, entries: *std.ArrayList(Entry)) !void {
+    var dir = from.openDir(io, sessions.directory, .{ .iterate = true }) catch |err| switch (err) {
+        // A build without `-C incremental`.
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var found = dir.iterate();
+    while (try found.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        // The hash has no `-`, a crate's name neither.
+        const dash = std.mem.lastIndexOfScalar(u8, entry.name, '-') orelse continue;
+        if (!eql(u8, entry.name[0..dash], sessions.crate)) continue;
+        const path = try std.fs.path.join(arena, &.{ sessions.directory, entry.name });
+        try keepDirectory(arena, io, from, to, path, &linked_in_sessions, entries);
+    }
+}
+
 /// Stores the set of a build that succeeded, whose JSON messages are `messages`.
 pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace_path: []const u8, args: []const []const u8, messages: []const u8, external_only: bool) !u8 {
     const store_path = env.get(store_env) orelse "";
@@ -563,7 +618,7 @@ pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, n
         return 1;
     };
     const namespace = try Dir.cwd().realPathFileAlloc(io, namespace_path, arena);
-    const units = try select(arena, namespace, messages, external_only);
+    const selected = try select(arena, namespace, messages, external_only);
     var store = try Dir.cwd().createDirPathOpen(io, store_path, .{});
     defer store.close(io);
     const partial = try std.fmt.allocPrint(arena, "{s}.partial-{d}", .{ set.name, std.c.getpid() });
@@ -578,8 +633,8 @@ pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, n
     defer to.libraries.close(io);
     var entries: std.ArrayList(Entry) = .empty;
     var kept: usize = 0;
-    for (units) |unit| {
-        keepUnit(arena, io, from, to, unit, &entries) catch |err| switch (err) {
+    for (selected.units) |unit| {
+        keepDirectory(arena, io, from, to, unit.path, if (unit.external) &linked_in_units else &.{}, &entries) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 say("{s} is left out of the set: {s}", .{ unit.path, @errorName(err) });
@@ -588,6 +643,10 @@ pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, n
         };
         kept += 1;
     }
+    for (selected.sessions) |sessions| keepSessions(arena, io, from, to, sessions, &entries) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => say("the incremental sessions of {s} are left out of the set: {s}", .{ sessions.crate, @errorName(err) }),
+    };
     for (shared_files) |name| {
         keepFile(arena, io, from, to.units, name, .clone, &entries) catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -657,18 +716,25 @@ test "the units of a set leave out the program's package but not its build scrip
         \\{"reason":"compiler-artifact","package_id":"registry+x#libc@1","target":{"kind":["lib"]},"filenames":["/t/z/arm/debug/build/libc/1/out/liblibc.rlib","/t/z/arm/debug/build/libc/1/out/liblibc.rmeta"],"executable":null}
         \\{"reason":"compiler-artifact","package_id":"path+file:///w/app","target":{"kind":["custom-build"]},"filenames":["/t/z/debug/build/app/2/out/build-script-build"],"executable":"/t/z/x"}
         \\{"reason":"build-script-executed","package_id":"path+file:///w/app","out_dir":"/t/z/arm/debug/build/app/3/run/out"}
-        \\{"reason":"compiler-artifact","package_id":"path+file:///w/app","target":{"kind":["lib"]},"filenames":["/t/z/arm/debug/build/app/4/out/libapp.rlib"],"executable":null}
-        \\{"reason":"compiler-artifact","package_id":"path+file:///w/app","target":{"kind":["bin"]},"filenames":["/t/z/arm/debug/app"],"executable":"/t/z/arm/debug/app"}
+        \\{"reason":"compiler-artifact","package_id":"path+file:///w/app","target":{"kind":["lib"],"name":"my_app"},"filenames":["/t/z/arm/debug/build/app/4/out/libmy_app.rlib"],"executable":null}
+        \\{"reason":"compiler-artifact","package_id":"path+file:///w/app","target":{"kind":["bin"],"name":"my-app"},"filenames":["/t/z/arm/debug/my-app"],"executable":"/t/z/arm/debug/my-app"}
+        \\{"reason":"compiler-artifact","package_id":"path+file:///w/app","target":{"kind":["bin"],"name":"tool"},"filenames":["/t/z/arm/debug/tool"],"executable":"/t/z/arm/debug/tool"}
         \\{"reason":"compiler-artifact","package_id":"path+file:///w/util","target":{"kind":["lib"]},"filenames":["/t/z/arm/debug/build/util/5/out/libutil.rlib"],"executable":null}
         \\a line of a macro
         \\{"reason":"build-finished","success":true}
     ;
     const all = try select(arena.allocator(), "/t/z", messages, false);
     var paths: [4][]const u8 = undefined;
-    try testing.expectEqual(paths.len, all.len);
-    for (&paths, all) |*path, unit| path.* = unit.path;
+    try testing.expectEqual(paths.len, all.units.len);
+    for (&paths, all.units) |*path, unit| path.* = unit.path;
     try testing.expectEqualDeep([_][]const u8{ "arm/debug/build/libc/1", "debug/build/app/2", "arm/debug/build/app/3", "arm/debug/build/util/5" }, paths);
     const external = try select(arena.allocator(), "/t/z", messages, true);
-    try testing.expectEqual(@as(usize, 1), external.len);
-    try testing.expect(external[0].external);
+    try testing.expectEqual(@as(usize, 1), external.units.len);
+    try testing.expect(external.units[0].external);
+    // The library and the program of one name are kept once; an edit of `util` is compiled without a session.
+    try testing.expectEqualDeep(@as([]const Sessions, &.{
+        .{ .directory = "arm/debug/incremental", .crate = "my_app" },
+        .{ .directory = "arm/debug/incremental", .crate = "tool" },
+    }), all.sessions);
+    try testing.expectEqual(@as(usize, 0), external.sessions.len);
 }

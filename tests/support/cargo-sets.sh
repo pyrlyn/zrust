@@ -63,15 +63,35 @@ says 'no prepared Cargo set: cannot open the store'
 expect "$everything" 'app 1 util'
 invoke prepare
 says 'prepared Cargo set .* units'
-if find "$work/sets" -name 'libapp*' -o -name 'app*' | grep -q .; then echo "the program is in the set" >&2; exit 1; fi
+if find "$work/sets" -path '*/build/*' \( -name 'libapp*' -o -name 'app*' \) | grep -q .; then echo "the program is in the set" >&2; exit 1; fi
+if find "$work/sets" -path '*/incremental/*' -name 'util-*' | grep -q .; then echo "a library has a session in the set" >&2; exit 1; fi
 
 # A new checkout and an empty target: Cargo confirms the dependencies and compiles the program alone.
 checkout
 invoke run
 says 'prepared Cargo set .* files in'
 expect "app " 'app 1 util'
+# Nothing in the program changed since the session in the set: all of its objects are taken.
+if ! grep -Eq '^zrust: app: reused ([0-9]+) of \1 ' "$work/live"; then echo "the session was not continued:" >&2; cat "$work/live" >&2; exit 1; fi
 invoke run
 expect "" 'app 1 util'
+
+# An edited program continues the session too: one function is new, the others are not compiled again.
+checkout
+echo 'fn same() -> u8 { 7 } fn main() { println!("changed {} {} {}", dep::value(), util::util(), same()) }' >src/main.rs
+invoke run
+expect "app " 'changed 1 util 7'
+if ! grep -Eq '^zrust: app: reused [1-9]' "$work/live"; then echo "the edit did not continue the session:" >&2; cat "$work/live" >&2; exit 1; fi
+
+# Objects of the session are links into the store. Edits that follow in the same target replace them there, and a later
+# checkout finds every stored file as it was.
+echo 'fn same() -> u8 { 8 } fn main() { println!("again {} {} {}", dep::value(), util::util(), same()) }' >src/main.rs
+invoke run
+expect "app " 'again 1 util 8'
+checkout
+invoke run
+says 'prepared Cargo set .* files in'
+expect "app " 'app 1 util'
 
 # The same set under changed sources: what changed and what depends on it is compiled.
 checkout
@@ -137,8 +157,10 @@ checkout
 invoke run
 says 'no prepared Cargo set: the store has no set'
 
-# Third-party units only.
+# Third-party units only, and no session of the workspace.
+rm -rf "$work"/sets/*.rejected
 invoke prepare --external
+if find "$work/sets" -name incremental | grep -q .; then echo "a session is in a set of third-party units" >&2; exit 1; fi
 checkout
 invoke run
 expect "app util " 'app 1 util'
