@@ -66,7 +66,10 @@ const Known = enum {
     size_of_val,
     unaligned_volatile_load,
     unaligned_volatile_store,
+    volatile_copy_memory,
+    volatile_copy_nonoverlapping_memory,
     volatile_load,
+    volatile_set_memory,
     volatile_store,
     write_bytes,
 };
@@ -283,6 +286,29 @@ pub fn lower(f: *Function, call: *const Call, intrinsic: *const Intrinsic) codeg
             const count = try f.scalarOf(&operands[2], .int);
             const size = llvm.LLVMBuildMul(b, llvm.LLVMConstInt(llvm.LLVMTypeOf(count.value), element.size, 0), count.value, "");
             _ = llvm.LLVMBuildMemSet(b, dst.value, byte.value, size, @intCast(element.@"align"));
+            break :filled null;
+        },
+        .volatile_copy_memory, .volatile_copy_nonoverlapping_memory => moved: {
+            // The destination comes first, unlike `copy`.
+            const operands = try site.operands(3);
+            const element = try f.sized(try site.typeArg(0), "a volatile copy of values");
+            const dst = try f.scalarOf(&operands[0], .pointer);
+            const src = try f.scalarOf(&operands[1], .pointer);
+            const count = try f.scalarOf(&operands[2], .int);
+            const size = existing(l, count.value, element.size);
+            const which = if (known == .volatile_copy_memory) "llvm.memmove" else "llvm.memcpy";
+            const overloads = [_]llvm.LLVMTypeRef{ llvm.LLVMTypeOf(dst.value), llvm.LLVMTypeOf(src.value), llvm.LLVMTypeOf(size) };
+            _ = l.callIntrinsic(which, &overloads, &.{ dst.value, src.value, size, volatileFlag(l) });
+            break :moved null;
+        },
+        .volatile_set_memory => filled: {
+            const operands = try site.operands(3);
+            const element = try f.sized(try site.typeArg(0), "a volatile fill of values");
+            const dst = try f.scalarOf(&operands[0], .pointer);
+            const byte = try f.scalarOf(&operands[1], .int);
+            const count = try f.scalarOf(&operands[2], .int);
+            const size = existing(l, count.value, element.size);
+            _ = l.callIntrinsic("llvm.memset", &.{ llvm.LLVMTypeOf(dst.value), llvm.LLVMTypeOf(size) }, &.{ dst.value, byte.value, size, volatileFlag(l) });
             break :filled null;
         },
         .compare_bytes => compared: {
@@ -668,6 +694,10 @@ pub fn roundUp(l: *const Lowering, value: llvm.LLVMValueRef, alignment: llvm.LLV
 fn volatileCopy(l: *const Lowering, into: llvm.LLVMValueRef, from: llvm.LLVMValueRef, size: u64) void {
     if (size == 0) return;
     const word = types.pointerSized(l);
-    const volatile_flag = llvm.LLVMConstInt(llvm.LLVMInt1TypeInContext(l.context), 1, 0);
-    _ = l.callIntrinsic("llvm.memcpy", &.{ llvm.LLVMTypeOf(into), llvm.LLVMTypeOf(from), word }, &.{ into, from, llvm.LLVMConstInt(word, size, 0), volatile_flag });
+    _ = l.callIntrinsic("llvm.memcpy", &.{ llvm.LLVMTypeOf(into), llvm.LLVMTypeOf(from), word }, &.{ into, from, llvm.LLVMConstInt(word, size, 0), volatileFlag(l) });
+}
+
+/// The last argument of LLVM's memory intrinsics, when the access has to happen as written.
+fn volatileFlag(l: *const Lowering) llvm.LLVMValueRef {
+    return llvm.LLVMConstInt(llvm.LLVMInt1TypeInContext(l.context), 1, 0);
 }
