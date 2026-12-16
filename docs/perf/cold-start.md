@@ -66,3 +66,6 @@ The median averages the two middle values. The p95 is the nearest rank.
   rust-analyzer workspace itself, and the server's report that it is ready.
   `deferred` turns off cache priming, proc macros and build scripts in the
   server. These times start at the launch of the server, after the build.
+
+The last measured change is T52, with metadata that does not wait for the functions and sessions in the prepared set:
+[results and raw rows](t52/results.md).

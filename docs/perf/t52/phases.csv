@@ -1,0 +1,13 @@
+mode,scenario,units,compilations,expand,resolve,analysis,mono,metadata,codegen,link,incremental,total
+current,sources,build scripts,24,0.248,0.034,0.244,0.226,0.0,2.848,32.191,0.078,36.569
+current,sources,host libraries,9,0.377,0.114,2.6,0.639,0.154,1.962,0.189,0.0,6.235
+current,sources,proc macros,14,0.529,0.102,1.915,0.992,0.016,2.666,3.887,0.035,10.581
+current,sources,program,1,0.192,0.003,0.013,0.151,0.0,0.137,0.298,0.025,0.926
+current,sources,third-party crates,158,7.725,0.952,17.316,1.775,1.532,9.843,1.878,0.0,43.933
+current,sources,workspace crates,34,2.999,0.607,8.093,6.761,0.756,10.189,1.541,1.666,36.164
+jit,sources,build scripts,24,0.216,0.031,0.241,0.209,0.0,1.552,29.836,0.057,32.826
+jit,sources,host libraries,9,0.416,0.104,2.832,0.716,0.152,0.99,0.119,0.0,5.511
+jit,sources,proc macros,14,0.656,0.142,2.025,1.097,0.02,2.733,3.728,0.086,10.87
+jit,sources,program,1,0.118,0.004,0.012,0.129,0.0,0.146,0.182,0.045,0.726
+jit,sources,third-party crates,158,7.466,1.017,18.081,2.081,1.739,8.091,1.538,0.0,42.454
+jit,sources,workspace crates,34,3.275,0.67,10.86,13.207,0.613,18.06,1.527,1.579,53.822

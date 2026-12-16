@@ -65,10 +65,9 @@ everything. An object of the LLVM backend put in place of a native one is found 
 installed for another reason, such as a full disk, is kept, and the build goes on without it. The target directory gets
 its name only once it is complete, so an interrupted build never leaves half of one.
 
-Libraries, metadata and proc macros of external packages, and the objects and query caches of sessions, are hard
-links into the store: builds that start from links
-were 2 to 4 seconds faster than from clones, whose pages are not cached. rustc and the linker replace these files
-instead of writing into them, and the next use of the set checks them again. The rest is one APFS clone of a
-directory. Each proc macro is also mapped as code once, on the threads that check the files: the system examines a
-library at its first mapping, and rustc would wait for that one library after another. Keep the store on the volume of
-the target directories, otherwise every file is copied.
+Libraries, metadata and proc macros of external packages, and the objects and query caches of sessions, are hard links
+into the store: builds that start from links were 2 to 4 seconds faster than from clones, whose pages are not cached.
+rustc and the linker replace these files instead of writing into them, and the next use of the set checks them again.
+The rest is one APFS clone of a directory. Each proc macro is also mapped as code once, on the threads that check the
+files: the system examines a library at its first mapping, and rustc would wait for that one library after another. Keep
+the store on the volume of the target directories, otherwise every file is copied.
