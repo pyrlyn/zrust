@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """What a Cargo target directory is made of, on macOS (the object files are read as 64-bit Mach-O).
 
-    target_size.py kinds <target dir>                  bytes by kind of file
+    target_size.py kinds <target dir>                  logical and allocated bytes by kind
     target_size.py sections <target dir> <what>        bytes by section and link-edit table, summed over the files
     target_size.py names <target dir>                  what the symbol names of the executables are
     target_size.py storage <target dir>                lossless compression and dedup estimates
     target_size.py compressible <target dir>           bytes by kind after zlib over 64 KiB chunks
 
 `<what>` is `executables`, `objects` or `rlibs`. A file with several hard links is counted once: rustc links the
-object files of an incremental build into its incremental directory and back. Sizes are the bytes of the files, in
-MB of 10^6 bytes; `du` counts allocated blocks and says a few percent more for a directory of many small files.
+object files of an incremental build into its incremental directory and back. The kinds
+report gives exact byte counts; the others use MB of 10^6 bytes. Allocated bytes are the blocks `du` counts, a few
+percent more than the files' own for a directory of many small ones.
 
 `docs/perf/2026-12-target-size.md` is the report these figures were taken for.
 """
@@ -101,25 +102,31 @@ def kind(path, name):
 def files(root):
     """Every file under `root` once, however many hard links it has: (path, name, stat)."""
     seen = set()
-    for directory, _, names in os.walk(root):
-        for name in names:
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=raise_walk_error):
+        dirs.sort()
+        for name in sorted(names):
             path = os.path.join(directory, name)
             stat = os.lstat(path)
-            if stat.st_ino not in seen:
-                seen.add(stat.st_ino)
+            inode = (stat.st_dev, stat.st_ino)
+            if stat_module.S_ISREG(stat.st_mode) and inode not in seen:
+                seen.add(inode)
                 yield path, name, stat
 
 
 def print_kinds(root):
     size = collections.Counter()
+    allocated = collections.Counter()
     count = collections.Counter()
     for path, name, stat in files(root):
-        size[kind(path, name)] += stat.st_size
-        count[kind(path, name)] += 1
-    print(f"{sum(size.values()) / MB:8.1f} MB total, {sum(count.values())} files")
+        k = kind(path, name)
+        size[k] += stat.st_size
+        allocated[k] += stat.st_blocks * 512
+        count[k] += 1
+    print(f"{'logical bytes':>14} {'allocated bytes':>16} {'files':>6}")
+    print(f"{sum(size.values()):14} {sum(allocated.values()):16} {sum(count.values()):6}  total")
     for k in KINDS:
         if count[k]:
-            print(f"{size[k] / MB:8.1f} MB {count[k]:6} files  {k}")
+            print(f"{size[k]:14} {allocated[k]:16} {count[k]:6}  {k}")
 
 
 def print_compressible(root):
@@ -141,48 +148,42 @@ def print_compressible(root):
             print(f"{compressed[k] / MB:8.1f} MB compressed {content[k] / MB:8.1f} MB of content ({ratio:.2f}x)  {k}")
 
 
+def raise_walk_error(error):
+    # A partial inventory can falsely appear to meet the storage budget.
+    raise error
+
+
 def storage_estimate(root):
     """Read-only payload estimates; no files are replaced and no compressed store is created."""
-    seen_inodes = set()
     seen_files = set()
     seen_chunks = set()
     rows = collections.defaultdict(collections.Counter)
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs.sort()
-        for name in sorted(names):
-            path = os.path.join(directory, name)
-            st = os.lstat(path)
-            if not stat_module.S_ISREG(st.st_mode):
-                continue
-            inode = (st.st_dev, st.st_ino)
-            if inode in seen_inodes:
-                continue
-            seen_inodes.add(inode)
-            row = rows[kind(path, name)]
-            row["logical"] += st.st_size
-            row["allocated"] += st.st_blocks * 512
-            row["files"] += 1
-            digest = hashlib.sha256()
-            size = 0
-            with open(path, "rb") as source:
-                while chunk := source.read(COMPRESSION_CHUNK):
-                    digest.update(chunk)
-                    size += len(chunk)
-                    packed = min(len(chunk), len(zlib.compress(chunk, COMPRESSION_LEVEL)))
-                    row["compressed"] += packed
-                    row["chunk_refs"] += 1
-                    key = (len(chunk), hashlib.sha256(chunk).digest())
-                    if key not in seen_chunks:
-                        seen_chunks.add(key)
-                        row["unique_chunks"] += 1
-                        row["chunk_dedup"] += len(chunk)
-                        row["combined"] += packed
-            key = (size, digest.digest())
-            if key not in seen_files:
-                seen_files.add(key)
-                row["file_dedup"] += size
-            if size != st.st_size:
-                raise ValueError(f"file changed while reading: {path}")
+    for path, name, st in files(root):
+        row = rows[kind(path, name)]
+        row["logical"] += st.st_size
+        row["allocated"] += st.st_blocks * 512
+        row["files"] += 1
+        digest = hashlib.sha256()
+        size = 0
+        with open(path, "rb") as source:
+            while chunk := source.read(COMPRESSION_CHUNK):
+                digest.update(chunk)
+                size += len(chunk)
+                packed = min(len(chunk), len(zlib.compress(chunk, COMPRESSION_LEVEL)))
+                row["compressed"] += packed
+                row["chunk_refs"] += 1
+                key = (len(chunk), hashlib.sha256(chunk).digest())
+                if key not in seen_chunks:
+                    seen_chunks.add(key)
+                    row["unique_chunks"] += 1
+                    row["chunk_dedup"] += len(chunk)
+                    row["combined"] += packed
+        key = (size, digest.digest())
+        if key not in seen_files:
+            seen_files.add(key)
+            row["file_dedup"] += size
+        if size != st.st_size:
+            raise ValueError(f"file changed while reading: {path}")
     return rows
 
 
