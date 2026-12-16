@@ -783,12 +783,7 @@ const Body = struct {
             if (b.ret_ty2) |t| f.ret2_ty = t.asIr();
         }
         f.sret_param = b.ret_pointer_slot != null;
-        if (b.vector_shapes.items.len != 0 or f.ret_shape != null) {
-            // zjit's verifier takes shapes beside a result in memory or in two integer registers, not in mixed ones.
-            if (f.ret2_ty) |second| if (f.ret_ty != .i64 or second != .i64)
-                return b.unsupported("combining opaque vector transport with a pair result that has a float", .{});
-            f.vector_shapes = b.vector_shapes.items;
-        }
+        if (b.vector_shapes.items.len != 0 or f.ret_shape != null) f.vector_shapes = b.vector_shapes.items;
         var symbols: ?[]const u32 = null;
         if (b.pads.items.len != 0) {
             const personality = b.u.source.eh_personality orelse return b.malformed("landing pads without a personality", .{});
