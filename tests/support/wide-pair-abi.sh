@@ -31,6 +31,14 @@ for source in "$spill" "$other"; do
     name=$(basename "$source" .rs)
     stock "$source" -o "$work/$name-stock"
     "$work/$name-stock" >"$work/$name-stock.stdout"
+    # Apple's AArch64 passes both, and the interop above checks them against stock rustc; elsewhere they are refused.
+    if test "$(uname -sm)" = 'Darwin arm64'; then
+        native "$source" -o "$work/$name-strict" 2>"$work/$name-strict.log"
+        grep -Fxq 'zrust-backend-audit-v1: success=1 units=2 native=2 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/$name-strict.log"
+        "$work/$name-strict" >"$work/$name-strict.stdout"
+        cmp "$work/$name-stock.stdout" "$work/$name-strict.stdout"
+        continue
+    fi
     if native "$source" -o "$work/$name-strict" 2>"$work/$name-strict.log"; then
         echo "strict accepted unsupported $name" >&2
         exit 1

@@ -1643,12 +1643,12 @@ const Body = struct {
         return isWide(pair.a) or isWide(pair.b);
     }
 
-    /// Refuses a wide pair passed after `gp` integer registers that does not fit the argument registers (zjit lays out
-    /// no such pair on the stack), or with a float half (whose register class nothing here has checked).
+    /// Refuses a wide pair passed after `gp` integer registers that does not fit the argument registers, or with a
+    /// float half, where nothing here has checked what LLVM does with it: anywhere but on Apple's AArch64.
     fn wideRustPairFits(b: *const Body, pair: Passed.Pair, gp: usize) codegen.Error!void {
+        if (b.appleArm64()) return;
         if (isFloat(pair.a) or isFloat(pair.b)) return b.unsupported("passing a pair of a 128-bit integer and a float", .{});
-        const regs: usize = if (b.u.module.target.arch == .aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
-        if (gp + wideHalfRegs(pair.a) + wideHalfRegs(pair.b) > regs) return b.unsupported("passing a wide scalar pair on the stack", .{});
+        if (gp + wideHalfRegs(pair.a) + wideHalfRegs(pair.b) > b.gpArgRegs()) return b.unsupported("passing a wide scalar pair on the stack", .{});
     }
 
     /// The integer registers a half of a wide pair takes.
@@ -1656,17 +1656,53 @@ const Body = struct {
         return if (isWide(half)) 2 else 1;
     }
 
-    /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it: AAPCS64
-    /// passes it in an even-numbered pair, but Apple's AArch64 does not, and takes the next two registers whatever
-    /// their numbers. One that does not fit the registers would go on the stack, aligned as zjit does not align
-    /// arguments, and is refused.
-    fn wideNeedsPadding(b: *const Body, gp: usize) codegen.Error!bool {
-        const target = b.u.module.target;
-        const aarch64 = target.arch == .aarch64;
-        const pad = aarch64 and target.format != .macho and gp % 2 == 1;
-        const regs: usize = if (aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
-        if (gp + @intFromBool(pad) + 2 > regs) return b.unsupported("passing a 128-bit integer on the stack", .{});
-        return pad;
+    fn appleArm64(b: *const Body) bool {
+        return b.u.module.target.arch == .aarch64 and b.u.module.target.format == .macho;
+    }
+
+    fn gpArgRegs(b: *const Body) usize {
+        return if (b.u.module.target.arch == .aarch64) gp_arg_regs_aarch64 else gp_arg_regs_x86_64;
+    }
+
+    /// Whether a 128-bit integer passed after `gp` integer registers first takes a register to align it, null if it
+    /// does not fit the registers. AAPCS64 passes it in an even-numbered pair, but Apple's AArch64 does not, and takes
+    /// the next two registers whatever their numbers.
+    fn wideNeedsPadding(b: *const Body, gp: usize) ?bool {
+        const pad = b.u.module.target.arch == .aarch64 and !b.appleArm64() and gp % 2 == 1;
+        return if (gp + @intFromBool(pad) + 2 > b.gpArgRegs()) null else pad;
+    }
+
+    /// How many words that mean nothing are passed before a 128-bit integer, after `gp_before` integer registers and
+    /// the arguments of `tys`. One that does not fit the registers goes on the stack whole, aligned to its 16 bytes.
+    /// zjit passes it as two words and would split it or align it to 8, so on Apple's AArch64 one word takes the
+    /// register left over, as the ABI leaves it unused, and another the gap (`tests/support/wide-pair-abi.sh`).
+    fn widePadding(b: *const Body, gp_before: usize, tys: []const Ty, shapes: []const ArgShape) codegen.Error!usize {
+        const gp = gp_before + gpCount(tys);
+        if (b.wideNeedsPadding(gp)) |pad| return @intFromBool(pad);
+        if (!b.appleArm64()) return b.unsupported("passing a 128-bit integer on the stack", .{});
+        const end = std.mem.alignForward(u64, try b.appleStackEnd(tys, shapes), word);
+        return (gp_arg_regs_aarch64 -| gp) + @intFromBool(end % (2 * word) != 0);
+    }
+
+    /// Where the stack arguments of `tys` end on Apple's AArch64, which is zjit's own placement of them
+    /// (`placeImpl` of its `abi.zig`, which it does not export).
+    fn appleStackEnd(b: *const Body, tys: []const Ty, shapes: []const ArgShape) codegen.Error!u64 {
+        var gp: usize = 0;
+        var fp: usize = 0;
+        var end: u64 = 0;
+        for (tys, shapes) |t, shape| {
+            const taken = if (t == .i64) &gp else &fp;
+            const regs: usize = if (t == .i64) gp_arg_regs_aarch64 else 8;
+            if (taken.* < regs) {
+                taken.* += 1;
+                continue;
+            }
+            // Its size is that of its shape, which a call does not keep.
+            if (t.isVector()) return b.unsupported("passing a 128-bit integer on the stack after a vector", .{});
+            const size: u64 = if (shape.meta.narrow()) shape.meta.width.bytes() else t.asIr().size();
+            end = std.mem.alignForward(u64, end, size) + size;
+        }
+        return end;
     }
 
     fn gpCount(tys: []const Ty) usize {
@@ -1694,6 +1730,15 @@ const Body = struct {
         try b.params.append(b.u.arena, ty);
         try b.param_shapes.append(b.u.arena, shape);
         return b.vreg();
+    }
+
+    /// The two registers of a 128-bit integer parameter, after what is passed to align it; returns the first.
+    /// `apart` parameters before the rest are outside the argument registers.
+    fn wideParam(b: *Body, apart: usize) codegen.Error!VReg {
+        for (0..try b.widePadding(0, b.params.items[apart..], b.param_shapes.items[apart..])) |_| _ = try b.param(.i64);
+        const first = try b.param(.i64);
+        _ = try b.param(.i64);
+        return first;
     }
 
     fn lowerBody(b: *Body) codegen.Error!void {
@@ -1738,44 +1783,30 @@ const Body = struct {
             .wide => b.ret_ty2 = .i64,
             .ignore => {},
         }
-        const Incoming = struct { arg: *const schema.ArgAbi, passed: Passed, first: VReg };
+        // `second` is the register of the second half of a pair.
+        const Incoming = struct { arg: *const schema.ArgAbi, passed: Passed, first: VReg, second: VReg };
+        // The result pointer of AArch64 is in x8, outside the argument registers.
+        const apart = @intFromBool(b.ret_pointer != null and u.module.target.arch == .aarch64);
         const incoming = try u.arena.alloc(Incoming, b.fn_abi.args.len);
         for (b.fn_abi.args, incoming) |*arg, *in| {
             const passed = try b.classify(arg);
-            in.* = .{ .arg = arg, .passed = passed, .first = b.next };
+            in.* = .{ .arg = arg, .passed = passed, .first = b.next, .second = b.next };
             switch (passed) {
                 .ignore => {},
                 .direct => |kind| _ = try b.paramOf(try b.tyOf(kind), b.directShape(arg, kind)),
                 .vector => |v| try b.markVector(try b.param(v.ty), v.shape),
                 .pair => |pair| {
-                    if (b.wideRustPairArg(pair, b.fn_abi.conv)) {
-                        const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
-                        try b.wideRustPairFits(pair, gpCount(b.params.items) - @intFromBool(sret_apart));
-                        for ([2]schema.Scalar{ pair.a, pair.b }) |half| {
-                            if (isWide(half)) {
-                                _ = try b.param(.i64);
-                                _ = try b.param(.i64);
-                            } else _ = try b.paramOf(.i64, .legacy(narrowInt(half)));
-                        }
-                    } else {
-                        _ = try b.paramOf(try b.tyOf(pair.a), pairHalfShape(pair.a));
-                        _ = try b.paramOf(try b.tyOf(pair.b), pairHalfShape(pair.b));
+                    const wide = b.wideRustPairArg(pair, b.fn_abi.conv);
+                    if (wide) try b.wideRustPairFits(pair, gpCount(b.params.items[apart..]));
+                    for ([2]schema.Scalar{ pair.a, pair.b }, [2]*VReg{ &in.first, &in.second }) |half, at| {
+                        at.* = if (wide and isWide(half)) try b.wideParam(apart) else try b.paramOf(try b.tyOf(half), pairHalfShape(half));
                     }
                 },
                 .cast => |cast| for (0..cast.count) |_| {
                     _ = try b.paramOf(.i64, castShape(cast));
                 },
                 .indirect => _ = try b.param(.i64),
-                .wide => {
-                    // The result pointer of AArch64 is in x8, outside the argument registers.
-                    const sret_apart = b.ret_pointer != null and u.module.target.arch == .aarch64;
-                    if (try b.wideNeedsPadding(gpCount(b.params.items) - @intFromBool(sret_apart))) {
-                        _ = try b.param(.i64);
-                        in.first = b.next;
-                    }
-                    _ = try b.param(.i64);
-                    _ = try b.param(.i64);
-                },
+                .wide => in.first = try b.wideParam(apart),
             }
         }
         const vector_signature = b.ret_ty.isVector() or for (b.params.items) |t| {
@@ -1803,12 +1834,12 @@ const Body = struct {
             .layout = try b.sized(mir.locals[0].ty, "a result"),
         } else if (in_registers[0] and b.ret == .direct) try b.held(mir.locals[0].ty) else try b.local(mir.locals[0].ty);
         for (incoming[0..whole], args[0..whole], locals[1..][0..whole], in_registers[1..][0..whole]) |in, declared, *place, keep| {
-            place.* = try b.argument(in.arg, in.passed, in.first, declared.ty, keep);
+            place.* = try b.argument(in.arg, in.passed, in.first, in.second, declared.ty, keep);
         }
         if (mir.spread_arg != null) {
             const tuple = try b.local(args[whole].ty);
             for (incoming[whole..][0..taken_apart.len], taken_apart, 0..) |in, field, index| {
-                const passed = try b.argument(in.arg, in.passed, in.first, field, false);
+                const passed = try b.argument(in.arg, in.passed, in.first, in.second, field, false);
                 try b.write(try b.fieldOf(tuple, @intCast(index), field), try b.readPlace(passed));
             }
             locals[1 + whole] = tuple;
@@ -1935,7 +1966,7 @@ const Body = struct {
 
     /// The memory of an argument, with the value the caller passed in it; a register instead if it is to be `kept`
     /// there and comes in one of the same kind.
-    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, ty: schema.TypeId, kept: bool) codegen.Error!Place {
+    fn argument(b: *Body, arg: *const schema.ArgAbi, passed: Passed, first: VReg, second: VReg, ty: schema.TypeId, kept: bool) codegen.Error!Place {
         const layout = try b.sized(ty, "an argument");
         if (b.u.layoutOf(arg.layout).size != layout.size) return b.malformed("`{f}` is passed as a value of another size", .{b.u.typeLabel(ty)});
         const in_register = kept and passed == .direct and if (b.heldKind(ty)) |kind| std.meta.eql(kind.primitive, passed.direct.primitive) else false;
@@ -1947,10 +1978,9 @@ const Body = struct {
             .wide => try b.storeHalves(place.addr, .{ first, first + 1 }),
             .pair => |pair| {
                 if (b.wideRustPairArg(pair, b.fn_abi.conv)) {
-                    const second = first + @as(VReg, @intCast(wideHalfRegs(pair.a)));
                     try b.storeWideHalf(first, pair.a, place.addr);
                     try b.storeWideHalf(second, pair.b, place.addr.offset(pair.b_offset));
-                } else try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = first + 1, .kind = pair.b });
+                } else try b.storePair(place.addr, pair, .{ .v = first, .kind = pair.a }, .{ .v = second, .kind = pair.b });
             },
             .cast => |cast| try b.fromCast(first, cast.unit, cast.count, place.addr, layout.size),
             // The caller made this memory for the call. It is copied into a slot all the same: the register would
@@ -3898,7 +3928,7 @@ const Body = struct {
             .direct => |kind| if (isFloat(kind)) return b.malformed("a function the compiler calls takes a float", .{}) else 1,
             .pair => |pair| if (isFloat(pair.a) or isFloat(pair.b)) return b.malformed("a function the compiler calls takes a float", .{}) else 2,
             // The source of an invalid enum, as a `u128`, in two registers; the caller gives both halves.
-            .wide => if (try b.wideNeedsPadding(count)) return b.unsupported("a 128-bit integer passed to a function the compiler calls after an odd register", .{}) else 2,
+            .wide => if (b.wideNeedsPadding(count) orelse true) return b.unsupported("a 128-bit integer passed to a function the compiler calls after an odd register", .{}) else 2,
             .cast, .indirect, .vector => return b.malformed("a function the compiler calls takes a value that is not a scalar", .{}),
         };
         if (count != args.len) return b.malformed("the compiler passes {d} values to an ABI of {d}", .{ args.len, count });
@@ -4232,10 +4262,8 @@ const Body = struct {
                     for ([2]schema.Scalar{ pair.a, pair.b }, [2]u64{ 0, pair.b_offset }) |half, offset| {
                         const at = place.addr.offset(offset);
                         if (isWide(half)) {
-                            const lo, const hi = try b.halves(at);
-                            try args.add(arena, lo, .i64);
-                            try args.add(arena, hi, .i64);
-                        } else try args.addOf(arena, (try b.loadScalar(at, half)).v, .i64, .legacy(narrowInt(half)));
+                            try b.passWide(args, at);
+                        } else try args.addOf(arena, (try b.loadScalar(at, half)).v, try b.tyOf(half), pairHalfShape(half));
                     }
                 } else {
                     const first, const second = try b.loadPair(place.addr, pair);
@@ -4249,10 +4277,7 @@ const Body = struct {
             },
             .wide => {
                 const place = try b.inMemory(passing.value, arg, layout.@"align");
-                if (try b.wideNeedsPadding(args.gp_before + gpCount(args.tys.items))) try args.add(arena, try b.constant(0), .i64);
-                const lo, const hi = try b.halves(place.addr);
-                try args.add(arena, lo, .i64);
-                try args.add(arena, hi, .i64);
+                try b.passWide(args, place.addr);
             },
             .indirect => |alignment| {
                 const required = @max(alignment, layout.@"align");
@@ -4264,6 +4289,13 @@ const Body = struct {
                 try args.add(arena, try b.pointer(place.addr), .i64);
             },
         }
+    }
+
+    /// Appends the halves of a 128-bit integer, after what aligns it.
+    fn passWide(b: *Body, args: *Args, from: Addr) codegen.Error!void {
+        const arena = b.u.arena;
+        for (0..try b.widePadding(args.gp_before, args.tys.items, args.shapes.items)) |_| try args.add(arena, try b.constant(0), .i64);
+        for (try b.halves(from)) |half| try args.add(arena, half, .i64);
     }
 
     /// A value where a pass mode needs it, in memory: where it already is, or in new memory if it is not in any.

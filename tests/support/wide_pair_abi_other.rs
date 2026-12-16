@@ -1,5 +1,5 @@
 use std::hint::black_box;
-// A float beside a 128-bit integer: the float half would go in a floating-point register, which zjit does not do.
+// A float beside a 128-bit integer: the float half goes in a floating-point register. Only Apple's AArch64 is checked.
 #[derive(Copy, Clone)]
 struct Other { signal: f64, action: u128 }
 #[inline(never)]
