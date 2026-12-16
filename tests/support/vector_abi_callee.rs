@@ -36,6 +36,21 @@ pub fn vector_mixed_pair(v: float32x4_t, a: u64, x: f64) -> (u64, f64) {
     (a ^ v[0].to_bits() as u64 ^ (v[3].to_bits() as u64) << 32, x + v[1] as f64 - v[2] as f64)
 }
 
+// The same beside a vector whose lanes zjit has no type for, and with the float first.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn vector_opaque_pair(a: u64, v: uint8x16_t, x: f64, w: uint16x4_t) -> (f64, u64) {
+    let w: u64 = unsafe { transmute(w) };
+    (x * 2.0 + a as f64, words(v)[0] ^ words(v)[1].rotate_left(9) ^ w)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn vector_float_pair(x: f32, v: uint32x2_t, y: f32) -> (f32, f32) {
+    let v: [u32; 2] = unsafe { transmute(v) };
+    (y - (v[0] >> 16) as f32, x + (v[1] >> 16) as f32)
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub fn vector_small(a: u64, v: uint8x8_t, w: uint32x2_t, x: uint64x1_t, y: uint16x4_t) -> Big {

@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 3
-readiness: 80%
+readiness: 100%
 agent: Anthropic / claude-fable-5-2
 ---
 

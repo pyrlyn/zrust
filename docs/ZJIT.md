@@ -3,8 +3,9 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge d8e6818](https://github.com/pyrlyn/zjit/commit/d8e68183d2b519135755ca627d7714720d06342e)
-(the merge of pyrlyn/zjit#129, vector arguments beside indirect and pair results; it includes #128's calls and
+[pyrlyn/zjit merge bb4c7bb](https://github.com/pyrlyn/zjit/commit/bb4c7bb90755d8167e7281e4f34a9f789683aaf2)
+(the merge of pyrlyn/zjit#130, pair results with a float beside opaque vectors; it includes #129's vector arguments
+beside indirect and pair results, #128's calls and
 signatures of up to 64 arguments, #123's opaque vector shapes
 i16x4 and i32x2, #122's `.init_array` and `__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
@@ -224,7 +225,7 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   for exact 16-byte 4×32 and 2×64 integer/float vectors, the integer vectors of 8×8, 1×64, 4×16 and 2×32 lanes
   (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), in C and Rust calls and signatures, also beside a result in memory
   or in a pair (`tests/support/vector_abi_caller.rs` checks both directions against stock rustc). Other vector layouts
-  are refused, and so are the integer vectors other than 4×32 and 2×64 in a function that returns a pair with a float.
+  are refused.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
   lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
   included); a `simd_shuffle` whose indices are not a constant; funnel shifts, gather and scatter, and LLVM
