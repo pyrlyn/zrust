@@ -30,14 +30,10 @@ def workspace(root, env):
     sys.path.insert(0, str(Path("scripts").resolve()))
     import backend_audit
     from bench_growth import manifest
-    log = root / "rustc.log"
+    from bench_reuse import counter
+    log = root / "live"
     real = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
-    wrapper = root / "rustc"
-    wrapper.write_text(f"""#!/bin/sh
-if [ "$2" = "--crate-name" ]; then echo "$3" >> "{log}"; fi
-exec "{real}" "$@"
-""")
-    wrapper.chmod(0o755)
+    wrapper = counter(root, real)
     env.update(ZRUST_REUSE_VERBOSE="1", ZRUST_RUSTC=str(wrapper), ZRUST_CARGO_SETS=str(root / "sets"))
     (root / "Cargo.toml").write_text('[workspace]\nmembers=["c0","c1","app"]\nresolver="2"\n')
     for package, uses in (("c0", []), ("c1", [0]), ("app", [1])):
@@ -73,7 +69,7 @@ pub fn answer() -> u64 {
         assert answer == str(expected), (answer, errors)
         audit = backend_audit.read(errors.splitlines())
         assert audit and all(map(backend_audit.native_invocation, audit)), errors
-        print(scenario, answer, "rustc", *actual, reason, flush=True)
+        print(scenario, answer, "rustc", *actual, *reason.split(), flush=True)
 
     all_units = "c0 c1 app"
     build("prepare", 100, all_units, prepare=True)
@@ -111,6 +107,22 @@ pub fn answer() -> u64 {
     blob.write_bytes(b"incomplete")
     low.write_text(low.read_text().replace("14", "15"))
     build("damaged", 110, "c0 c1", "DamagedOutput")
+    wrapper.write_text(wrapper.read_text() + "# new compiler wrapper\n")
+    low.write_text(low.read_text().replace("15", "16"))
+    build("tool", 111, all_units, "EnvironmentChanged")
+    low.write_text(low.read_text().replace("16", "17"))
+    log.write_text("")
+    failed = subprocess.run([DRIVER, "cargo", "build", "-p", "app"], cwd=root, timeout=90,
+                            env=env | dict(ZRUST_TEST_FAIL_RMETA="1"), capture_output=True)
+    assert failed.returncode and b"cannot publish metadata hash" in failed.stderr, failed.stderr
+    assert log.read_text().splitlines() == ["c0"], failed.stderr
+    assert not (meta.parent / "zrust-interface").exists()
+    build("retry", 112, "c0", "zrust-reuse c1 hit")
+    low.write_text("\n" + low.read_text().replace("17", "18"))
+    build("moved lines", 113, all_units, "DependencyChanged")
+    env["RUSTFLAGS"] = "--cfg t55_flags"
+    low.write_text(low.read_text().replace("18", "19"))
+    build("flags", 114, all_units)
 
 
 if __name__ == "__main__":
