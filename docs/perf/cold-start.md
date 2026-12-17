@@ -22,6 +22,9 @@ for another:
 | `sources` (default) | Downloaded sources of the dependencies | Everything |
 | `external` | A [prepared set](../CARGO_SETS.md) of the third-party packages | The whole workspace |
 | `crates` | A prepared set of every package but the edited one, with the program | The edited library and the program |
+| `hir-ty` | The set of `crates` | `hir-ty` after an edit of a private function at the same length, what depends on it, and the program |
+| `hir-ty-line` | The same | The same with a line more, which moves the rest of the file |
+| `dependency` | The same, if the build still finds it | What a changed `ena` costs. `hir-ty` alone uses it, and `Cargo.lock` changes |
 | `ready` | The target of the `crates` row before it, with the same edit | Nothing. A control, not a cold build |
 
 The prepared scenarios exist for ZRust modes only. Their sets are made once,

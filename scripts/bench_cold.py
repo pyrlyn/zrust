@@ -34,6 +34,8 @@ PHASE_FIELDS = ("mode", "scenario", "units", "compilations", *dict.fromkeys(PASS
 
 # The scenarios that start from a prepared set (docs/CARGO_SETS.md), and how each set is made.
 SETS = {"external": ["--external"], "crates": []}
+# Edits below most of the workspace, and a changed third-party package. They start from the set of `crates`.
+EDITS = {"hir-ty": "private", "hir-ty-line": "line", "dependency": "dependency"}
 # The control: the edit of the row before it once more, in a new checkout and with the target that row left.
 CONTROL = "ready"
 
@@ -111,11 +113,11 @@ def breakdown(mode, data):
     return rows
 
 
-def prepare_sets(out, mode, config):
+def prepare_sets(out, mode, config, sets=SETS):
     """Makes the sets of the unedited checkout, timed apart from the rows that use them."""
     cmd, env, _ = config
     rows = []
-    for scenario, flags in SETS.items():
+    for scenario, flags in sets.items():
         root = checkout(out, mode)
         store = out / f"{mode}-sets-{scenario}"
         live = out / f"{mode}-prepare-{scenario}"
@@ -131,16 +133,45 @@ def prepare_sets(out, mode, config):
     return rows
 
 
+def installed(log):
+    """Seconds it took to put a prepared set in place, or None when the build used none."""
+    found = re.search(r"prepared Cargo set \S+: \d+ files in (\d+) ms", log)
+    return int(found[1]) / 1000 if found else None
+
+
+def change_dependency(root, out, cargo_home):
+    """Another source for one third-party package: the lockfile changes, as it does with a new version."""
+    name, version = bench_lsp.CONFIG["dependency"]
+    # Outside of the checkout, where it would become a member of the workspace.
+    changed = out / "changed" / name
+    if not changed.exists():
+        source, = Path(cargo_home).glob(f"registry/src/*/{name}-{version}")
+        shutil.copytree(source, changed)
+        library = changed / "src/lib.rs"
+        library.write_text(library.read_text() + "\n#[allow(dead_code)]\nfn zrust_bench() -> u32 {\n    73\n}\n")
+    manifest, lock = root / "Cargo.toml", root / "Cargo.lock"
+    manifest.write_text(manifest.read_text() + f'\n[patch.crates-io]\n{name} = {{ path = "{changed}" }}\n')
+    text, count = re.subn(rf'(name = "{name}"\nversion = "{re.escape(version)}"\n)source = .*\nchecksum = .*\n', r"\1",
+                          lock.read_text())
+    if count != 1:
+        raise ValueError(f"Cargo.lock no longer has {name} {version}")
+    lock.write_text(text)
+
+
 def sample(out, mode, scenario, index, config, timings=False):
     cmd, env, binary = config
     name = f"{mode}-{scenario}-{index}" + ("-timings" if timings else "")
     live = out / name
     live.mkdir()
     env = dict(env, LIVE=str(live))
-    if scenario in SETS:
-        env["ZRUST_CARGO_SETS"] = str(out / f"{mode}-sets-{scenario}")
+    store = "crates" if scenario in EDITS else scenario if scenario in SETS else None
+    if store:
+        env["ZRUST_CARGO_SETS"] = str(out / f"{mode}-sets-{store}")
     root = checkout(out, mode, keep_target=scenario == CONTROL)
-    marker = bench_lsp.edit(root, out / "snapshot", "body", index)
+    step = EDITS.get(scenario, "body")
+    marker = bench_lsp.edit(root, out / "snapshot", step, index)
+    if step == "dependency":
+        change_dependency(root, out, env["CARGO_HOME"])
     with (live / "cargo").open("wb") as log:
         start = time.perf_counter()
         subprocess.run([*cmd, "--timings"] if timings else cmd, cwd=root, env=env, stdout=log, stderr=log, check=True)
@@ -149,11 +180,12 @@ def sample(out, mode, scenario, index, config, timings=False):
             binary, = root.glob(str(binary.relative_to(root)))
         symbol = "probe_" + name.replace("-", "_")
         init, request, end, version = bench_lsp.probe(binary, out / "editor", marker, symbol, live / "editor")
-    installed = re.search(r"prepared Cargo set \S+: \d+ files in (\d+) ms", (live / "cargo").read_text(errors="replace"))
-    if bool(installed) != (scenario in SETS):
-        raise RuntimeError(f"{name}: {'a' if installed else 'no'} prepared set was used, see {live / 'cargo'}")
+    install = installed((live / "cargo").read_text(errors="replace"))
+    # Whether a changed dependency loses the set is what its row reports.
+    if (install is not None) != bool(store) and step != "dependency":
+        raise RuntimeError(f"{name}: {'no' if install is None else 'a'} prepared set was used, see {live / 'cargo'}")
     account = bench_lsp.account(live, "nightly" if mode == "nightly" else "jit", "noop" if scenario == CONTROL else "cold")
-    row = dict(mode=mode, scenario=scenario, round=index, install=int(installed[1]) / 1000 if installed else 0,
+    row = dict(mode=mode, scenario=scenario, round=index, install=install or 0,
                build=built - start, init=init, request=request, total=end - start, version=version, **account)
     return row, root, binary
 
@@ -294,7 +326,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="a directory to create")
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--scenarios", default="sources", type=lambda text: text.split(","),
-                        help=f"of sources, {', '.join(SETS)} and {CONTROL}, separated by commas; {CONTROL} follows crates")
+                        help=f"of sources, {', '.join([*SETS, *EDITS])} and {CONTROL}, separated by commas; {CONTROL} follows crates")
     parser.add_argument("--bound", type=int, default=0, metavar="ROUNDS", help="also time the frontend alone")
     parser.add_argument("--workspace", type=int, default=0, metavar="ROUNDS",
                         help="also time a definition in the real workspace (minutes for each)")
@@ -308,9 +340,9 @@ def main():
     rows, details, prepared = [], [], []
     # The stock build has no prepared sets, and the control needs the target of a row to follow.
     runs = [(mode, scenario) for scenario in args.scenarios for mode in modes
-            if scenario != CONTROL and (scenario not in SETS or mode != "nightly")]
+            if scenario != CONTROL and (scenario not in {**SETS, **EDITS} or mode != "nightly")]
     for mode in modes:
-        if any(m == mode and scenario in SETS for m, scenario in runs):
+        if any(m == mode and scenario in {**SETS, **EDITS} for m, scenario in runs):
             prepared += prepare_sets(out, mode, configs[mode])
             write(out / "prepared.csv", prepared)
     for index in range(1, args.rounds + 1):
@@ -323,6 +355,8 @@ def main():
             shutil.rmtree(root)
     phases, servers = [], {}
     for mode, scenario in runs:
+        if scenario in EDITS:
+            continue
         found, cpu = instrument(out, mode, scenario, configs[mode])
         phases += found
         write(out / "phases.csv", phases, PHASE_FIELDS)

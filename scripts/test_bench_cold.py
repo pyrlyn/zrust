@@ -61,6 +61,27 @@ class ColdBenchmark(unittest.TestCase):
             (root / "target").mkdir()
             self.assertTrue((bench_cold.checkout(out, "jit", keep_target=True) / "target").exists())
 
+    def test_a_changed_dependency_gets_another_source_in_the_manifest_and_the_lockfile(self):
+        name, version = bench_cold.bench_lsp.CONFIG["dependency"]
+        with tempfile.TemporaryDirectory() as tmp:
+            home, root = Path(tmp) / "home", Path(tmp) / "jit"
+            source = home / f"registry/src/index/{name}-{version}/src"
+            source.mkdir(parents=True)
+            (source / "lib.rs").write_text("pub fn a() {}\n")
+            root.mkdir()
+            (root / "Cargo.toml").write_text("[workspace]\n")
+            package = '[[package]]\nname = "{}"\nversion = "{}"\nsource = "registry"\nchecksum = "1"\n'
+            (root / "Cargo.lock").write_text(package.format(name, version) + package.format("other", "1.0.0"))
+            bench_cold.change_dependency(root, Path(tmp), home)
+            lock = (root / "Cargo.lock").read_text()
+            self.assertEqual(lock, f'[[package]]\nname = "{name}"\nversion = "{version}"\n' + package.format("other", "1.0.0"))
+            changed = Path(tmp) / "changed" / name
+            self.assertIn(f'{name} = {{ path = "{changed}" }}', (root / "Cargo.toml").read_text())
+            self.assertNotEqual((changed / "src/lib.rs").read_text(), "pub fn a() {}\n")
+            self.assertEqual((source / "lib.rs").read_text(), "pub fn a() {}\n")
+            with self.assertRaises(ValueError):
+                bench_cold.change_dependency(root, Path(tmp), home)
+
     def test_summary_keeps_scenarios_and_modes_apart(self):
         rows = [dict(scenario=s, mode=m, rustc=2, build=v, total=v + 1) for s, m, v in
                 [("sources", "jit", 1), ("sources", "jit", 3), ("sources", "nightly", 9)]]

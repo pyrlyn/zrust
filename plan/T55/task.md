@@ -1,9 +1,9 @@
 ---
-status: todo
+status: in progress
 priority: P0
 complexity: 5
-readiness: 0%
-agent:
+readiness: 5%
+agent: Claude Code / claude-fable-5-2
 ---
 
 # T55. Make a cold debug start take a few seconds at any project size
@@ -103,3 +103,18 @@ Decisions for the owner, with the default until answered:
 
 Check: the growth benchmark of stage 1 meets the table, `zig build test` passes, and every native row audits zero LLVM
 work.
+
+## Execution plan
+
+One pull request for each stage, in the order above. A stage starts when the one before it is merged or the owner says
+so. This is the first.
+
+1. `scripts/bench_growth.py` (`mise run bench-growth`): the workspaces of the analysis, wide and deep. Each round
+   builds from sources, edits in place and edits in an empty target with the prepared set. The bottom crate is edited
+   once at the same length and once with a line more. Every row checks the number the program prints, which changes when
+   any dependent keeps an old copy, and that nothing went to LLVM.
+2. `scripts/bench_cold.py`: scenarios `hir-ty`, `hir-ty-line` and `dependency` for rust-analyzer, all from the set of
+   the unedited checkout.
+3. Unit tests for both without a compiler (`mise run test-bench-cargo`), and `docs/perf/growth.md`.
+4. Ten alternating rounds, raw rows and a report in `docs/perf/t55/`. Compare with the analysis, and stop if they
+   contradict it.
