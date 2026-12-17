@@ -150,7 +150,10 @@ def change_dependency(root, out, cargo_home):
         library = changed / "src/lib.rs"
         library.write_text(library.read_text() + "\n#[allow(dead_code)]\nfn zrust_bench() -> u32 {\n    73\n}\n")
     manifest, lock = root / "Cargo.toml", root / "Cargo.lock"
-    manifest.write_text(manifest.read_text() + f'\n[patch.crates-io]\n{name} = {{ path = "{changed}" }}\n')
+    section = "[patch.'crates-io']\n"
+    if manifest.read_text().count(section) != 1:
+        raise ValueError(f"{manifest} no longer has one {section.strip()}")
+    manifest.write_text(manifest.read_text().replace(section, f'{section}{name} = {{ path = "{changed}" }}\n'))
     text, count = re.subn(rf'(name = "{name}"\nversion = "{re.escape(version)}"\n)source = .*\nchecksum = .*\n', r"\1",
                           lock.read_text())
     if count != 1:

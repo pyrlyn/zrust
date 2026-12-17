@@ -69,14 +69,14 @@ class ColdBenchmark(unittest.TestCase):
             source.mkdir(parents=True)
             (source / "lib.rs").write_text("pub fn a() {}\n")
             root.mkdir()
-            (root / "Cargo.toml").write_text("[workspace]\n")
+            (root / "Cargo.toml").write_text("[workspace]\n[patch.'crates-io']\n[profile.dev]\n")
             package = '[[package]]\nname = "{}"\nversion = "{}"\nsource = "registry"\nchecksum = "1"\n'
             (root / "Cargo.lock").write_text(package.format(name, version) + package.format("other", "1.0.0"))
             bench_cold.change_dependency(root, Path(tmp), home)
             lock = (root / "Cargo.lock").read_text()
             self.assertEqual(lock, f'[[package]]\nname = "{name}"\nversion = "{version}"\n' + package.format("other", "1.0.0"))
             changed = Path(tmp) / "changed" / name
-            self.assertIn(f'{name} = {{ path = "{changed}" }}', (root / "Cargo.toml").read_text())
+            self.assertIn(f'''[patch.'crates-io']\n{name} = {{ path = "{changed}" }}\n[profile''', (root / "Cargo.toml").read_text())
             self.assertNotEqual((changed / "src/lib.rs").read_text(), "pub fn a() {}\n")
             self.assertEqual((source / "lib.rs").read_text(), "pub fn a() {}\n")
             with self.assertRaises(ValueError):
