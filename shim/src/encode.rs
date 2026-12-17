@@ -1493,15 +1493,14 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
                 let TerminatorKind::Call { fn_span, .. } = original else {
                     self.unsupported("a call of `rustc_public` that is not one in rustc's MIR")
                 };
-                let fn_span = self.span(written(cx, *fn_span));
-                self.call(cx, terminator, func, args, destination, *target, unwind, fn_span)
+                self.call(cx, &terminator.source_info, func, args, destination, *target, unwind, *fn_span)
             }
             mir::TerminatorKind::Assert { cond, expected, msg, target, unwind } => z::TerminatorKind::Assert {
                 cond: self.operand(cond),
                 expected: *expected,
                 msg: self.assert_message(msg),
                 panic: self.panic_function(cx, block),
-                caller_location: self.caller_location(cx, terminator),
+                caller_location: self.caller_location(cx, terminator.source_info.clone()),
                 target: *target as u32,
                 unwind: self.unwind_action(cx, block, unwind),
             },
@@ -1564,13 +1563,13 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
     fn call(
         &mut self,
         cx: &BodyCx<'_, 'tcx>,
-        terminator: &mir::Terminator,
+        source_info: &mir::SourceInfo,
         func: &mir::Operand,
         args: &[mir::Operand],
         destination: &mir::Place,
         target: Option<usize>,
         unwind: z::UnwindAction,
-        fn_span: z::SpanId,
+        fn_span: Span,
     ) -> z::TerminatorKind {
         let func_ty = self.expect(func.ty(cx.body.locals()));
         let func_kind = func_ty.kind();
@@ -1614,8 +1613,9 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         };
         // The intrinsic gives back what a callee that asks where it is called from is passed.
         let asked = matches!(&callee, z::Callee::Intrinsic { name, .. } if name == "caller_location");
+        // The name of the method and not the start of the expression: in a chain over several lines that is another line.
         let caller_location = (asked || instance.is_some_and(|instance| instance.requires_caller_location()))
-            .then(|| self.caller_location(cx, terminator));
+            .then(|| self.caller_location(cx, mir::SourceInfo { span: stable(fn_span), ..source_info.clone() }));
 
         // An LLVM intrinsic has no Rust ABI: rustc refuses to compute one, LLVM alone says how it is called.
         let abi = match callee {
@@ -1628,7 +1628,7 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             callee,
             abi,
             rust_call: matches!(sig.value.abi, pty::Abi::RustCall),
-            fn_span,
+            fn_span: self.span(written(cx, fn_span)),
             caller_location,
             args: args.iter().map(|arg| self.operand(arg)).collect(),
             destination: self.place(destination),
@@ -1687,11 +1687,13 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         }
     }
 
-    fn caller_location(&mut self, cx: &BodyCx<'_, 'tcx>, terminator: &mir::Terminator) -> z::CallerLocation {
+    fn caller_location(&mut self, cx: &BodyCx<'_, 'tcx>, source_info: mir::SourceInfo) -> z::CallerLocation {
+        // `Body::caller_location` reads the place from a terminator and nothing else of it.
+        let terminator = mir::Terminator { kind: mir::TerminatorKind::Unreachable, source_info };
         // `Body::caller_location` needs the inherited location as a constant and does not say whether it used it,
         // so a marker constant stands in for "the location this function received".
         let marker = cx.track_caller.then(|| pty::MirConst::from_bool(true));
-        let location = cx.body.caller_location(terminator, marker.clone());
+        let location = cx.body.caller_location(&terminator, marker.clone());
         if marker.as_ref() == Some(&location) {
             z::CallerLocation::Inherited {}
         } else {

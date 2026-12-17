@@ -42,6 +42,14 @@ jobs:
           fi
           exit "$status"
 
+      # Linux only: the tests are the same everywhere, and hosted macOS machines are scarce.
+      - name: Tests of rustc's UI suite
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: >-
+          mise run ui-subset -- --checkout "$RUNNER_TEMP/rust-ui" --out "$RUNNER_TEMP/ui-subset"
+          --mode both --jobs 4 --min-free-gib 4
+
       # Temporary measured upstream baseline on the native-backend draft only.
       # Hosted Linux runner, no user-machine workload and no unreviewed source execution.
       - name: Pinned reviewed upstream Rust UI baseline
