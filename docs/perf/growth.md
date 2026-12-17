@@ -46,3 +46,5 @@ One round runs all of them in this order, and the workspaces take turns.
 - Every code generator process in the log has to be native, with zero for each LLVM counter.
 
 `prepared.csv` has the time, files and bytes of each set, `summary.csv` the medians and p95 (nearest rank).
+
+The first measured rows: [T55, stage 1](t55/results.md).

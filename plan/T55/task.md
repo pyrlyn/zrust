@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 5
-readiness: 5%
+readiness: 15%
 agent: Claude Code / claude-fable-5-2
 ---
 
@@ -22,8 +22,8 @@ with nothing stored anywhere cannot have that property. It is reported beside th
 | Generated workspace of 800 crates, program edited, stored results | 1.44 s build | at most 0.3 s above the same with 50 crates |
 | The same 800 crates, private body edit in the bottom crate | 10.83 s in place | at most 1.5 s, in place and from the store |
 | Chain of 200 crates, the same edit | 16.70 s in place | at most 1.5 s, in place and from the store |
-| rust-analyzer, body edit in `hir-ty`, stored results | not measured | under 3 s at the p95 |
-| rust-analyzer, one third-party dependency changed | a missed set: everything compiles | only that crate and what reads its change |
+| rust-analyzer, body edit in `hir-ty`, stored results | 9.85 s, p95 11.63 s | under 3 s at the p95 |
+| rust-analyzer, one third-party dependency changed | 23.74 s, a missed set: everything compiles | only that crate and what reads its change |
 | rust-analyzer, nothing stored | 20 to 24 s | reported, no regression |
 
 ## Prompt for the implementing agent

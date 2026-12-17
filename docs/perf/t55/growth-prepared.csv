@@ -1,0 +1,6 @@
+shape,crates,mode,scenario,seconds,files,bytes
+wide,50,jit,crates,2.941,466,43680065
+wide,200,jit,crates,8.575,1816,175096448
+wide,800,jit,crates,32.837,7216,700936040
+deep,50,jit,crates,5.609,466,41548450
+deep,200,jit,crates,25.077,1816,166328238
