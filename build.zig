@@ -332,6 +332,15 @@ pub fn build(b: *std.Build) void {
         generics_list.expectExitCode(0);
         b.step("test-generics-list", "Check that libraries share generic functions through the list beside their metadata").dependOn(&generics_list.step);
         test_step.dependOn(&generics_list.step);
+        const reuse = b.addSystemCommand(&.{ "python3", "-B" });
+        reuse.addFileArg(b.path("tests/support/reuse.py"));
+        reuse.addFileArg(b.graph.path(.install_bin, "zrust"));
+        reuse.setCwd(b.path("."));
+        reuse.step.dependOn(b.getInstallStep());
+        reuse.has_side_effects = true;
+        reuse.expectExitCode(0);
+        b.step("test-reuse", "Check strict debug metadata publication and dependent reuse").dependOn(&reuse.step);
+        test_step.dependOn(&reuse.step);
         const parallel_frontend = b.addSystemCommand(&.{"sh"});
         parallel_frontend.addFileArg(b.path("tests/support/parallel-frontend.sh"));
         parallel_frontend.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
