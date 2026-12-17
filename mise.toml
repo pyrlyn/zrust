@@ -175,3 +175,7 @@ run = "python3 -B scripts/bench_cold.py"
 [tasks.bench-growth]
 description = "Measure how debug builds grow with the number of crates on Apple Silicon"
 run = "python3 -B scripts/bench_growth.py"
+
+[tasks.test-reuse]
+description = "Check metadata publication and strict debug dependent reuse"
+run = "python3 tests/support/reuse.py"

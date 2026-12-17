@@ -64,7 +64,7 @@ struct HashingEmitter {
 impl Emitter for HashingEmitter {
     fn emit_artifact_notification(&mut self, path: &Path, kind: &str) {
         if kind == "metadata" {
-            // A failure leaves rustc's own hash, with which the crates above are compiled again.
+            // Only a refusal before the first write may keep rustc's own hash.
             tls::with_opt(|tcx| tcx.and_then(|tcx| rewrite(tcx, path)));
         }
         self.json.emit_artifact_notification(path, kind);
@@ -113,14 +113,28 @@ fn rewrite(tcx: TyCtxt<'_>, path: &Path) -> Option<()> {
     let hash = interface_hash(&mut metadata, &checksums, flags)?;
     // The stub first: without it the library would not fit its metadata.
     if !tcx.sess.embed_metadata() {
-        write_hash(&mut find_stub(path.parent()?, &of_rustc)?, &hash)?;
+        let mut stub = find_stub(path.parent()?, &of_rustc)?;
+        write_hash(&mut stub, &hash);
+        // Exercise the actual second write and emitter in the installed shim.
+        if std::env::var_os("ZRUST_TEST_FAIL_RMETA").is_some() {
+            file = File::open(path).unwrap_or_else(|err| publication_failed(err));
+        }
     }
-    write_hash(&mut file, &hash)
+    write_hash(&mut file, &hash);
+    Some(())
 }
 
-fn write_hash(file: &mut File, hash: &[u8; HASH_LEN]) -> Option<()> {
-    file.seek(SeekFrom::Start(HASH_OFFSET as u64)).ok()?;
-    file.write_all(hash).ok()
+fn write_hash(file: &mut File, hash: &[u8; HASH_LEN]) {
+    if let Err(err) = file.seek(SeekFrom::Start(HASH_OFFSET as u64)).and_then(|_| file.write_all(hash)) {
+        publication_failed(err);
+    }
+}
+
+// Even a failed write can change a prefix. The diagnostic emitter is already locked, so reporting through tcx here
+// would deadlock. Cargo must see neither a metadata notification nor a successful exit.
+fn publication_failed(err: std::io::Error) -> ! {
+    eprintln!("zrust: cannot publish metadata hash: {err}");
+    std::process::exit(1)
 }
 
 /// The stub waits in a directory with a random name beside the metadata (`rustc_metadata/src/fs.rs`). Its hash says
