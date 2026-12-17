@@ -1,0 +1,6 @@
+shape,crates,sources,compiled,launch,noop,bottom_compiled,bottom_edit,app_compiled,app_edit,prepare,prepared_compiled,prepared_app_edit,target_mb,set_files,install
+wide,50,1.7,51,0.027,0.08,40,0.93,1,0.2,2.06,1,0.19,44,402,0.037
+wide,200,6.52,201,0.066,0.14,152,2.63,1,0.31,8.15,1,0.45,175,1602,0.12
+wide,800,24.72,801,0.229,0.41,602,10.83,1,1.02,29.53,1,1.44,699,6402,0.512
+deep,50,4.94,51,0.025,0.06,51,3.32,1,0.19,5.07,1,0.2,41,402,0.038
+deep,200,22.44,201,0.062,0.13,201,16.7,1,0.34,25.15,1,0.47,166,1602,0.12

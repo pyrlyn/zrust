@@ -161,6 +161,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
 ]
 
 [tasks.bench-lsp]
@@ -170,3 +171,7 @@ run = "python3 -B scripts/bench_lsp.py"
 [tasks.bench-cold]
 description = "Measure cold rust-analyzer starts through LSP on Apple Silicon"
 run = "python3 -B scripts/bench_cold.py"
+
+[tasks.bench-growth]
+description = "Measure how debug builds grow with the number of crates on Apple Silicon"
+run = "python3 -B scripts/bench_growth.py"

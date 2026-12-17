@@ -81,12 +81,12 @@ def install(native, prefix):
         shutil.copy2(prefix / name, native / name)
 
 
-def config(out, mode, native=None):
-    """The build command of `mode`, its environment and its server. `native` runs the mode through `zrust cargo`."""
+def config(out, mode, native=None, package=CONFIG["package"], binary=CONFIG["binary"]):
+    """The build command of `mode`, its environment and its program. `native` runs the mode through `zrust cargo`."""
     native = mode == "jit" if native is None else native
     rc = Path(toolchain_rustc(NIGHTLY_TOOLCHAIN))
     cmd = [rc.with_name("cargo"), "build", "--offline", "--locked", "-j16",
-           "-p", CONFIG["package"], "--bin", CONFIG["binary"]]
+           "-p", package, "--bin", binary]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ZRUST_", "CARGO_", "RUST"))}
     env.update(RUSTC=str(rc), RUSTC_WRAPPER=str(out / "wrapper"), CARGO_INCREMENTAL="1",
                PATH=str(rc.parent) + os.pathsep + env["PATH"], CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
@@ -101,7 +101,7 @@ def config(out, mode, native=None):
     if native:
         cmd = [tools / "zrust", "cargo", *cmd[1:]]
         target = target / "zrust-*" / TARGET
-    return cmd, env, target / "debug" / CONFIG["binary"]
+    return cmd, env, target / "debug" / binary
 
 
 def edit(root, snapshot, step, index):
@@ -121,6 +121,14 @@ def edit(root, snapshot, step, index):
         return "-api73-false"
     if step == "feature":
         return "-api73-true"
+    if step in ("private", "line"):
+        path, *change = CONFIG["private"]
+        text = (snapshot / path).read_text()
+        for old, new in (change, CONFIG["private_line"])[:2 if step == "line" else 1]:
+            if text.count(old) != 1:
+                raise ValueError(f"{path} no longer has the edited line")
+            text = text.replace(old, new)
+        (root / path).write_text(text)
     if step == "revert":
         (root / CONFIG["api"]).write_text(api)
         (root / path).write_text(body)

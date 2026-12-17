@@ -60,3 +60,20 @@ class EditorBenchmark(unittest.TestCase):
         self.assertEqual(markers, ["-zr0", "-zr1", "-api73-false", "-api73-true", ""])
         for path in (CONFIG["body"][0], CONFIG["api"]):
             self.assertEqual((self.root / path).read_bytes(), (snapshot / path).read_bytes())
+
+    def test_a_private_edit_keeps_the_length_and_one_with_a_line_moves_the_rest(self):
+        path, old, _ = CONFIG["private"]
+        original = CONFIG["private_line"][0] + old + "\n"
+        snapshot = self.root / "snapshot"
+        for root in (self.root, snapshot):
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_text(original)
+        for other in (CONFIG["body"][0], CONFIG["api"]):
+            (snapshot / other).parent.mkdir(parents=True, exist_ok=True)
+            (snapshot / other).write_text(CONFIG["body"][1])
+        self.assertEqual(edit(self.root, snapshot, "private", 1), "")
+        private = (self.root / path).read_text()
+        self.assertNotEqual(private, original)
+        self.assertEqual(len(private), len(original))
+        edit(self.root, snapshot, "line", 1)
+        self.assertEqual((self.root / path).read_text().count("\n"), original.count("\n") + 1)
