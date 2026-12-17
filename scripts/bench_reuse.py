@@ -63,17 +63,50 @@ def measure(out, shape, config, mode, index):
     shutil.rmtree(root)
 
 
+def analyzer(out, args):
+    """Use the same editor and revision as the cold benchmark, recording only calls past the driver."""
+    bench_lsp.prepare(out, args.checkout, args.prefix, args.base)
+    configs, sizes, rows = {}, {}, []
+    for mode in ("current", "jit"):
+        config = bench_lsp.config(out, mode, native=True)
+        env = config[1]
+        del env["RUSTC_WRAPPER"]
+        wrapper = out / f"{mode}-rustc"
+        compiler = shlex.quote(env["ZRUST_RUSTC"])
+        wrapper.write_text(bench_lsp.WRAPPER.replace("suffix=", f'set -- {compiler} "$@"\nsuffix=', 1))
+        wrapper.chmod(0o700)
+        env["ZRUST_RUSTC"] = str(wrapper)
+        prepared, = bench_cold.prepare_sets(out, mode, config, bench_growth.SETS)
+        sizes[mode] = prepared["bytes"]
+        configs[mode] = config
+    for index in range(1, args.rounds + 1):
+        for mode in bench_cold.order(list(configs), index - 1):
+            for scenario in ("sources", "hir-ty", "hir-ty-api"):
+                row, root, _ = bench_cold.sample(out, mode, scenario, index, configs[mode])
+                row["store_bytes"] = 0 if scenario == "sources" else sizes[mode]
+                row["target_bytes"] = bench_growth.target_bytes(root)
+                rows.append(row)
+                bench_cold.write(out / "reuse.csv", rows)
+                shutil.rmtree(root)
+                print(index, mode, scenario, row["rustc"], round(row["total"], 3), flush=True)
+    bench_cold.write(out / "summary.csv", bench_cold.summarize(rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"))
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--shape", default="wide:50")
+    project = parser.add_mutually_exclusive_group()
+    project.add_argument("--shape", default="wide:50")
+    project.add_argument("--checkout", type=Path, help="pinned rust-analyzer checkout")
     parser.add_argument("--rounds", type=int, default=10)
     args = parser.parse_args()
     shape, = bench_growth.shapes(args.shape)
     out = args.out.resolve()
     out.mkdir()
+    if args.checkout:
+        return analyzer(out, args)
     bench_growth.generate(out / "snapshot", *shape)
     configs = {}
     rows = []

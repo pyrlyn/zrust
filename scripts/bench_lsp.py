@@ -121,6 +121,9 @@ def edit(root, snapshot, step, index):
         return "-api73-false"
     if step == "feature":
         return "-api73-true"
+    if step == "hir-ty-api":
+        library = "crates/hir-ty/src/lib.rs"
+        (root / library).write_text((snapshot / library).read_text() + f"\npub const ZRUST_API: usize = {index};\n")
     if step in ("private", "line"):
         path, *change = CONFIG["private"]
         text = (snapshot / path).read_text()
