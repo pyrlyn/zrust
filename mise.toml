@@ -179,3 +179,7 @@ run = "python3 -B scripts/bench_growth.py"
 [tasks.test-reuse]
 description = "Check metadata publication and strict debug dependent reuse"
 run = "python3 tests/support/reuse.py"
+
+[tasks.bench-reuse]
+description = "Alternate strict debug builds and count rustc behind the driver"
+run = "python3 -B scripts/bench_reuse.py"
