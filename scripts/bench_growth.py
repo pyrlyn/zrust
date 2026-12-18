@@ -112,7 +112,7 @@ def edit(root, uses, state, kind, number):
     return answer(uses, **state)
 
 
-def build(root, config, log, expected):
+def build(root, config, log, expected, *, require_audit=True):
     cmd, env, pattern = config
     with log.open("wb") as stream:
         start = time.perf_counter()
@@ -128,7 +128,10 @@ def build(root, config, log, expected):
             raise RuntimeError(f"wrong answer {printed!r} instead of {expected!r}, see {log}")
     text = log.read_text(errors="replace")
     # Cargo repeats what a fresh unit printed, so this covers the units in place too and is no count of this build.
-    if not all(backend_audit.native_invocation(entry) for entry in backend_audit.read(text.splitlines())):
+    audit = backend_audit.read(text.splitlines())
+    if require_audit and not audit:
+        raise RuntimeError(f"missing backend audit, see {log}")
+    if not all(backend_audit.native_invocation(entry) for entry in audit):
         raise RuntimeError(f"work outside the native backend, see {log}")
     # The first launch after a build pays macOS a constant price, which would hide what grows.
     return dict(build=built - start, launch=launches[0], relaunch=statistics.median(launches[1:]),
@@ -148,7 +151,8 @@ def rows(out, mode, shape, index, config):
         number += 1
         expected = edit(root, uses, state, kind, number)
         sets = {"ZRUST_CARGO_SETS": str(out / f"{mode}-sets-crates")} if stored else {}
-        row = build(root, (config[0], env | sets, config[2]), out / f"{mode}-{scenario}-{index}", expected)
+        row = build(root, (config[0], env | sets, config[2]), out / f"{mode}-{scenario}-{index}", expected,
+                    require_audit=scenario != "noop")
         if (row["install"] is not None) != stored or scenario == "noop" and row["rustc"]:
             raise RuntimeError(f"{shape} {mode} {scenario}: not the state this row is about: {row}")
         yield dict(shape=shape[0], crates=shape[1], mode=mode, scenario=scenario, round=index, **row,
