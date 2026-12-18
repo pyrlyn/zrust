@@ -42,3 +42,17 @@ int64_t c_straddle(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,i
 struct three c_three(float a) {
     return (struct three){a, a*2, a*3};
 }
+
+/* Four doubles are a homogeneous floating-point aggregate on Apple AArch64. */
+struct hfa4 { double a, b, c, d; };
+typedef struct hfa4 (*hfa4_fn)(double);
+struct hfa4 c_hfa4(double x) {
+    return (struct hfa4){x, x + 1.5, x * -2.0, x + 8.0};
+}
+void c_read_rust_hfa4(hfa4_fn get, double x, double *out) {
+    struct hfa4 v = get(x);
+    out[0] = v.a;
+    out[1] = v.b;
+    out[2] = v.c;
+    out[3] = v.d;
+}
