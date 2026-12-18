@@ -153,6 +153,16 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(frontend_cache_tests).step);
 
+    const cargo_set_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cargo_set.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(cargo_set_tests).step);
+
     // The runner's linker: objects, archives, relocations, thread-locals, unwind info (src/jit/).
     const jit_link_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -294,6 +304,43 @@ pub fn build(b: *std.Build) void {
             \\run again with ["x"]
             \\
         ));
+        const cargo_jit = b.addSystemCommand(&.{"sh"});
+        cargo_jit.addFileArg(b.path("tests/support/cargo-jit.sh"));
+        cargo_jit.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cargo_jit.addFileArg(b.path("tests/zjit-refusals/variadic_call.rs"));
+        cargo_jit.step.dependOn(b.getInstallStep());
+        cargo_jit.has_side_effects = true;
+        cargo_jit.expectStdOutMatch("native Cargo profiles ok");
+        cargo_jit.expectExitCode(0);
+        b.step("test-cargo-jit", "Check strict Cargo dev launches and optimized release isolation").dependOn(&cargo_jit.step);
+        test_step.dependOn(&cargo_jit.step);
+        const cargo_sets = b.addSystemCommand(&.{"sh"});
+        cargo_sets.addFileArg(b.path("tests/support/cargo-sets.sh"));
+        cargo_sets.addFileArg(b.graph.path(.install_bin, "zrust"));
+        cargo_sets.step.dependOn(b.getInstallStep());
+        cargo_sets.has_side_effects = true;
+        cargo_sets.expectStdOutMatch("prepared Cargo sets ok");
+        cargo_sets.expectExitCode(0);
+        b.step("test-cargo-sets", "Check prepared Cargo sets: hits, misses, damage and stale inputs").dependOn(&cargo_sets.step);
+        test_step.dependOn(&cargo_sets.step);
+        const generics_list = b.addSystemCommand(&.{"sh"});
+        generics_list.addFileArg(b.path("tests/support/generics-list.sh"));
+        generics_list.addFileArg(b.graph.path(.install_bin, "zrust"));
+        generics_list.step.dependOn(b.getInstallStep());
+        generics_list.has_side_effects = true;
+        generics_list.expectStdOutMatch("lists of generic functions ok");
+        generics_list.expectExitCode(0);
+        b.step("test-generics-list", "Check that libraries share generic functions through the list beside their metadata").dependOn(&generics_list.step);
+        test_step.dependOn(&generics_list.step);
+        const parallel_frontend = b.addSystemCommand(&.{"sh"});
+        parallel_frontend.addFileArg(b.path("tests/support/parallel-frontend.sh"));
+        parallel_frontend.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+        parallel_frontend.step.dependOn(b.getInstallStep());
+        parallel_frontend.has_side_effects = true;
+        parallel_frontend.expectStdOutMatch("the errors are the same with eight frontend threads");
+        parallel_frontend.expectExitCode(0);
+        b.step("test-parallel-frontend", "Check that frontend threads change no object, reuse or error").dependOn(&parallel_frontend.step);
+        test_step.dependOn(&parallel_frontend.step);
         // Native thread-locals: initial values in every thread, destructors at thread exit.
         test_step.dependOn(addJitModeTest(b, "jit_tls.rs", &.{},
             \\drop 1
@@ -484,6 +531,33 @@ pub fn build(b: *std.Build) void {
         wide_pair.expectExitCode(0);
         b.step("test-wide-pair-abi", "Check exact wide Rust pair argument interop and refusal controls").dependOn(&wide_pair.step);
         test_step.dependOn(&wide_pair.step);
+
+        const aggregate = b.addSystemCommand(&.{"sh"});
+        aggregate.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        aggregate.addFileArg(b.graph.path(.install_bin, "zrust"));
+        aggregate.addFileArg(b.path("tests/support/aggregate_abi_callee.rs"));
+        aggregate.addFileArg(b.path("tests/support/aggregate_abi_caller.rs"));
+        aggregate.step.dependOn(b.getInstallStep());
+        aggregate.has_side_effects = true;
+        aggregate.expectStdOutMatch("wide Rust pair interop ok");
+        aggregate.expectExitCode(0);
+        b.step("test-aggregate-abi", "Check C structs passed in several registers against stock rustc").dependOn(&aggregate.step);
+        test_step.dependOn(&aggregate.step);
+    }
+
+    // Vectors are passed directly only in the Rust ABI of Apple's AArch64.
+    if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        const vector_abi = b.addSystemCommand(&.{"sh"});
+        vector_abi.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
+        vector_abi.addFileArg(b.graph.path(.install_bin, "zrust"));
+        vector_abi.addFileArg(b.path("tests/support/vector_abi_callee.rs"));
+        vector_abi.addFileArg(b.path("tests/support/vector_abi_caller.rs"));
+        vector_abi.step.dependOn(b.getInstallStep());
+        vector_abi.has_side_effects = true;
+        vector_abi.expectStdOutMatch("wide Rust pair interop ok");
+        vector_abi.expectExitCode(0);
+        b.step("test-vector-abi", "Check NEON vector arguments beside indirect and pair results against stock rustc").dependOn(&vector_abi.step);
+        test_step.dependOn(&vector_abi.step);
     }
 
     if (target.result.cpu.arch == .aarch64) {

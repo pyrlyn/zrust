@@ -30,6 +30,16 @@ MODES = {"run-pass", "run-fail", "check-pass", "build-pass", "compile-fail"}
 MARKER = "zrust-reviewed-upstream-v1"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+EDITION = re.compile(r"edition:\s*(2015|2018|2021|2024)")
+# What they ask for holds on every host the runner supports, and `reference` only names a rule of the language.
+INERT = re.compile(r"needs-unwind|needs-threads|needs-subprocess|reference:.*")
+
+
+def edition(text):
+    """The edition a source asks for, the default of rustc and of compiletest otherwise."""
+    found = [m[1] for line in text.splitlines() if line.strip().startswith("//@")
+             for m in [EDITION.fullmatch(line.strip()[3:].strip())] if m]
+    return found[0] if found else "2015"
 
 
 def load_manifest():
@@ -152,14 +162,13 @@ def verify_case(root, case):
 
 def unsupported_directive(text, case):
     """Only explicitly checked standalone compiletest directives are supported."""
-    allowed = {case["mode"], "needs-subprocess"}
     saw_debug = False
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("//@"):
             continue
         directive = line[3:].strip()
-        if directive in allowed:
+        if directive == case["mode"] or INERT.fullmatch(directive) or EDITION.fullmatch(directive):
             continue
         if re.fullmatch(r"compile-flags:\s*-g", directive) and case.get("debug_info") is True and not saw_debug:
             saw_debug = True
@@ -244,8 +253,9 @@ def accounting(case, backend, build):
     if len(entries) != 1 or build["timed_out"]:
         return "unaccounted", totals, False
     e = entries[0]
+    # LLVM may have written helpers for another unit before the refusal. It must not have compiled one.
     if (backend == "zjit" and build["rc"] != 0 and e["success"] == 0 and e["units"] > 0 and
-            all(e[key] == 0 for key in backend_audit.FIELDS[3:]) and "not supported by zjit" in text):
+            e["llvm_compile"] == e["cache"] == 0 and "not supported by zjit" in text):
         return "strict-refused", totals, True
     if (build["rc"] != 0 or e["success"] != 1 or e["units"] <= 0 or e["cache"] != 0 or
             e["native"] + e["llvm_compile"] != e["units"]):
@@ -264,7 +274,7 @@ def accounting(case, backend, build):
 
 
 def case_flags(case, source, output):
-    flags = [str(source), "-Ccodegen-units=1", "-Copt-level=0", "--error-format=json"]
+    flags = [str(source), f"--edition={case.get('edition', '2015')}", "-Ccodegen-units=1", "-Copt-level=0", "--error-format=json"]
     if case.get("debug_info") is True:
         flags.append("-g")
     if case["mode"] in {"check-pass", "compile-fail"}:
@@ -289,6 +299,11 @@ def run_case(case, source, work, command, backend, timeout):
     return build, run
 
 
+def without_thread_ids(stderr):
+    """A panic message has the number the system gave the thread, which is another one in every run."""
+    return re.sub(rb"(?m)^(thread '.*') \(\d+\) (?=panicked at )", rb"\1 ", stderr)
+
+
 def compare(case, stock, candidate, backend):
     stock_build, stock_run = stock
     build, run = candidate
@@ -297,7 +312,8 @@ def compare(case, stock, candidate, backend):
     if semantic and case["mode"] == "compile-fail":
         semantic = diagnostic_errors(stock_build["stderr"]) == diagnostic_errors(build["stderr"])
     if semantic and case["mode"] == "run-pass":
-        semantic = all(stock_run[key] == run[key] for key in ("rc", "stdout", "stderr"))
+        semantic = (all(stock_run[key] == run[key] for key in ("rc", "stdout")) and
+                    without_thread_ids(stock_run["stderr"]) == without_thread_ids(run["stderr"]))
     # Panics can include implementation-specific paths; the reviewed expected message and
     # genuine nonzero exit are required independently from stock's identical test contract.
     reason = "ok" if semantic and audit_ok else ("native capability refused" if provider == "strict-refused" else
@@ -360,6 +376,7 @@ def main():
         reason = resource_reason((checkout, out), args.min_free_gib, args.max_load)
         if reason is None:
             source, source_text = verify_case(checkout, case)
+            case = {**case, "edition": edition(source_text)}
             reason = unsupported_directive(source_text, case)
         if reason:
             row.update({key: skip(reason) for key in ("stock", *backends)})

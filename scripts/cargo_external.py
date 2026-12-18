@@ -14,6 +14,13 @@ RUST_ANALYZER = dict(
     body=("crates/rust-analyzer/src/version.rs", 'write!(f, "{}", self.version)?;', 'write!(f, "{{}}{marker}", self.version)?;'),
     # A new public item in a crate that `ide` and `rust-analyzer` depend on: their metadata changes.
     api="crates/ide-ssr/src/lib.rs",
+    # A private function below most of the workspace. The edit turns an alternative around: other code, the same
+    # behaviour and length. With a line more, everything below it in the file moves.
+    private=("crates/hir-ty/src/variance.rs", "(x, Variance::Bivariant) | (Variance::Bivariant, x) => x,",
+             "(Variance::Bivariant, x) | (x, Variance::Bivariant) => x,"),
+    private_line=("    match (v1, v2) {\n", "    // One more line.\n    match (v1, v2) {\n"),
+    # A third-party package that `hir-ty` alone uses.
+    dependency=("ena", "0.14.4"),
     # The file name alone is not enough: `project_model` has a `version.rs` with a line 28 of its own.
     breakpoint=("version.rs", 28, "<rust_analyzer::version::VersionInfo as core::fmt::Display>::fmt"),
 )

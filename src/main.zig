@@ -4,26 +4,33 @@ const build_options = @import("build_options");
 const executable_exports = @import("executable_exports.zig");
 const incremental = @import("incremental.zig");
 
+const cargo = @import("cargo.zig");
 const cli = @import("rustc_args.zig");
 
 const usage =
     \\usage: zrust rustc <rustc arguments>
     \\       zrust build <file.rs> [-O] [-o <output>] [rustc arguments]
     \\       zrust dump-zrmir <file.rs> [rustc arguments]
+    \\       zrust cargo <build|run|test|bench> [Cargo arguments] (Apple Silicon)
+    \\       zrust cargo prepare [--external] [cargo build arguments]
     \\       zrust --version
     \\
     \\  rustc        run the pinned rustc with zrust as its code generator
     \\  build        the same, writing into `target/` unless told where to
     \\  dump-zrmir   write the ZRMIR of every codegen unit instead of compiling, and print the paths
+    \\  cargo prepare  build, then keep the dependencies for empty target directories (docs/CARGO_SETS.md);
+    \\               --external keeps no crate of the workspace
     \\
     \\Installed as `zrust-rustc`, the program is `zrust rustc`: Cargo's RUSTC.
     \\
-    \\  --zrust-test-dylib=<path>  use a shared libtest in strict Cargo dev tests (absolute path)
+    \\  --zrust-compact-tests  run strict Cargo dev tests from their objects on Apple Silicon
+    \\  --zrust-test-dylib=<path>  share libtest in strict Cargo dev tests (absolute path)
     \\
     \\Environment:
     \\  ZRUST_RUSTC=<path>   the rustc of the pinned nightly to run, instead of the one found when zrust was built
     \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
     \\  ZRUST_CARGO_PROFILE        custom profile mapping, e.g. quick=dev or ship=release
+    \\  ZRUST_CARGO_SETS=<dir>     where `cargo prepare` keeps its sets and `cargo build` looks for one
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
     \\
@@ -68,6 +75,7 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return 0;
     }
+    if (std.mem.eql(u8, command, "cargo")) return cargo.run(init, rest);
     if (std.mem.eql(u8, command, "rustc")) {
         return runRustc(init, rest, .{ .replace = true });
     }
@@ -102,11 +110,17 @@ const RustcOptions = struct {
 fn cargoProfile(dir: []const u8) ?[]const u8 {
     const parent = std.fs.path.dirname(dir) orelse return null;
     const leaf = std.fs.path.basename(dir);
-    // Pinned Cargo writes <profile>/build/<package>/<hash>/out.
-    if (std.mem.eql(u8, leaf, "out")) {
-        const package = std.fs.path.dirname(parent) orelse return null;
-        const build = std.fs.path.dirname(package) orelse return null;
-        if (!std.mem.eql(u8, std.fs.path.basename(build), "build")) return null;
+    // Build scripts such as proc-macro2 run rustc in subdirectories of
+    // <profile>/build/<package>/<hash>/out. Even a metadata-only probe
+    // changes the features the dependency enables.
+    var cursor = dir;
+    while (std.fs.path.dirname(cursor)) |hash| : (cursor = hash) {
+        const component = std.fs.path.basename(cursor);
+        if (std.mem.eql(u8, component, "..")) return null;
+        if (!std.mem.eql(u8, component, "out")) continue;
+        const package = std.fs.path.dirname(hash) orelse break;
+        const build = std.fs.path.dirname(package) orelse break;
+        if (!std.mem.eql(u8, std.fs.path.basename(build), "build")) continue;
         return std.fs.path.basename(std.fs.path.dirname(build) orelse return null);
     }
     if (std.mem.eql(u8, leaf, "deps") or std.mem.eql(u8, leaf, "examples"))
@@ -114,6 +128,14 @@ fn cargoProfile(dir: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, std.fs.path.basename(parent), "build"))
         return std.fs.path.basename(std.fs.path.dirname(parent) orelse return null);
     return null;
+}
+
+test "build script probes inherit the profile of their Cargo unit" {
+    try std.testing.expectEqualStrings("debug", cargoProfile("target/debug/build/pkg/abc/out/probe").?);
+    try std.testing.expectEqualStrings("release", cargoProfile("target/release/build/pkg/abc/out/nested/deps").?);
+    try std.testing.expectEqualStrings("quick", cargoProfile("target/quick/build/pkg/abc/out").?);
+    try std.testing.expect(cargoProfile("target/debug/out/probe") == null);
+    try std.testing.expect(cargoProfile("target/debug/build/pkg/abc/out/../probe") == null);
 }
 
 fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool {
@@ -148,28 +170,58 @@ fn selectProfile(args: []const []const u8, env: *std.process.Environ.Map) !bool 
     return true;
 }
 
-// Use a driver flag in RUSTFLAGS so Cargo fingerprints both enabling the
-// library and changing its path. Cargo also passes it to probes, dependencies
-// and release builds. Only strict native dev tests get an extra dependency.
-fn sharedTestArgs(arena: std.mem.Allocator, args: []const []const u8, dev: bool) !?[]const []const u8 {
+// Cargo fingerprints the choice and also forwards it to target probes and
+// host tools. Only strict native dev units use the requested test layout.
+const compact_flag = "--zrust-compact-tests";
+fn testArgs(arena: std.mem.Allocator, args: []const []const u8, dev: bool, bin: []const u8) !?[]const []const u8 {
     var index: ?usize = null;
     var is_test = false;
+    var library = false;
+    var other = false;
+    var native = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+    var linker: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) {
         if (cli.optionAt(args, i)) |option| {
+            switch (option.name) {
+                .target => native = native and std.mem.eql(u8, option.value, cargo.target),
+                .crate_type => {
+                    if (std.mem.eql(u8, option.value, "lib") or std.mem.eql(u8, option.value, "rlib")) library = true else other = true;
+                },
+                .codegen => linker = cli.namedValue(option.value, "linker") orelse linker,
+                else => {},
+            }
             i += option.args;
             continue;
         }
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--")) break;
         if (std.mem.eql(u8, arg, "--test")) is_test = true;
-        if (cli.namedValue(arg, "--zrust-test-dylib") != null) {
+        if (cli.namedValue(arg, "--zrust-test-dylib") != null or std.mem.eql(u8, arg, compact_flag)) {
             if (index != null) return null;
             index = i;
         }
         i += 1;
     }
     const at = index orelse return args;
+    if (std.mem.eql(u8, args[at], compact_flag)) {
+        var extra: []const []const u8 = &.{};
+        if (dev) {
+            if (!native) return null;
+            if (is_test) {
+                const jit = try cargo.jitLinker(arena, bin);
+                if (linker) |given| {
+                    if (!std.mem.eql(u8, given, jit["-Clinker=".len..])) return null;
+                    extra = &.{"-Clink-arg=" ++ compact_flag};
+                } else extra = &.{ jit, "-Clink-arg=" ++ compact_flag };
+            } else if (library and !other) {
+                // An rlib already contains each complete object with its DWARF.
+                // Only the archive is referenced by downstream links.
+                extra = &.{"-Csplit-debuginfo=off"};
+            }
+        }
+        return try std.mem.concat(arena, []const u8, &.{ args[0..at], args[at + 1 ..], extra });
+    }
     const path = cli.namedValue(args[at], "--zrust-test-dylib").?;
     if (!std.fs.path.isAbsolute(path)) return null;
     if (dev and is_test) {
@@ -189,18 +241,38 @@ test "share libtest only in opted-in strict test builds" {
     const flag = "--zrust-test-dylib=/test dir/libzrust_test.dylib";
     const args = &[_][]const u8{ flag, "--test", "src.rs" };
     if (builtin.os.tag != .windows) {
-        const shared = (try sharedTestArgs(arena, args, true)).?;
+        const shared = (try testArgs(arena, args, true, "/bin")).?;
         try std.testing.expectEqualStrings("--extern=force,noprelude:zrust_test=/test dir/libzrust_test.dylib", shared[0]);
-        try std.testing.expectEqualSlices([]const u8, args[1..], (try sharedTestArgs(arena, args, false)).?);
-        try std.testing.expectEqual(@as(usize, 0), (try sharedTestArgs(arena, args[0..1], true)).?.len);
-        try std.testing.expect(try sharedTestArgs(arena, &.{ flag, flag }, true) == null);
+        try std.testing.expectEqualSlices([]const u8, args[1..], (try testArgs(arena, args, false, "/bin")).?);
+        try std.testing.expectEqual(@as(usize, 0), (try testArgs(arena, args[0..1], true, "/bin")).?.len);
+        try std.testing.expect(try testArgs(arena, &.{ flag, flag }, true, "/bin") == null);
     }
-    try std.testing.expect(try sharedTestArgs(arena, &.{"--zrust-test-dylib=relative"}, true) == null);
-    try std.testing.expectEqualSlices([]const u8, args[1..], (try sharedTestArgs(arena, args[1..], true)).?);
+    try std.testing.expect(try testArgs(arena, &.{"--zrust-test-dylib=relative"}, true, "/bin") == null);
+    try std.testing.expectEqualSlices([]const u8, args[1..], (try testArgs(arena, args[1..], true, "/bin")).?);
+}
+
+test "compact tests preserve release, host tools and archive debug information" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const args = &[_][]const u8{ compact_flag, "--test", "src.rs" };
+    try std.testing.expectEqualSlices([]const u8, args[1..], (try testArgs(a, args, false, "/bin")).?);
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, compact_flag }, true, "/bin") == null);
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, "--zrust-test-dylib=/test" }, true, "/bin") == null);
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, "--target=wasm32-unknown-unknown" }, true, "/bin") == null);
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    try std.testing.expect(try testArgs(a, &.{ compact_flag, "--test", "-Clinker=custom" }, true, "/bin") == null);
+    const linked = (try testArgs(a, args, true, "/bin")).?;
+    try std.testing.expectEqualStrings("-Clinker=/bin/zrust-jit-ld", linked[2]);
+    const mac = (try testArgs(a, &.{ compact_flag, "--crate-type=proc-macro" }, true, "/bin")).?;
+    try std.testing.expectEqual(@as(usize, 1), mac.len);
+    const lib = (try testArgs(a, &.{ compact_flag, "--crate-type", "lib", "-Cdebuginfo=2" }, true, "/bin")).?;
+    try std.testing.expectEqualStrings("-Cdebuginfo=2", lib[2]);
+    try std.testing.expectEqualStrings("-Csplit-debuginfo=off", lib[3]);
 }
 
 /// Runs the pinned rustc with the shim as its backend. Returns rustc's exit code, unless rustc replaces this process.
-fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: RustcOptions) !u8 {
+fn runRustc(init: std.process.Init, supplied: []const []const u8, options: RustcOptions) !u8 {
     const arena = init.arena.allocator();
 
     // The shim and the code generator are installed next to this binary, and rustc needs both by absolute path:
@@ -220,7 +292,8 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     });
 
     var environ = try init.environ_map.clone(arena);
-    if (!try selectProfile(rustc_args, &environ)) return 2;
+    if (!try selectProfile(supplied, &environ)) return 2;
+    const rustc_args = try cargo.targetArgs(arena, supplied, bin_dir, &environ);
     try environ.put("ZRUST_CODEGEN", codegen);
     if (options.zrmir_only) try environ.put("ZRUST_ZRMIR_ONLY", "1");
 
@@ -229,22 +302,20 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
     const rustc = try pinnedRustc(init, arena);
     const dev = std.mem.eql(u8, environ.get("ZRUST_BACKEND") orelse "", "zjit-debug") and
         std.mem.eql(u8, environ.get("ZRUST_DEV_UNIT") orelse "", "1");
-    const args = try sharedTestArgs(arena, rustc_args, dev) orelse {
-        std.debug.print("zrust: use one --zrust-test-dylib=<absolute path>\n", .{});
+    const args = try testArgs(arena, rustc_args, dev, bin_dir) orelse {
+        std.debug.print("zrust: use one --zrust-test-dylib=<absolute path> or --zrust-compact-tests (Apple Silicon, native test linker only)\n", .{});
         return 2;
     };
     const mode = incremental.Mode.parse(environ.get(incremental.mode_env)) orelse {
         std.debug.print("zrust: {s} is `{s}`; set it to auto, always or never\n", .{ incremental.mode_env, environ.get(incremental.mode_env).? });
         return 2;
     };
-    const selected = chooseIncremental(init.io, arena, args, mode, &environ) catch |err| switch (err) {
-        error.PackedIncrementalSession => return 2,
-        else => return err,
-    };
+    const chosen = try chooseIncremental(init.io, arena, args, mode, &environ);
     const argv = try std.mem.concat(arena, []const u8, &.{
         rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
-        try executable_exports.withRule(arena, selected, host.os.tag.isDarwin()),
+        try executable_exports.withRule(arena, chosen, host.os.tag.isDarwin()),
+        try cargo.frontendArgs(arena, init.io, chosen, &environ, environ.get(incremental.size_file_env)),
     });
     const shown = try std.mem.join(arena, " ", rustc);
 
@@ -267,7 +338,8 @@ fn runRustc(init: std.process.Init, rustc_args: []const []const u8, options: Rus
 }
 
 /// The arguments rustc gets: `rustc_args`, without `-C incremental` if the crate is not to be compiled incrementally
-/// (`incremental.zig`). Under `auto` the shim is told where to record the crate's size for the next compilation.
+/// (`incremental.zig`). Unless none is, the shim is told where to record the crate's size: `auto` chooses by it the next
+/// time, and the record also says that the crate was compiled before.
 fn chooseIncremental(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -278,25 +350,13 @@ fn chooseIncremental(
     // The variable is the driver's own: one inherited from elsewhere would have the shim write to a file of another
     // crate.
     _ = environ.swapRemove(incremental.size_file_env);
-    const command = incremental.Command.read(rustc_args);
-    // Do not let rustc collect a packed session as a missing cache.
-    if (command.incremental) |dir| {
-        const marker = try std.fs.path.join(arena, &.{ dir, ".zrust-packed" });
-        if (std.Io.Dir.cwd().access(io, marker, .{})) |_| {
-            std.debug.print("zrust: packed incremental data in {s}, run mise run target-sessions restore on its parent before rebuilding\n", .{dir});
-            return error.PackedIncrementalSession;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-    }
     switch (mode) {
-        .always => return rustc_args,
         .never => return incremental.without(arena, rustc_args),
-        .auto => {},
+        .always, .auto => {},
     }
-    const size_file = try incremental.sizeFile(arena, rustc_args, command) orelse return rustc_args;
+    const size_file = try incremental.sizeFile(arena, rustc_args, .read(rustc_args)) orelse return rustc_args;
     try environ.put(incremental.size_file_env, size_file);
+    if (mode == .always) return rustc_args;
     // A file that is missing, longer than a size or not a size is a crate of unknown size.
     const recorded = std.Io.Dir.cwd().readFileAlloc(io, size_file, arena, .limited(incremental.size_read_limit)) catch null;
     const size = if (recorded) |text| incremental.parseSize(text) else null;

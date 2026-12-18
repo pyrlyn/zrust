@@ -36,6 +36,9 @@ zig-out/bin/zrust dump-zrmir tests/run-pass/hello.rs    # write the ZRMIR of eve
 zig-out/bin/zrust-codegen --check --in <file.zrmir>...  # decode and validate ZRMIR files
 zig-out/bin/zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir]   # compile ZRMIR modules, in parallel
 zig-out/bin/zrust rustc <rustc arguments>               # the pinned rustc with ZRust as its code generator
+zig-out/bin/zrust cargo run                            # Apple Silicon, strict dev with the native runner
+zig-out/bin/zrust cargo build --release                # optimized LLVM build
+zig-out/bin/zrust cargo prepare                        # keep the dependencies for empty targets (docs/CARGO_SETS.md)
 RUSTC=$PWD/zig-out/bin/zrust-rustc cargo build          # Cargo with ZRust (tokio builds: docs/BENCH_TOKIO.md)
 mise run bench-tokio -- --tokio <tokio> --out <dir>     # clean-build benchmark against stock rustc
 mise run bench                                          # same comparison through zbmk (needs ZBMK_TOKIO); see docs/benchmarks/ZBMK.md

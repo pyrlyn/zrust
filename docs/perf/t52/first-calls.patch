@@ -1,0 +1,121 @@
+diff --git a/src/jit/trace.zig b/src/jit/trace.zig
+new file mode 100644
+index 0000000..fcbcb82
+--- /dev/null
++++ b/src/jit/trace.zig
+@@ -0,0 +1,101 @@
++//! Which functions of the program ran, in the order of their first call (`ZRUST_JIT_TRACE=<file>`). Each function
++//! starts with a breakpoint that its first call takes out again, so the calls after it cost nothing.
++
++const std = @import("std");
++const macho = std.macho;
++const link = @import("link.zig");
++
++const Sigaction = extern struct { handler: *const fn (c_int, *anyopaque, *anyopaque) callconv(.c) void, mask: u32 = 0, flags: c_int };
++extern "c" fn sigaction(sig: c_int, new: *const Sigaction, old: ?*Sigaction) c_int;
++extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
++extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
++extern "c" fn atexit(f: *const fn () callconv(.c) void) c_int;
++extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
++extern "c" fn fwrite(buf: [*]const u8, size: usize, count: usize, f: *anyopaque) usize;
++extern "c" fn fclose(f: *anyopaque) c_int;
++extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
++
++const SIGTRAP = 5;
++const SA_SIGINFO = 0x40;
++const SA_NODEFER = 0x10;
++const CLOCK_UPTIME_RAW = 8;
++/// `brk #0`.
++const breakpoint = 0xd420_0000;
++/// The thread state's `pc` in Darwin's arm64 `mcontext`, after 16 bytes of exception state and 32 registers.
++const pc_at = 16 + 32 * 8;
++const mcontext_at = 48;
++
++const Function = struct { address: u64, instruction: u32, name: []const u8, object: []const u8, order: std.atomic.Value(u32) = .init(0), time: u64 = 0 };
++
++var functions: []Function = &.{};
++var hits: std.atomic.Value(u32) = .init(0);
++var started: u64 = 0;
++var output: [:0]const u8 = "";
++
++pub fn install(arena: std.mem.Allocator, linker: *const link.Linker, path: [:0]const u8) !void {
++    var list: std.ArrayList(Function) = .empty;
++    for (linker.objects.items) |loaded| {
++        for (loaded.object.symbols) |symbol| {
++            if (symbol.n_type.bits.is_stab != 0 or symbol.n_type.bits.type != .sect) continue;
++            const s = symbol.n_sect - 1;
++            const section = loaded.object.sections[s];
++            if (loaded.addresses[s] == 0 or section.flags & macho.S_ATTR_PURE_INSTRUCTIONS == 0) continue;
++            const name = loaded.object.symbolName(symbol);
++            if (name.len == 0 or std.mem.startsWith(u8, name, "ltmp") or std.mem.startsWith(u8, name, "L")) continue;
++            const address = loaded.addresses[s] +% (symbol.n_value -% section.addr);
++            try list.append(arena, .{ .address = address, .instruction = @as(*const u32, @ptrFromInt(address)).*, .name = name, .object = loaded.object.name });
++        }
++    }
++    std.sort.pdq(Function, list.items, {}, struct {
++        fn lessThan(_: void, a: Function, b: Function) bool {
++            return a.address < b.address;
++        }
++    }.lessThan);
++    var count: usize = 0;
++    for (list.items) |f| {
++        if (count > 0 and list.items[count - 1].address == f.address) continue;
++        list.items[count] = f;
++        count += 1;
++    }
++    functions = list.items[0..count];
++    output = path;
++    _ = atexit(&write);
++    const action: Sigaction = .{ .handler = &handle, .flags = SA_SIGINFO | SA_NODEFER };
++    if (sigaction(SIGTRAP, &action, null) != 0) return error.NoHandler;
++    pthread_jit_write_protect_np(0);
++    for (functions) |f| @as(*u32, @ptrFromInt(f.address)).* = breakpoint;
++    pthread_jit_write_protect_np(1);
++    for (functions) |f| sys_icache_invalidate(@ptrFromInt(f.address), 4);
++    started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++fn handle(_: c_int, _: *anyopaque, context: *anyopaque) callconv(.c) void {
++    const mcontext: [*]const u8 = @as(*const [*]const u8, @ptrCast(@alignCast(@as([*]const u8, @ptrCast(context)) + mcontext_at))).*;
++    const pc = std.mem.readInt(u64, mcontext[pc_at..][0..8], .little);
++    var low: usize = 0;
++    var high = functions.len;
++    while (low < high) {
++        const mid = low + (high - low) / 2;
++        if (functions[mid].address < pc) low = mid + 1 else high = mid;
++    }
++    if (low == functions.len or functions[low].address != pc) std.process.abort();
++    const f = &functions[low];
++    if (f.order.load(.monotonic) == 0) {
++        f.time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started;
++        f.order.store(hits.fetchAdd(1, .monotonic) + 1, .monotonic);
++    }
++    pthread_jit_write_protect_np(0);
++    @as(*u32, @ptrFromInt(pc)).* = f.instruction;
++    pthread_jit_write_protect_np(1);
++    sys_icache_invalidate(@ptrFromInt(pc), 4);
++}
++
++fn write() callconv(.c) void {
++    const f = fopen(output, "w") orelse return;
++    defer _ = fclose(f);
++    var buffer: [8192]u8 = undefined;
++    for (functions) |function| {
++        const line = std.fmt.bufPrint(&buffer, "{d}\t{d}\t{s}\t{s}\n", .{ function.order.load(.monotonic), function.time, function.object, function.name }) catch continue;
++        _ = fwrite(line.ptr, 1, line.len, f);
++    }
++}
+diff --git a/src/jit_main.zig b/src/jit_main.zig
+index 841bc9a..17e6568 100644
+--- a/src/jit_main.zig
++++ b/src/jit_main.zig
+@@ -348,6 +348,9 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
+         };
+     }
+ 
++    if (std.c.getenv("ZRUST_JIT_TRACE")) |path| @import("jit/trace.zig").install(arena, &linker, std.mem.span(path)) catch |err|
++        return fail("cannot trace the program: {s}", .{@errorName(err)});
++
+     // The program's own name is the launcher's, which the manifest's directory is named after.
+     const dir = std.fs.path.dirname(manifest_path) orelse manifest_path;
+     const name = dir[0 .. dir.len - kept_suffix.len];

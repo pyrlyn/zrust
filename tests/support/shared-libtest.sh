@@ -34,15 +34,38 @@ check() {
     done <bins
 }
 check target/debug shared
-mkdir target/debug/incremental/.zrust-packed
-echo '// rebuild' >>src/lib.rs
-if cargo test --offline --tests --no-run >out 2>&1; then exit 1; fi
-grep -F 'target-sessions restore' out
-rmdir target/debug/incremental/.zrust-packed
-cargo test --offline --tests --no-run
 cargo test --offline --release --tests -- --exact selected
 check target/release static
 export RUSTFLAGS="-Zunstable-options -Cprefer-dynamic --zrust-test-dylib=$work/missing.dylib"
 if cargo test --offline --tests --no-run >out 2>&1; then exit 1; fi
 grep -F 'missing.dylib' out
+
+# The same integration test must work both in memory and with a
+# symbolicated panic. A second process must not observe a stale test.
+export CARGO_TARGET_DIR="$work/compact"
+export RUSTFLAGS="-Zunstable-options -Cprefer-dynamic --zrust-compact-tests"
+unset RUST_BACKTRACE DYLD_LIBRARY_PATH
+echo '#[inline(never)] pub fn crash() { panic!("expected panic"); }' >>src/lib.rs
+cat >>tests/a.rs <<'RS'
+#[test]
+#[should_panic(expected = "expected panic")]
+fn check_trace() { probe::crash(); }
+RS
+cargo test --offline --tests -- --exact selected >out 2>log || { cat log; exit 1; }
+grep '^test selected' out >actual
+cmp expected actual
+if grep -Eq 'llvm_(compile|helpers|load|inspect|version)=[1-9]' log; then exit 1; fi
+launcher=$(find "$CARGO_TARGET_DIR/debug" -type f -perm -111 -name 'a-*')
+grep -q '^# Written by zrust-jit-ld' "$launcher"
+RUST_BACKTRACE=1 "$launcher" --exact check_trace --nocapture >trace 2>&1 || { cat trace; exit 1; }
+grep -Eq '^[[:space:]]+at .*tests/a.rs:4:' trace || { cat trace; exit 1; }
+grep -Eq '^[[:space:]]+at .*src/lib.rs:2:' trace || { cat trace; exit 1; }
+test -z "$(find "$CARGO_TARGET_DIR" -name 'trace.*')"
+echo 'pub fn answer() -> i32 { 43 }' >src/lib.rs
+echo '#[test] fn selected() { assert_eq!(probe::answer(), 43); }' >tests/a.rs
+cargo test --offline --test a -- --exact selected >out
+grep -q '^test selected .* ok' out
+cargo test --offline --release --test a --no-run 2>log
+grep -q 'native=0 .*llvm_compile=[1-9]' log
+test -z "$(find "$CARGO_TARGET_DIR/release" -name '*.jit')"
 echo 'shared libtest ok'

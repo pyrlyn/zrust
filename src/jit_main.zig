@@ -52,11 +52,15 @@ const manifest_name = "manifest";
 const manifest_env = "ZRUST_JIT_MANIFEST";
 /// The environment variable that has the runner show the program to debuggers even when none runs it.
 const debug_env = "ZRUST_JIT_DEBUG";
-/// How a launcher begins, which tells it from a manifest.
+/// How a launcher begins, which tells it from a manifest. It names the program to run, so it drops the manifest that a
+/// program started by another one inherits: the runner would take the start for the other one running itself again.
 const launcher_head =
     \\#!/bin/sh
     \\# Written by zrust-jit-ld: this program is not linked; zrust-jit loads its objects into memory and runs it.
-;
+++ "\nunset " ++ manifest_env;
+
+const test_prefix = launcher_head ++ "\n" ++ @embedFile("jit/test_launcher.sh") ++ "run_test ";
+const normal_prefix = launcher_head ++ "\nexec ";
 
 /// The permissions of the launcher: an executable script.
 const launcher_mode = 0o755;
@@ -108,7 +112,7 @@ fn takePath(rest: *[]const u8) ?[]const u8 {
 }
 
 fn manifestNamedBy(arena: std.mem.Allocator, text: []const u8) !?[]const u8 {
-    const prefix = launcher_head ++ "\nexec ";
+    const prefix = if (std.mem.startsWith(u8, text, test_prefix)) test_prefix else normal_prefix;
     if (!std.mem.startsWith(u8, text, prefix)) return null;
     var rest = text[prefix.len..];
     _ = takePath(&rest) orelse return null;
@@ -207,8 +211,13 @@ fn isInput(arg: []const u8) bool {
     return false;
 }
 
+fn isStd(path: []const u8) bool {
+    return std.mem.startsWith(u8, std.fs.path.basename(path), "libstd-") and std.mem.endsWith(u8, path, ".dylib");
+}
+
 fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     const args = try expand(arena, raw_args);
+    var compact = false;
     var output: ?[]const u8 = null;
     var dirs: std.ArrayList([]const u8) = .empty;
     var libraries: std.ArrayList([]const u8) = .empty;
@@ -217,7 +226,9 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
+        if (std.mem.eql(u8, arg, "--zrust-compact-tests")) {
+            compact = true;
+        } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
             i += 1;
             output = args[i];
         } else if (std.mem.eql(u8, arg, "-L") and i + 1 < args.len) {
@@ -245,8 +256,16 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     removeObjects(arena, kept_dir) catch return fail("cannot clear `{s}`", .{kept_dir});
 
     var manifest: std.ArrayList(u8) = .empty;
+    // A shell launcher loses DYLD_LIBRARY_PATH on macOS. Load the pinned
+    // std before opening any library that imports it via @rpath.
+    if (compact) {
+        for (inputs.items) |input| {
+            if (isStd(input)) try manifest.print(arena, "dylib {s}\n", .{try absolute(arena, input)});
+        }
+    }
     var own: usize = 0;
     for (inputs.items) |input| {
+        if (compact and isStd(input)) continue;
         const kind: Kind = if (std.mem.endsWith(u8, input, ".dylib") or std.mem.endsWith(u8, input, ".so"))
             .dylib
         else if (std.mem.endsWith(u8, input, ".rlib") or std.mem.endsWith(u8, input, ".a"))
@@ -280,7 +299,7 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
     try writeAll(arena, manifest_path, manifest.items);
     const self = try absolute(arena, try selfPath(arena));
     const runner = try std.fmt.allocPrint(arena, "{s}/zrust-jit", .{std.fs.path.dirname(self) orelse "."});
-    const launcher = try std.fmt.allocPrint(arena, launcher_head ++ "\nexec '{s}' '{s}' \"$@\"\n", .{ try shellPath(arena, runner), try shellPath(arena, try absolute(arena, manifest_path)) });
+    const launcher = try std.fmt.allocPrint(arena, "{s}'{s}' '{s}' \"$@\"\n", .{ if (compact) test_prefix else normal_prefix, try shellPath(arena, runner), try shellPath(arena, try absolute(arena, manifest_path)) });
     const out_z = try arena.dupeSentinel(u8, out, 0);
     _ = c.unlink(out_z);
     try writeAll(arena, out, launcher);
@@ -365,34 +384,16 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
 }
 
 fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8) !native.Program {
+    var inputs: std.ArrayList(native.Input) = .empty;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
         const archive = std.mem.startsWith(u8, line, "archive ");
         if (!archive and !std.mem.startsWith(u8, line, "object ")) continue;
         const path = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
-        const bytes = mapFile(path) orelse {
-            try linker.messages.print(arena, "cannot read `{s}`\n", .{path});
-            return error.LinkFailed;
-        };
-        if (archive) try linker.addArchive(path, bytes) else try linker.addObject(path, bytes);
+        try inputs.append(arena, .{ .kind = if (archive) .archive else .object, .path = path });
     }
+    try linker.addInputs(inputs.items);
     try linker.resolveArchives(arena);
     try linker.resolveDynamic();
     return linker.finish(arena);
-}
-
-/// The bytes of a file, mapped read-only for the life of the process.
-fn mapFile(path: []const u8) ?[]const u8 {
-    var buffer: [max_path]u8 = undefined;
-    if (path.len >= buffer.len) return null;
-    @memcpy(buffer[0..path.len], path);
-    buffer[path.len] = 0;
-    const fd = c.open(buffer[0..path.len :0], c.O_RDONLY);
-    if (fd < 0) return null;
-    defer _ = c.close(fd);
-    const size = c.lseek(fd, 0, c.SEEK_END);
-    if (size <= 0) return if (size == 0) &.{} else null;
-    const address = c.mmap(null, @intCast(size), c.PROT_READ, c.MAP_PRIVATE, fd, 0);
-    if (address == -1) return null;
-    return @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(size)];
 }

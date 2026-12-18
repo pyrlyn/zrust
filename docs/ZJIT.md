@@ -3,8 +3,10 @@
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`
 lower its ZRMIR to the IR of [pyrlyn/zjit](https://github.com/pyrlyn/zjit), and zjit writes the relocatable object
 (Mach-O on macOS, ELF on Linux, AArch64 or x86-64). zjit is a Zig package (`build.zig.zon`), pinned to
-[pyrlyn/zjit merge 5ba4be4](https://github.com/pyrlyn/zjit/commit/5ba4be44a197bead53db430e8dfe85c347ac515b)
-(the merge of pyrlyn/zjit#128, calls and signatures of up to 64 arguments; it includes #123's opaque vector shapes
+[pyrlyn/zjit merge bb4c7bb](https://github.com/pyrlyn/zjit/commit/bb4c7bb90755d8167e7281e4f34a9f789683aaf2)
+(the merge of pyrlyn/zjit#130, pair results with a float beside opaque vectors; it includes #129's vector arguments
+beside indirect and pair results, #128's calls and
+signatures of up to 64 arguments, #123's opaque vector shapes
 i16x4 and i32x2, #122's `.init_array` and `__mod_init_func` sections, #121's volatile loads and stores, #107–#112 for the opaque vector shapes and the packed narrow argument ABI, and #120's `JitImage`);
 no zjit code lives in this repository.
 
@@ -221,8 +223,9 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   nomem` is a compiler barrier, written as the call of the single-thread fence helper that `compiler_fence(SeqCst)`
   calls, so it needs `--helpers`) and LLVM intrinsics other than the three below. Direct SIMD ABI is supported only on Apple ARM64
   for exact 16-byte 4×32 and 2×64 integer/float vectors, the integer vectors of 8×8, 1×64, 4×16 and 2×32 lanes
-  (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), single-result C/Rust calls and signatures. Other vector
-  layouts and sret/pair-vector combinations are refused.
+  (8 bytes) and of 16×8 and 8×16 lanes (16 bytes), in C and Rust calls and signatures, also beside a result in memory
+  or in a pair (`tests/support/vector_abi_caller.rs` checks both directions against stock rustc). Other vector layouts
+  are refused.
 - SIMD intrinsics other than those built from scalar operations (below); vectors of more than 64 lanes or of
   lanes that are not 8, 16, 32 or 64 bits (`f16` and `f128`
   included); a `simd_shuffle` whose indices are not a constant; funnel shifts, gather and scatter, and LLVM
@@ -232,7 +235,8 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   `compare_bytes`, `copy`, `ctlz`, `ctpop`, `cttz` (and their `_nonzero` forms), `ptr_offset_from` (and `_unsigned`),
   `size_of_val`, `align_of_val`, `volatile_load`, `volatile_store` (and their `unaligned_` forms) and `write_bytes`; one with a body in `core` is called or built in place (see
   "Intrinsics built in place").
-- `cast` pass modes of mixed register kinds (an integer and a float in one value), C-variadic functions, calling
+- `cast` pass modes of mixed register kinds (an integer and a float in one value), a C struct returned in three or
+  four registers (`struct { float a, b, c; }` on AArch64; zjit returns at most two), C-variadic functions, calling
   conventions other than C and Rust (calling `cold` and `preserve_*` functions works).
 - On Apple's AArch64, packed named stack arguments are supported only for exact direct scalars with known natural
   size/alignment (including bool and signed/unsigned 8/16/32-bit integers) and for the halves of Rust ABI scalar
@@ -240,8 +244,10 @@ A unit with any of these goes to LLVM (or fails under `ZRUST_BACKEND=zjit`):
   `(bool, u16)`, `Option<i8>` and `(f64, u32)` halves on the stack against stock rustc), and for a cast to one
   integer register, in the slot of that integer rounded up to a power of two (`i24` and `i32` in 4 bytes, `i48` in 8;
   the same script checks Rust ABI arrays and structs of 2 to 7 bytes, `darwin-packed-named.sh` a C struct passed as
-  `i64` from and to Clang). A cast to several registers (`[2 x i64]`) beside a packed argument is still refused. A 128-bit integer that would go on the stack, and a Rust ABI pair with a 128-bit
-  half that would, or whose other half is a float.
+  `i64` from and to Clang), and for a cast to several words or floats, one after another at their own alignment.
+- A 128-bit integer past the argument registers, and a Rust ABI pair of one and a float, anywhere but on Apple's
+  AArch64. There the integer goes on the stack whole, at a multiple of 16 bytes, and the float in a floating-point
+  register (`tests/support/wide-pair-abi.sh`); only one after a vector on the stack is refused.
 - Casts between pointers and 128-bit integers; a `size_of_val` of a struct that ends with an `extern type`.
 - A register live into a landing pad (zjit's `PadLiveIn`): zrust keeps every local in a slot, so this is rare.
 - Thread-local storage models other than general and local dynamic (`-Z tls-model=initial-exec`, `local-exec`,
@@ -259,6 +265,11 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   `rust_eh_personality`. zjit writes `.eh_frame` with LSDAs on ELF and compact unwind on Mach-O.
 - **Results in memory** (`sret`: `x8` on AArch64, the first argument on x86-64) and **pairs of scalars** in two
   registers, either way, also of mixed kinds (an integer and a float).
+- **C structs in several registers**: two words in integer registers, and on AArch64 a struct of up to four `f32` or
+  `f64` in as many floating-point ones (on x86-64 one such register). On AArch64 a struct that does not fit the
+  registers left goes on the stack whole and leaves them unused (`tests/support/aggregate_abi_callee.rs`, both
+  directions against stock rustc; Clang in `darwin-packed-named.sh`). Structs of several `f32` on the stack are refused
+  anywhere but on Apple's AArch64.
 - **Calls through a function pointer or a vtable**, drops through a vtable, `Box<dyn FnOnce>` called by value.
 - **Arguments on the stack** beyond the registers, both for calls and for the function's own parameters, up to 64
   registers' worth (zjit's `max_args`; `tests/run-pass/many_args.rs` has an 18-field constructor of `Option`s and
@@ -273,6 +284,7 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   x86-64 Linux (`tests/run-pass/wide_ops.rs`, and `tests/support/wide-pair-abi.sh` against stock rustc objects).
   An enum whose tag is a niche of a 128-bit integer (`Option<NonZero<u128>>`) is read and written in both halves
   (`tests/run-pass/wide_niche.rs`).
+  The discriminant of a `repr(i128)` or `repr(u128)` enum is its whole tag (`tests/run-pass/wide_discriminant.rs`).
 - **Volatile reads and writes** (`read_volatile`, `write_volatile`, `unaligned_volatile_load`/`_store`): zjit's
   `volatile` loads and stores, which happen once, in program order, as one access of their width, and which zjit's
   optimizer never merges, moves or drops. As in rustc, a scalar is one access and a pair one access of each half;
@@ -340,6 +352,60 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   address is rounded up where it is used: kept in a register, it would be live into the function's landing pads,
   which zjit refuses (the unwinder restores only the frame).
 
+## Strict Cargo builds on Apple Silicon
+
+After `mise run build`, run these commands in the Rust workspace. Point
+`zr` at the installed driver. No linker flags need to stay in the shell.
+
+```sh
+zr=/absolute/path/to/zrust/zig-out/bin/zrust
+ZRUST_BACKEND_AUDIT=1 "$zr" cargo run
+"$zr" cargo test --lib --tests
+"$zr" cargo build --release
+"$zr" cargo bench --no-run
+```
+
+The Cargo entry uses the pinned nightly. Dev and test select `zjit-debug`
+for the whole graph and pass an explicit Apple Silicon target. Target
+crates use dynamic std and executable targets use the native runner. Host
+tools keep their normal linker. Standard release and bench use LLVM and
+the ordinary Cargo layout. For custom profiles or cross compilation use
+the lower-level `RUSTC` interface above.
+
+Dev outputs live under `target/zrust-<key>/aarch64-apple-darwin/debug`
+from the invocation directory. Set `CARGO_TARGET_DIR` to change the parent.
+The key includes the target, nightly pin and the paths and contents of the
+driver, shim, code generator and runner. Replacing or moving them starts
+a fresh graph. This isolates host tools too, even if Cargo would have
+declared an existing LLVM crate fresh. Cargo fingerprints flags, features
+and dependencies within that graph. The shim checks the backend identity
+before it takes rustc work products. The default here keeps incremental
+compilation wherever Cargo requests it. `ZRUST_INCREMENTAL` can override it.
+
+Keep the installed tools, archives and launcher's adjacent files available
+when running an output. The runner supports the Mach-O inputs described
+below. Use a clean shell without overrides for the linker or compiler.
+A build script can invoke its own compiler or native tools independently.
+Cargo can replay cached audit lines. Use `ZRUST_CACHE_VERBOSE=<file>` to
+distinguish live shim activity from replay.
+
+### Metadata before the functions
+
+rustc writes into a library's metadata which generic functions the library has compiled, so that the crates above call
+those instead of compiling their own. It knows the list only once it has collected every function, and Cargo starts the
+crates above when the metadata is there, so along a chain of crates each collection delays all that follow. For a
+library that only other crates link (`rlib`), strict debug writes the metadata with an empty list. The list follows in
+a file beside it, `lib<crate>-<hash>.zrgenerics`, and a crate above reads it when it collects its own functions
+(`shim/src/early_metadata.rs`).
+
+- The library holds a lock on the file until the list is written, and a crate above waits for it. The system drops the
+  lock when the process ends, so a library that fails holds nobody up.
+- A list that is missing or cut short counts as empty: the crate above compiles the functions itself, under names of
+  its own. Stock rustc, which does not know the file, does the same.
+- rustc's hash of the metadata does not cover the list. The list is therefore read in every incremental session, and
+  Cargo compiles the crates above again whenever it has compiled the library again.
+- `ZRUST_GENERICS_IN_METADATA=1` goes back to rustc's own way. Use a fresh target when changing it.
+
 ## JIT mode (opt-in)
 
 A test build spends a large part of its time linking: one executable per test file, each with its own copy of the
@@ -378,7 +444,10 @@ How it works:
   page-offset pairs, GOT loads, pointers, differences and thread-local accesses. It builds one `__unwind_info` for the
   whole image from the objects' compact unwind entries (DWARF-mode entries for functions with only an FDE) and hands
   it with `__eh_frame` to libunwind (`__unw_add_find_dynamic_unwind_sections`). Then it runs the static constructors
-  (`__mod_init_func`) and calls `main` with the program's arguments.
+  (`__mod_init_func`) and calls `main` with the program's arguments. Mapping and parsing the inputs (every object
+  member of an archive among them, since a program loads most of them), hashing the names they define, and copying
+  and relocating the sections run on up to 8 threads; the inputs are still added, and archive members still loaded,
+  in the order above ([T45](perf/t45/runner-link.md)).
 - **Thread-locals**: each native one is a TLV descriptor whose thunk is the runner's: like dyld's `tlv_get_addr`, it
   keeps every register but `x0` and returns this thread's copy, made from the template on the thread's first access
   and freed by a pthread key destructor when the thread ends, after the variables' own destructors (pthread runs
@@ -389,6 +458,7 @@ How it works:
 - **Process**: before calling `main` it points the C runtime's `argc`/`argv` (`_NSGetArgc`/`_NSGetArgv`) at the
   program's own, so `std::env::args` sees the program's arguments. It sets `ZRUST_JIT_MANIFEST`, so a program that runs
   itself again through `std::env::current_exe` (which names `zrust-jit`) is run again, not mistaken for a manifest.
+  A launcher unsets it first: a test that starts the package's binary (`CARGO_BIN_EXE_*`) would run itself instead.
 
 What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode keeps the
 objects of each test program (hard links, no extra space) and a manifest, and drops the linked executable. The machine
@@ -455,6 +525,8 @@ Limitations:
   relocations) and `llvm-objdump` (disassembly with relocations): Mach-O arm64 on macOS, ELF x86-64 on Linux.
 - Refusals: `ZRUST_BACKEND=zjit` on a program with an atomic names the reason, `auto` falls back on the
   same program, `ZRUST_BACKEND=zjit` with `-O` and an unknown `ZRUST_BACKEND` are errors.
+- Lists of generic functions: `tests/support/generics-list.sh` builds three crates with the list in the metadata and
+  beside it and finds the same functions in each, edits one so that its list grows and shrinks, and lets one fail.
 - Generated programs ([`DIFFTEST.md`](DIFFTEST.md)): `zjit-O0` builds them with zjit alone and compares them with stock
   rustc, `auto-O0` counts the units zjit and LLVM took and why.
 - The report of every refusal: `tests/zjit-refusals/many.rs` has refusals in several functions and two in one body;

@@ -3,7 +3,7 @@ status: in progress
 priority: P1
 complexity: 5
 readiness: 20%
-agent: OpenAI / Pickme
+agent: Claude Code / claude-fable-5-2
 ---
 
 # T24. Tokio target directory at or below 200 MB without sacrificing debugging or incremental builds
@@ -84,6 +84,26 @@ The [implementation measurements](../../docs/perf/2026-12-t24-live.md)
 cover a shared libtest and offline packing of completed ZRust sessions.
 The first shared run measured 376.29 MB cold, 665.89 MB after revert and
 529.52 MB packed. The live objects and executables alone take 269.16 MB.
-The requested 200 MB remains open. The next experiment needs to reduce
-the retained object and executable representations while keeping the
-debug map usable and preserving incremental work products.
+
+## What landed and what did not
+
+- In `main`: the shared libtest for strict dev tests (#93), the storage estimator (#73), exact logical and
+  allocated bytes in its `kinds` report, and the measurements.
+- Not in `main`: the session packing of #51. Compressing and restoring rustc's graphs and query caches belongs to
+  Cargo Slim (`plan/T25/task.md`, "Separate project"); ZRust keeps no second store. The prototype and its failure
+  tests stay at `e09e65c` as input for that project. It cannot reach the goal by itself: packed and idle, the
+  target still held 529.52 MB.
+
+The requested 200 MB remains open. The merged [T54 compact layout](../../docs/perf/t54/results.md)
+reduces native test executables and duplicate loose rlib objects, with documented LLDB/backtrace
+and test coverage on the pinned workload. Its logical medians were 260.21 MB cold and 549.90 MB
+after the first revert. The nine measured dependency graphs alone took 227,227,964 logical bytes;
+another 59,770,080 held query caches. Changes to retained objects or executables alone cannot meet
+the after-edit budget while that working-session representation is unchanged.
+
+The [live budget report](../../docs/SMALL_TARGET.md#checking-a-live-budget) separates those
+session files from the rest of the target and refuses to count packed data as a live pass. The
+next experiment needs a smaller live representation at the rustc incremental boundary without
+worsening correctness, reuse, or debug behavior. Evaluate physical storage changes in Cargo Slim
+and count the materialized state as well as any retained backing store. Keep existing ZRust
+release and bench behavior unchanged.

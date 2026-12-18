@@ -57,6 +57,40 @@ resource guards is not a way to run on a resource-constrained shared machine;
 use a suitably provisioned isolated host instead. A skipped reviewed case is
 not a successful suite. No arbitrary upstream source or directive is executed.
 
+## Five hundred tests with a gate
+
+The 46 reviewed files are too few to say how much of Rust works. `tests/ui-subset.txt` lists 500 `run-pass` tests by
+path and SHA-256, and this runs them with the same comparison, accounting and guards:
+
+```sh
+mise run ui-subset -- --checkout /tmp/zrust-ui-subset --out /tmp/zrust-ui-subset-1 --mode both
+```
+
+It prints the pass rate, writes `report.json`, and fails when
+
+* fewer than 90% pass with the default code generator,
+* a test fails that the list does not name as a known failure, or a known failure passes,
+* stock rustc does not pass a test, which then does not belong in the list,
+* strict zjit gives a wrong result. A refusal is counted and does not fail the run.
+
+Like rustc's own harness it asks a test for a successful exit. What the test prints is compared with stock rustc as
+well, unless stock prints something else the second time (an address) or the source uses threads.
+
+Hosted CI runs it on Linux. `--jobs` runs several tests at a time, one by default.
+
+Nobody read the 500 sources. What stands in for that: they are rustc's own tests at the pinned commit, their digests are
+in the list, and the rule of choice leaves out every source that names files, the network, processes, the environment,
+C or assembly code, or another source file. The runner checks the rule again before it runs a test.
+
+The rule (`scripts/rust_ui_subset.py`) also leaves out tests with directives the runner does not support: revisions,
+auxiliary crates, flags, hosts. Of the 2,605 that remain it takes 500 at even distances in path order, whatever their
+result. After a change of the toolchain pin, write the list again from a rust-lang/rust repository that has the new
+commit; the notes in it are kept:
+
+```sh
+python3 scripts/rust_ui_subset.py select <rust repository>
+```
+
 ## Reports
 
 `report.json` records upstream exact revision, stock version, ZRust revision
@@ -121,6 +155,20 @@ strict passed 21 (17 native, four frontend-only) with three genuine native
 capability refusals. The formerly failing array pattern is now strict-native
 there as well. Full Linux/macOS and Windows subset CI succeeded; unreviewed
 inventory remains 21,868 source files with zero executed.
+
+## Apple Silicon baseline
+
+All 46 reviewed cases on an Apple M3 Max, `--suite reviewed --mode both`:
+
+| | Stock | Auto | Strict |
+| --- | ---: | ---: | ---: |
+| `6a75dea`, before T48 | 46 | 46 (38 native, 3 mixed, 5 frontend-only) | 43 |
+| With T48 | 46 | 46 (41 native, 5 frontend-only) | 46 (41 native, 5 frontend-only) |
+
+The three strict failures were `enum-discriminant/discriminant_size.rs`, `repr128.rs` and
+`repr128-get-discriminant-issue-43398.rs`. All of them read the discriminant of a `repr(i128)` or `repr(u128)` enum,
+which zjit refused as "an integer of 128 bits". `tests/run-pass/wide_discriminant.rs` covers it without the checkout.
+The suite says nothing about the 21,846 files of the inventory that nobody has reviewed.
 
 ## Roadmap to broader compiler testing
 

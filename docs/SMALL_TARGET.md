@@ -100,34 +100,93 @@ libraries are errors at link/build time. Keep the shared library available
 at run time. Custom harnesses, cross compilation and other platforms were
 outside this experiment.
 
-## Storing ZRust sessions between builds
+## Native test launchers on Apple Silicon
 
-For an idle private target on the tested macOS toolchain, run these steps
-from the ZRust checkout. Packing is optional. Running and debugging existing
-binaries works while the graphs are packed. **Restore before any Cargo or
-rustc operation on that target**, including switching compilers.
+Use a fresh target and the pinned nightly. Set `ZRUST_BACKEND=zjit-debug`
+and pass `--zrust-compact-tests` in Cargo's RUSTFLAGS. This flag selects the
+JIT linker for test harnesses only. It works independently of the shared
+libtest experiment above. Choose one layout per target. Keep the Tokio
+dylib setting for a comparison to T24.
 
 ```sh
-mise run target-sessions -- pack "$CARGO_TARGET_DIR/debug"
+mise install
+mise run build
+export RUSTC="$PWD/zig-out/bin/zrust-rustc"
+export ZRUST_BACKEND=zjit-debug ZRUST_BACKEND_AUDIT=1 CARGO_INCREMENTAL=1
+export CARGO_TARGET_DIR="/absolute/path/to/new-target"
+export RUSTFLAGS="-Zunstable-options -Cprefer-dynamic -Csymbol-mangling-version=legacy --zrust-compact-tests"
+cargo +nightly-2026-11-24 test --manifest-path "$TOKIO/Cargo.toml" --locked --offline -j4 -p tokio --features full --lib --tests --no-run
 mise run target-size -- kinds "$CARGO_TARGET_DIR"
-mise run target-sessions -- restore "$CARGO_TARGET_DIR/debug"
+RUST_TEST_THREADS=1 cargo +nightly-2026-11-24 test --manifest-path "$TOKIO/Cargo.toml" --locked --offline -j4 -p tokio --features full --lib --tests
 ```
 
-Only completed sessions carrying a ZRust backend identity qualify. The tool
-takes the profile and session locks, then works one dependency graph or
-query cache at a time. A temporary copy and its original coexist during
-conversion. Allow free space for the largest file. The archive binds a
-SHA-256 digest to the relative session path, backend identity and contents.
-Packing verifies the stream against the input before publication. Restore
-recovers the exact bytes, permissions and mtime. Work products, objects,
-executables and debug maps stay in place. No external cache is required.
+Each test retains its own executable launcher and process. The native runner
+reads the existing objects and archives. It loads the pinned dynamic std
+before dylibs that import std via @rpath. Pure Rust libraries keep their
+object files with DWARF in the rlib. Passing `-Csplit-debuginfo=off` to those
+libraries avoids loose copies alongside the archive. The debug level and
+the incremental policy are unchanged. Build scripts and proc macros still
+use their normal linker. Cargo release and bench ignore the compact flag.
 
-A directory named `.zrust-packed` guards the incremental root. This driver
-rejects a compilation naming that root until restore completes. Other
-drivers and direct rustc calls do not observe this guard. After interruption,
-stop builds and rerun restore. It reconciles identical copies and refuses
-conflicting, corrupt or mismatched copies. Preserve both files when
-investigating a conflict. A hard kill may leave a temporary `.t24-*` name.
-This is a cache experiment for trusted, disposable build trees, without
-a guarantee of recovery from media failure. See the
-[T24 measurements](perf/2026-12-t24-live.md) for costs and limits.
+For LLDB, set LAUNCHER to the test program reported by Cargo. Run the
+following from the package's working directory with ZRUST_BIN set to the
+absolute path of the installation's bin directory.
+
+```sh
+xcrun lldb -b -o 'settings set plugin.jit-loader.gdb.enable on' \
+  -o 'breakpoint set -f sync_semaphore.rs -l 59' -o run -o bt -o next \
+  -o 'breakpoint disable 1' -o continue -- "$ZRUST_BIN/zrust-jit" "$LAUNCHER" --exact add_permits_open
+RUST_BACKTRACE=1 "$LAUNCHER" --exact panic_when_exceeds_maxpermits --nocapture
+```
+
+Rust's panic symbolizer cannot see anonymous JIT code. When RUST_BACKTRACE
+is nonempty and different from 0, the launcher asks Apple's system linker
+to make a temporary native image from the same objects. This costs a link
+and the space for that image in the test's .jit directory until exit.
+It requires the macOS SDK and a writable directory. It runs no compiler.
+Leave the variable unset for normal test runs. Directly invoking the runner
+under LLDB bypasses the shell and uses the JIT debug interface.
+
+This is an opt-in layout for ordinary Cargo test harnesses on macOS arm64.
+The [runner limitations](ZJIT.md) apply, including current_exe behavior.
+The temporary link supports the runner's object, archive, dylib and system
+framework inputs. Custom linker scripts and extra linker flags are outside
+this layout. The launcher needs its original installation and target paths.
+For rollback, return to the previous flags and target. No session packing,
+restoration, cache pruning or separate artifact store is involved.
+
+## Checking a live budget
+
+After a clean build and again after the edit/revert sequence, run the
+read-only budget report on the complete, idle target:
+
+```sh
+mise run target-size -- budget "$CARGO_TARGET_DIR"
+```
+
+It defaults to 200,000,000 bytes; pass a final decimal byte count to use a
+different limit. It reports logical bytes and allocated file blocks
+separately, counting hard links once. It exits nonzero if either exceeds
+the limit, if the directory is empty, or if it detects the old T24 packed
+session payloads. This is a storage check, not a rebuild, debug or test
+acceptance result. Run it only with no build writing to the directory.
+APFS clone extents can be shared, so file-block sums are not exact
+exclusive disk usage.
+
+The live-session subtotal includes rustc's dependency graphs, query
+caches and work-product indexes, without counting the referenced objects
+again in the subtotal. It tells you whether changes *outside* the current
+session representation could be sufficient. On the measured
+[T54 compact Tokio target](perf/t54/results.md), the nine dependency graphs
+alone occupied 227,227,964 logical bytes after the final revert. This
+already rules out 200 MB for that layout, even if all other live files
+were removed. It is not a lower bound for a different rustc
+representation. The compact layout was 260.21 MB cold and 549.90 MB after
+the first revert (logical medians). Do not add savings from the shared
+libtest and compact layouts: they are alternatives.
+
+If you used the old #51 packing prototype, restore with the original
+`scripts/zrust_sessions.py` at [`e09e65c`](https://github.com/pyrlyn/zrust/commit/e09e65cbd488e3c21f36514baf7370c78c555bdb)
+before using that target with any current ZRust, Cargo or rustc. That
+prototype remains historical. Packing and cache materialization belong
+to Cargo Slim and are not part of this build or budget.

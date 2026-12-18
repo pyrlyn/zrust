@@ -44,7 +44,8 @@ check() {
     awk -v kind="$kind" '
     { for (i=2;i<=NF;i++) {split($i,p,"="); a[p[1]]=p[2]}
       if (a["success"]!=1 || a["units"]<1 || a["cache"]!=0) exit 1
-      if (kind=="debug" && (a["units"]!=a["native"] || a["llvm_load"]!=0 || a["llvm_compile"]!=0)) exit 1
+      if (kind=="debug" && (a["units"]!=a["native"] || a["llvm_load"]!=0 || a["llvm_compile"]!=0 ||
+          a["llvm_helpers"]!=0 || a["llvm_inspect"]!=0 || a["llvm_version"]!=0)) exit 1
       if (kind=="release" && (a["units"]!=a["llvm_compile"] || a["native"]!=0)) exit 1 }
     END { if (NR<3) exit 1 }' audit
 }
