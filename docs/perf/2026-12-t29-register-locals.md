@@ -1,3 +1,10 @@
+---
+title: "T29: scalar locals in registers (unoptimized builds)"
+tags:
+  - zrust
+  - research
+---
+
 # T29: scalar locals in registers (unoptimized builds)
 
 zjit used to give every MIR local a frame slot and load or store it at every use. zjit's optimizer leaves a function

@@ -1,3 +1,10 @@
+---
+title: "Differential tests on generated programs"
+tags:
+  - zrust
+  - guide
+---
+
 # Differential tests on generated programs
 
 `scripts/difftest.py` generates Rust programs from a seed, builds each with stock rustc and with zrust's code

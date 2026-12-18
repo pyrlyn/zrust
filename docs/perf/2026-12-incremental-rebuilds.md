@@ -1,3 +1,10 @@
+---
+title: "Rebuilds after an edit: units reused under -C incremental"
+tags:
+  - zrust
+  - research
+---
+
 # Rebuilds after an edit: units reused under `-C incremental`
 
 Measurements for T22.8. Under `-C incremental` the shim reused no codegen unit after any edit that changed how the

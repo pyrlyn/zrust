@@ -1,3 +1,10 @@
+---
+title: "Agent prompt: continue \"ZRust\" via the reuse track (Track A)"
+tags:
+  - zrust
+  - guide
+---
+
 # Agent prompt: continue "ZRust" via the reuse track (Track A)
 
 You are an engineering agent continuing the project **ZRust** (repository `pyrlyn/zrust`): a Rust compiler whose own code is written in **Zig** and which emits machine code through **LLVM**. Your job is to implement **Track A** from [`docs/PLAN.md`](PLAN.md): reuse the existing `rustc` frontend and middle end through `rustc_private`, and write the **backend and the driver in Zig**. Rust code is allowed **only** in one thin shim crate, and only where rustc's APIs can be called from Rust alone.

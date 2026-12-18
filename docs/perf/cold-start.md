@@ -1,3 +1,10 @@
+---
+title: "Cold starts through a checked editor response"
+tags:
+  - zrust
+  - research
+---
+
 # Cold starts through a checked editor response
 
 Run on Apple Silicon. Keep a clean checkout of rust-analyzer at

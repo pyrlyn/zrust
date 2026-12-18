@@ -1,3 +1,10 @@
+---
+title: "SIMD intrinsics from scalar operations: no unit of a tokio test build left for LLVM"
+tags:
+  - zrust
+  - research
+---
+
 # SIMD intrinsics from scalar operations: no unit of a tokio test build left for LLVM
 
 Measurements for T33, against the branch it is built on (T25, `91f2312`). Before it, 22 of the 1031 codegen units of

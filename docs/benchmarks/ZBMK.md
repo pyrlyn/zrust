@@ -1,3 +1,10 @@
+---
+title: "Running the ZRust tokio benchmark with zbmk"
+tags:
+  - zrust
+  - guide
+---
+
 # Running the ZRust tokio benchmark with zbmk
 
 The published tokio comparison in [`docs/BENCH_TOKIO.md`](../BENCH_TOKIO.md) still

@@ -1,3 +1,10 @@
+---
+title: "T45: the native runner's in-memory link"
+tags:
+  - zrust
+  - research
+---
+
 # T45: the native runner's in-memory link
 
 T46 split a rust-analyzer body edit through the first checked LSP answer

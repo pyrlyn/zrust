@@ -1,3 +1,10 @@
+---
+title: "T32: #[inline(always)] callees lowered in place (unoptimized builds)"
+tags:
+  - zrust
+  - research
+---
+
 # T32: `#[inline(always)]` callees lowered in place (unoptimized builds)
 
 LLVM runs its `AlwaysInliner` at every optimization level. rustc gives an `#[inline(always)]` function a copy in each

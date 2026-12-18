@@ -1,3 +1,10 @@
+---
+title: "T45: a repeated rust-analyzer edit through the first version check"
+tags:
+  - zrust
+  - research
+---
+
 # T45: a repeated rust-analyzer edit through the first version check
 
 What one debug edit of rust-analyzer costs until the edited program has run, part by part, and how JIT mode

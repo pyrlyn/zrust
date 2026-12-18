@@ -1,8 +1,11 @@
 """Tests of scripts/difftest.py that need no compiler: the generator, the parsing and the summary."""
 
+import contextlib
 import hashlib
+import io
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -108,6 +111,34 @@ class Parsing(unittest.TestCase):
         self.assertEqual(summary["status"], {"ok": 2, "invalid": 1})
         self.assertEqual(summary["configs"]["zjit-O0"]["results"], {"match": 1, "refused": 1})
         self.assertEqual(summary["configs"]["auto-O0"]["units"], {"zjit": 2, "llvm": 4})
+
+    def test_fixture_panic_line_matches_the_written_source(self):
+        source = 'fn main() { panic!("fixture"); }\n'
+
+        def stock(tools, config, path, work):
+            line = next(n for n, line in enumerate(path.read_text().splitlines(), 1) if line.startswith("fn main"))
+            return difftest.Outcome(config.name, "", output=f"panic at {line}:13\nexit 101\n")
+
+        with patch.object(difftest, "build_and_run", side_effect=stock):
+            fixture = difftest.fixture(None, source, "panic.rs", strict=True)
+        lines = fixture.splitlines()
+        wanted = next(n for n, line in enumerate(lines, 1) if line.startswith("fn main"))
+        self.assertIn(f"// expect-stdout: panic at {wanted}:13", lines)
+        self.assertIn("// expect-exit: 101", lines)
+
+    def test_fixture_stock_timeout_has_a_useful_error(self):
+        timeout = difftest.Outcome("stock-O0", "timeout", detail="stock fixture timed out")
+        with patch.object(difftest, "build_and_run", return_value=timeout):
+            with self.assertRaisesRegex(ValueError, "stock.*timeout"):
+                difftest.fixture(None, "fn main() {}\n", "timeout.rs", strict=False)
+
+    def test_keep_is_refused_for_more_than_one_program(self):
+        # One directory would hold the sources and executables of every program at once.
+        for argv in (["--keep", "kept"], ["--keep", "kept", "--count", "2"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as refused:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    difftest.main(argv)
+            self.assertEqual(refused.exception.code, 2)
 
 
 GOLDEN_SEED_1 = "1cf32bd5774809230fde875ee1e7648a2a9642b11139e755282f0c5e6eb76b76"

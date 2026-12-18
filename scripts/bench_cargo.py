@@ -245,7 +245,7 @@ def trial(args, root, case, profile, tool, index):
         yield row
     if args.check and index == 0:
         if profile == "debug" and sys.platform == "darwin":
-            file, line, function = cargo_external.RUST_ANALYZER["breakpoint"] if external else ("main.rs", 3, None)
+            file, line, function = cargo_external.RUST_ANALYZER["breakpoint"] if external else cargo_fixture.breakpoint(project)
             check = subprocess.run(["xcrun", "lldb", "-b", "-o", f"breakpoint set -f {file} -l {line}",
                                     "-o", "breakpoint list", str(binary)], capture_output=True, text=True, timeout=60)
             resolved = breakpoint_resolved(check.stdout, file, line, function)

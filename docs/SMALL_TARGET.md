@@ -1,3 +1,10 @@
+---
+title: "A smaller target directory"
+tags:
+  - zrust
+  - guide
+---
+
 # A smaller target directory
 
 Most of a `target` directory is not decided by ZRust's code: it follows from settings of Cargo and rustc, and from how

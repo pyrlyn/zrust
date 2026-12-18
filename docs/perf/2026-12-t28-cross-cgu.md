@@ -1,3 +1,10 @@
+---
+title: "T28: optimization across codegen units and crates, measured"
+tags:
+  - zrust
+  - research
+---
+
 # T28: optimization across codegen units and crates, measured
 
 Evidence for [`CROSS_CGU.md`](../CROSS_CGU.md) (pyrlyn/zrust#53). Raw data in [`data/t28/`](data/t28/).

@@ -1,3 +1,10 @@
+---
+title: "Strict debug through the first correct Vim symbol result"
+tags:
+  - zrust
+  - research
+---
+
 # Strict debug through the first correct Vim symbol result
 
 The candidate took **2.60 s median and 2.71 s p95** across 20 ordinary
