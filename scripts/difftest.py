@@ -1152,6 +1152,8 @@ def main(argv=None) -> int:
         indices = [index]
     else:
         seed, indices = args.seed, list(range(args.start, args.start + args.count))
+    if args.keep and len(indices) != 1:
+        parser.error("--keep takes one program: --program S:I or --count 1")
     if args.print:
         for i in indices:
             sys.stdout.write(generate(seed, i).text())

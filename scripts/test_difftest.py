@@ -1,6 +1,8 @@
 """Tests of scripts/difftest.py that need no compiler: the generator, the parsing and the summary."""
 
+import contextlib
 import hashlib
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -108,6 +110,14 @@ class Parsing(unittest.TestCase):
         self.assertEqual(summary["status"], {"ok": 2, "invalid": 1})
         self.assertEqual(summary["configs"]["zjit-O0"]["results"], {"match": 1, "refused": 1})
         self.assertEqual(summary["configs"]["auto-O0"]["units"], {"zjit": 2, "llvm": 4})
+
+    def test_keep_is_refused_for_more_than_one_program(self):
+        # One directory would hold the sources and executables of every program at once.
+        for argv in (["--keep", "kept"], ["--keep", "kept", "--count", "2"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as refused:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    difftest.main(argv)
+            self.assertEqual(refused.exception.code, 2)
 
 
 GOLDEN_SEED_1 = "1cf32bd5774809230fde875ee1e7648a2a9642b11139e755282f0c5e6eb76b76"
