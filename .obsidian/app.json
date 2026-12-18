@@ -1,0 +1,9 @@
+{
+  "useMarkdownLinks": true,
+  "newLinkFormat": "relative",
+  "newFileLocation": "folder",
+  "newFileFolderPath": "docs",
+  "attachmentFolderPath": "docs/assets",
+  "alwaysUpdateLinks": true,
+  "userIgnoreFilters": [".zig-cache/", "zig-cache/", "zig-out/", "zig-pkg/", "target/", "shim/target/", ".tools/", "zbmk-out/"]
+}

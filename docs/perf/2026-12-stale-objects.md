@@ -1,3 +1,10 @@
+---
+title: "Object files of a crate's earlier compilations"
+tags:
+  - zrust
+  - research
+---
+
 # Object files of a crate's earlier compilations
 
 Measurements for T22.12. On macOS the object files of a linked crate stay beside it for their debug information, and

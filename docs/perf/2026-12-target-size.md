@@ -1,3 +1,10 @@
+---
+title: "Target directory size: where the bytes of a tokio test build go, and what brings it to 200 MB"
+tags:
+  - zrust
+  - research
+---
+
 # Target directory size: where the bytes of a tokio test build go, and what brings it to 200 MB
 
 Research for T22.7. Nothing in the code generator changes with it; `scripts/target_size.py` is new and only measures.

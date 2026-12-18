@@ -1,3 +1,10 @@
+---
+title: "T52: less work before the first answer"
+tags:
+  - zrust
+  - research
+---
+
 # T52: less work before the first answer
 
 Debug builds of rust-analyzer through ZJIT alone, from the start of Cargo to the first checked answer of the server.

@@ -1,3 +1,10 @@
+---
+title: "T31: intrinsics with a body of their own, built in place (unoptimized builds)"
+tags:
+  - zrust
+  - research
+---
+
 # T31: intrinsics with a body of their own, built in place (unoptimized builds)
 
 After T30 ([`2026-12-t30-fused-branches.md`](2026-12-t30-fused-branches.md)), zjit called the body `core` has for an

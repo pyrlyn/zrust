@@ -1,3 +1,10 @@
+---
+title: "T35. Float SIMD and integer reductions, compiled by zjit"
+tags:
+  - zrust
+  - research
+---
+
 # T35. Float SIMD and integer reductions, compiled by zjit
 
 Measured on this checkout before it was pushed, Apple M3 Max (`macOS-27.0.1-arm64`), pinned

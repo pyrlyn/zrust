@@ -1,3 +1,10 @@
+---
+title: "T55: how long a start takes as the project grows"
+tags:
+  - zrust
+  - research
+---
+
 # T55: how long a start takes as the project grows
 
 Measured on an M3 Max with macOS 27.0.1, ZRust at `e51ff64`, ten alternating rounds for each row. Seconds from the start

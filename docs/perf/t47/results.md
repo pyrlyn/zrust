@@ -1,3 +1,10 @@
+---
+title: "T47: cold starts of rust-analyzer"
+tags:
+  - zrust
+  - research
+---
+
 # T47: cold starts of rust-analyzer
 
 How to run and read these files: [cold-start.md](../cold-start.md). All

@@ -1,3 +1,10 @@
+---
+title: "From a Rust edit to a Vim symbol result"
+tags:
+  - zrust
+  - research
+---
+
 # From a Rust edit to a Vim symbol result
 
 Run on Apple Silicon. Keep a clean checkout of rust-analyzer at

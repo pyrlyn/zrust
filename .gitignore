@@ -11,3 +11,7 @@ zig-pkg/
 .tools/
 zbmk-out/
 __pycache__/
+
+# Obsidian: the vault settings in .obsidian/app.json are tracked, the local state is not
+.obsidian/workspace*.json
+.obsidian/cache

@@ -1,3 +1,10 @@
+---
+title: "Optimization across codegen units and crates"
+tags:
+  - zrust
+  - reference
+---
+
 # Optimization across codegen units and crates
 
 What crosses the boundary of a codegen unit (CGU) and of a crate in a zrust build, what stock rustc adds there with

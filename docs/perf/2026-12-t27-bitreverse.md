@@ -1,3 +1,10 @@
+---
+title: "T27: what stays on LLVM, and bitreverse on zjit"
+tags:
+  - zrust
+  - research
+---
+
 # T27: what stays on LLVM, and `bitreverse` on zjit
 
 Part of pyrlyn/zrust#55. A fresh count of the units zjit refuses, compared with what the native backend pull request

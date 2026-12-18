@@ -1,3 +1,10 @@
+---
+title: "T37. Cargo baseline on Apple Silicon, 2026-12-13"
+tags:
+  - zrust
+  - research
+---
+
 # T37. Cargo baseline on Apple Silicon, 2026-12-13
 
 No overall advantage established. The two backends have no common prebuilt frontend here.

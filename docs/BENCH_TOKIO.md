@@ -1,3 +1,10 @@
+---
+title: "ZRust on tokio: clean-build benchmark"
+tags:
+  - zrust
+  - reference
+---
+
 # ZRust on tokio: clean-build benchmark
 
 The same clean build can also be run with [zbmk](https://github.com/pyrlyn/zbmk) and drawn with [pyrlyn-charts](https://github.com/pyrlyn/benchcharts); see [benchmarks/ZBMK.md](benchmarks/ZBMK.md). The numbers in this document still come from `scripts/bench_tokio.py`.

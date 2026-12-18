@@ -1,3 +1,10 @@
+---
+title: "Tokio test build after T33 landed on main"
+tags:
+  - zrust
+  - research
+---
+
 # Tokio test build after T33 landed on main
 
 One clean `cargo test -p tokio --features full --lib --tests --locked --no-run` with the compiler

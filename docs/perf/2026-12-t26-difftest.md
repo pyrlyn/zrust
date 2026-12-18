@@ -1,3 +1,10 @@
+---
+title: "T26: generated-program differential tests, first runs"
+tags:
+  - zrust
+  - research
+---
+
 # T26: generated-program differential tests, first runs
 
 What `scripts/difftest.py` ([`DIFFTEST.md`](../DIFFTEST.md)) found and what it costs, on one machine. The raw data is in
