@@ -468,9 +468,14 @@ const Message = struct {
 };
 
 /// `<profile directories>/build/<package>/<hash>`, the directory of the unit a file of the target directory is in.
+fn relativeTo(namespace: []const u8, path: []const u8) ?[]const u8 {
+    const prefix = std.mem.trimEnd(u8, namespace, "/");
+    if (!startsWith(u8, path, prefix) or path.len <= prefix.len + 1 or path[prefix.len] != '/') return null;
+    return path[prefix.len + 1 ..];
+}
+
 fn unitOf(namespace: []const u8, path: []const u8) ?[]const u8 {
-    if (!startsWith(u8, path, namespace) or path.len <= namespace.len + 1) return null;
-    const relative = path[namespace.len + 1 ..];
+    const relative = relativeTo(namespace, path) orelse return null;
     const build = "/build/";
     const at = std.mem.indexOf(u8, relative, build) orelse return null;
     const package = std.mem.indexOfScalarPos(u8, relative, at + build.len, '/') orelse return null;
@@ -481,8 +486,8 @@ fn unitOf(namespace: []const u8, path: []const u8) ?[]const u8 {
 /// people, `<target>/debug/app` or `<target>/debug/examples/app`, and libraries by their unit.
 fn profileOf(namespace: []const u8, path: []const u8) ?[]const u8 {
     if (unitOf(namespace, path)) |unit| return unit[0..std.mem.indexOf(u8, unit, "/build/").?];
-    if (!startsWith(u8, path, namespace) or path.len <= namespace.len + 1) return null;
-    const dir = std.fs.path.dirname(path[namespace.len + 1 ..]) orelse return null;
+    const relative = relativeTo(namespace, path) orelse return null;
+    const dir = std.fs.path.dirname(relative) orelse return null;
     return if (eql(u8, std.fs.path.basename(dir), "examples")) std.fs.path.dirname(dir) else dir;
 }
 
@@ -737,4 +742,12 @@ test "the units of a set leave out the program's package but not its build scrip
         .{ .directory = "arm/debug/incremental", .crate = "tool" },
     }), all.sessions);
     try testing.expectEqual(@as(usize, 0), external.sessions.len);
+}
+
+test "unitOf and profileOf ignore sibling directories that share the namespace prefix" {
+    try testing.expectEqual(@as(?[]const u8, null), unitOf("/t/z", "/t/z2/debug/build/app/1/out/libapp.rlib"));
+    try testing.expectEqual(@as(?[]const u8, null), profileOf("/t/z", "/t/z2/debug/app"));
+    try testing.expectEqual(@as(?[]const u8, null), profileOf("/t/z", "/t/z-other/debug/build/app/1/out/libapp.rlib"));
+    try testing.expectEqualStrings("debug/build/app/1", unitOf("/t/z", "/t/z/debug/build/app/1/out/libapp.rlib").?);
+    try testing.expectEqualStrings("debug", profileOf("/t/z", "/t/z/debug/app").?);
 }
