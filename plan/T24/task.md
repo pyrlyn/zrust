@@ -94,6 +94,16 @@ The first shared run measured 376.29 MB cold, 665.89 MB after revert and
   tests stay at `e09e65c` as input for that project. It cannot reach the goal by itself: packed and idle, the
   target still held 529.52 MB.
 
-The requested 200 MB remains open. The next experiment needs to reduce
-the retained object and executable representations while keeping the
-debug map usable and preserving incremental work products.
+The requested 200 MB remains open. The merged [T54 compact layout](../../docs/perf/t54/results.md)
+reduces native test executables and duplicate loose rlib objects, with documented LLDB/backtrace
+and test coverage on the pinned workload. Its logical medians were 260.21 MB cold and 549.90 MB
+after the first revert. The nine measured dependency graphs alone took 227,227,964 logical bytes;
+another 59,770,080 held query caches. Changes to retained objects or executables alone cannot meet
+the after-edit budget while that working-session representation is unchanged.
+
+The [live budget report](../../docs/SMALL_TARGET.md#checking-a-live-budget) separates those
+session files from the rest of the target and refuses to count packed data as a live pass. The
+next experiment needs a smaller live representation at the rustc incremental boundary without
+worsening correctness, reuse, or debug behavior. Evaluate physical storage changes in Cargo Slim
+and count the materialized state as well as any retained backing store. Keep existing ZRust
+release and bench behavior unchanged.

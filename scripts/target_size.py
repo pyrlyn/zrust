@@ -2,6 +2,7 @@
 """What a Cargo target directory is made of, on macOS (the object files are read as 64-bit Mach-O).
 
     target_size.py kinds <target dir>                  logical and allocated bytes by kind
+    target_size.py budget <target dir> [limit bytes]  live target budget and incremental session floor
     target_size.py sections <target dir> <what>        bytes by section and link-edit table, summed over the files
     target_size.py names <target dir>                  what the symbol names of the executables are
     target_size.py storage <target dir>                lossless compression and dedup estimates
@@ -99,18 +100,96 @@ def kind(path, name):
     return OTHER
 
 
-def files(root):
-    """Every file under `root` once, however many hard links it has: (path, name, stat)."""
-    seen = set()
+def file_paths(root):
+    """Regular paths in order, including hard links but not symbolic links."""
     for directory, dirs, names in os.walk(root, followlinks=False, onerror=raise_walk_error):
         dirs.sort()
         for name in sorted(names):
             path = os.path.join(directory, name)
             stat = os.lstat(path)
-            inode = (stat.st_dev, stat.st_ino)
-            if stat_module.S_ISREG(stat.st_mode) and inode not in seen:
-                seen.add(inode)
+            if stat_module.S_ISREG(stat.st_mode):
                 yield path, name, stat
+
+
+def files(root):
+    """Every file under `root` once, however many hard links it has: (path, name, stat)."""
+    seen = set()
+    for path, name, stat in file_paths(root):
+        inode = (stat.st_dev, stat.st_ino)
+        if inode not in seen:
+            seen.add(inode)
+            yield path, name, stat
+
+
+LIVE_LIMIT = 200_000_000
+SESSION_FILES = ("dep-graph.bin", "query-cache.bin", "work-products.bin")
+LEGACY_PACKED = "legacy-packed"
+
+
+def session_kind(path, name):
+    # rustc puts these files in incremental/<crate>/<session>/. A crate can
+    # write the same basenames elsewhere under target; those are not a floor.
+    parts = os.path.normpath(path).split(os.sep)
+    if len(parts) < 4 or parts[-4] != "incremental" or not parts[-2].startswith("s-"):
+        return None
+    if name in SESSION_FILES:
+        return name
+    if name in ("dep-graph.bin.zrust", "query-cache.bin.zrust"):
+        return LEGACY_PACKED
+    return None
+
+
+def budget_inventory(root):
+    """Aggregate one stat per inode, classifying a session file by any of its names."""
+    by_inode = {}
+    for path, name, stat in file_paths(root):
+        inode = (stat.st_dev, stat.st_ino)
+        label = session_kind(path, name)
+        if inode in by_inode:
+            previous, previous_stat = by_inode[inode]
+            if previous and label and previous != label:
+                raise ValueError(f"inconsistent session hard links: {path}")
+            if (stat.st_size, stat.st_blocks) != (previous_stat.st_size, previous_stat.st_blocks):
+                raise ValueError(f"file changed while measuring: {path}")
+            label = previous or label
+        by_inode[inode] = label, stat
+
+    sizes = collections.defaultdict(collections.Counter)
+    for label, stat in by_inode.values():
+        row = sizes[label or OTHER]
+        row["logical"] += stat.st_size
+        row["allocated"] += stat.st_blocks * 512
+        row["count"] += 1
+    return sizes
+
+
+def print_budget(root, limit):
+    rows = budget_inventory(root)
+    total = sum(rows.values(), collections.Counter())
+    floor = sum((rows[name] for name in SESSION_FILES), collections.Counter())
+    def show(label, row):
+        print(f"{row['logical']:14} {row['allocated']:16} {row['count']:6}  {label}")
+    print(f"{'logical bytes':>14} {'allocated bytes':>16} {'files':>6}")
+    show("total", total)
+    for name in SESSION_FILES:
+        show(name, rows[name])
+    show("live-session-floor", floor)
+    show("other", rows[OTHER])
+    if rows[LEGACY_PACKED]["count"]:
+        show(LEGACY_PACKED, rows[LEGACY_PACKED])
+        print("legacy packed session data present; not an active target")
+        return 1
+    if not total["count"]:
+        print("empty target; no build was measured")
+        return 1
+    logical = total["logical"] <= limit
+    allocated = total["allocated"] <= limit
+    print(f"budget {limit} bytes: logical {'WITHIN' if logical else 'OVER'}; "
+          f"allocated {'WITHIN' if allocated else 'OVER'}")
+    if floor["logical"] > limit:
+        print("live session data alone exceeds the logical budget")
+    print("Allocated bytes sum per-inode blocks; APFS clones can share extents.")
+    return int(not (logical and allocated))
 
 
 def print_kinds(root):
@@ -372,6 +451,14 @@ def print_names(root):
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "kinds":
         print_kinds(arguments[1])
+    elif len(arguments) in (2, 3) and arguments[0] == "budget":
+        limit = LIVE_LIMIT
+        if len(arguments) == 3:
+            argument = arguments[2]
+            if not argument.isascii() or not argument.isdecimal() or len(argument) > 20 or int(argument) == 0:
+                sys.exit("budget limit must be a positive decimal byte count")
+            limit = int(argument)
+        return print_budget(arguments[1], limit)
     elif len(arguments) == 2 and arguments[0] == "storage":
         print_storage(arguments[1])
     elif len(arguments) == 2 and arguments[0] == "compressible":
@@ -385,4 +472,4 @@ def main(arguments):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

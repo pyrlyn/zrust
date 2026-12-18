@@ -154,3 +154,39 @@ framework inputs. Custom linker scripts and extra linker flags are outside
 this layout. The launcher needs its original installation and target paths.
 For rollback, return to the previous flags and target. No session packing,
 restoration, cache pruning or separate artifact store is involved.
+
+## Checking a live budget
+
+After a clean build and again after the edit/revert sequence, run the
+read-only budget report on the complete, idle target:
+
+```sh
+mise run target-size -- budget "$CARGO_TARGET_DIR"
+```
+
+It defaults to 200,000,000 bytes; pass a final decimal byte count to use a
+different limit. It reports logical bytes and allocated file blocks
+separately, counting hard links once. It exits nonzero if either exceeds
+the limit, if the directory is empty, or if it detects the old T24 packed
+session payloads. This is a storage check, not a rebuild, debug or test
+acceptance result. Run it only with no build writing to the directory.
+APFS clone extents can be shared, so file-block sums are not exact
+exclusive disk usage.
+
+The live-session subtotal includes rustc's dependency graphs, query
+caches and work-product indexes, without counting the referenced objects
+again in the subtotal. It tells you whether changes *outside* the current
+session representation could be sufficient. On the measured
+[T54 compact Tokio target](perf/t54/results.md), the nine dependency graphs
+alone occupied 227,227,964 logical bytes after the final revert. This
+already rules out 200 MB for that layout, even if all other live files
+were removed. It is not a lower bound for a different rustc
+representation. The compact layout was 260.21 MB cold and 549.90 MB after
+the first revert (logical medians). Do not add savings from the shared
+libtest and compact layouts: they are alternatives.
+
+If you used the old #51 packing prototype, restore with the original
+`scripts/zrust_sessions.py` at [`e09e65c`](https://github.com/pyrlyn/zrust/commit/e09e65cbd488e3c21f36514baf7370c78c555bdb)
+before using that target with any current ZRust, Cargo or rustc. That
+prototype remains historical. Packing and cache materialization belong
+to Cargo Slim and are not part of this build or budget.
