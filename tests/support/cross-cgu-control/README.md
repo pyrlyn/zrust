@@ -4,7 +4,10 @@ This small deterministic fixture verifies that stock rustc's default local ThinL
 actually crosses two codegen units, with no change to the answer. It is not a compiler speed benchmark or proof
 that ZRust implements local or whole-program LTO.
 
-Run on Apple Silicon macOS with Apple's `nm` and `otool` and the pinned stock compiler:
+The standard macOS ARM64 CI job runs the ordinary control and its gate unittest after installing the
+pinned toolchain. Linux and Windows do not run the Mach-O control.
+
+Run locally on Apple Silicon macOS with Apple's `nm` and `otool` and the pinned stock compiler:
 
 ```sh
 python3 -B tests/support/cross-cgu-control/check.py \

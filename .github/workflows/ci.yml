@@ -26,6 +26,15 @@ jobs:
         with:
           version: "2026.11.14"
 
+      # This oracle checks a Mach-O relocation; Linux runs the regular suite without it.
+      - name: Stock compiler cross-CGU oracle
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        timeout-minutes: 2
+        run: |
+          python3 -B -m unittest discover -s tests/support/cross-cgu-control -p test_check.py
+          python3 -B tests/support/cross-cgu-control/check.py \
+            --rustc "$(rustup which --toolchain nightly-2026-11-24 rustc)"
+
       # A clean checkout also checks that the local CI task builds before smoke testing.
       - name: Build, test and smoke-check
         run: mise run ci
