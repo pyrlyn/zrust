@@ -138,6 +138,21 @@ fn absolute(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     return arena.dupe(u8, std.mem.span(resolved));
 }
 
+/// The program's own name: the launcher's, which the manifest's directory is named after (`<program>.jit/manifest`).
+/// A manifest that is anywhere else names the program itself.
+fn programName(manifest_path: []const u8) []const u8 {
+    const dir = std.fs.path.dirname(manifest_path) orelse return manifest_path;
+    if (dir.len <= kept_suffix.len or !std.mem.endsWith(u8, dir, kept_suffix)) return manifest_path;
+    return dir[0 .. dir.len - kept_suffix.len];
+}
+
+test "a program is named after the directory of its manifest, or after the manifest anywhere else" {
+    try std.testing.expectEqualStrings("/t/debug/hello", programName("/t/debug/hello.jit/manifest"));
+    try std.testing.expectEqualStrings("./manifest", programName("./manifest"));
+    try std.testing.expectEqualStrings("manifest", programName("manifest"));
+    try std.testing.expectEqualStrings("a/manifest", programName("a/manifest"));
+}
+
 /// The arguments, with each `@file` replaced by the arguments the file holds, one per line as rustc writes them.
 fn expand(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -367,9 +382,7 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
         };
     }
 
-    // The program's own name is the launcher's, which the manifest's directory is named after.
-    const dir = std.fs.path.dirname(manifest_path) orelse manifest_path;
-    const name = dir[0 .. dir.len - kept_suffix.len];
+    const name = programName(manifest_path);
     const argv = try arena.allocSentinel(?[*:0]const u8, program_args.len + 1, null);
     argv[0] = try arena.dupeSentinel(u8, name, 0);
     for (program_args, 1..) |arg, n| argv[n] = try arena.dupeSentinel(u8, arg, 0);
