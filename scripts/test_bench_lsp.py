@@ -61,6 +61,16 @@ class EditorBenchmark(unittest.TestCase):
         for path in (CONFIG["body"][0], CONFIG["api"]):
             self.assertEqual((self.root / path).read_bytes(), (snapshot / path).read_bytes())
 
+    def test_hir_ty_api_edit_is_in_the_library_root(self):
+        snapshot = self.root / "snapshot"
+        library = "crates/hir-ty/src/lib.rs"
+        for path in (CONFIG["body"][0], CONFIG["api"], library):
+            (snapshot / path).parent.mkdir(parents=True)
+            (snapshot / path).write_text(CONFIG["body"][1])
+        (self.root / library).parent.mkdir(parents=True)
+        self.assertEqual(edit(self.root, snapshot, "hir-ty-api", 3), "")
+        self.assertIn("pub const ZRUST_API: usize = 3;", (self.root / library).read_text())
+
     def test_a_private_edit_keeps_the_length_and_one_with_a_line_moves_the_rest(self):
         path, old, _ = CONFIG["private"]
         original = CONFIG["private_line"][0] + old + "\n"

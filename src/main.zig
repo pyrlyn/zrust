@@ -318,6 +318,9 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
         try cargo.frontendArgs(arena, init.io, chosen, &environ, environ.get(incremental.size_file_env)),
     });
     const shown = try std.mem.join(arena, " ", rustc);
+    if (dev and options.replace) {
+        if (try @import("cargo_reuse.zig").run(init, chosen, argv, &environ)) |status| return status;
+    }
 
     if (options.replace and std.process.can_replace) {
         const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &environ });
