@@ -55,6 +55,12 @@ class CoverageFixtures(unittest.TestCase):
             process = subprocess.run(command, input=NATIVE + PREFIX + line, text=True, capture_output=True)
             self.assertEqual(process.returncode, 1, line)
 
+    def test_object_cache_line_is_no_unit(self):
+        command = [sys.executable, zjit_coverage.__file__, "--min-coverage", "100"]
+        log = NATIVE + "zrust-codegen: object cache: 3 hits, 1 misses\n"
+        process = subprocess.run(command, input=log, text=True, capture_output=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+
     def test_duplicate_and_inconsistent_numbering(self):
         for malformed in (detail(1, 2, ATOMIC) + detail(1, 2, CAST),
                           detail(1, 2, ATOMIC) + detail(2, 3, CAST), detail(1, 0, ATOMIC)):
