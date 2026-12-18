@@ -84,6 +84,16 @@ derive = { path = "derive" }
         (root / "Cargo.lock").write_bytes(Path(__file__).with_name("tokio.lock").read_bytes())
 
 
+def breakpoint(root: Path):
+    """Resolve the executable value line after the fixture has added its modules."""
+    source = root / "src/main.rs"
+    lines = [number for number, line in enumerate(source.read_text().splitlines(), 1)
+             if line.strip().startswith("x.wrapping_add(")]
+    if len(lines) != 1:
+        raise ValueError(f"{source}: expected exactly one fixture value expression")
+    return source.name, lines[0], None
+
+
 def sequence(root, case):
     src = root / "src/main.rs"
     original = src.read_text()
