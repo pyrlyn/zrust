@@ -29,7 +29,8 @@ fingerprints, proc macros, and build scripts with what they printed and wrote.
 - Loose `.rcgu.o` files are left out. The rlib beside them has the same objects and debug information.
 
 Cargo runs with content fingerprints (`build.fingerprint = "content"`), since a new checkout has new modification
-times. A crate whose source changed after `prepare` is compiled again, and so is what depends on it.
+times. Cargo schedules a crate whose source changed after `prepare` and what depends on it.
+The native wrapper can [restore a dependent](ZJIT.md#reusing-a-dependent-in-strict-debug) when its inputs still match.
 
 ## The key
 

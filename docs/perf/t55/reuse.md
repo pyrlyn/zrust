@@ -1,0 +1,85 @@
+# T55.1. Reusing strict debug dependents
+
+The 50-library workspace reached its first checked answer in **0.757 s median, 1.000 s p95** after a body edit
+with an empty target and a prepared set. The 800-library comparison, the 200-library chain and rust-analyzer
+remain unmeasured. There is **no result for the under-3 s p95 goal**.
+
+## Ten paired rounds
+
+Apple M3 Max, macOS 27.0.1, load average 7.0 to 23.1. A runs first in odd rounds, B in even rounds. Seconds
+from starting the build through the first checked program exit. The p95 is the slowest observation of ten.
+[100 raw observations](reuse-50.csv) and [summary](reuse-50-summary.csv).
+
+| Wide 50 + app | A p50 / p95 | B p50 / p95 | rustc A → B | Store bytes A → B |
+| --- | ---: | ---: | ---: | ---: |
+| Body, in place | 1.093 / 1.205 | 0.550 / 0.636 | 40 → 1 | 0 → 0 |
+| Body, empty target with set | 1.480 / 2.138 | 0.757 / 1.000 | 40 → 2 | 43,670,717 → 87,096,208 |
+| API, in place | 1.065 / 1.180 | 1.407 / 1.472 | 40 → 40 | 0 → 0 |
+| API, empty target with set | 1.515 / 1.707 | 1.914 / 2.180 | 40 → 40 | 43,670,717 → 87,096,208 |
+| Sources only, empty target without set | 1.927 / 2.275 | 2.245 / 2.425 | 51 → 51 | 0 → 0 |
+
+The median body edit saves about half the time. Cargo still schedules 40 units. In place, only c0 compiles.
+The prepared set excludes the app package, so that row compiles c0 and app. The API edit adds a public constant
+used by the edited function. It recompiles all affected units. The API and cold medians **regress** by 0.32 to
+0.40 s. This patch adds a wrapper process on misses, hashes inputs and outputs, and waits for successful dependency
+publication before accepting a hit. The measurements do not separate those costs.
+
+Store bytes are logical file lengths in the prepared set. The set keeps both names of files hard-linked in the
+target. This almost doubles the bytes it checks. The raw target size counts each inode once and includes local
+reuse data. Sources-only builds use a fresh checkout and no saved project artifacts or object cache. They keep
+the installed toolchain and the OS page cache.
+
+Each row checks four launches against the independent calculation from the growth fixture. Only the first launch
+counts toward total time. The raw answer column records the checked value. For example, round one prints
+`m0 133224` from sources, `m0 133146` after the body edit and `m0 133107` after the API edit. Every A/B pair
+agrees. A shell counter behind the driver counts live crate compilations. Cargo's progress messages and replayed
+diagnostics cannot increment it. Both installations omit the LLVM provider. All five reported LLVM counters are
+zero in every row. There is no separate ORC counter. Both native runners link only libSystem, and the candidate
+has no undefined LLVM or ORC symbol.
+
+## Reproduction
+
+- Main after [#116](https://github.com/pyrlyn/zrust/pull/116) was `de289ac14c9ed027808b332f5b30901c631ead0a`.
+- A (`current`) was [#117](https://github.com/pyrlyn/zrust/pull/117) at `4a4e83f2e6fbc54f618742d91cad82904a844d0e`.
+- B (`jit`) was `fced9ee0e2fbe85f78a01f5007fd1ffb87b37507`. The measured harness is
+  `91506949f38e3fa5bb20bf217800b5cbc0ec7466`. Both builds use strict native debug with the same pinned tools.
+  ReleaseFast builds the compiler itself.
+
+Build A first and retain its installation at `.zig-cache/before` in the candidate checkout. Build B there and run
+the harness. Use a new output directory for each series.
+
+```sh
+mise install
+mise run build -- -Doptimize=ReleaseFast -j4
+# Preserve A before building B.
+cp -R zig-out .zig-cache/before
+# At the candidate revision with the benchmark harness
+mise run build -- -Doptimize=ReleaseFast -j4
+mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab50 --shape wide:50 --rounds 10
+otool -L .zig-cache/ab50/{native,base}/bin/zrust-jit
+nm -u .zig-cache/ab50/native/bin/zrust-jit
+mise run test-reuse
+mise run test-frontend-cache
+mise run test-bench-cargo
+mise run build -- -Doptimize=ReleaseFast test-driver test-reuse test-generics-list test-cargo-sets test-cargo-jit -j3 --summary all
+```
+
+[Regression output](reuse-checks.txt) includes a read-only descriptor for the second metadata write. The real
+emitter exits before its metadata notification. Through Cargo the failed build starts only c0, leaves no interface
+record and succeeds on retry. For the T52 case the test checks that the interface hash is identical, the list bytes
+differ, and the dependent and program both compile again. It also checks the warning on restored builds and an
+incremental edit of the restored library.
+
+## Outstanding work
+
+Free disk space on the shared machine fell from 6.4 to 4.0 GiB during this run. The
+[earlier rust-analyzer results](../t52/results.md) alone use about 3 GB for one target and 1 GB for one prepared
+set. The larger series were deferred. The following commands are unrun. The rust-analyzer mode uses the pinned
+`ab4c80c6aaef780c7f046b53bf5ecb54be4715ea` checkout and the existing editor probe. The private variance edit
+preserves behaviour, so a valid LSP answer alone cannot distinguish it from the unedited implementation.
+
+```sh
+mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab800 --shape wide:800 --rounds 10
+mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab200 --shape deep:200 --rounds 10
+mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab-ra --checkout "$RA" --rounds 10
+```
