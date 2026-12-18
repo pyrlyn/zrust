@@ -502,7 +502,7 @@ def main() -> int:
                 f"| {megabytes(peak)} | {percent(peak, base_peak)} | {megabytes(final)} |"
             )
     log(f"results in {csv_path}")
-    return 0
+    return int(any(row["build_rc"] or row["tests_failed"] or row["binaries_timed_out"] for row in rows))
 
 
 if __name__ == "__main__":

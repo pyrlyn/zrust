@@ -206,7 +206,7 @@ def main() -> int:
             cache = f"{last['cache_hits']:,} / {last['cache_misses']:,}" if last["cache_hits"] or last["cache_misses"] else "—"
             print(f"| {VARIANTS[name]['label']} | {step} | {wall:.1f} | {cpu:.1f} | {reused} | {cache} |")
     base.log(f"results in {csv_path}")
-    return 0
+    return int(any(row["build_rc"] for row in rows))
 
 
 if __name__ == "__main__":
