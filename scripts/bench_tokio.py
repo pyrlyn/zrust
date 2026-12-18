@@ -375,17 +375,25 @@ def run_tests(binaries: list[Path], tokio: Path, target: Path, log_path: Path) -
                 continue
             output.write(f"=== {executable}\n")
             output.flush()
+            returncode = 0
             try:
                 result = subprocess.run([executable], cwd=cwd, env=env, text=True, capture_output=True, timeout=TEST_BINARY_TIMEOUT_S, shell=False)
+                returncode = result.returncode
                 text = result.stdout + result.stderr
             except subprocess.TimeoutExpired as expired:
                 timed_out.append(executable.name)
                 text = (expired.stdout or b"").decode(errors="replace") if isinstance(expired.stdout, bytes) else (expired.stdout or "")
                 text += "\n=== timed out\n"
             output.write(text)
+            binary_failures = 0
             for match in re.finditer(r"test result: \w+\. (\d+) passed; (\d+) failed", text):
                 passed += int(match.group(1))
-                failed += int(match.group(2))
+                binary_failures += int(match.group(2))
+            if returncode and not binary_failures:
+                # A crash before the libtest summary is still a failed test execution.
+                binary_failures = 1
+                output.write(f"\n=== executable exited {returncode} without reported test failures\n")
+            failed += binary_failures
     return passed, failed, timed_out
 
 
