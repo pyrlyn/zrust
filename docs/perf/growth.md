@@ -7,6 +7,8 @@ tags:
 
 # How builds grow with the number of crates
 
+For the opt-in direct-dependent prototype, see [T58 measurements and limitations](t58/results.md).
+
 Run on Apple Silicon with nothing else that loads the machine.
 
 ```sh
