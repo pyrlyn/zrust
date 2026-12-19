@@ -1,0 +1,91 @@
+"""Package a native distribution and relocate the LLVM runtime from its build prefix."""
+import hashlib
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def package(version, triple, built, out):
+    mac = triple == "aarch64-apple-darwin"
+    expected = ("Darwin", "arm64") if mac else ("Linux", "x86_64")
+    if triple not in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu") or expected != (platform.system(), platform.machine()):
+        raise ValueError("package on the matching native runner")
+    prefix = Path(command("llvm-config", "--prefix")).resolve()
+    llvm_dir = Path(command("llvm-config", "--libdir")).resolve()
+    name = f"zrust-v{version}-{triple}"
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp) / name
+        shutil.copytree(built / "bin", root / "bin")
+        shutil.copytree(built / "lib", root / "lib")
+        lib = root / "lib"
+        backend = next(lib.glob("libzrust_codegen_llvm.*"))
+        seen = {}
+        def relocate(source, dest):
+            old = seen.setdefault(dest.name, source.resolve())
+            if old != source.resolve():
+                raise ValueError(f"conflicting runtime dependency: {dest.name}")
+            if dest != backend and dest.exists():
+                return
+            if dest != backend:
+                shutil.copy2(source, dest)
+            if mac:
+                deps = command("otool", "-L", source).splitlines()[1:]
+                for line in deps:
+                    dep = line.strip().split(" (", 1)[0]
+                    if Path(dep).name == source.name:
+                        continue  # Mach-O dylib install ID, not a dependency.
+                    candidate = llvm_dir / Path(dep).name if dep.startswith("@") else Path(dep)
+                    if dep.startswith(("/usr/lib/", "/System/Library/")):
+                        continue
+                    if not candidate.is_file() or not candidate.resolve().is_relative_to(prefix):
+                        raise ValueError(f"unresolved runtime dependency: {dep}")
+                    replacement = lib / Path(dep).name
+                    if replacement != dest:
+                        relocate(candidate, replacement)
+                    subprocess.run(["install_name_tool", "-change", dep, f"@loader_path/{replacement.name}", dest], check=True)
+                subprocess.run(["codesign", "--force", "--sign", "-", dest], check=True)
+            else:
+                deps = command("ldd", source).splitlines()
+                for line in deps:
+                    if "not found" in line:
+                        raise ValueError(line.strip())
+                    match = re.search(r"^\s*(\S+) => (\/\S+)", line)
+                    if not match:
+                        continue
+                    soname, location = match.groups()
+                    candidate = Path(location).resolve()
+                    if candidate.is_relative_to(prefix):
+                        relocate(candidate, lib / soname)
+                    elif not candidate.is_relative_to("/usr/lib") and not candidate.is_relative_to("/lib") and not candidate.is_relative_to("/lib64"):
+                        raise ValueError(f"unexpected runtime dependency: {candidate}")
+                subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", dest], check=True)
+
+        relocate(built / "lib" / backend.name, backend)
+        shutil.copyfile("LICENSE", root / "LICENSE")
+        notices = prefix / "share" / "licenses"
+        if notices.is_dir():
+            shutil.copytree(notices, root / "THIRD_PARTY_LICENSES")
+        out.mkdir(parents=True, exist_ok=True)
+        archive = out / (name + ".tar.gz")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(root, arcname=name)
+        with archive.open("rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        archive.with_suffix(".gz.sha256").write_text(f"{checksum}  {archive.name}\n")
+        return archive
+
+
+if __name__ == "__main__":
+    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", sys.argv[1]):
+        raise SystemExit("invalid stable version")
+    package(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
