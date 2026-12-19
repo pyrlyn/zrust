@@ -152,6 +152,25 @@ impl CodegenBackend for ZrustBackend {
                 opt_level_name(tcx.sess.opts.optimize)
             );
         }
+        if is_set(ZRMIR_ONLY_ENV) && is_set("ZRUST_RUN_MIR") {
+            // Stay inside the dump-only link guard. No object paths, helpers or codegen subprocess.
+            let start = std::time::Instant::now();
+            let [unit] = tcx.collect_and_partition_mono_items(()).codegen_units else {
+                tcx.dcx()
+                    .fatal("zrust-run-mir needs exactly one codegen unit");
+            };
+            let (module, exit) = rustc_public::rustc_internal::run(tcx, || {
+                encode::for_runner(tcx, unit, self.target_cpu(tcx.sess))
+            })
+            .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+            let (bytes, _) = to_bytes(tcx, module);
+            let mut out = std::io::stdout().lock();
+            out.write_all(&start.elapsed().as_nanos().to_le_bytes())
+                .and_then(|_| out.write_all(&exit.unwrap_or(u32::MAX).to_le_bytes()))
+                .and_then(|_| out.write_all(&bytes))
+                .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+            return dump_only();
+        }
         let backend = codegen_backend(tcx.sess);
 
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
@@ -405,7 +424,7 @@ impl CodegenBackend for ZrustBackend {
                 warning.note(format!("wrote {}", zrmir.display()));
             }
             warning.emit();
-            return Box::new(Compiled { modules: CompiledModules { modules: Vec::new(), allocator_module: None }, identity: None });
+            return dump_only();
         }
 
         let mut compiled = CompiledModules { modules: Vec::with_capacity(units.len()), allocator_module: None };
@@ -516,6 +535,16 @@ fn remove_stale_objects(sess: &Session, outputs: &OutputFilenames, crate_name: &
             sess.dcx().warn(format!("zrust: cannot look for object files of earlier compilations in {}: {error}", directory.display()));
         }
     }
+}
+
+fn dump_only() -> Box<dyn Any> {
+    Box::new(Compiled {
+        modules: CompiledModules {
+            modules: Vec::new(),
+            allocator_module: None,
+        },
+        identity: None,
+    })
 }
 
 /// What `codegen_crate` hands to `join_codegen`. Not a bare `CompiledModules`: rustc takes that for the result of a
