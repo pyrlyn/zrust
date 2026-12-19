@@ -12,7 +12,7 @@ const toolchain = @import("build_options").rust_toolchain;
 const usage =
     "usage: zrust-run-mir [--trace] [--no-jit] [--threshold=N] FILE.rs\n" ++
     "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION\n" ++
-    "       [--native=parser::is_rust_whitespace|core-char] (library only)\n" ++
+    "       [--native=parser::is_rust_whitespace|core-char [--adapter-cache=PRIVATE_DIR]]\n" ++
     "       Library mode writes a byte per Unicode scalar in ascending order.\n";
 
 pub fn main(init: std.process.Init) !u8 {
@@ -38,6 +38,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     var package: ?[]const u8 = null;
     var root: ?[]const u8 = null;
     var native: ?[]const u8 = null;
+    var adapter_cache: ?[]const u8 = null;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--trace")) {
             options.trace = true;
@@ -55,6 +56,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         } else if (cli.namedValue(arg, "--native")) |v| {
             if (native != null) return error.Usage;
             native = v;
+        } else if (cli.namedValue(arg, "--adapter-cache")) |v| {
+            if (adapter_cache != null or v.len == 0) return error.Usage;
+            adapter_cache = v;
         } else if (cli.namedValue(arg, "--threshold")) |v| {
             options.threshold = std.fmt.parseInt(u64, v, 10) catch return error.Usage;
             if (options.threshold == 0) return error.Usage;
@@ -66,6 +70,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
             file = try std.Io.Dir.cwd().realPathFileAlloc(init.io, arg, arena);
         } else return error.Usage;
     }
+    if (adapter_cache != null and native == null) return error.Usage;
     const bin = std.fs.path.dirname(try std.process.executablePathAlloc(init.io, arena)) orelse return error.MissingBin;
     const shim = try std.fs.path.resolve(arena, &.{ bin, "..", "lib", "libzrust_shim.dylib" });
     var env = try init.environ_map.clone(arena);
@@ -84,7 +89,11 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         "-Clinker=/dev/null",
     };
     const mode = if (native) |v| try imports.Mode.parse(v) else null;
-    const rustc = try driver.pinnedRustc(init, arena);
+    var rustc = try driver.pinnedRustc(init, arena);
+    if (native != null and rustc.len == 1 and !std.fs.path.isAbsolute(rustc[0]) and std.mem.indexOfScalar(u8, rustc[0], '/') != null) {
+        const path = try std.Io.Dir.cwd().realPathFileAlloc(init.io, rustc[0], arena);
+        rustc = try arena.dupe([]const u8, &.{path});
+    }
     const argv = if (file) |source| blk: {
         if (manifest != null or package != null or root != null or native != null) return error.Usage;
         break :blk try std.mem.concat(arena, []const u8, &.{
@@ -100,9 +109,12 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         try env.put("CARGO_TARGET_DIR", dir);
         try env.put("CARGO_BUILD_BUILD_DIR", dir);
         try env.put("CARGO_INCREMENTAL", "0");
+        if (adapter_cache != null) try env.put("CARGO_BUILD_FINGERPRINT", "content");
         if (rustc.len == 1) try env.put("RUSTC", rustc[0]) else _ = env.swapRemove("RUSTC");
         break :blk try std.mem.concat(arena, []const u8, &.{
             &.{ "rustup", "run", toolchain, "cargo", "rustc", "--offline", "--locked", "--lib", "--target=" ++ target, path_arg, package orelse return error.Usage },
+            // A same-size edit can preserve mtime. Get current Cargo inputs even in that case.
+            if (adapter_cache != null) &.{"-Zchecksum-freshness"} else &.{},
             if (options.trace) &.{"--timings"} else &.{},
             if (native != null) &.{"--message-format=json-render-diagnostics"} else &.{},
             &.{ "--", "-Zinline-mir=no" },
@@ -115,7 +127,11 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     if (child.term.exited != 0) return child.term.exited;
 
     // Private shim envelope. The unit itself still uses the checked binary ZRMIR codec.
-    var bindings: imports.Bindings = .{ .messages = child.stdout, .rustc = rustc };
+    var bindings: imports.Bindings = .{
+        .messages = child.stdout,
+        .rustc = rustc,
+        .cache = if (adapter_cache) |path| .{ .path = path, .env = init.environ_map, .shim = shim } else null,
+    };
     const dump = if (root != null) blk: {
         if (!std.mem.endsWith(u8, child.stdout, "\n")) return error.MissingMir;
         const line = if (mode) |m| try bindings.parse(arena, m) else child.stdout[0 .. child.stdout.len - 1];

@@ -1,8 +1,10 @@
 """Exercise the installed runner with the stock compiler as the exit-status oracle."""
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import backend_audit
@@ -143,23 +145,24 @@ class Mir(unittest.TestCase):
         self.assertFalse(backend_audit.read(run.stderr.splitlines()))
         self.assertEqual(list(self.root.iterdir()), [spy])
 
-    def library(self, src, parser=None):
-        (self.root / "Cargo.toml").write_text(
-            '[package]\nname="probe"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
+    def library(self, src, parser=None, leaf=None):
+        def package(folder, name, source, dep=None):
+            folder.mkdir(exist_ok=True)
+            manifest = f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n'
+            if dep:
+                manifest += f'[dependencies]\n{dep} = {{ path = "{dep}" }}\n'
+            (folder / "Cargo.toml").write_text(manifest)
+            (folder / "lib.rs").write_text(source)
+
+        package(self.root, "probe", src, "parser" if parser is not None else None)
         if parser is not None:
-            dep = self.root / "parser"
-            dep.mkdir()
-            (dep / "Cargo.toml").write_text(
-                '[package]\nname="parser"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
-            (dep / "lib.rs").write_text(parser)
-            with (self.root / "Cargo.toml").open("a") as manifest:
-                manifest.write('[dependencies]\nparser = { path = "parser" }\n')
-        lib = self.root / "lib.rs"
-        lib.write_text(src)
+            package(self.root / "parser", "parser", parser, "leaf" if leaf is not None else None)
+        if leaf is not None:
+            package(self.root / "parser/leaf", "leaf", leaf)
         self.env["RUSTC"] = RUSTC
         lock = self.invoke(Path(RUSTC).with_name("cargo"), "generate-lockfile", "--offline")
         self.assertEqual(lock.returncode, 0, lock.stderr)
-        return lib
+        return self.root / "lib.rs"
 
     def predicate(self, root, *args):
         return subprocess.run([RUNNER, "--trace", "--manifest-path=Cargo.toml", "--package=probe",
@@ -271,6 +274,8 @@ class Mir(unittest.TestCase):
         for name, args, reason in [
             ("check", [], "expected a local non-generic function"),
             ("check", [flag, flag], "usage:"),
+            ("check", ["--adapter-cache=cache"], "usage:"),
+            ("check", [flag, "--adapter-cache=cache", "--adapter-cache=other"], "usage:"),
             ("check", ["--native=parser::other"], "UnknownNativeImport"),
             ("check", ["--native=core-char"], "unsupported native import"),
             ("extra", [flag], "unsupported native import"),
@@ -294,6 +299,123 @@ class Mir(unittest.TestCase):
                 self.assertIn(b"safe non-generic Rust fn(char) -> bool", run.stderr)
                 self.assertFalse(run.stdout or events(run.stderr.decode()))
 
+    def test_adapter_cache_tracks_dependencies_across_processes(self):
+        parser = "pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) || c == 'a' }"
+        caller = "pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }"
+        lib = self.library(caller, parser, "pub fn accept(c: char) -> bool { c == 'b' }")
+        # Count actual adapter compilations independently of the runner's trace.
+        log = self.root / "compiles"
+        log.touch()
+        spy = self.root / "observe"
+        spy.write_text('#!/bin/sh\nset -eu\nfor arg do\n'
+                       f'  if [ "$arg" = --crate-name=zrust_mir_adapter ]; then echo build >> "{log}"; fi\n'
+                       f'done\nexec "{RUSTC}" "$@"\n')
+        spy.chmod(0o700)
+        self.env["ZRUST_RUSTC"] = str(spy)
+        cache = self.root / "cache"
+        flags = ["--no-jit", "--native=parser::is_rust_whitespace", f"--adapter-cache={cache}"]
+
+        def sweep(letters, hit):
+            before = log.read_bytes()
+            run = self.predicate("check", *flags)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual((len(run.stdout), sum(run.stdout)), (0x110000 - 0x800, len(letters)))
+            self.assertTrue(all(run.stdout[ord(c)] == 1 for c in letters))
+            bound = dict(events(run.stderr.decode()))["native_bound"]
+            self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
+            self.assertEqual(bound["build_ns"] == 0, hit)
+            self.assertGreaterEqual(bound["cache_lookup_ns"], 0)
+            self.assertGreaterEqual(bound["cache_store_ns"], 0)
+            self.assertEqual(log.read_bytes(), before if hit else before + b"build\n")
+
+        sweep("ab", False)
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        first, = cache.glob("*.zma")
+        self.assertTrue(first.is_file() and not first.is_symlink())
+        sweep("ab", True)
+        lib.write_text("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) || c == 'x' }")
+        sweep("abx", True)
+        dep = self.root / "parser/lib.rs"
+        original = dep.stat()
+        dep.write_text(parser.replace("'a'", "'d'"))
+        os.utime(dep, ns=(original.st_atime_ns, original.st_mtime_ns))
+        sweep("bdx", False)
+        previous = set(cache.glob("*.zma"))
+        (self.root / "parser/leaf/lib.rs").write_text("pub fn accept(c: char) -> bool { c == 'e' }")
+        sweep("dex", False)
+        current, = set(cache.glob("*.zma")) - previous
+        valid = current.read_bytes()
+        for damage in (first.read_bytes(), valid[:8], valid[:-1] + bytes([valid[-1] ^ 1])):
+            current.write_bytes(damage)
+            sweep("dex", False)
+            sweep("dex", True)
+
+        # The compiler executable can change in place without changing its version output.
+        spy.write_text(spy.read_text() + "# replacement wrapper\n")
+        sweep("dex", False)
+        sweep("dex", True)
+
+        # A warm entry must never bypass a fresh check of the import's signature.
+        before = log.read_bytes()
+        dep.write_text("#[track_caller]\n" + dep.read_text())
+        bad = self.predicate("check", *flags)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b"safe non-generic Rust fn(char) -> bool", bad.stderr)
+        self.assertFalse(bad.stdout or events(bad.stderr.decode()))
+        self.assertEqual(log.read_bytes(), before)
+
+    def test_adapter_cache_refuses_untracked_native_archive(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }", parser="""
+            #[link(name = "untracked_t64", kind = "static", modifiers = "-bundle")]
+            unsafe extern "C" {}
+            pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }
+        """)
+        run = self.predicate("check", "--native=parser::is_rust_whitespace", "--adapter-cache=cache")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"UntrackedNativeLink", run.stderr)
+        self.assertFalse(run.stdout or list(self.root.glob("cache/*.zma")))
+
+    def test_adapter_cache_private_directory_and_concurrent_publish(self):
+        self.library("pub fn check(c: char) -> bool { c.is_lowercase() || c.is_uppercase() }")
+        native = "--native=core-char"
+        cache = self.root / "cache"
+        real = self.root / "private"
+        real.mkdir(mode=0o700)
+        cache.symlink_to(real, target_is_directory=True)
+        for path in (cache, real):
+            if path == real:
+                real.chmod(0o755)
+            run = self.predicate("check", native, f"--adapter-cache={path}")
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"UnsafeAdapterCache", run.stderr)
+            self.assertFalse(run.stdout)
+            self.assertNotIn("native_bound", dict(events(run.stderr.decode())))
+        self.assertFalse(list(real.iterdir()))
+        cache.unlink()
+        uncached = self.predicate("check", native)
+        self.assertEqual(uncached.returncode, 0, uncached.stderr)
+        self.assertFalse(cache.exists())
+
+        def launch():
+            run = self.predicate("check", native, f"--adapter-cache={cache}")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(run.stdout == uncached.stdout)
+            return dict(events(run.stderr.decode()))["native_bound"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writers = [pool.submit(launch) for _ in range(2)]
+            self.assertGreaterEqual(sum(w.result()["cache_stored"] for w in writers), 1)
+        entry, = cache.glob("*.zma")
+        self.assertEqual(launch()["cache_hit"], 1)
+
+        # Even an intact entry outside the store must not be followed or overwritten.
+        backup = entry.rename(self.root / "outside")
+        original = backup.read_bytes()
+        entry.symlink_to(backup)
+        self.assertEqual(launch()["cache_stored"], 1)
+        self.assertFalse(entry.is_symlink())
+        self.assertTrue(backup.read_bytes() == original)
+
     def test_stale_dependency_stops_before_binding(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      parser="pub fn is_rust_whitespace(_: char) -> bool { true }")
@@ -312,11 +434,12 @@ class Mir(unittest.TestCase):
     def test_native_requires_a_real_archive_reference(self):
         self.library("pub fn check(c: char) -> bool { !parser::is_rust_whitespace(c) }",
                      parser="#[inline(always)] pub fn is_rust_whitespace(_: char) -> bool { true }")
-        run = self.predicate("check", "--native=parser::is_rust_whitespace")
-        self.assertNotEqual(run.returncode, 0)
-        self.assertIn(b"MissingNativeReference", run.stderr)
-        self.assertFalse(run.stdout)
-        self.assertEqual([name for name, _ in events(run.stderr.decode())], ["frontend_done", "prepared"])
+        for extra in ([], ["--adapter-cache=cache"]):
+            run = self.predicate("check", "--native=parser::is_rust_whitespace", *extra)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"MissingNativeReference", run.stderr)
+            self.assertFalse(run.stdout or list(self.root.glob("cache/*.zma")))
+            self.assertEqual([name for name, _ in events(run.stderr.decode())], ["frontend_done", "prepared"])
 
 
 if __name__ == "__main__":
