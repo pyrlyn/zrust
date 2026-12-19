@@ -288,6 +288,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addNamelessStreamTest(b, shim));
     test_step.dependOn(addThreadCountTest(b, codegen));
     test_step.dependOn(addEveryFailureTest(b, codegen));
+    test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed module past the last --in", "\x05\x00\x00\x00", "zrust-codegen: invalid or duplicate module index 5 (of 2)"));
+    test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed module sent twice", "\x00\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x00", "zrust-codegen: invalid or duplicate module index 0 (of 2)"));
+    test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed stream cut inside an index", "\x01\x00", "zrust-codegen: the standard input ends before module 1 of 2"));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
@@ -2035,6 +2038,18 @@ fn addEveryFailureTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Bui
     run.addArgs(&.{ "--in", "missing-1.zrmir", "missing-2.zrmir", "--out", "1.o", "2.o" });
     run.expectStdErrMatch("zrust-codegen: cannot read missing-1.zrmir: FileNotFound");
     run.expectStdErrMatch("zrust-codegen: cannot read missing-2.zrmir: FileNotFound");
+    run.expectExitCode(1);
+    return &run.step;
+}
+
+/// Under `--stdin-indexed` each module names its place in `--in`; one that names no place, or one already sent, or a
+/// stream that ends inside an index, is refused rather than compiled into the wrong output.
+fn addIndexedStreamTest(b: *std.Build, codegen: *std.Build.Step.Compile, name: []const u8, stdin: []const u8, expect: []const u8) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName(name);
+    run.addArgs(&.{ "--stdin-indexed", "--in", "1.zrmir", "2.zrmir", "--out", "1.o", "2.o" });
+    run.setStdIn(.{ .bytes = stdin });
+    run.expectStdErrMatch(expect);
     run.expectExitCode(1);
     return &run.step;
 }
