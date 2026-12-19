@@ -9,6 +9,8 @@ driver="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 work=${2:-$(mktemp -d)}
 [ -n "${2:-}" ] || trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"
+# Cargo and the driver run from inside the workspace, so every path handed to them must not be relative.
+work=$(cd "$work" && pwd)
 cd "$work"
 rm -rf ws
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER ZRUST_CARGO_PROFILE ZRUST_DEV_UNIT ZRUST_OBJECT_CACHE
