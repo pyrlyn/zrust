@@ -266,10 +266,19 @@ pub fn build(b: *std.Build) void {
         .rustc_args = &.{ "-Zunstable-options", "-j1" },
         .expect = "--threads 1 --stdin --in ",
     }));
+    // The pinned nightly's frontend is parallel unless told otherwise, so each test names the frontend it means:
+    // a sequential one sends units in order, a parallel one sends them as they are encoded, each with its index.
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "pass ZRUST_CODEGEN_THREADS to the code generator",
+        .rustc_args = &.{ "-Zunstable-options", "--jobs-frontend", "1" },
         .threads = "3",
         .expect = "--threads 3 --stdin --in ",
+    }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "stream indexed units to the code generator from a parallel frontend",
+        .rustc_args = &.{ "-Zunstable-options", "--jobs-frontend", "2" },
+        .threads = "3",
+        .expect = "--threads 3 --stdin-indexed --in ",
     }));
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "refuse a ZRUST_CODEGEN_THREADS that is not a count",
