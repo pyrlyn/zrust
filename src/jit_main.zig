@@ -354,18 +354,39 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     const manifest = if (named == null) input else readAll(arena, manifest_path) catch return fail("cannot read the manifest '{s}'", .{manifest_path});
     if (c.setenv(manifest_env, try arena.dupeSentinel(u8, manifest_path, 0), 1) != 0) return fail("cannot set {s}", .{manifest_env});
 
-    // The dynamic libraries first, globally: what the objects call in them is found through the process.
+    // Load dynamic libraries concurrently with mapping and indexing objects/archives: `dlopen` is only needed once
+    // `resolveDynamic` runs.
+    var dylibs: std.ArrayList([:0]const u8) = .empty;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "dylib ")) continue;
-        const path = line["dylib ".len..];
-        if (c.dlopen(try arena.dupeSentinel(u8, path, 0), c.RTLD_NOW | c.RTLD_GLOBAL) == null) {
-            return fail("cannot load `{s}`: {s}", .{ path, std.mem.span(c.dlerror()) });
-        }
+        try dylibs.append(arena, try arena.dupeSentinel(u8, line["dylib ".len..], 0));
     }
+    const DylibLoad = struct {
+        paths: []const [:0]const u8,
+        failed_path: ?[:0]const u8 = null,
+        failed_err: ?[:0]const u8 = null,
+
+        fn run(state: *@This()) void {
+            for (state.paths) |path| {
+                if (c.dlopen(path, c.RTLD_NOW | c.RTLD_GLOBAL) == null) {
+                    state.failed_path = path;
+                    state.failed_err = std.mem.span(c.dlerror());
+                    return;
+                }
+            }
+        }
+    };
+    var dylib_load: DylibLoad = .{ .paths = dylibs.items };
+    const dylib_thread: ?std.Thread = if (dylibs.items.len > 0)
+        std.Thread.spawn(.{}, DylibLoad.run, .{&dylib_load}) catch null
+    else
+        null;
+    if (dylib_thread == null and dylibs.items.len > 0) dylib_load.run();
 
     var linker: native.Linker = .{ .gpa = arena };
-    const program = linkProgram(arena, &linker, manifest) catch |err| switch (err) {
+    const program = linkProgram(arena, &linker, manifest, dylib_thread, &dylib_load) catch |err| switch (err) {
+        error.DylibFailed => return fail("cannot load `{s}`: {s}", .{ dylib_load.failed_path.?, dylib_load.failed_err.? }),
         error.LinkFailed => {
             std.debug.print("zrust-jit: cannot link `{s}`:\n{s}", .{ manifest_path, linker.messages.items });
             return 1;
@@ -396,7 +417,9 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     c.exit(status);
 }
 
-fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8) !native.Program {
+fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8, dylib_thread: ?std.Thread, dylib_load: anytype) !native.Program {
+    var dylib_joined = false;
+    errdefer if (!dylib_joined) if (dylib_thread) |t| t.join();
     var inputs: std.ArrayList(native.Input) = .empty;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
@@ -407,6 +430,11 @@ fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []con
     }
     try linker.addInputs(inputs.items);
     try linker.resolveArchives(arena);
+    if (dylib_thread) |t| {
+        t.join();
+        dylib_joined = true;
+    }
+    if (dylib_load.failed_path != null) return error.DylibFailed;
     try linker.resolveDynamic();
     return linker.finish(arena);
 }
