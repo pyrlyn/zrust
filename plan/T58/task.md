@@ -28,3 +28,9 @@ Reuse unchanged dependent artifacts for a proven subset of strict debug builds. 
 3. Repeat paired measurements with external-load checks. Compare API and storage against main and preserve the 40 to 2 compilation test.
 
 [Follow-up checks and results](../../docs/perf/t58/recheck/results.md). The two-switch experiment removed the API build regression on wide:50. Review and generalization remain open.
+
+## Scaling follow-up
+
+1. Extend the existing growth and body benchmarks with a three-way rotation on larger wide and deep graphs. Include edits in a dependent with enough independently compiled code to expose a four-unit layout cost.
+2. Verify each edit with the program output, live crate names, hit counts and native counters. Compare main, reuse and reuse with compact under monitored load, preserving rejected attempts.
+3. Report paired differences, dispersion, storage and any limits on applying the smaller layout. Keep the existing PR in draft.

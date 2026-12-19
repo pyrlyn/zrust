@@ -162,6 +162,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_layout.py",
 ]
 
 [tasks.bench-lsp]
@@ -179,6 +180,10 @@ run = "python3 -B scripts/bench_growth.py"
 [tasks.test-body-reuse]
 description = "Exercise opt-in leaf reuse and invalidation on Apple Silicon"
 run = "python3 -B tests/support/body_reuse.py"
+
+[tasks.bench-layout]
+description = "Rotate main, reuse and compact on large graphs and edit dependent libraries"
+run = "python3 -B scripts/bench_layout.py"
 
 [tasks.bench-body]
 description = "Alternate a strict Cargo baseline and the leaf reuse prototype"

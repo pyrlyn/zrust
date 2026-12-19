@@ -9,10 +9,10 @@ import tempfile
 
 sys.path.insert(0, str(Path("scripts").resolve()))
 import backend_audit
+from bench_body import metadata
 from bench_growth import manifest
 
 DRIVER = Path("zig-out/bin/zrust").resolve()
-HEADER = b"rust\x00\x00\x00\x0c"
 
 
 def counter(out, compiler):
@@ -34,17 +34,6 @@ exec {shlex.quote(compiler)} "$@"
 """)
     wrapper.chmod(0o755)
     return wrapper
-
-
-def metadata(target, name):
-    path = max(target.glob(f"aarch*/debug/build/{name}/*/out/lib{name}-*.rmeta"), key=lambda p: p.stat().st_mtime_ns)
-    data = path.read_bytes()
-    archive = path.with_suffix(".rlib")
-    # Apple's archive member is a Mach-O object containing the rustc stub.
-    stub = subprocess.check_output(["ar", "-p", archive, "lib.rmeta"])
-    start = stub.index(HEADER)
-    assert data.startswith(HEADER) and len(data) >= 40 and data[24:40] == stub[start + 24:start + 40]
-    return data[24:40], path.stat().st_ino, archive.stat().st_ino
 
 
 def workspace(root, compact):
