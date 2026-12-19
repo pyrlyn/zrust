@@ -55,4 +55,7 @@ mise run build
 mise run bench-mir -- --out target/my-mir-run --rounds 8
 ```
 
+`--out` names a new directory under an existing parent only you can write to (`target/` above); the benchmark refuses
+`..`, an existing directory and a parent others can write to, as `bench-cargo` does.
+
 [End-to-end tests](../scripts/test_mir.py) compare stock Rust, interpreted and tiered results. They check a nested exit, shadowing, generic instances, overflow in both directions, a cold function, a refused ABI, the last-call compilation case and a high threshold. An ad hoc hardened copy of the runner without a JIT entitlement exercises the actual ZJIT mapping refusal. It must finish the edge case with status 57 and no native calls. The compiler observer checks both disabled executable paths, backend audit silence and an empty output directory. See the [measurement report](perf/mir-run.md) for the preparation and execution boundaries.
