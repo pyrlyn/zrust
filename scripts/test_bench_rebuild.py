@@ -1,6 +1,10 @@
+import os
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
-from bench_rebuild import crate_type, passes, summary
+from bench_rebuild import WRAPPER, crate_type, passes, summary
 from sample_areas import areas
 
 # The shape of a macOS `sample` report: a waiting main thread, then the thread rustc compiles on.
@@ -27,6 +31,22 @@ class RebuildTools(unittest.TestCase):
 
     def test_crate_type_follows_its_flag(self):
         self.assertEqual(crate_type("rustc\n--crate-name\nx\n--crate-type\nlib\n--emit=link"), "lib")
+
+    def test_wrapper_times_only_the_profiled_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper = Path(tmp, "wrapper")
+            wrapper.write_text(WRAPPER)
+            wrapper.chmod(0o700)
+
+            def args(*rustc):
+                done = subprocess.run([wrapper, "/bin/echo", *rustc], env=dict(os.environ, LIVE=tmp, PROFILE="rust_analyzer"),
+                                      capture_output=True, text=True, timeout=300, check=True)
+                return done.stdout.split()
+
+            self.assertEqual(args("--crate-name", "rust_analyzer", "--emit=link")[-1], "-Ztime-passes")
+            for other in (("--crate-name", "ide", "--emit=link"), ("--crate-name", "rust_analyzer", "--emit=dep-info,metadata"),
+                          ("--crate-name", "rust_analyzer", "-vV")):
+                self.assertNotIn("-Ztime-passes", args(*other), other)
 
     def test_summary_pairs_the_rounds(self):
         # As read back from rows.csv: strings, and an empty field where rustc printed no such pass.
