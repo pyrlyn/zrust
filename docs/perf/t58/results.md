@@ -7,7 +7,9 @@ tags:
 
 # Reusing a direct dependent after a leaf body edit
 
-**Decision on 2026-12-19.** Keep `ZRUST_BODY_REUSE=1` experimental and off by default. In the supported
+See the [follow-up on API misses and storage](recheck/results.md) for the current implementation and paired measurements.
+
+**Initial decision on 2026-12-19.** Keep `ZRUST_BODY_REUSE=1` experimental and off by default. In the supported
 fixture 38 of 40 scheduled compilations could be skipped while changing the answer. The API case still
 requires all 40 and pays for validation and recording. Its median cost rose in both series and the prepared
 store grew by 31.2 MB. External load prevents a speed claim. Do not merge as a default.

@@ -26,3 +26,5 @@ Reuse unchanged dependent artifacts for a proven subset of strict debug builds. 
 1. Check why API misses wait for the leaf and why the prepared store contains repeated output.
 2. Reject changed interfaces before waiting for all artifacts. Store one copy of each prepared output. Keep full proofs on hits and test the next body change after an API miss.
 3. Repeat paired measurements with external-load checks. Compare API and storage against main and preserve the 40 to 2 compilation test.
+
+[Follow-up checks and results](../../docs/perf/t58/recheck/results.md). The two-switch experiment removed the API build regression on wide:50. Review and generalization remain open.

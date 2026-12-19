@@ -1,0 +1,3 @@
+mode,scenario,seconds,files,bytes
+current,crates,3.659,466,43701502
+jit,crates,3.936,604,43782489

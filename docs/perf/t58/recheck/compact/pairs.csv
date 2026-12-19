@@ -1,0 +1,16 @@
+round,kept,reason
+1,1,
+2,0,other compiler
+4,0,other compiler
+6,1,
+7,0,other compiler
+9,1,
+10,0,other compiler
+12,0,sustained load
+14,0,other compiler
+16,0,sustained load
+18,1,
+19,0,other compiler
+21,1,
+22,0,sustained load
+24,1,

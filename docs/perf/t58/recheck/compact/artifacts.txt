@@ -1,0 +1,18 @@
+base/bin/zrust-codegen:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+No LLVM or ORC imports found.
+base/bin/zrust-jit:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+No LLVM or ORC imports found.
+base/bin/zrust-jit-ld:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+No LLVM or ORC imports found.
+native/bin/zrust-codegen:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+No LLVM or ORC imports found.
+native/bin/zrust-jit:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+No LLVM or ORC imports found.
+native/bin/zrust-jit-ld:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+No LLVM or ORC imports found.
