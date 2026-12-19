@@ -101,7 +101,8 @@ const Vm = struct {
                 },
                 .ret => {
                     vm.firstStep();
-                    if (depth != 0 and !vm.selected and f.entries == vm.options.threshold) vm.select(id);
+                    if (depth != 0 and !vm.selected and f.entries == vm.options.threshold and promote.eligible(vm.module, id))
+                        vm.select(id);
                     return frame[0];
                 },
             }

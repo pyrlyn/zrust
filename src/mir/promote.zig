@@ -26,7 +26,14 @@ fn directI32(m: *const s.Module, arg: s.ArgAbi) bool {
     return prim == .int and prim.int.signed and prim.int.bits == 32;
 }
 
-pub fn compile(arena: std.mem.Allocator, m: *const s.Module, id: usize, diag: *zrmir.Diagnostic) !Native {
+/// Whether `compile` could take this function, short of lowering it. The interpreter makes a single attempt, so it
+/// must not spend it on a function the signature already rules out.
+pub fn eligible(m: *const s.Module, id: usize) bool {
+    check(m, id) catch return false;
+    return true;
+}
+
+fn check(m: *const s.Module, id: usize) error{ ExpectedUnaryCInt32, UnsupportedAttributes, ExpectedLeaf }!void {
     const item = &m.functions[id];
     const kind = m.symbols[item.symbol.index()].kind.@"fn";
     const attrs = m.fn_attrs[kind.attrs.index()];
@@ -37,6 +44,13 @@ pub fn compile(arena: std.mem.Allocator, m: *const s.Module, id: usize, diag: *z
     if (attrs.link_section != null or attrs.alignment != null or attrs.target_features.len != 0)
         return error.UnsupportedAttributes;
     for (item.body.blocks) |block| if (block.terminator.kind == .call) return error.ExpectedLeaf;
+}
+
+pub fn compile(arena: std.mem.Allocator, m: *const s.Module, id: usize, diag: *zrmir.Diagnostic) !Native {
+    try check(m, id);
+    const item = &m.functions[id];
+    const kind = m.symbols[item.symbol.index()].kind.@"fn";
+    const abi = &m.fn_abis[kind.abi.index()];
 
     // body.lower uses the object module for target and symbol lookups only.
     var object = jit.object.Module.init(arena, .{ .arch = .aarch64, .format = .macho });
