@@ -56,7 +56,9 @@ gate was `wait_quiet` of T59's `scripts/bench_slots.py`, on its own branch.
 - **Comparison.** [`scripts/bench_rebuild.py`](../../../scripts/bench_rebuild.py):
   - a target of its own for each install, both built cold;
   - then 12 rounds of one body edit each, the order alternating every round;
-  - command: `python3 scripts/bench_rebuild.py --checkout <ra> --variant base=<prefix> --variant same=<prefix> --out <dir> --rounds 12`.
+  - command: `python3 scripts/bench_rebuild.py --checkout <ra> --variant base=<prefix> --variant same=<prefix> --out <dir> --rounds 12`;
+  - it writes the rows and their summary; the summary of rows written before is
+    `python3 scripts/bench_rebuild.py --summarize <rows.csv>`.
 
 ## Where the library's compilation spends its time
 
@@ -143,8 +145,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 ```
 
-Twelve alternated body edits, each install in its own target ([ab-same-file.csv](ab-same-file.csv)). Medians
-[min..max] in seconds. "Paired" is the median over the rounds of candidate minus base.
+Twelve alternated body edits, each install in its own target ([rows](ab-same-file.csv), and
+[their summary](ab-same-summary.csv) from `--summarize`, with the passes left out here). Medians [min..max] in seconds.
+"Paired" is the median over the rounds of candidate minus base.
 
 | Measure | base | candidate | paired | candidate faster |
 | --- | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
 import unittest
 
-from bench_rebuild import crate_type, passes
+from bench_rebuild import crate_type, passes, summary
 from sample_areas import areas
 
 # The shape of a macOS `sample` report: a waiting main thread, then the thread rustc compiles on.
@@ -27,6 +27,19 @@ class RebuildTools(unittest.TestCase):
 
     def test_crate_type_follows_its_flag(self):
         self.assertEqual(crate_type("rustc\n--crate-name\nx\n--crate-type\nlib\n--emit=link"), "lib")
+
+    def test_summary_pairs_the_rounds(self):
+        # As read back from rows.csv: strings, and an empty field where rustc printed no such pass.
+        rows = [dict(variant=v, step=s, index=str(i), build=str(b), lib_total=str(t), reuse="edited: reused 3 of 4")
+                for v, s, i, b, t in (("a", "cold", 0, 20.0, 3.0), ("b", "cold", 0, 19.0, 3.0),
+                                      ("a", "body", 1, 2.0, 1.0), ("b", "body", 1, 1.5, 1.2),
+                                      ("b", "body", 2, 3.5, 0.9), ("a", "body", 2, 3.0, 1.0),
+                                      ("a", "body", 3, 2.5, 1.0), ("b", "body", 3, 2.0, ""))]
+        build, total = summary(rows)
+        self.assertEqual(build, dict(measure="build", base="a", candidate="b", rounds=3, base_median=2.5, base_min=2.0,
+                                     base_max=3.0, candidate_median=2.0, candidate_min=1.5, candidate_max=3.5,
+                                     paired=-0.5, faster=2))
+        self.assertEqual((total["rounds"], total["candidate_median"], total["paired"], total["faster"]), (2, 1.05, 0.05, 1))
 
     def test_areas_count_the_compiler_thread_and_nested_areas_in_both(self):
         found, total = areas([REPORT, REPORT])
