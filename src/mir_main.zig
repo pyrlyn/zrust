@@ -4,6 +4,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const driver = @import("main.zig");
 const zrmir = @import("zrmir.zig");
+const warm = @import("mir/warm.zig");
+const program = @import("mir/program.zig");
+const dependency = @import("mir/native.zig");
+const Bytes = []const u8;
+const Timestamp = std.Io.Timestamp;
 const checked = @import("mir/checked.zig");
 const vm = @import("mir/vm.zig");
 const imports = @import("mir/imports.zig");
@@ -12,7 +17,7 @@ const target = @import("cargo.zig").target;
 const toolchain = @import("build_options").rust_toolchain;
 const usage =
     "usage: zrust-run-mir [--trace] [--no-jit] [--threshold=N] FILE.rs\n" ++
-    "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR]\n" ++
+    "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR [--warm]]\n" ++
     "       [--native=parser::is_rust_whitespace|core-char [--adapter-cache=PRIVATE_DIR]]\n" ++
     "       Library mode writes a byte per Unicode scalar in ascending order.\n";
 
@@ -41,6 +46,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     if (args.len > 1 and init.environ_map.get("ZRUST_MIR_IDENTITY") != null and
         std.mem.eql(u8, init.environ_map.get("RUSTC_WORKSPACE_WRAPPER") orelse "", exe))
         return checked.wrapper(init, args[1..], backend);
+    var reuse = false;
     var mir_cache: ?[]const u8 = null;
     var file: ?[]const u8 = null;
     var manifest: ?[]const u8 = null;
@@ -65,6 +71,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         } else if (cli.namedValue(arg, "--native")) |v| {
             if (native != null) return error.Usage;
             native = v;
+        } else if (std.mem.eql(u8, arg, "--warm")) {
+            if (reuse) return error.Usage;
+            reuse = true;
         } else if (cli.namedValue(arg, "--mir-cache")) |v| {
             if (mir_cache != null or v.len == 0) return error.Usage;
             mir_cache = v;
@@ -84,12 +93,15 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     }
     if (adapter_cache != null and native == null) return error.Usage;
     if (mir_cache != null and file != null) return error.Usage;
+    if (reuse and (mir_cache == null or (native != null and adapter_cache == null))) return error.Usage;
+    var attempt: ?warm.Attempt = null;
     var session: ?checked.Session = null;
     defer if (session) |c| c.store.close(init.io);
     var env = try init.environ_map.clone(arena);
     try env.put("ZRUST_ZRMIR_ONLY", "1");
     try env.put("ZRUST_RUN_MIR", "1");
     try env.put("ZRUST_CODEGEN", "/dev/null");
+    _ = env.swapRemove("ZRUST_MIR_WARM");
     _ = env.swapRemove("ZRUST_MIR_ROOT");
     _ = env.swapRemove("ZRUST_MIR_NATIVE");
     const flags: []const []const u8 = &.{
@@ -124,14 +136,34 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         try env.put("CARGO_INCREMENTAL", "0");
         const by_content = adapter_cache != null or mir_cache != null;
         if (by_content) try env.put("CARGO_BUILD_FINGERPRINT", "content");
-        if (mir_cache) |path| session = try checked.Session.start(init, .{ .path = path, .env = init.environ_map, .shim = shim }, rustc, &env);
+        if (mir_cache) |path| {
+            var config: dependency.Cache = .{ .path = path, .env = init.environ_map, .shim = shim };
+            if (reuse) {
+                const start = Timestamp.now(init.io, .awake);
+                attempt = try warm.Attempt.begin(init, config, rustc, cli.namedValue(path_arg, "--manifest-path").?, package orelse return error.Usage, root.?, native, adapter_cache);
+                var a = &attempt.?;
+                const ready = preflight(a, mode, adapter_cache, diag) catch |err| failed: {
+                    if (options.trace) std.debug.print("zrust-run-mir: warm miss: {s}\n", .{@errorName(err)});
+                    diag.* = .{};
+                    break :failed null;
+                };
+                if (ready) |hit| {
+                    a.lookup_ns = start.durationTo(hit.frontend_done).toNanoseconds();
+                    hit.traceWarm(options, a, true, 0, 0);
+                    return hit.execute(arena, options);
+                }
+                a.lookup_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
+                config.record = &a.queries;
+            }
+            session = try checked.Session.start(init, config, rustc, &env);
+        }
         if (rustc.len == 1) try env.put("RUSTC", rustc[0]) else _ = env.swapRemove("RUSTC");
         break :blk try std.mem.concat(arena, []const u8, &.{
             &.{ "rustup", "run", toolchain, "cargo", "rustc", "--offline", "--locked", "--lib", "--target=" ++ target, path_arg, package orelse return error.Usage },
             // A same-size edit can preserve mtime. Get current Cargo inputs even in that case.
             if (by_content) &.{"-Zchecksum-freshness"} else &.{},
             if (options.trace) &.{"--timings"} else &.{},
-            if (native != null) &.{"--message-format=json-render-diagnostics"} else &.{},
+            if (native != null or reuse) &.{"--message-format=json-render-diagnostics"} else &.{},
             &.{ "--", "-Zinline-mir=no" },
             flags,
         });
@@ -143,39 +175,112 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
 
     // Private shim envelope. The unit itself still uses the checked binary ZRMIR codec.
     const messages = if (session) |*c| try c.collect(arena, child.stdout) else child.stdout;
-    var bindings: imports.Bindings = .{
+    const payload = if (session) |c| c.payload else messages;
+    var ready = try prepare(init, options, diag, root != null, mode, .{
         .messages = messages,
         .rustc = rustc,
         .cache = if (adapter_cache) |path| .{ .path = path, .env = init.environ_map, .shim = shim, .installation = if (session) |c| c.installation else null } else null,
-    };
-    const dump = if (root != null) blk: {
-        if (!std.mem.endsWith(u8, messages, "\n")) return error.MissingMir;
-        const line = if (mode) |m| try bindings.parse(arena, m) else messages[0 .. messages.len - 1];
+    }, payload, session != null);
+    if (session) |*c| {
+        const store_ns = try c.publish(init.io);
+        if (attempt) |*a| {
+            try ready.bind(arena, init.io, diag);
+            a.publish(c, messages, if (ready.library) |lib| lib.stats.key else null) catch |err| {
+                if (options.trace) std.debug.print("zrust-run-mir: warm bypass: {s}\n", .{@errorName(err)});
+            };
+            ready.traceWarm(options, a, false, c.lookup_ns, store_ns);
+        } else if (options.trace) {
+            options.eventAt(ready.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}", .{
+                if (c.hit) 0 else ready.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(c.hit), @intFromBool(c.manifest.len != 0), @intFromBool(!c.hit), c.lookup_ns, store_ns,
+            });
+        }
+    }
+    if (attempt == null) {
+        if (root != null) options.event("prepared", " functions={d} root={d}", .{ ready.graph.functions.len, ready.graph.root });
+        try ready.bind(arena, init.io, diag);
+    }
+    return ready.execute(arena, options);
+}
+
+// No fallback once execution begins. Binding on a warm attempt is strictly
+// cache-only, including when another process replaces the entry during lookup.
+fn preflight(a: *warm.Attempt, mode: ?imports.Mode, adapter: ?Bytes, diag: *zrmir.Diagnostic) !?Prepared {
+    const hit = try a.lookup() orelse return null;
+    if ((adapter != null) != (hit.adapter != null)) return null;
+    const init = a.init;
+    var ready = try prepare(init, .{ .io = init.io, .start = .now(init.io, .awake) }, diag, true, mode, .{
+        .messages = hit.messages,
+        .rustc = a.rustc,
+        .cache = if (adapter) |path| .{ .path = path, .env = init.environ_map, .shim = a.config.shim, .installation = hit.installation, .required_key = hit.adapter } else null,
+    }, hit.payload, true);
+    try ready.bind(init.arena.allocator(), init.io, diag);
+    return ready;
+}
+
+const Prepared = struct {
+    module: zrmir.schema.Module,
+    graph: program.Program,
+    entry: vm.Entry,
+    bindings: ?imports.Bindings,
+    library: ?dependency.Library = null,
+    frontend_done: Timestamp,
+    prepared: Timestamp = undefined,
+    bound: Timestamp = undefined,
+    export_ns: u128,
+
+    fn bind(self: *Prepared, arena: std.mem.Allocator, io: std.Io, diag: *zrmir.Diagnostic) !void {
+        self.prepared = .now(io, .awake);
+        if (self.bindings) |*b| self.library = try b.open(arena, io, &self.module, diag);
+        self.bound = .now(io, .awake);
+    }
+
+    fn traceWarm(self: Prepared, options: vm.Options, a: *const warm.Attempt, hit: bool, lookup_ns: i96, store_ns: i96) void {
+        if (!options.trace) return;
+        options.eventAt(self.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}" ++
+            " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d}", .{
+            if (hit or a.mir_hit) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit), @intFromBool(a.mir_stored),
+            @intFromBool(!hit and !a.mir_hit),           lookup_ns,                         store_ns,                       @intFromBool(hit),
+            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(!hit),
+        });
+        options.eventAt(self.prepared, "prepared", " functions={d} root={d}", .{ self.graph.functions.len, self.graph.root });
+    }
+
+    fn execute(self: Prepared, arena: std.mem.Allocator, options: vm.Options) !u8 {
+        if (self.library) |lib| {
+            const stats = lib.stats;
+            if (options.trace) options.eventAt(self.bound, "native_bound", " imports={d} bind_ns={d} cache_hit={d} cache_stored={d}" ++
+                " cache_lookup_ns={d} cache_store_ns={d} build_ns={d}", .{
+                self.bindings.?.count(), self.prepared.durationTo(self.bound).toNanoseconds(),
+                @intFromBool(stats.hit), @intFromBool(stats.stored),
+                stats.lookup_ns,         stats.store_ns,
+                stats.build_ns,
+            });
+        }
+        return vm.execute(arena, &self.module, self.entry, self.graph, options, self.library);
+    }
+};
+
+fn prepare(init: std.process.Init, options: vm.Options, diag: *zrmir.Diagnostic, library: bool, mode: ?imports.Mode, source: imports.Bindings, payload: Bytes, cached: bool) !Prepared {
+    const arena = init.arena.allocator();
+    var bindings = source;
+    const dump = if (library) blk: {
+        if (!std.mem.endsWith(u8, payload, "\n")) return error.MissingMir;
+        const line = if (mode) |m| try bindings.parse(arena, m) else payload[0 .. payload.len - 1];
         break :blk try cargoDump(arena, line);
-    } else child.stdout;
+    } else payload;
     const header = @sizeOf(u128) + @sizeOf(u32);
     if (dump.len <= header or !zrmir.binary.isBinary(dump[header..])) return error.MissingMir;
     const export_ns = std.mem.readInt(u128, dump[0..16], .little);
     const symbol = std.mem.readInt(u32, dump[16..header], .little);
-    const frontend_done = std.Io.Timestamp.now(init.io, .awake);
-    if (options.trace and session == null) {
-        const rss = vm.peakRss(std.c.rusage.CHILDREN);
-        options.event("frontend_done", " export_ns={d} rustc_rss={d}", .{ export_ns, rss });
-    }
+    const frontend_done = Timestamp.now(init.io, .awake);
+    if (options.trace and !cached) options.eventAt(frontend_done, "frontend_done", " export_ns={d} rustc_rss={d}", .{ export_ns, vm.peakRss(std.c.rusage.CHILDREN) });
     const module = try zrmir.load(arena, dump[header..], diag);
     if (!std.mem.eql(u8, module.target.triple, target) or module.target.endian != .little or
         module.target.pointer_width != 64 or module.opt_level != .none or module.overflow_checks or
         module.panic_strategy != .abort) return error.UnexpectedProfile;
-    const entry: vm.Entry = if (root != null) .{ .predicate = symbol } else .{ .binary_exit = symbol };
-    const imports_ptr = if (native != null) &bindings else null;
-    const program = try @import("mir/program.zig").prepare(arena, &module, entry, diag, imports_ptr);
-    if (session) |c| {
-        const store_ns = try c.publish(init.io);
-        if (options.trace) options.eventAt(frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}", .{
-            if (c.hit) 0 else export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(c.hit), @intFromBool(c.manifest.len != 0), @intFromBool(!c.hit), c.lookup_ns, store_ns,
-        });
-    }
-    return vm.execute(arena, &module, entry, program, options, diag, imports_ptr);
+    const entry: vm.Entry = if (library) .{ .predicate = symbol } else .{ .binary_exit = symbol };
+    const graph = try program.prepare(arena, &module, entry, diag, if (mode != null) &bindings else null);
+    return .{ .module = module, .entry = entry, .graph = graph, .bindings = if (mode != null) bindings else null, .frontend_done = frontend_done, .export_ns = export_ns };
 }
 
 // Cargo treats compiler stdout as text. Require one fresh, intact envelope,

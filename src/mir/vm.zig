@@ -2,7 +2,6 @@
 const std = @import("std");
 const zrmir = @import("../zrmir.zig");
 const program = @import("program.zig");
-const imports = @import("imports.zig");
 const dependency = @import("native.zig");
 const promote = @import("promote.zig");
 
@@ -140,28 +139,11 @@ const Vm = struct {
     }
 };
 
-pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, p: program.Program, options: Options, diag: *zrmir.Diagnostic, bindings: ?*const imports.Bindings) !u8 {
-    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions, .predicate = entry == .predicate };
+pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, p: program.Program, options: Options, library: ?dependency.Library) !u8 {
+    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions, .predicate = entry == .predicate, .library = library };
     defer if (vm.library) |*lib| lib.close();
     defer if (vm.native) |native| native.code.release();
     if (vm.predicate) {
-        options.event("prepared", " functions={d} root={d}", .{ p.functions.len, p.root });
-        // Load code only after the complete reachable graph has passed validation.
-        if (bindings) |b| {
-            const start = std.Io.Timestamp.now(options.io, .awake);
-            vm.library = try b.open(arena, options.io, module, diag);
-            const stats = vm.library.?.stats;
-            options.event("native_bound", " imports={d} bind_ns={d} cache_hit={d} cache_stored={d}" ++
-                " cache_lookup_ns={d} cache_store_ns={d} build_ns={d}", .{
-                b.count(),
-                start.durationTo(.now(options.io, .awake)).toNanoseconds(),
-                @intFromBool(stats.hit),
-                @intFromBool(stats.stored),
-                stats.lookup_ns,
-                stats.store_ns,
-                stats.build_ns,
-            });
-        }
         // Publish a complete table only after every scalar returned a valid bool.
         const results = try arena.alloc(u8, 0x110000 - 0x800);
         for (results, 0..) |*result, index| {
@@ -173,7 +155,7 @@ pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, ent
         }
         try std.Io.File.stdout().writeStreamingAll(options.io, results);
         if (!options.trace) return 0;
-        if (bindings != null) {
+        if (vm.library != null) {
             const parser, const lower, const upper = vm.calls;
             options.event("result", " status=0 native_calls={d} inputs={d} dependency_calls={d}" ++
                 " parser_calls={d} lower_calls={d} upper_calls={d} runner_rss={d} children_rss={d}", .{
@@ -186,7 +168,9 @@ pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, ent
                 peakRss(std.c.rusage.SELF),
                 peakRss(std.c.rusage.CHILDREN),
             });
-        } else options.event("result", " status=0 native_calls={d} inputs={d}", .{ vm.native_calls, results.len });
+        } else options.event("result", " status=0 native_calls={d} inputs={d} runner_rss={d} children_rss={d}", .{
+            vm.native_calls, results.len, peakRss(std.c.rusage.SELF), peakRss(std.c.rusage.CHILDREN),
+        });
         return 0;
     }
     options.event("prepared", " functions={d}", .{p.functions.len});
