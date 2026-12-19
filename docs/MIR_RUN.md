@@ -59,15 +59,47 @@ mise run test-mir-native -- --source "$RA"
 - `core-char` requires both inherent `char::is_lowercase` and `char::is_uppercase` from the compiler's core crate. The adapter uses the same pinned sysroot. rustc can inline these methods. The two measured native edges are calls to the adapter.
 - `parser::is_rust_whitespace` requires the public function in a Cargo dependency named `parser`. The [test caller](../tests/mir/keep.rs) negates its result in MIR. The [harness](../scripts/bench_mir_native.py) adds that caller only to a private copy of the pinned workspace, checks the lockfile delta and selects `--package=t63-probe --root=t63_probe::keep --native=parser::is_rust_whitespace`. The checkout itself has no such package.
 
-The shim matches reachable definitions and rejects additional imports, missing slots, generics, unsafe functions, other ABIs, hidden caller arguments and target features. It emits one private `zrust-import` line per slot alongside the existing MIR envelope. The slot and symbol index refer only to this invocation. For Cargo the record also carries the hex-encoded path and BLAKE3 digest of the artifact rustc used. The [resolver](../src/mir/imports.zig) matches its canonical path to one Cargo library artifact. The archive and any separate metadata come from the same Cargo message. The check identifies the workspace's selected dependency. Pinning rust-analyzer itself is a separate harness check.
+The shim matches reachable definitions and rejects additional imports, missing slots, generics, unsafe functions, other ABIs, hidden caller arguments and target features. It emits one private `zrust-import` line per slot alongside the existing MIR envelope. The slot and symbol index refer only to this invocation. For Cargo the record also carries the hex-encoded path and BLAKE3 digest of the artifact rustc used and a flag for untracked native links. The [resolver](../src/mir/imports.zig) matches its canonical path to one Cargo library artifact. The archive and any separate metadata come from the same Cargo message. The check identifies the workspace's selected dependency. Pinning rust-analyzer itself is a separate harness check.
 
 [Preparation](../src/mir/program.zig) checks that every slot is used, that the call and target share a non-unwinding direct scalar Rust ABI, and that the argument and destination types agree with the checked layouts. A call has one `char` argument, one `bool` result and a normal successor. Boolean negation compares with zero. Integer complement remains unsupported.
 
-Only then does the [loader](../src/mir/native.zig) take private copies, verify the selected file's digest and invoke the pinned rustc to compile and link a fresh [adapter](../shim/src/mir_adapter.rs) as a dynamic library with panic abort. The parser path passes the copies explicitly to rustc. It requires a strong undefined reference to the exact compiler symbol in the adapter object and a definition in a Mach-O member of that archive. An inline-only copy fails with `MissingNativeReference`. Changed input fails with `StaleNativeArtifact`. A build or load failure stops the run before the first step. Cargo dependencies and this adapter incur native compilation and linking costs. The interpreted root has no native link.
+The [loader](../src/mir/native.zig) then takes private copies and verifies the selected file's digest. By default it invokes the pinned rustc to compile and link a fresh [adapter](../shim/src/mir_adapter.rs) as a dynamic library with panic abort. [Reuse](#reusing-a-native-adapter) is opt-in. The parser path passes the copies explicitly to rustc. It requires a strong undefined reference to the exact compiler symbol in the adapter object and a definition in a Mach-O member of that archive. An inline-only copy fails with `MissingNativeReference`. Changed input fails with `StaleNativeArtifact`. A build or load failure stops the run before the first step. Cargo dependencies and this adapter incur native compilation and linking costs. The interpreted root has no native link.
 
 Zig resolves only fixed C entries of type `u32 -> u32`. It validates Unicode scalars before dispatch. Rust checks the input again and calls the typed Rust function. Zig accepts only 0 and 1, stores the result and resumes the caller. The private image stays loaded across the sweep and is closed at VM exit. Only use trusted projects and toolchains. Dependencies execute with the runner's privileges and a panic can terminate the process. This mode provides no sandbox, general FFI, unwind recovery or pointer passing.
 
 `native_bound` records the number of imports and the complete binding time. `dependency_return` reports the first completed call to each slot (0 parser, 1 lowercase, 2 uppercase). The final `dependency_calls` is the sum of the three per-slot counters. `native_calls` still counts only calls to a promoted local leaf. See the [differential and timing report](perf/mir-native.md) for the two full sweeps.
+
+## Reusing a native adapter
+
+Pass `--adapter-cache=DIR` together with `--native` to share verified adapter code between processes. Without this option each launch builds a fresh adapter. The runner accepts no prebuilt adapter path. Try two launches using a new private directory and the [checkout above](#cargo-library-mode).
+
+```sh
+CACHE=$(mktemp -d)
+for i in 1 2; do
+  mise run run-mir -- --manifest-path="$RA/Cargo.toml" --package=stdx \
+    --root=stdx::char_has_case --native=core-char --no-jit --trace \
+    --adapter-cache="$CACHE" > "case-$i.bin"
+done
+cmp case-1.bin case-2.bin
+mise run test-mir-adapter -- --source "$RA"
+```
+
+The first `native_bound` should report `cache_hit=0 cache_stored=1`. The second should report `cache_hit=1 cache_stored=0` and `build_ns=0`. The runner still invokes Cargo and the compiler, rechecks the reachable graph and resumes MIR after each native call. A hit skips only compilation and linking of the adapter. No caller MIR, VM state, answers, executable mappings or ZJIT code survive between runs.
+
+### Invalidation
+
+- Cached launches enable `-Zchecksum-freshness` and `CARGO_BUILD_FINGERPRINT=content` for the pinned Cargo. Both are necessary for a same-size source edit with a restored modification time. Build scripts still need to declare their inputs correctly. Cargo's `rerun-if-changed` checks for build scripts can still depend on modification times.
+- The [key](../src/mir/adapter_key.zig) includes the selected protocol, embedded adapter, flags, target, runner and shim contents, compiler command and executable override, compiler-reported sysroot, library path and cfg, and relevant environment values. It uses the [object cache's file stamps](../src/object_cache.zig) for installed compiler and target libraries, developer tools and SDK settings. A stamp covers the path, inode, size, modification time and change time. Recent files also contribute their contents. Keep the installation stable while running.
+- The parser contract additionally includes the exact symbol and the contents and paths of the direct archive and metadata. The [loader](../src/mir/native.zig) snapshots all other Cargo-reported Rust libraries and their metadata in deterministic order. It hashes their bytes and uses only those copies for dependency lookup. This conservative set can invalidate unrelated libraries. An edit confined to the interpreted caller can reuse the adapter. The core contract has no Cargo archive inputs.
+- The parser cache refuses untracked native links, including build-script library or search directives and external Rust link declarations outside the supported Darwin system libraries. The loader checks dynamic library load commands before mapping the image. Omit `--adapter-cache` to use the uncached path.
+
+### Storage and trust
+
+Use a dedicated local directory under a trusted parent. The [store](../src/mir/adapter_store.zig) requires an owner-only directory (0700) and regular, singly linked files owned by that user (0600). The final directory component may not be a symlink. Each `.zma` file contains the object and dylib together. A bounded header and BLAKE3 digest cover the key, version, lengths and both payloads. Each payload is limited to 64 MiB. Corrupt, misplaced or incomplete entries miss. A new entry is atomically published only after symbol checks, loading and entry resolution succeed. Racing processes can build twice. Each compiles in its own temporary directory.
+
+On a hit the runner materializes verified bytes under a unique private path, rechecks the parser reference against the current archive and resolves the C entries again. It never loads the mutable cache pathname. The digest detects corruption. It cannot authenticate a writer with access to the same account. Trust the cache producers, toolchain, SDK, dependencies and build scripts. This local store has no eviction policy. To reclaim space, remove its dedicated directory when no runner is using it.
+
+`cache_lookup_ns` includes key construction, checking the entry and materializing a hit. `build_ns` times the adapter compiler and linker. `cache_store_ns` measures publication. `bind_ns` includes these stages plus artifact resolution, snapshot checks, symbol validation, loading and cleanup. See the [reuse and edit measurements](perf/mir-adapter.md).
 
 ## Frontend and interpreter
 

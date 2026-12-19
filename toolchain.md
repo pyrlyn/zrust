@@ -36,6 +36,8 @@
 | `mise run bench-mir-parser -- --source PATH --out DIR` | Measure the parser with cold and prepared dependencies |
 | `mise run test-mir-native -- --source PATH` | Check two [native dependency contracts](docs/perf/mir-native.md) over every Unicode scalar |
 | `mise run bench-mir-native -- --source PATH --out DIR` | Measure dependency preparation, binding, first result and the full sweep |
+| `mise run test-mir-adapter -- --source PATH` | Compare uncached and cached adapters before and after a parser edit |
+| `mise run bench-mir-adapter -- --source PATH --out DIR` | Measure [adapter reuse and invalidation](docs/perf/mir-adapter.md) |
 | `mise run check-mir-backend` | Existing strict selection, Cargo JIT and linker tests |
 | `mise run bench-mir -- --out DIR` | Measure checked single-file launches after both builds |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |

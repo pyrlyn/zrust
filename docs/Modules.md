@@ -35,6 +35,8 @@ The [Apple Silicon runner](MIR_RUN.md) is built only by `mise run build-mir`. It
 and `src/mir/promote.zig` compiles one leaf in memory. For [explicit native imports](MIR_RUN.md#native-dependencies),
 `src/mir/imports.zig` matches compiler records to Cargo artifacts. `src/mir/native.zig` builds, verifies and loads
 the C entry points in `shim/src/mir_adapter.rs` and keeps the library alive during dispatch.
+For [cross-process reuse](MIR_RUN.md#reusing-a-native-adapter), `src/mir/adapter_key.zig` identifies the installed
+tools and `src/mir/adapter_store.zig` reads and atomically publishes the verified object and image.
 
 ## Shim: `libzrust_shim`
 
