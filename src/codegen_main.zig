@@ -14,6 +14,7 @@ const backend_audit = @import("codegen/backend_audit.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>] [--stdin]
+    \\                     [--threads-max <n>]
     \\       zrust-codegen --check --in <file.zrmir>...
     \\       zrust-codegen --version
     \\
@@ -30,6 +31,9 @@ const usage =
     \\             each is its length in bytes (8, little-endian) followed by the module, in the order of --in.
     \\             A module is compiled as soon as it has arrived; nothing is read from or written to disk but the
     \\             --out files. The shim hands a build over this way, in the binary form of ZRMIR.
+    \\  --threads-max  under --stdin, at most this many modules at a time: each byte that follows the last module
+    \\             lets one more than --threads run. The shim sends one for each jobserver token it takes while the
+    \\             crate compiles, and stops when the standard input closes, once every module has started.
     \\
     \\The modules are dealt with in parallel. The target, the CPU and the optimization level are the ones each
     \\module names.
@@ -201,6 +205,7 @@ pub fn main(init: std.process.Init) !u8 {
     var options: codegen.Options = .{};
     // Null leaves the pool of the process as it is: a thread per core.
     var threads: ?usize = null;
+    var threads_max: ?usize = null;
     var at: usize = 1;
     while (at < args.len) : (at += 1) {
         const arg = args[at];
@@ -250,6 +255,13 @@ pub fn main(init: std.process.Init) !u8 {
                 std.debug.print("zrust-codegen: --threads takes a count of at least 1, not `{s}`\n{s}", .{ text, usage });
                 return 2;
             };
+        } else if (std.mem.eql(u8, arg, "--threads-max")) {
+            at += 1;
+            const text = if (at < args.len) args[at] else "";
+            threads_max = threadCount(text) catch {
+                std.debug.print("zrust-codegen: --threads-max takes a count of at least 1, not `{s}`\n{s}", .{ text, usage });
+                return 2;
+            };
         } else if (std.mem.startsWith(u8, arg, "--emit=")) {
             const kind = arg["--emit=".len..];
             options.output = std.meta.stringToEnum(codegen.Output, kind) orelse {
@@ -264,6 +276,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (check) helpers = null;
     atomics.enabled = helpers != null;
+    if (threads_max) |most| if (!from_stdin or threads == null or most < threads.?) {
+        std.debug.print("zrust-codegen: --threads-max goes with --stdin and a --threads of at most its count\n{s}", .{usage});
+        return 2;
+    };
 
     const verify = verifyRequested(init.environ_map.get(verify_env)) catch {
         std.debug.print("zrust-codegen: {s} is `{s}`; set it to 1 or each, or leave it empty\n", .{ verify_env, init.environ_map.get(verify_env).? });
@@ -327,11 +343,13 @@ pub fn main(init: std.process.Init) !u8 {
     const wanted = threads orelse std.Thread.getCpuCount() catch 1;
     const workers = @min(wanted, units.len);
     // The pool of the standard library has a thread for each core but this one; `--threads` makes one of its size.
-    var limited: ?std.Io.Threaded = if (threads) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
+    const pool_size = threads_max orelse threads;
+    var limited: ?std.Io.Threaded = if (pool_size) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
     defer if (limited) |*pool| pool.deinit();
     const io = if (limited) |*pool| pool.io() else init.io;
     if (from_stdin) {
-        if (try stream(init.gpa, results, io, units, workers, options)) |reason| {
+        const most = @max(workers, @min(threads_max orelse 0, units.len));
+        if (try stream(init.gpa, results, io, units, workers, most, options)) |reason| {
             std.debug.print("zrust-codegen: {s}\n", .{reason});
             return 1;
         }
@@ -434,23 +452,35 @@ fn work(gpa: std.mem.Allocator, results: std.mem.Allocator, io: std.Io, queue: *
     }
 }
 
+/// The threads past `--threads` a crate may get while it compiles (`--threads-max`): there are as many workers as the
+/// most it may get, and a permit for each module compiled at a time.
+const Grants = struct {
+    permits: std.Io.Semaphore,
+    /// Modules no worker has taken yet. At zero no more threads are wanted.
+    waiting: std.atomic.Value(usize),
+};
+
 /// Under `--stdin`: this thread reads the modules as they come and `workers` threads compile each as soon as it has
-/// arrived, so the code generator works while the shim is still encoding the rest of the crate. Returns why the input
-/// was cut short, if it was; the units read until then are compiled and reported anyway.
+/// arrived, so the code generator works while the shim is still encoding the rest of the crate. With `most` above
+/// `workers`, what follows the modules grants more (`Grants`). Returns why the input was cut short, if it was; the units
+/// read until then are compiled and reported anyway.
 fn stream(
     gpa: std.mem.Allocator,
     results: std.mem.Allocator,
     io: std.Io,
     units: []Unit,
     workers: usize,
+    most: usize,
     options: codegen.Options,
 ) !?[]const u8 {
     const ready_buffer = try results.alloc(usize, units.len);
     var ready: std.Io.Queue(usize) = .init(ready_buffer);
+    var grants: Grants = .{ .permits = .{ .permits = workers }, .waiting = .init(units.len) };
+    const growing: ?*Grants = if (most > workers and builtin.os.tag != .windows) &grants else null;
     var group: std.Io.Group = .init;
     // Concurrent, not async: a worker blocks on the queue, and one run in place of this thread would wait for input
     // this thread never gets to read.
-    for (0..workers) |_| try group.concurrent(io, streamWork, .{ gpa, results, io, &ready, units, options });
+    for (0..if (growing != null) most else workers) |_| try group.concurrent(io, streamWork, .{ gpa, results, io, &ready, units, options, growing });
 
     var buffer: [stdin_buffer_len]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(io, &buffer);
@@ -468,8 +498,40 @@ fn stream(
         ready.putOneUncancelable(io, index) catch unreachable;
     }
     ready.close(io);
+    var granter: ?std.Thread = null;
+    if (growing) |more| if (failure == null) {
+        // The grants that came with the last module are read already.
+        var left = most - workers;
+        const early = @min(reader.bufferedLen(), left);
+        reader.toss(early);
+        for (0..early) |_| more.permits.post(io);
+        left -= early;
+        // Without a thread to read the rest the crate keeps the threads it has, which is slower and no less right.
+        if (left > 0) granter = std.Thread.spawn(.{}, takeGrants, .{ io, more, left }) catch null;
+    };
     try group.await(io);
+    if (granter) |thread| {
+        grants.waiting.store(0, .release);
+        thread.join();
+    }
     return failure;
+}
+
+/// Reads the grants that follow the modules, a byte each, until `left` came or no module waits for a thread; then
+/// closes the standard input, which tells the shim to give back the tokens it was still asking for.
+fn takeGrants(io: std.Io, grants: *Grants, left: usize) void {
+    defer _ = std.c.close(0);
+    var remaining = left;
+    while (remaining > 0 and grants.waiting.load(.acquire) > 0) {
+        // Polled, not read blocking: the thread has to see within a moment that no module waits any more.
+        var fds = [1]std.c.pollfd{.{ .fd = 0, .events = std.c.POLL.IN, .revents = 0 }};
+        const found = std.c.poll(&fds, 1, 10);
+        if (found == 0 or std.c.errno(found) == .INTR) continue;
+        var byte: [1]u8 = undefined;
+        if (found < 0 or std.c.read(0, &byte, 1) != 1) return;
+        grants.permits.post(io);
+        remaining -= 1;
+    }
 }
 
 /// How much of the standard input is read at a time.
@@ -482,13 +544,20 @@ fn streamWork(
     ready: *std.Io.Queue(usize),
     units: []Unit,
     options: codegen.Options,
+    grants: ?*Grants,
 ) void {
     while (true) {
-        const index = ready.getOneUncancelable(io) catch return;
+        if (grants) |more| more.permits.waitUncancelable(io);
+        const index = ready.getOneUncancelable(io) catch {
+            if (grants) |more| more.permits.post(io);
+            return;
+        };
+        if (grants) |more| _ = more.waiting.fetchSub(1, .release);
         const unit = &units[index];
         run(gpa, results, io, unit, options);
         if (unit.data) |data| gpa.free(data);
         unit.data = null;
+        if (grants) |more| more.permits.post(io);
     }
 }
 

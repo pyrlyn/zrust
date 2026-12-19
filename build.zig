@@ -276,8 +276,12 @@ pub fn build(b: *std.Build) void {
         .threads = "0",
         .expect = "error: zrust: ZRUST_CODEGEN_THREADS is `0`; set it to a count of at least 1",
     }));
+    // A FIFO stands in for Cargo's jobserver, and Windows has none.
+    if (target.result.os.tag != .windows) test_step.dependOn(addCodegenGrowTest(b, shim, codegen));
     test_step.dependOn(addNamelessStreamTest(b, shim));
     test_step.dependOn(addThreadCountTest(b, codegen));
+    test_step.dependOn(addThreadsMaxTest(b, codegen, &.{ "--stdin", "--threads", "4", "--threads-max", "2" }));
+    test_step.dependOn(addThreadsMaxTest(b, codegen, &.{ "--threads", "1", "--threads-max", "2" }));
     test_step.dependOn(addEveryFailureTest(b, codegen));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
@@ -1968,6 +1972,25 @@ fn addCodegenThreadsTest(b: *std.Build, shim: Shim, case: CodegenThreads) *std.B
     return &rustc.step;
 }
 
+/// Under `ZRUST_CODEGEN_GROW=1` the code generator takes the jobserver tokens that free up while it compiles, and the
+/// crate gives every one back (tests/support/codegen-grow.sh).
+fn addCodegenGrowTest(b: *std.Build, shim: Shim, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = addRustCommand(b, &.{"bash"});
+    run.setName("grow the code generator with freed jobserver tokens and give them back");
+    run.setCwd(b.path("."));
+    run.addFileArg(b.path("tests/support/codegen-grow.sh"));
+    run.addFileArg(shim.path);
+    run.addArtifactArg(codegen);
+    _ = run.addOutputDirectoryArg("grow");
+    run.removeEnvironmentVariable("ZRUST_ZRMIR_ONLY");
+    run.removeEnvironmentVariable("ZRUST_KEEP_ZRMIR");
+    run.removeEnvironmentVariable(threads_env);
+    run.step.dependOn(shim.build);
+    run.expectStdOutMatch("grew and gave back 3 tokens");
+    run.expectExitCode(0);
+    return &run.step;
+}
+
 /// A build's stream has no name of a type in it, not even the placeholder that stood for one before the code generator
 /// wrote it itself. Seen by a stand-in that reads the stream and counts.
 fn addNamelessStreamTest(b: *std.Build, shim: Shim) *std.Build.Step {
@@ -1988,6 +2011,18 @@ fn addThreadCountTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Buil
     run.setName("refuse --threads 0");
     run.addArgs(&.{ "--threads", "0", "--in", "1.zrmir", "--out", "1.o" });
     run.expectStdErrMatch("zrust-codegen: --threads takes a count of at least 1, not `0`");
+    run.expectExitCode(2);
+    return &run.step;
+}
+
+/// `--threads-max` grows a stream past `--threads` (`--stdin`, `ZRUST_CODEGEN_GROW`): below `--threads`, or without a
+/// stream to read its grants from, it means nothing, and is refused.
+fn addThreadsMaxTest(b: *std.Build, codegen: *std.Build.Step.Compile, threads: []const []const u8) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName(b.fmt("refuse {s}", .{std.mem.join(b.allocator, " ", threads) catch @panic("OOM")}));
+    run.addArgs(threads);
+    run.addArgs(&.{ "--in", "1.zrmir", "--out", "1.o" });
+    run.expectStdErrMatch("zrust-codegen: --threads-max goes with --stdin and a --threads of at most its count");
     run.expectExitCode(2);
     return &run.step;
 }

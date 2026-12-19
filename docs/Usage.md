@@ -98,6 +98,7 @@ shim set for each other.
 | `ZRUST_OBJECT_CACHE_MAX_MB=<n>` | Trim the object cache past `n` MiB (default 10240). |
 | `ZRUST_CACHE_VERBOSE=1` | Report how many units came from rustc's incremental cache and from the object cache. |
 | `ZRUST_CODEGEN_THREADS=<n>` | Threads for the code generator, instead of what rustc's jobserver has free. |
+| `ZRUST_CODEGEN_GROW=1` | Experimental: the code generator also takes the jobserver's tokens that come free while it compiles a crate. |
 | `ZRUST_VERIFY_IR=1` or `each` | Have LLVM verify the IR of every module, or verify after every pass too. |
 | `ZRUST_KEEP_ZRMIR=1` | Keep the ZRMIR files of a build. |
 | `ZRUST_ZJIT_VERBOSE=1` or `2` | Report which code generator took each unit, and with `2` every refusal. |

@@ -43,6 +43,9 @@ const HELPERS_UNIT: &str = "zrust_atomics";
 const CARGO_CRATE_ENV: &str = "CARGO_CRATE_NAME";
 /// When set, the number of threads `zrust-codegen` gets, instead of what the jobserver lets the crate have.
 const THREADS_ENV: &str = "ZRUST_CODEGEN_THREADS";
+/// `1`: a crate keeps taking the jobserver tokens that free up while `zrust-codegen` compiles it, a thread more for
+/// each (`grant_threads`), instead of the threads it got when it started. Off by default: an experiment (T59).
+const GROW_ENV: &str = "ZRUST_CODEGEN_GROW";
 /// `1`: every compilation says on stderr how many of its codegen units came out of rustc's incremental cache, and
 /// `zrust-codegen` how many objects came out of its object cache. Any other value that is not empty is a file to append
 /// those lines to instead: Cargo replays the stderr of a crate it does not rebuild, a file only gets fresh lines.
@@ -353,7 +356,7 @@ impl CodegenBackend for ZrustBackend {
             // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
             // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
             let mut names: Vec<deferred_names::Deferred<'tcx>> = Vec::with_capacity(fresh.len());
-            let streamed = stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
+            let streamed = stream_codegen(&codegen, &threads, helper_args, zrmirs, objects, |send| {
                 let mut take = |position: usize, (bytes, types): (Vec<u8>, deferred_names::Deferred<'tcx>)| {
                     send(&bytes);
                     assert_eq!(names.len(), position, "units are sent in the order of `fresh`");
@@ -691,6 +694,8 @@ const TOKEN_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 /// The threads `zrust-codegen` may run, and the jobserver tokens that pay for all of them but the first.
 struct Threads {
     count: usize,
+    /// The most it may grow to with the tokens that free up while it compiles (`GROW_ENV`); `count` without growth.
+    most: usize,
     /// Released when dropped.
     _tokens: Vec<Acquired>,
 }
@@ -698,22 +703,23 @@ struct Threads {
 /// How many threads `zrust-codegen` gets: one for the token this rustc holds anyway, and one for each token the
 /// jobserver has free right now, up to the number of units and to `--jobs` (all the cores by default). Under Cargo the
 /// jobserver is Cargo's, so the crates built at the same time share the cores instead of each taking all of them; a
-/// rustc run on its own owns a jobserver with a token per core. Tokens freed while the crate compiles are not picked
-/// up: the count is fixed when `zrust-codegen` starts.
+/// rustc run on its own owns a jobserver with a token per core. Tokens freed while the crate compiles are picked up only
+/// under `GROW_ENV`, up to the same limit; otherwise the count is fixed when `zrust-codegen` starts.
 fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
     if let Some(value) = std::env::var_os(THREADS_ENV).filter(|value| !value.is_empty()) {
         let count = value.to_str().and_then(|text| text.parse::<usize>().ok()).filter(|&count| count > 0);
         let Some(count) = count else {
             return Err(format!("zrust: {THREADS_ENV} is `{}`; set it to a count of at least 1", value.display()));
         };
-        return Ok(Threads { count, _tokens: Vec::new() });
+        return Ok(Threads { count, most: count, _tokens: Vec::new() });
     }
     // `--jobs 1` asks for one thread, and leaves rustc without a jobserver to ask.
     let backend = sess.opts.jobs.backend;
     if !backend.is_parallel() {
-        return Ok(Threads { count: 1, _tokens: Vec::new() });
+        return Ok(Threads { count: 1, most: 1, _tokens: Vec::new() });
     }
     let wanted = units.min(backend.limit().get()).saturating_sub(1);
+    let grow = std::env::var_os(GROW_ENV).is_some_and(|value| value == "1");
     let client = jobserver::client();
     let mut tokens = Vec::with_capacity(wanted);
     while tokens.len() < wanted {
@@ -757,7 +763,8 @@ fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
             Err(_) => break,
         }
     }
-    Ok(Threads { count: 1 + tokens.len(), _tokens: tokens })
+    let count = 1 + tokens.len();
+    Ok(Threads { count, most: if grow { 1 + wanted } else { count }, _tokens: tokens })
 }
 
 /// Reports a line about the caches where `ZRUST_CACHE_VERBOSE` says, if anywhere. A file that cannot be written loses
@@ -823,14 +830,17 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
 /// the pipe: the rest is not sent, and its standard error says why.
 fn stream_codegen<'a>(
     codegen: &OsStr,
-    threads: &str,
+    threads: &Threads,
     helper_args: impl FnOnce(&mut Command),
     zrmirs: impl Iterator<Item = &'a PathBuf>,
     objects: impl Iterator<Item = &'a PathBuf>,
     encode: impl FnOnce(&mut dyn FnMut(&[u8])),
 ) -> Result<(ExitStatus, String), String> {
     let mut command = Command::new(codegen);
-    command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
+    command.arg("--threads").arg(threads.count.to_string()).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
+    if threads.most > threads.count {
+        command.arg("--threads-max").arg(threads.most.to_string());
+    }
     helper_args(&mut command);
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
@@ -844,6 +854,8 @@ fn stream_codegen<'a>(
         let _ = stderr.read_to_end(&mut text);
         text
     });
+    // Given back once the process has exited, as the tokens of `threads` are.
+    let mut granted = Vec::new();
     {
         let mut stdin = BufWriter::new(child.stdin.take().expect("a piped standard input"));
         let mut broken = false;
@@ -855,11 +867,52 @@ fn stream_codegen<'a>(
             broken = stdin.write_all(&len).and_then(|()| stdin.write_all(module)).is_err();
         });
         // A failure here is the process gone, which its status says.
-        let _ = stdin.flush();
+        broken |= stdin.flush().is_err();
+        if threads.most > threads.count && !broken {
+            granted = grant_threads(&mut stdin, &mut child, threads.most - threads.count);
+        }
     }
     let status = child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
+    drop(granted);
     let reports = reports.join().unwrap_or_default();
     Ok((status, String::from_utf8_lossy(&reports).into_owned()))
+}
+
+/// How often a crate that waits for more tokens checks that its code generator still runs.
+const GRANT_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Takes up to `wanted` more jobserver tokens while `child` compiles, and writes a byte for each, which lets it compile
+/// one more module at a time (`zrust-codegen --threads-max`). Nothing waits for a token: the child finishes with the
+/// threads it has if none comes. Stops when the child closes its input, which it does once every module has started,
+/// or when it exits. The tokens go back to the jobserver when the result is dropped, after the child has exited.
+fn grant_threads(stdin: &mut impl Write, child: &mut std::process::Child, wanted: usize) -> Vec<Acquired> {
+    let mut granted = Vec::with_capacity(wanted);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let Ok(helper) = jobserver::client().into_helper_thread(move |token| {
+        let _ = sender.send(token);
+    }) else {
+        return granted;
+    };
+    for _ in 0..wanted {
+        helper.request_token();
+    }
+    while granted.len() < wanted {
+        match receiver.recv_timeout(GRANT_POLL) {
+            Ok(Ok(token)) => {
+                // A child that needs no more threads has closed its input: the token goes back at once.
+                if stdin.write_all(&[1]).and_then(|()| stdin.flush()).is_err() {
+                    break;
+                }
+                granted.push(token);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if matches!(child.try_wait(), Ok(None)) => {}
+            _ => break,
+        }
+    }
+    // Dropping the helper cancels the requests still pending; a token it took meanwhile goes back with the receiver.
+    drop(helper);
+    drop(receiver);
+    granted
 }
 
 /// SIGPIPE ignored for as long as it lives, then what it was before.
