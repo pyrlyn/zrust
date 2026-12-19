@@ -1,4 +1,5 @@
 """Exercise the installed runner with the stock compiler as the exit-status oracle."""
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -67,6 +68,23 @@ class Mir(unittest.TestCase):
 
     def test_one_refusal_keeps_interpreting(self):
         self.compare(FIXTURES / "refused.rs", 46, refused=True)
+
+    def test_runtime_rejects_executable_memory(self):
+        # A private copy with hardened runtime and no JIT entitlement exercises
+        # JitRuntime.add's real failure path without a test switch in the VM.
+        hardened = self.root / "bin" / RUNNER.name
+        hardened.parent.mkdir()
+        shutil.copy2(RUNNER, hardened)
+        (self.root / "lib").symlink_to(RUNNER.parents[1] / "lib")
+        signed = self.invoke("codesign", "-f", "-s", "-", "--options", "runtime", hardened)
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        run = self.invoke(hardened, "--trace", "--threshold=1", FIXTURES / "edges.rs")
+        self.assertEqual((run.returncode, run.stdout), (57, ""), run.stderr)
+        self.assertIn("MapFailed", run.stderr)
+        trace = events(run.stderr)
+        self.assertEqual([k for k, _ in trace][3:], ["jit_attempt", "jit_done", "steady", "result"])
+        self.assertEqual(dict(trace)["jit_done"]["ready"], 0)
+        self.assertEqual(dict(trace)["result"]["native_calls"], 0)
 
     def test_cold_and_quiet(self):
         src = FIXTURES / "short.rs"
