@@ -38,6 +38,7 @@ fn namespace(init: std.process.Init, bin: []const u8) ![]const u8 {
     hash.toolchain(options.rust_toolchain);
     hash.target(target);
     hash.codegen("zjit-debug");
+    if (binUnits(init.environ_map)) hash.flag("bin-units-16");
     for ([_][]const u8{ "zrust-rustc", "zrust-codegen", "zrust-jit", "zrust-jit-ld", "../lib/libzrust_shim.dylib" }) |file| {
         const path = try std.fs.path.resolve(arena, &.{ bin, file });
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited);
@@ -167,13 +168,50 @@ pub fn jitLinker(arena: std.mem.Allocator, bin: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "-Clinker={s}/zrust-jit-ld", .{bin});
 }
 
+fn binUnits(env: *const std.process.Environ.Map) bool {
+    return eql(u8, env.get("ZRUST_TRY_BIN_UNITS") orelse "", "1");
+}
+
+// The launcher retains a file per CGU. Respect explicit layout choices and
+// leave tests, libraries and response files outside the experiment.
+fn eligibleBinary(args: []const []const u8) bool {
+    var binary = false;
+    for (args, 0..) |arg, i| {
+        if (cli.isResponseFile(arg) or eql(u8, arg, "--test")) return false;
+        const opt = cli.optionAt(args, i) orelse continue;
+        if (opt.name == .crate_type) {
+            if (!eql(u8, opt.value, "bin")) return false;
+            binary = true;
+        }
+        if (opt.name == .codegen and (cli.namedValue(opt.value, "codegen-units") != null or
+            cli.namedValue(opt.value, "codegen_units") != null)) return false;
+    }
+    return binary;
+}
+
+test "a launcher can use fewer units only for a binary without an explicit setting" {
+    try std.testing.expect(eligibleBinary(&.{ "--crate-type", "bin" }));
+    const excluded = [_][]const []const u8{
+        &.{"--crate-type=lib"},
+        &.{ "--crate-type=bin", "-Ccodegen-units=1" },
+        &.{ "--crate-type=bin", "--codegen", "codegen_units=2" },
+        &.{ "--crate-type=bin", "@args" },
+        &.{ "--crate-type=bin", "--test" },
+    };
+    for (excluded) |args| try std.testing.expect(!eligibleBinary(args));
+}
+
 pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []const u8, env: *std.process.Environ.Map) ![]const []const u8 {
     const unit = nativeDevUnit(args, env) orelse return args;
     const link: []const []const u8 = if (unit.executable)
         &.{try jitLinker(arena, bin)}
     else
         &.{};
-    return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link });
+    const units: []const []const u8 = if (unit.executable and unit.incremental != null and binUnits(env) and eligibleBinary(args))
+        &.{"-Ccodegen-units=16"}
+    else
+        &.{};
+    return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link, units });
 }
 
 /// The threads of rustc's own frontend, for `args` as rustc will get them. Passed here and not in Cargo's flags: their
@@ -183,7 +221,18 @@ pub fn frontendArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const 
     // rustc refuses the number given twice, and `trybuild` passes `-Zthreads=1` with every test it compiles.
     if (unit.threads) return &.{};
     const chosen = env.get(frontend_jobs_env) orelse "";
-    const jobs = if (chosen.len > 0) chosen else if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
+    // Cargo can already have a full wave of registry libraries in flight. Limit nested
+    // parallelism on non-incremental units, leaving incremental workspace libraries alone.
+    const limited = unit.incremental == null and !unit.executable and
+        eql(u8, env.get("ZRUST_TRY_DEP_JOBS") orelse "", "1");
+    const jobs = if (chosen.len > 0)
+        chosen
+    else if (limited)
+        "2"
+    else if (isCompiledBefore(io, unit, recorded))
+        warm_frontend_jobs
+    else
+        cold_frontend_jobs;
     return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{jobs}) });
 }
 
@@ -218,6 +267,9 @@ test "only native dev units get frontend threads, and fewer once they were compi
     try env.put(mode, "1");
     try env.put("ZRUST_DEV_UNIT", "1");
     try std.testing.expectEqual(0, (try frontendArgs(arena, io, &.{ "--crate-name", "build_script_build" }, &env, null)).len);
+    try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, &args, &env, size))[1]);
+    try env.put("ZRUST_TRY_DEP_JOBS", "1");
+    try std.testing.expectEqualStrings("--jobs-frontend=2", (try frontendArgs(arena, io, args[0..4], &env, null))[1]);
     try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, &args, &env, size))[1]);
     // The session of a library of the same name, then the crate's own record.
     try tmp.dir.createDir(io, "app-0abc", .default_dir);

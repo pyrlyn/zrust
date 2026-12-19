@@ -23,7 +23,7 @@ try
     throw 'Unexpected symbol result ' . string(s:symbols)
   endif
   let s:request_time = reltimefloat(reltime(s:init))
-  let s:row = #{init: reltimefloat(reltime(s:start, s:init)), request: s:request_time, version: s:version, symbol: s:symbols[0].name}
+  let s:row = #{init: reltimefloat(reltime(s:start, s:init)), request: s:request_time, version: s:version, symbol: s:symbols[0].name, kind: s:symbols[0].kind}
   call writefile([json_encode(s:row)], '/dev/stdout')
   let s:shutdown = ch_evalexpr(s:channel, #{method: 'shutdown', params: v:null}, #{timeout: 5000})
   if !has_key(s:shutdown, 'result')

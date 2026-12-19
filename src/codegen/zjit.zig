@@ -453,6 +453,10 @@ pub fn compile(
     diagnostic: *zrmir.Diagnostic,
     refusals: ?*std.ArrayList(Refusal),
 ) codegen.Error!void {
+    // Workers overlap. Only the separate diagnostic run records intervals, so a
+    // caller can take their union instead of counting concurrent work twice.
+    const trace = @import("builtin").os.tag == .macos and std.c.getenv("ZRUST_TRACE_OBJECTS") != null;
+    const start = if (trace) std.Io.Timestamp.now(io, .awake).nanoseconds else undefined;
     const target = try targetOf(source, diagnostic, arena);
     var module: object.Module = .init(arena, target);
     var unit: Unit = .{
@@ -493,6 +497,7 @@ pub fn compile(
     }
     if (unit.refusals) |list| if (list.items.len != 0) return refuseFirst(&unit, list.items[0]);
 
+    const lowered = if (trace) std.Io.Timestamp.now(io, .awake).nanoseconds else undefined;
     const bytes = module.write(arena) catch |err| return unit.objectFailed(err);
     macho_symbols.retainDefined(arena, bytes, unit.kept_by_linker.items) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -503,9 +508,14 @@ pub fn compile(
         }
         return codegen.fail(diagnostic, arena, "{s}", .{message});
     };
+    const assembled = if (trace) std.Io.Timestamp.now(io, .awake).nanoseconds else undefined;
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| {
         return codegen.fail(diagnostic, arena, "cannot write {s}: {s}", .{ path, @errorName(err) });
     };
+    if (trace) {
+        const end = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        std.debug.print("zrust-object-ns {d} {d} {d} {d} {d}\n", .{ start, lowered, assembled, end, bytes.len });
+    }
 }
 
 /// What the arena of an item gets its memory from. The arena keeps what it took for the next item, up to

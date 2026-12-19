@@ -35,6 +35,9 @@ exec "$@" 2> >(tee "$log" >&2)
 """
 
 
+FUNCTION_KIND = 12
+
+
 def probe(binary, workspace, marker, symbol, log):
     env = dict(os.environ, PROBE_SERVER=str(binary), PROBE_SYMBOL=symbol, PROBE_VERSION="0.0.0" + marker,
                PROBE_LOG=str(log), PROBE_ROOT=workspace.as_uri())
@@ -47,7 +50,7 @@ def probe(binary, workspace, marker, symbol, log):
             if not select.select([editor.stdout], [], [], 90)[0]:
                 raise TimeoutError("no result from Vim")
             row = json.loads(editor.stdout.readline())
-            if row["symbol"] != symbol or row["version"].split()[0] != env["PROBE_VERSION"]:
+            if row["symbol"] != symbol or row["kind"] != FUNCTION_KIND or row["version"].split()[0] != env["PROBE_VERSION"]:
                 raise RuntimeError(f"wrong LSP response: {row}")
             end = time.perf_counter()
             if editor.wait(timeout=15):
@@ -135,7 +138,7 @@ def edit(root, snapshot, step, index):
     return ""
 
 
-def sample(out, mode, step, index, config):
+def sample(out, mode, step, index, config, *, previous=""):
     cmd, env, binary = config
     if step == "feature":
         cmd = [*cmd, "--features", "force-always-assert"]
@@ -146,7 +149,7 @@ def sample(out, mode, step, index, config):
     root = out / mode
     with (live / "cargo").open("wb") as log:
         start = time.perf_counter()
-        marker = edit(root, out / "snapshot", step, index)
+        marker = previous if step == "noop" else edit(root, out / "snapshot", step, index)
         subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=log, check=True)
         built = time.perf_counter()
         # A native build's directory is named by a key of its tools.
@@ -157,8 +160,9 @@ def sample(out, mode, step, index, config):
                     raise RuntimeError("missing native launcher")
         symbol = "probe_" + name.replace("-", "_")
         init, request, end, version = probe(binary, out / "editor", marker, symbol, live / "editor")
+    backend = "jit" if "zrust-*" in config[2].parts else mode
     return dict(mode=mode, step=step, index=index, build=built-start, init=init, request=request,
-                total=end-start, version=version, symbol=symbol, **account(live, mode, step))
+                total=end-start, version=version, symbol=symbol, **account(live, backend, step))
 
 
 def account(live, mode, step):

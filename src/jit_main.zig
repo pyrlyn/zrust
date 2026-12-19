@@ -77,13 +77,13 @@ pub fn main(init: std.process.Init) !u8 {
     // arguments: the runner left the manifest in the environment for it.
     if (std.c.getenv(manifest_env)) |inherited| {
         const path = std.mem.span(inherited);
-        if (args.len < 2 or !std.mem.eql(u8, args[1], path)) return run(arena, path, args[1..]);
+        if (args.len < 2 or !std.mem.eql(u8, args[1], path)) return run(init.io, arena, path, args[1..]);
     }
     if (args.len < 2) {
         std.debug.print("usage: zrust-jit <manifest | launcher> [program arguments]\n       {s} <the linker arguments rustc passes>\n", .{linker_name});
         return 2;
     }
-    return run(arena, args[1], args[2..]);
+    return run(init.io, arena, args[1], args[2..]);
 }
 
 /// A literal apostrophe closes the shell quotes, escapes the apostrophe and reopens the quotes.
@@ -345,7 +345,7 @@ extern fn _NSGetArgv() *[*:null]const ?[*:0]const u8;
 /// The runner links Mach-O arm64 objects (`jit/link.zig`).
 const native_runner = builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin();
 
-fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const []const u8) !u8 {
+fn run(io: std.Io, arena: std.mem.Allocator, input_path: []const u8, program_args: []const []const u8) !u8 {
     if (!native_runner) return fail("the runner links Mach-O arm64 programs: it runs on macOS arm64 only", .{});
     // A launcher can be named "manifest" or sit next to objects from an older build. Follow its own path.
     const input = readAll(arena, input_path) catch return fail("cannot read the manifest or launcher '{s}'", .{input_path});
@@ -365,7 +365,7 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     }
 
     var linker: native.Linker = .{ .gpa = arena };
-    const program = linkProgram(arena, &linker, manifest) catch |err| switch (err) {
+    const program = linkProgram(io, arena, &linker, manifest) catch |err| switch (err) {
         error.LinkFailed => {
             std.debug.print("zrust-jit: cannot link `{s}`:\n{s}", .{ manifest_path, linker.messages.items });
             return 1;
@@ -396,7 +396,7 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     c.exit(status);
 }
 
-fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8) !native.Program {
+fn linkProgram(io: std.Io, arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8) !native.Program {
     var inputs: std.ArrayList(native.Input) = .empty;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
@@ -405,8 +405,22 @@ fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []con
         const path = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
         try inputs.append(arena, .{ .kind = if (archive) .archive else .object, .path = path });
     }
+    const trace = std.c.getenv("ZRUST_TRACE_LINK") != null;
+    const start = if (trace) std.Io.Clock.awake.now(io) else undefined;
     try linker.addInputs(inputs.items);
+    const loaded = if (trace) std.Io.Clock.awake.now(io) else undefined;
     try linker.resolveArchives(arena);
+    const resolved = if (trace) std.Io.Clock.awake.now(io) else undefined;
     try linker.resolveDynamic();
-    return linker.finish(arena);
+    const dynamic = if (trace) std.Io.Clock.awake.now(io) else undefined;
+    const program = try linker.finish(arena);
+    if (trace) {
+        const end = std.Io.Clock.awake.now(io);
+        std.debug.print("zrust-link-us: inputs={d} archives={d} dynamic={d} finish={d} total={d}\n", .{
+            start.durationTo(loaded).toMicroseconds(),     loaded.durationTo(resolved).toMicroseconds(),
+            resolved.durationTo(dynamic).toMicroseconds(), dynamic.durationTo(end).toMicroseconds(),
+            start.durationTo(end).toMicroseconds(),
+        });
+    }
+    return program;
 }

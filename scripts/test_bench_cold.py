@@ -89,5 +89,24 @@ class ColdBenchmark(unittest.TestCase):
         self.assertEqual([(s["mode"], s["total_median"], s["total_p95"]) for s in summary], [("jit", 3, 4), ("nightly", 10, 10)])
 
 
+class AnswerBenchmark(unittest.TestCase):
+    def test_overlap_is_counted_once_across_workers_and_phases(self):
+        from bench_answer import activity
+        row = activity([(5, 8, 10, 11, 10), (1, 6, 7, 9, 20), (14, 15, 16, 18, 40)])
+        self.assertEqual(row["object_bytes"], 70)
+        self.assertEqual(row["active_s"], 14e-9)
+        self.assertEqual(row["lower_s"], 8e-9)
+        with self.assertRaises(ValueError):
+            activity([(2, 1, 3, 4, 10)])
+
+    def test_cold_rejects_hidden_hits_and_missing_processes(self):
+        from bench_answer import check_cold
+        row = dict(reused=0, cache=0, install=0, native=8, rustc=2, success=2)
+        check_cold(row)
+        for field in row:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                check_cold(row | {field: int(not row[field])})
+
+
 if __name__ == "__main__":
     unittest.main()
