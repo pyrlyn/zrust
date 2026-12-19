@@ -199,6 +199,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=8)
+    parser.add_argument("--continue-from", type=Path, help="import complete groups from a previous output directory")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or args.rounds < 1:
         parser.error("requires Apple Silicon and positive rounds")
@@ -215,11 +216,24 @@ def main():
                 sha256={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in
                         [RUNNER, BIN / "zrust", BIN / "zrust-codegen", BIN / "zrust-jit", BIN.parent / "lib/libzrust_shim.dylib",
                          ROOT / "build.zig.zon", *(FIXTURES / f"{c}.rs" for c in CASES)]})
-    (out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
     rows, windows = [], []
+    if previous := args.continue_from:
+        old = json.loads((previous / "host.json").read_text())
+        if any(old.get(k) != v for k, v in info.items() if k != "commit"):
+            parser.error("host, settings, fixtures or binary digests changed")
+        info["continued_from"] = old["commit"]
+        for name, dest in (("windows", windows), ("raw", rows)):
+            with (previous / f"{name}.csv").open() as file:
+                for row in csv.DictReader(file):
+                    dest.append({k: v if k in ("mode", "case", "scenario") else
+                                 float(v) if k in ("pre_idle", "idle") else int(v)
+                                 for k, v in row.items() if v})
+    (out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
     for number in range(args.rounds):
         for case in order(list(CASES), number):
-            deadline = time.monotonic() + 180
+            if any(r["accepted"] and r["round"] == number and r["case"] == case for r in rows):
+                continue
+            deadline = time.monotonic() + 900
             while True:
                 if time.monotonic() > deadline:
                     raise RuntimeError("host busy, partial results retained")
@@ -239,6 +253,8 @@ def main():
                 write_csv(out / "windows.csv", windows)
                 if window.get("accepted"):
                     break
+    write_csv(out / "raw.csv", rows)
+    write_csv(out / "windows.csv", windows)
     write_csv(out / "summary.csv", list(summarize(rows)))
 
 
