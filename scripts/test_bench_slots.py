@@ -65,12 +65,15 @@ class Results(unittest.TestCase):
     def test_codegen_trace(self):
         with tempfile.TemporaryDirectory() as tmp:
             live = Path(tmp)
-            (live / "codegen.1").write_text("start 100.0\nargs --threads 3 --helpers h --in a b --out x y --stdin\n"
-                                            "real 2.00\nuser 3.00\nsys 1.00\nend 102.0\n")
-            (live / "codegen.2").write_text("start 101.5\nargs --threads 1 --in a --out x\nreal 0.5\nuser 0.4\nsys 0.1\nend 102.0\n")
+            unit = "/t/debug/deps/hir_ty-0a1b.hir_ty.9f3e-cgu.{}.rcgu.zrmir"
+            (live / "codegen.1").write_text(f"start 100.0\nargs --threads 3 --helpers h --in {unit.format(0)} {unit.format(1)} "
+                                            "--out x y --stdin\nreal 2.00\nuser 3.00\nsys 1.00\nend 102.0\n")
+            (live / "codegen.2").write_text("start 101.5\nargs --threads 1 --in /t/build/proc-macro2/c4/out/"
+                                            "build_script_build-c4.build_script_build.77-cgu.0.rcgu.zrmir --out x\n"
+                                            "real 0.5\nuser 0.4\nsys 0.1\nend 102.0\n")
             rows = bench_slots.codegen_trace(live)
-            self.assertEqual([(r["start"], r["end"], r["threads"], r["units"], r["busy"]) for r in rows],
-                             [(0.0, 2.0, 3, 2, 2.0), (1.5, 2.0, 1, 1, 1.0)])
+            self.assertEqual([(r["crate"], r["start"], r["end"], r["threads"], r["units"], r["busy"]) for r in rows],
+                             [("hir_ty", 0.0, 2.0, 3, 2, 2.0), ("build_script_build", 1.5, 2.0, 1, 1, 1.0)])
             (live / "codegen.3").write_text("start 1\n")
             with self.assertRaises(ValueError):
                 bench_slots.codegen_trace(live)

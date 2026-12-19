@@ -9,8 +9,9 @@ nothing is proposed as a default.
   was 185–191 s in every variant, and the first answer after the build 0.37–0.45 s in all.
 - Traced where the cold build waits: its critical path is 20 metadata links and 5 full links, so code generation of
   the middle libraries is off it; the encode-then-compile wait on the path belongs to the other agent's #131.
-- The prototype grows where tokens free up (`hir_ty` 3.26 s to 0.98 s of code generation) and moves nothing else. It
-  stays on branch `t59-grow-prototype` (`be98faa`): it changes files the other agent's open pull requests change.
+- The prototype grows where tokens free up (`hir_ty`'s code generator 3.41 s to 1.07 s in the traced builds) and moves
+  no build time. It stays on branch `t59-grow-prototype` (`be98faa`): it changes files the other agent's open pull
+  requests change.
 
 Report and data: `docs/perf/t59/results.md`. Pull request: the draft from branch `t59-codegen-tokens`.
 

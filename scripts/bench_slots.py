@@ -195,8 +195,10 @@ def codegen_trace(live):
             raise ValueError(f"{path}: incomplete trace")
         words = args[1].split()
         threads = int(words[words.index("--threads") + 1]) if "--threads" in words else 0
-        units = len(words[words.index("--in") + 1:words.index("--out")]) if "--in" in words and "--out" in words else 0
-        rows.append(dict(start=float(fields["start"]), end=float(fields["end"]), threads=threads, units=units,
+        inputs = words[words.index("--in") + 1:words.index("--out")] if "--in" in words and "--out" in words else []
+        # rustc names each unit `<crate>-<hash>.<crate>.<hash>-cgu.<n>.rcgu.zrmir`, and crate names have no `-`.
+        crate = Path(inputs[0]).name.split("-", 1)[0] if inputs else ""
+        rows.append(dict(crate=crate, start=float(fields["start"]), end=float(fields["end"]), threads=threads, units=len(inputs),
                          cpu=float(fields.get("user", 0)) + float(fields.get("sys", 0))))
     origin = min((r["start"] for r in rows), default=0)
     for found in rows:

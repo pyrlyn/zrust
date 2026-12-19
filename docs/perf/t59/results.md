@@ -13,14 +13,15 @@ extra threads from Cargo's jobserver once, when its code generation starts, and 
 
 **Answer: neither costs the build anything measurable, so nothing is proposed.**
 
-- Most large crates do start their code generator with one thread and keep it while cores free up: `hir_ty` compiles
-  its 257 modules on one thread in 3.26 s. A prototype that hands such a crate the tokens freed meanwhile
-  (`ZRUST_CODEGEN_GROW=1`) cuts that to 0.98 s, and a fixed `ZRUST_CODEGEN_THREADS=16` to 0.55 s.
+- Most large crates do start their code generator with one thread and keep it while cores free up: in the traced
+  `main` build, `hir_ty`'s runs 3.41 s with its 256 modules on one thread. A prototype that hands such a crate the
+  tokens freed meanwhile (`ZRUST_CODEGEN_GROW=1`) cuts that to 1.07 s, and a fixed `ZRUST_CODEGEN_THREADS=16` to 0.64 s.
 - That time is off the critical path. The crates above a library start on its metadata, which leaves before its
   functions are collected, so the code generation of every library but the last one overlaps the frontends that follow.
 - Where code generation is on the path (`syn` and `serde_derive`, whose whole artifact the next crate needs), it takes
-  0.25 and 0.31 s on one thread. In those first seconds every token is taken, so growth finds none; a fixed 16 threads
-  gets 0.04 and 0.08 s, but by oversubscribing the cores.
+  0.45 to 0.47 and 0.48 s on one thread. In those first seconds every token is taken, so growth finds none, and in the
+  traced `grow` build the two ran longer (below). A fixed 16 threads gets 0.21 to 0.30 and 0.25 s, but by
+  oversubscribing the cores.
 - Over five alternating rounds no setting and not the prototype was faster beyond the spread. The control pair `main`
   and `off` (the same behaviour from two builds) differ by 1.1 s in median, more than any setting moves it.
 
@@ -111,17 +112,22 @@ Twenty of the 25 links are metadata, as in the chains of #125. The five ends wai
 script and its run, of `syn` (a procedural macro links it), of `serde_derive` and of the final library. Everything a code generator
 does in the libraries between them happens beside the path: `hir-ty` ends 10 s after its metadata let `hir-ide` start.
 
-Code generation of the crates that matter, in the traced builds (`threads` as started; `grow` may add more):
+The code generator of the crates that matter, in the traced builds: the rows of [the trace](codegen-trace.csv) with
+that `crate` and its most `units`, as seconds from the process's `start` to its `end`, processor seconds (`cpu`) in
+brackets where they say more. `threads` as started; `grow` may add more. One traced build per variant, so one sample
+each; `syn` is built twice.
 
 | Crate | Modules | `main` threads, s | `grow` threads, s | `cg16` s |
 | --- | ---: | --- | --- | ---: |
-| `syn` | 16 | 1, 0.25 | 1 of up to 16, 0.27 | 0.04 |
-| `serde_derive` | 17 | 1, 0.31 | 1 of up to 16, 0.34 | 0.08 |
-| `hir_ty` | 257 | 1, 3.26 | 1 of up to 16, 0.98 (3.02 s of processor) | 0.55 |
-| `intern` | 109 | 1, 1.02 | 1 of up to 16, 1.06 | 0.93 |
-| `rust_analyzer` library | 257 | 15, 0.34 | 13 of up to 16, 0.31 | 0.43 |
+| `syn` | 16 | 1, 0.47 and 0.45 | 1 of up to 16, 0.89 and 0.81 | 0.30 and 0.21 |
+| `serde_derive` | 17 | 1, 0.48 | 1 of up to 16, 0.71 | 0.25 |
+| `hir_ty` | 256 | 1, 3.41 (3.21) | 1 of up to 16, 1.07 (3.29) | 0.64 (3.27) |
+| `intern` | 108 | 1, 1.29 | 1 of up to 16, 1.38 | 1.57 |
+| `rust_analyzer` library | 256 | 15, 0.44 | 13 of up to 16, 0.41 | 0.52 |
 
-In `intern` one module takes nearly all the time, so more threads do not shorten it. The final library already gets nearly every token.
+In `intern` one module takes nearly all the time, so more threads do not shorten it. The final library already gets
+nearly every token. Under `grow`, `syn` and `serde_derive` ran 0.2 to 0.4 s longer for the same processor time; the
+single traced build does not say whether that is the prototype or the machine.
 
 ## Other points of scheduling looked at
 
@@ -144,7 +150,8 @@ exits. `zig build test` gains a test that runs a crate under a FIFO jobserver wi
 starts and checks that it grew and gave every token back, and two refusals of `--threads-max` without `--stdin` or below
 `--threads`.
 
-It works where tokens free up (`hir_ty` above) and changes nothing where none do, and neither moves the build.
+It shortens the code generator where tokens free up (`hir_ty` above). Where none do (`syn`, `serde_derive`) it gains
+nothing, and the one traced build ran them longer. Neither moves the build.
 
 ## Not another agent's work
 
