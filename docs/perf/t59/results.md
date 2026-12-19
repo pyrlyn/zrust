@@ -77,7 +77,9 @@ Seconds; median [min..max] of the rows kept, from the start of Cargo to its exit
 | API edit | 4.39 [3.16..6.50] | 3.60 [3.27..4.26] | 3.14 [3.01..3.87] | 3.25 [3.03..3.86] | 3.34 [2.80..3.77] |
 | Rows kept (cold) | 5 | 4 | 4 | 4 | 5 |
 
-Processor time of a cold build was 185 to 191 s in every variant (median 188.3 for `main`, 190.6 for `grow`).
+Processor time of a cold build: medians of 185.1 to 190.6 s across the variants (188.3 for `main`, 190.6 for `grow`),
+rows of 181.4 to 198.7 s. Every cold row recorded some other session's build tool or benchmark in `foreign`, so none of
+them had the machine to itself.
 
 **The launch of the server already built**, from Vim's start to the checked answer (`total` minus `build`):
 
