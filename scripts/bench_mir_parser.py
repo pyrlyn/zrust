@@ -170,7 +170,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path, help="clean pinned rust-analyzer checkout")
     parser.add_argument("--rounds", type=int, default=9, help="cold and prepared triples (default 9 each)")
-    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}% CPU idle per triple")
+    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}%% CPU idle per triple")
     parser.add_argument("--out", type=Path, help="new directory for raw data, summary and host details")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or min(args.rounds, args.idle_wait) < 0:
