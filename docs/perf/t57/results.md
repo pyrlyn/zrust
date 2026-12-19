@@ -7,7 +7,9 @@ tags:
 
 # A cold build through the first correct rust-analyzer answer
 
-**Decision on 2026-12-19.** Keep both experiments off. Neither won consistently on the cold end-to-end metric.
+See the [monitored follow-up](recheck/results.md) for new paired results and the decision on defaults.
+
+**Initial decision on 2026-12-19.** Keep both experiments off. Neither won consistently on the cold end-to-end metric.
 The Mac was busy during parts of the trials. The numbers below describe the runs and cannot establish a speedup.
 No release settings change.
 

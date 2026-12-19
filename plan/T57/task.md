@@ -20,8 +20,10 @@ Keep prepared dependencies separate and reject tradeoffs as defaults.
 
 ## Results
 
-[Code, measurements and decisions](../../docs/perf/t57/results.md). Neither switch is a default. A quiet repeat and review remain open.
+[Code, measurements and decisions](../../docs/perf/t57/results.md). Neither switch is a default. Review remains open.
 
 ## Follow-up
 
 Repeat both paired comparisons on an idle Mac. Record competing CPU activity for each pair, preserve strict and LSP checks, publish the raw observations and distinguish contaminated intervals.
+
+[Monitored repeat](../../docs/perf/t57/recheck/results.md) completed. Both trial switches stay opt-in.
