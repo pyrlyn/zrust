@@ -125,7 +125,7 @@ def measure(root, target, mode, scenario, index, package, flags):
     data = units((target / "cargo-timings/cargo-timing.html").read_text())
     unit, = [u for u in data if u["name"] == package]
     dependencies = [u for u in data if u is not unit]
-    if scenario == "edit":
+    if scenario == "edit" and package != "stdx":
         if [u["name"] for u in dependencies] != ["parser"]:
             raise RuntimeError(f"expected only parser to rebuild before {package}: {data}")
     elif (scenario == "cold") != bool(dependencies):
@@ -137,6 +137,13 @@ def measure(root, target, mode, scenario, index, package, flags):
         last = max(unit["start"] + unit["duration"] for unit in dependencies)
         row["dependencies_ns"] = round((last - first) * 1e9)
     phases, = breakdown(mode, [unit])
+    if mode == "mir":
+        done = dict(events(log))["frontend_done"]
+        row.update({k: done[k] for k in ("mir_hit", "mir_stored", "mir_lookup_ns", "mir_store_ns", "root_analyses")})
+        # Cargo times the wrapper on every run. A real rustc analysis also
+        # reports a separate frontend section inside that interval.
+        if (phases["frontend"] != "") != bool(row["root_analyses"]):
+            raise RuntimeError(f"unexpected frontend timing for {package}: {unit}")
     prefix = "parser" if package == "parser" else "root"
     for phase in ("frontend", "codegen"):
         if phases[phase] != "":
@@ -148,15 +155,15 @@ def measure(root, target, mode, scenario, index, package, flags):
     return row, answers, log
 
 
-def sample(root, target, mode, scenario, index, package):
-    flags = [f"--threshold={THRESHOLD}", "--root=parser::is_rust_whitespace"]
+def sample(root, target, mode, scenario, index, package, *, extra=()):
+    flags = [f"--threshold={THRESHOLD}", "--root=parser::is_rust_whitespace", *extra]
     if mode == "interp":
         flags.append("--no-jit")
     row, answers, log = measure(root, target, mode, scenario, index, package, flags)
     if row["positives"] != 11 or not answers[0x200e] or answers[0xa0]:
         raise RuntimeError(f"invalid {mode} whitespace table")
     if mode != "stock":
-        row.update(trace_metrics(mode, log))
+        row.update(trace_metrics("tiered" if mode == "mir" else mode, log))
     return row, answers
 
 

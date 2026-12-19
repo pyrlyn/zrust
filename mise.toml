@@ -219,6 +219,16 @@ description = "Measure native MIR calls with fresh and cached adapters across de
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_adapter.py"
 
+[tasks.test-mir-cache]
+description = "Check MIR hits across root and dependency edits on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_cache.py --rounds 0"
+
+[tasks.bench-mir-cache]
+description = "Compare stock Rust, adapter reuse and checked MIR reuse on rust-analyzer"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_cache.py"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"
