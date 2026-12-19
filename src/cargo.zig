@@ -214,6 +214,28 @@ pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []con
     return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link, units });
 }
 
+test "a launcher gets sixteen units only when the experiment is asked for exactly" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put(mode, "1");
+    try env.put("ZRUST_DEV_UNIT", "1");
+    const args = [_][]const u8{ "--crate-name", "app", "--crate-type", "bin", "--target", target, "-Cincremental=/inc" };
+    for ([_][]const u8{ "", "0", "yes" }) |value| {
+        if (value.len > 0) try env.put("ZRUST_TRY_BIN_UNITS", value);
+        const given = try targetArgs(arena, &args, "/bin", &env);
+        try std.testing.expectEqualStrings("-Clinker=/bin/zrust-jit-ld", given[given.len - 1]);
+        try std.testing.expectEqual(args.len + 2, given.len);
+    }
+    try env.put("ZRUST_TRY_BIN_UNITS", "1");
+    const given = try targetArgs(arena, &args, "/bin", &env);
+    try std.testing.expectEqualStrings("-Ccodegen-units=16", given[given.len - 1]);
+    // Not for a binary without incremental data (a dependency's program, a release build).
+    const fresh = try targetArgs(arena, args[0..6], "/bin", &env);
+    try std.testing.expectEqualStrings("-Clinker=/bin/zrust-jit-ld", fresh[fresh.len - 1]);
+}
+
 /// The threads of rustc's own frontend, for `args` as rustc will get them. Passed here and not in Cargo's flags: their
 /// number is no input of what a unit compiles to. `recorded` is the crate's size file (`incremental.zig`), if it has one.
 pub fn frontendArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, env: *const std.process.Environ.Map, recorded: ?[]const u8) ![]const []const u8 {
@@ -268,6 +290,11 @@ test "only native dev units get frontend threads, and fewer once they were compi
     try env.put("ZRUST_DEV_UNIT", "1");
     try std.testing.expectEqual(0, (try frontendArgs(arena, io, &.{ "--crate-name", "build_script_build" }, &env, null)).len);
     try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, &args, &env, size))[1]);
+    // The dependency-thread experiment is off unless asked for exactly.
+    for ([_][]const u8{ "", "0", "yes" }) |value| {
+        if (value.len > 0) try env.put("ZRUST_TRY_DEP_JOBS", value);
+        try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, args[0..4], &env, null))[1]);
+    }
     try env.put("ZRUST_TRY_DEP_JOBS", "1");
     try std.testing.expectEqualStrings("--jobs-frontend=2", (try frontendArgs(arena, io, args[0..4], &env, null))[1]);
     try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, &args, &env, size))[1]);
