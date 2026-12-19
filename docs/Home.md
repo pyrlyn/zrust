@@ -30,6 +30,7 @@ Markdown links.
 
 ## Guides
 
+- [Run checked MIR and promote a hot leaf](MIR_RUN.md)
 - [Prepared Cargo sets](CARGO_SETS.md): `zrust cargo prepare`.
 - [A smaller target directory](SMALL_TARGET.md): Cargo and rustc settings and what each saves.
 - [Differential tests on generated programs](DIFFTEST.md): `mise run difftest`.
@@ -58,6 +59,7 @@ Root files, plain Markdown outside the vault's conventions:
 
 Reports in `docs/perf/`, each with the data it was taken from beside it:
 
+- [Time to checked exit with the MIR runner](perf/mir-run.md)
 - [Executables without exported symbols](perf/2026-12-executable-exports.md)
 - [Which crates are compiled incrementally](perf/2026-12-incremental-choice.md)
 - [Rebuilds after an edit: units reused under `-C incremental`](perf/2026-12-incremental-rebuilds.md)
