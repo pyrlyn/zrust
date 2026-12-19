@@ -162,6 +162,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_quiet.py",
 ]
 
 [tasks.bench-lsp]

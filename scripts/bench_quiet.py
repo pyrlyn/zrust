@@ -105,8 +105,8 @@ def pairs(out, count):
 if __name__ == "__main__":
     import fcntl
 
-    if len(sys.argv) < 2 or sys.argv[1] not in ("bench_answer", "bench_body"):
-        raise SystemExit("usage: bench_quiet.py (bench_answer|bench_body) [benchmark options]")
+    if len(sys.argv) < 2 or sys.argv[1] != "bench_answer":
+        raise SystemExit("usage: bench_quiet.py bench_answer [benchmark options]")
     sys.path.insert(0, str(Path("scripts").resolve()))
     benchmark = importlib.import_module(sys.argv.pop(1))
     pairs.kept = set()
