@@ -24,7 +24,7 @@ class Mir(unittest.TestCase):
         src.write_text(text)
         return src
 
-    def compare(self, src, expected, threshold=1, native=0, refused=False):
+    def compare(self, src, expected, threshold=1, native=0):
         build = self.invoke(RUSTC, *PROFILE, src, "-o", "oracle")
         self.assertEqual(build.returncode, 0, build.stderr)
         stock = self.invoke("./oracle")
@@ -45,10 +45,6 @@ class Mir(unittest.TestCase):
             if extra:
                 self.assertNotIn("jit_attempt", names)
                 self.assertNotIn("native_return", names)
-            elif refused:
-                self.assertEqual(names[3:-1], ["jit_attempt", "jit_done", "steady"])
-                self.assertEqual(data["jit_done"]["ready"], 0)
-                self.assertIn("ExpectedUnaryCInt32", run.stderr)
             elif native:
                 self.assertEqual(names[3:-1], ["jit_attempt", "jit_done", "steady", "native_return"])
                 self.assertEqual(data["jit_attempt"]["entries"], threshold)
@@ -66,8 +62,15 @@ class Mir(unittest.TestCase):
         self.assertEqual(data["native_return"]["arg"], 2**31 - 1)
         self.assertEqual(data["native_return"]["value"], -(2**31))
 
-    def test_one_refusal_keeps_interpreting(self):
-        self.compare(FIXTURES / "refused.rs", 46, refused=True)
+    def test_ineligible_function_is_never_attempted(self):
+        # A Rust-ABI, two-argument function reaches the threshold, but no compilation is tried for it.
+        data = self.compare(FIXTURES / "refused.rs", 46)
+        self.assertNotIn("jit_attempt", data)
+
+    def test_attempt_skips_a_hot_rust_function_for_the_c_leaf(self):
+        run = self.invoke(RUNNER, "--trace", "--threshold=32", FIXTURES / "rust_first.rs")
+        self.assertNotIn("JIT refused", run.stderr)
+        self.compare(FIXTURES / "rust_first.rs", 190, 32, native=18)
 
     def test_runtime_rejects_executable_memory(self):
         # A private copy with hardened runtime and no JIT entitlement exercises
