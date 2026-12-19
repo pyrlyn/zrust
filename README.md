@@ -116,4 +116,6 @@ mise run difftest
 - [Rustx](https://github.com/pyrlyn/rustx) adds syntax sugar through Rust procedural macros.
 - [Cargo Slim](https://github.com/pyrlyn/cargo-slim) measures and reduces Cargo build artifacts.
 
-License: Apache License 2.0. See [LICENSE](LICENSE).
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE](LICENSE).
+Existing terms and attribution notices for previously and separately licensed
+material are retained in [LICENSE-APACHE](LICENSE-APACHE) and [NOTICE](NOTICE).

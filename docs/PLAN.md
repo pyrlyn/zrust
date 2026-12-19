@@ -157,7 +157,7 @@ docs/
 - **Two LLVMs in one process.** `librustc_driver` statically contains rustc's LLVM; loading a second libLLVM into the same process can clash. Mitigation: the Zig codegen runs **out of process** (`zrust-codegen` executable) and talks to the shim through `.zrmir` files.
 - **ABI correctness.** Use rustc's computed layouts and `FnAbi` (exported into ZRMIR) instead of reimplementing them, so objects link with the prebuilt std.
 - **Naming/trademark.** "Rust" is a Rust Foundation trademark; "ZRust" is less risky than the earlier working name but still contains "Rust", so the [Rust Foundation trademark policy](https://rustfoundation.org/policy/rust-trademark-policy/) may still apply. Review the name before any public release.
-- **License:** Apache License 2.0 — see [LICENSE](../LICENSE).
+- **Project license:** GNU General Public License v3.0 or later — see [LICENSE](../LICENSE).
 
 ## 6. References
 All links above were checked to resolve (HTTP 200) on 2026-11-26.
