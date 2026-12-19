@@ -13,7 +13,10 @@ pub const Cache = struct {
     env: *const std.process.Environ.Map,
     shim: []const u8,
 
+    installation: ?cache.Hasher = null,
+
     pub fn identity(self: Cache, arena: Allocator, io: std.Io, rustc: []const []const u8) !cache.Hasher {
+        if (self.installation) |base| return base;
         var hash = cache.Hasher.init();
         hash.codegen("zrust-mir-adapter-1");
         hash.target(target);
