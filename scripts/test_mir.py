@@ -143,9 +143,17 @@ class Mir(unittest.TestCase):
         self.assertFalse(backend_audit.read(run.stderr.splitlines()))
         self.assertEqual(list(self.root.iterdir()), [spy])
 
-    def library(self, src):
+    def library(self, src, parser=None):
         (self.root / "Cargo.toml").write_text(
             '[package]\nname="probe"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
+        if parser is not None:
+            dep = self.root / "parser"
+            dep.mkdir()
+            (dep / "Cargo.toml").write_text(
+                '[package]\nname="parser"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
+            (dep / "lib.rs").write_text(parser)
+            with (self.root / "Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\nparser = { path = "parser" }\n')
         lib = self.root / "lib.rs"
         lib.write_text(src)
         self.env["RUSTC"] = RUSTC
@@ -220,6 +228,95 @@ class Mir(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn(b"E0506", run.stderr)
         self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_native_parser_return_edit_and_jit(self):
+        # The dependency returns to a branch in MIR. Only the local leaf gets promoted.
+        self.library("""
+            pub fn check(c: char) -> bool {
+                if parser::is_rust_whitespace(c) { true } else { local(c) }
+            }
+            fn local(c: char) -> bool { c == 'x' }
+        """, parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
+        flag = "--native=parser::is_rust_whitespace"
+        for expected, extra in [(97, []), (98, ["--no-jit"])]:
+            if extra:
+                (self.root / "parser/lib.rs").write_text(
+                    "pub fn is_rust_whitespace(c: char) -> bool { c == 'b' }")
+            run = self.predicate("check", flag, *extra)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            count = 0x110000 - 0x800
+            self.assertEqual((len(run.stdout), sum(run.stdout)), (count, 2))
+            self.assertEqual((run.stdout[expected], run.stdout[120]), (1, 1))
+            trace = events(run.stderr.decode())
+            data = dict(trace)
+            self.assertEqual([name for name, _ in trace[:6]], [
+                "frontend_done", "prepared", "native_bound", "first_step", "dependency_return", "first_result"])
+            self.assertEqual(data["result"]["dependency_calls"], count)
+            self.assertEqual(data["result"]["native_calls"], 0 if extra else count - 1 - 32)
+            self.assertEqual("native_return" in data, not extra)
+            self.assertFalse(list(self.root.rglob("libprobe*.rlib")))
+
+    def test_native_request_is_explicit_and_typed(self):
+        self.library("""
+            pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }
+            pub fn extra(c: char) -> bool { parser::other(c) }
+            pub fn local(_: char) -> bool { true }
+            pub fn lower(c: char) -> bool { c.is_lowercase() }
+        """, parser="""
+            pub fn is_rust_whitespace(_: char) -> bool { true }
+            pub fn other(_: char) -> bool { true }
+        """)
+        self.env["ZRUST_MIR_NATIVE"] = "parser::is_rust_whitespace"
+        flag = "--native=parser::is_rust_whitespace"
+        for name, args, reason in [
+            ("check", [], "expected a local non-generic function"),
+            ("check", [flag, flag], "usage:"),
+            ("check", ["--native=parser::other"], "UnknownNativeImport"),
+            ("check", ["--native=core-char"], "unsupported native import"),
+            ("extra", [flag], "unsupported native import"),
+            ("local", [flag], "not reachable"),
+            ("lower", ["--native=core-char"], "not reachable"),
+        ]:
+            with self.subTest(name=name, args=args):
+                run = self.predicate(name, *args)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(reason, run.stderr.decode())
+                self.assertFalse(run.stdout or events(run.stderr.decode()))
+        (self.root / "lib.rs").write_text(
+            "pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }")
+        for src in ["pub extern \"C\" fn is_rust_whitespace(_: char) -> bool { true }",
+                    "pub fn is_rust_whitespace<T>(_: T) -> bool { true }",
+                    "#[track_caller] pub fn is_rust_whitespace(_: char) -> bool { true }"]:
+            with self.subTest(src=src):
+                (self.root / "parser/lib.rs").write_text(src)
+                run = self.predicate("check", flag)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(b"safe non-generic Rust fn(char) -> bool", run.stderr)
+                self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_stale_dependency_stops_before_binding(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(_: char) -> bool { true }")
+        # Change the selected artifact *after* rustc has emitted the checked graph.
+        spy = self.root / "replace"
+        spy.write_text('#!/bin/sh\nset -eu\n"' + RUSTC + '" "$@"\n'
+                       'for arg do case "$arg" in parser=*) printf x >> "${arg#parser=}";; esac; done\n')
+        spy.chmod(0o700)
+        self.env["ZRUST_RUSTC"] = str(spy)
+        run = self.predicate("check", "--native=parser::is_rust_whitespace")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"StaleNativeArtifact", run.stderr)
+        self.assertFalse(run.stdout)
+        self.assertEqual([name for name, _ in events(run.stderr.decode())], ["frontend_done", "prepared"])
+
+    def test_native_requires_a_real_archive_reference(self):
+        self.library("pub fn check(c: char) -> bool { !parser::is_rust_whitespace(c) }",
+                     parser="#[inline(always)] pub fn is_rust_whitespace(_: char) -> bool { true }")
+        run = self.predicate("check", "--native=parser::is_rust_whitespace")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"MissingNativeReference", run.stderr)
+        self.assertFalse(run.stdout)
+        self.assertEqual([name for name, _ in events(run.stderr.decode())], ["frontend_done", "prepared"])
 
 
 if __name__ == "__main__":

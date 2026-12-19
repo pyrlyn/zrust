@@ -35,9 +35,9 @@ pub fn validChar(x: i32) bool {
     return std.unicode.utf8ValidCodepoint(std.math.cast(u21, x) orelse return false);
 }
 
-fn unary(item: *const s.Function, abi: *const s.FnAbi) bool {
+fn unary(abi: *const s.FnAbi) bool {
     return !abi.c_variadic and !abi.can_unwind and abi.fixed_count == 1 and
-        abi.args.len == 1 and item.body.arg_count == 1;
+        abi.args.len == 1;
 }
 
 fn predicateScalar(m: *const s.Module, arg: s.ArgAbi, comptime kind: enum { char, bool }) bool {
@@ -56,16 +56,20 @@ fn predicateScalar(m: *const s.Module, arg: s.ArgAbi, comptime kind: enum { char
     };
 }
 
+pub fn predicateSignature(m: *const s.Module, abi: *const s.FnAbi) bool {
+    return abi.conv == .rust and unary(abi) and
+        predicateScalar(m, abi.args[0], .char) and predicateScalar(m, abi.ret, .bool);
+}
+
 /// The interpreter also needs this contract for a root that calls a local predicate.
 pub fn predicateAbi(m: *const s.Module, id: usize) bool {
     const item = &m.functions[id];
     const kind = m.symbols[item.symbol.index()].kind.@"fn";
     const abi = &m.fn_abis[kind.abi.index()];
     const locals = item.body.locals;
-    return abi.conv == .rust and unary(item, abi) and !item.track_caller and
+    return predicateSignature(m, abi) and item.body.arg_count == 1 and !item.track_caller and
         item.body.spread_arg == null and locals.len >= 2 and
-        locals[1].ty == abi.args[0].ty and locals[0].ty == abi.ret.ty and
-        predicateScalar(m, abi.args[0], .char) and predicateScalar(m, abi.ret, .bool);
+        locals[1].ty == abi.args[0].ty and locals[0].ty == abi.ret.ty;
 }
 
 fn directI32(m: *const s.Module, arg: s.ArgAbi) bool {
@@ -92,7 +96,7 @@ pub fn compile(arena: std.mem.Allocator, m: *const s.Module, id: usize, diag: *z
         // Lower a fresh C entry from the same MIR. The Rust symbol is never called.
         // ZJIT carries both direct scalars in full integer registers on Apple ARM64.
         abi.conv = .c;
-    } else if (abi.conv != .c or !unary(item, &abi) or !directI32(m, abi.args[0]) or !directI32(m, abi.ret))
+    } else if (abi.conv != .c or item.body.arg_count != 1 or !unary(&abi) or !directI32(m, abi.args[0]) or !directI32(m, abi.ret))
         return error.ExpectedUnaryCInt32;
     if (attrs.link_section != null or attrs.alignment != null or attrs.target_features.len != 0)
         return error.UnsupportedAttributes;

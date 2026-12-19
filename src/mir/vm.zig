@@ -2,6 +2,8 @@
 const std = @import("std");
 const zrmir = @import("../zrmir.zig");
 const program = @import("program.zig");
+const imports = @import("imports.zig");
+const dependency = @import("native.zig");
 const promote = @import("promote.zig");
 
 pub const Entry = program.Entry;
@@ -29,6 +31,8 @@ const Vm = struct {
     selected: bool = false,
     started: bool = false,
     native_calls: u64 = 0,
+    library: ?dependency.Library = null,
+    calls: [3]u64 = @splat(0),
     status: u8 = 0,
 
     fn firstStep(vm: *Vm) void {
@@ -64,7 +68,7 @@ const Vm = struct {
     }
 
     const max_depth = 64;
-    const Error = error{ CallDepthExceeded, Exited, InvalidChar, InvalidBool };
+    const Error = error{ CallDepthExceeded, Exited, InvalidChar, InvalidBool, UnboundNative };
 
     fn invoke(vm: *Vm, id: usize, args: []const i32, depth: usize) Error!i32 {
         if (depth >= max_depth) return error.CallDepthExceeded;
@@ -104,6 +108,17 @@ const Vm = struct {
                     frame[call.dest] = try vm.invoke(call.id, argv[0..call.args.len], depth + 1);
                     pc = call.next;
                 },
+                .dependency => |call| {
+                    vm.firstStep();
+                    const arg = call.arg.read(frame);
+                    const lib = if (vm.library) |*lib| lib else return error.UnboundNative;
+                    const result = try lib.call(call.slot, arg);
+                    const i = @backingInt(call.slot);
+                    vm.calls[i] +|= 1;
+                    if (vm.calls[i] == 1) vm.options.event("dependency_return", " slot={d} arg={d} value={d}", .{ i, arg, result });
+                    frame[call.dest] = result;
+                    pc = call.next;
+                },
                 .exit => |v| {
                     vm.status = @truncate(@as(u32, @bitCast(v.read(frame))));
                     vm.firstStep();
@@ -121,12 +136,21 @@ const Vm = struct {
     }
 };
 
-pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, options: Options, diag: *zrmir.Diagnostic) !u8 {
-    const p = try program.prepare(arena, module, entry, diag);
+pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, options: Options, diag: *zrmir.Diagnostic, bindings: ?*const imports.Bindings) !u8 {
+    const p = try program.prepare(arena, module, entry, diag, bindings);
     var vm: Vm = .{ .options = options, .module = module, .functions = p.functions, .predicate = entry == .predicate };
+    defer if (vm.library) |*lib| lib.close();
     defer if (vm.native) |native| native.code.release();
     if (vm.predicate) {
         options.event("prepared", " functions={d} root={d}", .{ p.functions.len, p.root });
+        // Load code only after the complete reachable graph has passed validation.
+        if (bindings) |b| {
+            const start = std.Io.Timestamp.now(options.io, .awake);
+            vm.library = try b.open(arena, options.io, module, diag);
+            options.event("native_bound", " imports={d} bind_ns={d}", .{
+                b.count(), start.durationTo(.now(options.io, .awake)).toNanoseconds(),
+            });
+        }
         // Publish a complete table only after every scalar returned a valid bool.
         const results = try arena.alloc(u8, 0x110000 - 0x800);
         for (results, 0..) |*result, index| {
@@ -137,7 +161,21 @@ pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, ent
             if (index == 0) options.event("first_result", " arg={d} value={d}", .{ c, value });
         }
         try std.Io.File.stdout().writeStreamingAll(options.io, results);
-        options.event("result", " status=0 native_calls={d} inputs={d}", .{ vm.native_calls, results.len });
+        if (!options.trace) return 0;
+        if (bindings != null) {
+            const parser, const lower, const upper = vm.calls;
+            options.event("result", " status=0 native_calls={d} inputs={d} dependency_calls={d}" ++
+                " parser_calls={d} lower_calls={d} upper_calls={d} runner_rss={d} children_rss={d}", .{
+                vm.native_calls,
+                results.len,
+                parser +| lower +| upper,
+                parser,
+                lower,
+                upper,
+                peakRss(std.c.rusage.SELF),
+                peakRss(std.c.rusage.CHILDREN),
+            });
+        } else options.event("result", " status=0 native_calls={d} inputs={d}", .{ vm.native_calls, results.len });
         return 0;
     }
     options.event("prepared", " functions={d}", .{p.functions.len});
