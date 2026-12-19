@@ -73,7 +73,8 @@ fn value(m: *const s.Module, operand: s.Operand) !Value {
     switch (operand) {
         inline .copy, .move => |p| return .{ .local = try local(p) },
         .constant => |c| {
-            const size: usize = switch (m.types[c.ty.index()].kind) {
+            const kind = m.types[c.ty.index()].kind;
+            const size: usize = switch (kind) {
                 .int => |i| if (i.width == .i32) @sizeOf(i32) else return error.ExpectedI32,
                 .char => 4,
                 .bool => 1,
@@ -88,7 +89,8 @@ fn value(m: *const s.Module, operand: s.Operand) !Value {
             if (mem.relocs.len != 0 or mem.bytes.len != 2 * size or std.mem.findScalar(u8, mem.bytes, '_') != null)
                 return error.InvalidScalar;
             const bits: u32 = @intCast(constants.integerOf(m, mem, 0, size)[0]);
-            if (m.types[c.ty.index()].kind == .char and !promote.validChar(@bitCast(bits))) return error.InvalidChar;
+            if (kind == .char and !promote.validChar(@bitCast(bits))) return error.InvalidChar;
+            if (kind == .bool and bits > 1) return error.InvalidBool;
             return .{ .immediate = @bitCast(bits) };
         },
         else => return error.UnsupportedOperand,
