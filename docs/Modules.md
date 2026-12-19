@@ -32,7 +32,9 @@ of its rustc). It does not link LLVM or zjit.
 The [Apple Silicon runner](MIR_RUN.md) is built only by `mise run build-mir`. Its entry point is
 `src/mir_main.zig`. The shim exports one local binary unit or the selected call graph of a Cargo library.
 `src/mir/program.zig` validates the entry and prepares the bodies, `src/mir/vm.zig` executes a program or a Unicode sweep
-and `src/mir/promote.zig` compiles one leaf in memory.
+and `src/mir/promote.zig` compiles one leaf in memory. For [explicit native imports](MIR_RUN.md#native-dependencies),
+`src/mir/imports.zig` matches compiler records to Cargo artifacts. `src/mir/native.zig` builds, verifies and loads
+the C entry points in `shim/src/mir_adapter.rs` and keeps the library alive during dispatch.
 
 ## Shim: `libzrust_shim`
 

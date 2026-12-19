@@ -31,7 +31,11 @@
 | `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
 | `mise run build-mir` | Build the [experimental Apple Silicon MIR runner](docs/MIR_RUN.md) and shim |
 | `mise run run-mir -- FILE.rs` | Run the installed experimental runner |
-| `mise run test-mir` | Build the runner and compare its exit statuses with the pinned rustc |
+| `mise run test-mir` | Check the runner, local promotion, native dependencies and refusal paths against the pinned rustc |
+| `mise run test-mir-parser -- --source PATH` | Compare the [rust-analyzer parser](docs/perf/mir-parser.md) in stock, interpreted and tiered modes |
+| `mise run bench-mir-parser -- --source PATH --out DIR` | Measure the parser with cold and prepared dependencies |
+| `mise run test-mir-native -- --source PATH` | Check two [native dependency contracts](docs/perf/mir-native.md) over every Unicode scalar |
+| `mise run bench-mir-native -- --source PATH --out DIR` | Measure dependency preparation, binding, first result and the full sweep |
 | `mise run check-mir-backend` | Existing strict selection, Cargo JIT and linker tests |
 | `mise run bench-mir -- --out DIR` | Measure checked single-file launches after both builds |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |
