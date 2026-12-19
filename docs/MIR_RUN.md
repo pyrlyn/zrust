@@ -7,7 +7,7 @@ tags:
 
 # Checked MIR execution on Apple Silicon
 
-This prototype runs one small Rust source file and returns its process status. Install the [pinned tools](../toolchain.md), build the separate host tool, then try the same workload in both modes.
+Choose a single source file for a process exit status or a [Cargo library predicate](#cargo-library-mode) for a table of Unicode results. Both modes are opt-in on Apple Silicon. Install the [pinned tools](../toolchain.md), build the separate host tool, then try the same workload in both modes.
 
 ```sh
 mise install
@@ -18,30 +18,51 @@ zig-out/bin/zrust-run-mir --threshold=32 --trace tests/mir/compute.rs
 echo "$?"  # 74
 ```
 
-The fixtures deliberately return nonzero values. Run these examples in a shell without `set -e`. The equivalent `mise run run-mir -- tests/mir/short.rs` reports the expected status 42 as a failed task. Omit `--trace` for quiet execution. Omit the entire experiment by using the regular driver. The default build and release packages do not install this binary.
+The fixtures deliberately return nonzero values. Run these examples in a shell without `set -e`. The equivalent `mise run run-mir -- tests/mir/short.rs` reports the expected status 42 as a failed task. Omit `--trace` to suppress VM events. Omit the entire experiment by using the regular driver. The default build and release packages do not install this binary.
 
-## Contract
+## Single-file contract
 
 - The CLI accepts one file on `aarch64-apple-darwin`. It fixes edition 2024, one binary crate, one codegen unit, opt level 0, debug assertions on, no debug info, panic abort and overflow checks **off**. Addition, subtraction, multiplication and negation wrap in two's complement. Ordinary checked dev builds can panic on these overflows. The stock oracle uses the same flags as the experiment.
 - The entry is a local `fn main()` returning unit. Normal return yields zero. The only observable boundary is the low byte of the first `std::process::exit(i32)`, including from a nested call. There is no application stdout, argv or environment access. A tool failure can share an exit code with a program. Check diagnostics and the final trace event in automation.
 - Local direct functions may have zero to two arguments. The scalar subset covers `i32` and `bool`, unit and never locals, immediate values, plain local copies and moves, assignment, the arithmetic above, bitwise AND/OR/XOR, comparisons, `goto`, integer switches, loops, calls and returns. A frame holds at most 256 locals. Nesting is limited to 64 frames. The interpreter imposes no step limit.
 - rustc checks the source, including types and borrows, with `-Funsafe-code`. The supported set is defined on emitted MIR. Syntax optimized away before export cannot be diagnosed by the VM. A projection, non-scalar local, assertion, division, drop, cleanup block, indirect or unrecognized external call, static or global assembly is refused. There is no general FFI, unwinding, async executor, thread support, dependency loader or std runtime. Treat inputs as trusted compiler inputs. This is not a sandbox.
 
+## Cargo library mode
+
+The runner accepts a locked Cargo workspace and a public, monomorphic Rust function with the signature `fn(char) -> bool`. Use the definition path starting with the crate name. For a checked example, set `RA` to an absolute path outside this repository. The first two commands prepare a fresh checkout and the Cargo download cache. Skip them if both are ready.
+
+```sh
+git clone --depth 1 --branch 2026-12-07 https://github.com/rust-lang/rust-analyzer.git "$RA"
+rustup run nightly-2026-11-24 cargo fetch --locked --manifest-path "$RA/Cargo.toml" --target aarch64-apple-darwin
+mise run build-mir
+mise run run-mir -- --manifest-path="$RA/Cargo.toml" --package=parser \
+  --root=parser::is_rust_whitespace --trace --threshold=32 > answers.bin
+mise run test-mir-parser -- --source "$RA"
+```
+
+The binary stdout table has 1,112,064 bytes. Each byte is 0 or 1. The first input is U+0000, the last U+10FFFF. The byte at offset 0xD800 corresponds to U+E000 because Rust excludes surrogates. The VM buffers the entire table until all calls return. The `first_result` trace on stderr reports the first completed call before that write. Pass `--no-jit` to interpret the entire sweep. The [differential test and benchmark](perf/mir-parser.md) use the same [pinned checkout](../scripts/cargo_external.py) and check every byte against a separately linked stock Rust oracle.
+
+[The driver](../src/mir_main.zig) runs the pinned `cargo rustc --lib --offline --locked` on the native target with incremental compilation off. The workspace supplies the edition, dependencies, build script outputs and features. Cargo can execute trusted build scripts and proc macros. It builds dependencies normally in a separate `zrust-mir` directory under `CARGO_TARGET_DIR` (default `target`). Only the selected library gets the dump-only backend, one CGU, `-Zinline-mir=no` and the single-file optimization, assertion, overflow and panic settings. Debug info follows the workspace profile. With `--trace`, Cargo also writes a timing report.
+
+Rust checks the entire crate. Only the selected graph must meet the VM restrictions. The shim looks up the directly public free function by definition path, walks every emitted block including untaken branches and checks each direct callee against local monomorphic instances. It rejects unsafe functions, unsafe blocks in the selected bodies, inlined MIR, indirect and external calls, generics, statics and unsupported terminators. Unrelated items can contain statics and unsafe code. The VM validates every exported function before execution. An invalid signature or unsupported operation produces a diagnostic and no table. The current implementation has no external Rust ABI bridge, dependency code execution or LSP support in the VM.
+
 ## Frontend and interpreter
 
 [The host tool](../src/mir_main.zig) starts the pinned rustc with the installed shim and waits for a successful exit. [The shim](../shim/src/backend.rs) takes a private branch only when both `ZRUST_ZRMIR_ONLY` and `ZRUST_RUN_MIR` are set. This enters rustc's backend callback after analysis. The callback exports data and returns an empty module list. The existing dump guard skips linking. The runner points both the object generator and linker at `/dev/null`.
 
-[The encoder](../shim/src/encode.rs) uses `collect_and_partition_mono_items`, local `MonoItem::Fn` instances and the same `Instance::body()`, ABI and layout queries as normal builds. A generic call refers to a concrete instance. rustc's `process_exit` diagnostic item identifies the exit boundary even with shadowing or renaming. The pinned sysroot supplies compiler metadata. Generic std startup bodies and the allocator shim are omitted. No std object or dependency code executes in the VM. A private stdout envelope carries export duration, the optional exit symbol index and one binary [ZRMIR](ZRMIR.md) unit. Only a freshly spawned compiler supplies that stream. The CLI accepts no saved MIR or machine-code file.
+[The encoder](../shim/src/encode.rs) uses `collect_and_partition_mono_items`, local `MonoItem::Fn` instances and the same `Instance::body()`, ABI and layout queries as normal builds. A generic call refers to a concrete instance. rustc's `process_exit` diagnostic item identifies the exit boundary even with shadowing or renaming. The pinned sysroot supplies compiler metadata. Generic std startup bodies and the allocator shim are omitted. No std object or dependency code executes in the VM. A private stdout envelope carries export duration, the optional exit symbol index and one binary [ZRMIR](ZRMIR.md) unit. In library mode the symbol index identifies the requested root. Cargo relays compiler stdout as text, so the shim hex-encodes the envelope in a single tagged line. Missing or malformed output fails the run. Only a freshly spawned compiler supplies that stream. The CLI accepts no saved MIR or machine-code file.
 
 Directly walking decoded ZRMIR would avoid a second representation. It would still require a full supported-operation check before the first side effect, and would revisit hex constants, places and symbol references in the loop. [Preparation](../src/mir/program.zig) instead resolves them once during that check. It keeps the original MIR for promotion. This adds a measured preparation cost and avoids lowering every cold function to register IR. The pinned [ZJIT reference interpreter](https://github.com/pyrlyn/zjit/blob/bb4c7bb90755d8167e7281e4f34a9f789683aaf2/src/core/ir.zig) dispatches calls to real pointers, which would require another call mechanism here. No rustc-specific representation becomes a public API.
 
 ## Promotion
 
-[The VM](../src/mir/vm.zig) counts entries per concrete function. On return from the threshold call (default 32, positive integer), the first qualifying non-entry frame gets the session's only attempt. The active frame finishes interpreted. There is no recursion transfer, background work or on-stack replacement. The interpreter continues on refusal, emits a reason on stderr and does not keep trying.
+[The VM](../src/mir/vm.zig) counts entries per concrete function. Each session gets one attempt on return from the threshold call (default 32, positive integer). Single-file mode selects the first non-entry frame to reach that point. In library mode the first hot leaf with the checked predicate signature is eligible, including a leaf root. Entry counts and the mapping persist across the sweep. The active frame finishes interpreted. There is no recursion transfer, background work or on-stack replacement. The interpreter continues on refusal, emits a reason on stderr and does not keep trying.
 
-[The bridge](../src/mir/promote.zig) accepts a self-contained, non-unwinding, non-variadic `extern "C" fn(i32) -> i32` with direct signed 32-bit argument and return layouts. This is a local function with a known invocation ABI. Rust-ABI functions remain interpretable. Calls inside the leaf, special alignment, sections and target features are excluded. The bridge reuses [body.lower](../src/codegen/zjit/body.zig), verifies the register IR and runs the pinned AArch64 compiler. It writes no object. [JitRuntime.add](https://github.com/pyrlyn/zjit/blob/bb4c7bb90755d8167e7281e4f34a9f789683aaf2/src/core/jit_runtime.zig) rejects unresolved relocations and handles Darwin MAP_JIT, thread write protection and instruction cache invalidation. The returned mapping outlives every dispatch and is released at VM exit. No LLVM or ORC fallback exists in the runner.
+[The bridge](../src/mir/promote.zig) accepts a self-contained, non-unwinding, non-variadic `extern "C" fn(i32) -> i32` with direct signed 32-bit argument and return layouts. This is a local function with a known invocation ABI. In single-file mode Rust-ABI functions remain interpreted. Calls inside the leaf, special alignment, sections and target features are excluded. The bridge reuses [body.lower](../src/codegen/zjit/body.zig), verifies the register IR and runs the pinned AArch64 compiler. It writes no object. [JitRuntime.add](https://github.com/pyrlyn/zjit/blob/bb4c7bb90755d8167e7281e4f34a9f789683aaf2/src/core/jit_runtime.zig) rejects unresolved relocations and handles Darwin MAP_JIT, thread write protection and instruction cache invalidation. The returned mapping outlives every dispatch and is released at VM exit. No LLVM or ORC fallback exists in the runner.
 
-Trace timestamps are monotonic nanoseconds from inside the runner. `frontend_done` includes rustc lifetime and reports the nested export duration. `prepared` follows validation and lowering. `first_step` records the first executed assignment or terminator dispatch. `jit_attempt` and `jit_done` bound the synchronous attempt. `steady` follows scratch disposal and marks the same threshold in interpreter-only runs. `native_return` records the first returned native value and input. `result` counts only completed native calls. `mir_memory` reports the host process peak separately.
+For a library leaf the bridge checks the Rust calling convention, direct scalar layouts, validity ranges and local types of `char` and `bool`. It lowers the same body with a private C entry and verifies ZJIT produced exactly one full-width integer argument and one full-width integer result, without hidden arguments. The VM calls that generated entry as `i64 -> i64`. It validates the Unicode scalar before each native call and the complete returned register before narrowing to 0 or 1. No native Rust function pointer is cast to C.
+
+Trace timestamps are monotonic nanoseconds from inside the runner. `frontend_done` includes the compiler process and, in library mode, Cargo. It reports the nested export duration. `prepared` follows validation and lowering. `first_step` records the first executed assignment or terminator dispatch. `jit_attempt` and `jit_done` bound the synchronous attempt. `steady` follows scratch disposal and marks the same threshold in interpreter-only runs. `native_return` records the first returned native value and input. `result` counts only completed native calls. `mir_memory` reports the host process peak separately.
 
 ## Verification
 
