@@ -111,8 +111,9 @@ def foreign(table, own, owner=None):
 def idle():
     """Percent of the processors idle over one second, as `top` counts it."""
     out = subprocess.check_output(["top", "-l", "2", "-s", "1", "-n", "0"], text=True)
-    # Only the "CPU usage" lines say "% idle"; a bounded number keeps the pattern linear.
-    values = re.findall(r"(\d+(?:\.\d+)?)% idle", out)
+    # "CPU usage: 7.70% user, 7.64% sys, 84.65% idle", split rather than searched, which no long line can slow down.
+    values = [part.strip().split("%")[0] for line in out.splitlines() if line.startswith("CPU usage:")
+              for part in line.split(",") if part.strip().endswith("% idle")]
     return float(values[-1]) if values else 0.0
 
 
