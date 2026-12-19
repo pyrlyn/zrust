@@ -10,6 +10,18 @@ with [ZJIT](docs/ZJIT.md) or uses LLVM, depending on the selected mode.
 > trademark ([policy](https://rustfoundation.org/policy/rust-trademark-policy/));
 > the ZRust name is provisional.
 
+## Goal
+
+ZRust is measured against two targets for **debug builds**, on projects of every size, from a single crate to a
+workspace the size of rust-analyzer:
+
+- **Cold debug builds 10× faster than stock Rust** (the same pinned nightly with its LLVM backend, same sources and
+  profile).
+- **Incremental rebuilds under 100 ms** after an edit, regardless of how large the project is.
+
+Neither target is reached yet; the numbers below show where ZRust stands. Every change that claims to move toward them
+is measured before and after, on a small and a large project, for both the cold build and the incremental rebuild.
+
 ## Benchmarks
 
 Time to the first **correct** rust-analyzer document-symbol response on Apple
