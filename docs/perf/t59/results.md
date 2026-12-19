@@ -45,9 +45,13 @@ Apple M3 Max, 16 cores, 64 GB, macOS 27.0.1, shared with other agents' builds. r
   `bench_lsp.py` getting a document symbol that carries the edit's mark from the server just built.
 - **Every row passed the strict native audit**: zero LLVM loads, compilations, helpers, inspections and version
   queries; 6335 native units in a cold build, 3 after a body edit, 55 after an API edit.
-- **No row starts** while another agent's build or benchmark runs, nor with less than 70 % of the processors idle; a row
-  during which one appeared is kept in the raw data and left out of the medians (3 rows). Builds of other sessions
-  are recorded per row in `foreign`.
+- **Waiting for a quiet machine.** In this series the runner waited only before each round's cold build, until no
+  build or benchmark of another agent had run for 20 s and 70 % of the processors were idle; the build without
+  changes, the body edit and the API edit followed at once. During each row it sampled the processes once a second
+  from the row's first second on, so 19 of the 23 builds without changes, which end sooner, have no sample and an
+  empty `foreign`. A row during which another agent's build appeared is kept in the raw data and left out of the
+  medians (3 rows). Builds of other sessions are recorded per row in `foreign`. The runner now waits before every
+  step and samples each row at its start.
 
 ```sh
 CARGO_HOME=<filled Cargo home> python3 scripts/bench_slots.py --checkout <rust-analyzer at ab4c80c> \

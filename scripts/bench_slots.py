@@ -140,10 +140,14 @@ class Watch:
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def run(self):
-        while not self.stop.wait(1):
+        # A build without changes ends within a second, so the first sample is taken at once and the last one after
+        # the stop: every row has at least one.
+        while True:
             table = processes()
             self.seen.update(foreign(table, self.own))
             self.blocked.update(foreign(table, self.own, self.owner))
+            if self.stop.wait(1):
+                return
 
     def __enter__(self):
         self.thread.start()
@@ -169,6 +173,18 @@ def row(out, variant, step, index, config, owner):
                  parallelism=round(cpu / found["build"], 2), foreign=";".join(sorted(watch.seen)),
                  blocked=";".join(sorted(watch.blocked)))
     return found
+
+
+def variant_rows(out, variant, index, steps, config, owner, gate):
+    """The steps of one variant in one round, in a fresh copy of the sources, each once `gate` found the machine quiet:
+    a step after the cold build is as easily disturbed as the cold build."""
+    bench_cold.checkout(out, variant["name"])
+    for step in steps:
+        waited = gate()
+        found = row(out, variant, step, index, config, owner)
+        found["waited"] = waited
+        yield found
+    shutil.rmtree(out / variant["name"])
 
 
 def summarize(rows):
@@ -270,18 +286,14 @@ def main():
                 traced.append(dict(variant=variant["name"], waited=waited, **found))
             write(out / "trace.csv", traced)
     rows = []
+    gate = lambda: wait_quiet(args.hold, args.wait, args.owner, args.min_idle)
     for index in range(1, args.rounds + 1):
         for variant in bench_cold.order(args.variant, index - 1):
-            waited = wait_quiet(args.hold, args.wait, args.owner, args.min_idle)
-            bench_cold.checkout(out, variant["name"])
-            for step in args.steps:
-                found = row(out, variant, step, index, configs[variant["name"]], args.owner)
-                found["waited"] = waited if step == "cold" else 0
+            for found in variant_rows(out, variant, index, args.steps, configs[variant["name"]], args.owner, gate):
                 rows.append(found)
                 write(out / "rows.csv", rows)
-                print(variant["name"], step, index, round(found["build"], 3), round(found["total"], 3),
+                print(variant["name"], found["step"], index, round(found["build"], 3), round(found["total"], 3),
                       found["blocked"] and "SHARED", found["foreign"], flush=True)
-            shutil.rmtree(out / variant["name"])
     (out / "summary.json").write_text(json.dumps(summarize(rows), indent=2) + "\n")
     print((out / "summary.json").read_text())
 

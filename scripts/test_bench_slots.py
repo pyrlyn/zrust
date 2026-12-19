@@ -57,6 +57,34 @@ class Machine(unittest.TestCase):
         busy = {**waiting, 12: (6, "python3", "python3 -", 95.0), 13: (6, "/r/rust-analyzer", "rust-analyzer", 0)}
         self.assertEqual(bench_slots.foreign(busy, 10, owner), ["python3", "rust-analyzer"])
 
+    def test_watch_samples_a_row_shorter_than_a_second(self):
+        import re
+        table = {1: (0, "/sbin/launchd", "", 0), 5: (1, "codex", "codex app-server", 0), 6: (5, "/z/zig", "zig build", 0),
+                 8: (1, "zsh", "zsh", 0), 9: (8, "/x/cargo", "cargo", 0), 10: (1, "python3", "python3 bench_slots.py", 0)}
+        with mock.patch.object(bench_slots, "processes", return_value=table):
+            with bench_slots.Watch(re.compile("codex"), own=10) as watch:
+                pass
+        self.assertEqual((watch.seen, watch.blocked), ({"cargo", "zig"}, {"zig"}))
+
+    def test_every_step_waits_for_a_quiet_machine(self):
+        events = []
+        variant = bench_slots.parse_variant("a=base")
+
+        def gate():
+            events.append("wait")
+            return 3.0
+
+        def row(out, variant, step, index, config, owner):
+            events.append(step)
+            return dict(step=step)
+
+        with mock.patch.object(bench_slots, "row", row), \
+                mock.patch.object(bench_slots.bench_cold, "checkout", lambda out, name: events.append("checkout")), \
+                mock.patch.object(bench_slots.shutil, "rmtree", lambda path: events.append("remove")):
+            rows = list(bench_slots.variant_rows(Path("/out"), variant, 1, ["cold", "noop", "body"], None, None, gate))
+        self.assertEqual(events, ["checkout", "wait", "cold", "wait", "noop", "wait", "body", "remove"])
+        self.assertEqual([r["waited"] for r in rows], [3.0, 3.0, 3.0])
+
     def test_processes_lists_this_one(self):
         self.assertIn(os.getpid(), bench_slots.processes())
 
