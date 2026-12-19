@@ -48,6 +48,16 @@ class EditKinds(unittest.TestCase):
         done = run("rel")
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "edit kinds ok"), done.stderr)
 
+    def test_a_build_without_an_audit_line_fails(self):
+        done = run("rel", audit="")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no process summaries", done.stderr)
+
+    def test_a_build_with_llvm_work_fails(self):
+        done = run("rel", audit=AUDIT.replace("llvm_compile=0", "llvm_compile=1"))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("non-native", done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

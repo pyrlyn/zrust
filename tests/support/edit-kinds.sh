@@ -6,6 +6,7 @@
 # Usage: edit-kinds.sh <zrust> [work directory]
 set -eu
 driver="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+audit="$(cd "$(dirname "$0")/../../scripts" && pwd)/backend_audit.py"
 work=${2:-$(mktemp -d)}
 [ -n "${2:-}" ] || trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"
@@ -46,7 +47,8 @@ cp lib/src/lib.rs lib.rs.orig
 build() {
     : >"$work/live"
     "$driver" cargo build --offline -p app >out 2>log || { cat log >&2; exit 1; }
-    if grep -Eq 'llvm_(compile|helpers|load|inspect|version)=[1-9]' log; then cat log >&2; exit 1; fi
+    # A log without an audit line proves nothing native, so the checker refuses it as it refuses any LLVM work.
+    python3 "$audit" --require-native <log >/dev/null || { cat log >&2; exit 1; }
     program=$(find target -path '*/aarch64-apple-darwin/debug/app' -type f | head -1)
     got=$("$program")
     test "$got" = "$1" || { echo "after $2: printed '$got', expected '$1'" >&2; exit 1; }
