@@ -37,6 +37,9 @@ and `src/mir/promote.zig` compiles one leaf in memory. For [explicit native impo
 the C entry points in `shim/src/mir_adapter.rs` and keeps the library alive during dispatch.
 For [cross-process reuse](MIR_RUN.md#reusing-a-native-adapter), `src/mir/adapter_key.zig` identifies the installed
 tools and `src/mir/adapter_store.zig` reads and atomically publishes the verified object and image.
+[Checked MIR reuse](MIR_RUN.md#reusing-checked-mir) uses the same store with a separate format.
+`src/mir/checked.zig` handles the Cargo workspace wrapper and publication.
+`src/mir/inputs.zig` checks command arguments, dependency artifacts, rustc checksums and environment inputs.
 
 ## Shim: `libzrust_shim`
 

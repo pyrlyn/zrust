@@ -46,6 +46,35 @@ The binary stdout table has 1,112,064 bytes. Each byte is 0 or 1. The first inpu
 
 Rust checks the entire crate. Only the selected graph must meet the VM restrictions. By default the shim looks up the directly public free function by definition path, walks every emitted block including untaken branches and checks each direct callee against local monomorphic instances. It rejects unsafe functions, unsafe blocks in the selected bodies, inlined MIR, indirect and external calls, generics, statics and unsupported terminators. Unrelated items can contain statics and unsafe code. The VM validates every exported function before execution. An invalid signature or unsupported operation produces a diagnostic and no table. The limited [native dependency option](#native-dependencies) permits two explicit sets of callees. LSP execution remains out of scope.
 
+## Reusing checked MIR
+
+Use `--mir-cache=DIR` for a Cargo library. It works independently of `--adapter-cache`. With a new private directory the first process checks the crate and publishes the selected MIR. The next process can skip **root rustc analysis and export**. Cargo dependency checks, compiler identity queries, MIR decoding, validation, execution and any requested JIT promotion still run. Omit the flag to force a fresh root analysis. Single-file mode always runs rustc.
+
+```sh
+CACHE=$(mktemp -d)
+for i in 1 2; do
+  mise run run-mir -- --manifest-path="$RA/Cargo.toml" --package=parser \
+    --root=parser::is_rust_whitespace --trace --threshold=32 \
+    --mir-cache="$CACHE" > "parser-$i.bin"
+done
+cmp parser-1.bin parser-2.bin
+mise run test-mir-cache -- --source "$RA"
+```
+
+On the first run expect `mir_hit=0 mir_stored=1 root_analyses=1` in `frontend_done`. On the second expect `mir_hit=1 mir_stored=0 root_analyses=0` and `export_ns=0`. The hit does not replay compiler warnings. In this example both processes promote the local leaf after 32 interpreted calls. Each records its own first `native_return` at entry 33.
+
+### What qualifies for reuse
+
+1. The [runner](../src/mir_main.zig) uses the [content-based Cargo settings](#invalidation) and sets itself as the workspace compiler wrapper. It requires control of the wrapper slots. The [wrapper](../src/mir/checked.zig) forwards probes and other workspace crates. Only the library invocation carrying the runner backend can supply the requested graph.
+2. The key covers the [installation identity](../src/mir/adapter_key.zig), requested definition and import mode, actual compiler arguments, working directory, compiler environment and contents of explicit Rust inputs and dependency search paths. The wrapper also checks that the request survived Cargo's environment overrides. JIT threshold and tracing are execution choices.
+3. A miss runs the real compiler. The [input checks](../src/mir/inputs.zig) require a BLAKE3 checksum for every file in the pinned compiler's dep-info, including the crate root. Before publication the wrapper checks the bytes against rustc's observations, rejects files changed during compilation and checks the dependency set again. It retains digests for environment variables read by the crate, distinguishing an unset variable from an empty one. Every lookup repeats the content and environment checks and looks for conflicting module paths such as a newly added `foo/mod.rs` beside `foo.rs`.
+4. On success the parent waits for Cargo, decodes the private stream and validates the target, profile, signatures and reachable bodies. It then atomically stores the input record and shim stream in one `.zmc` file under the same [storage and trust rules](#storage-and-trust) as the adapter. An edit can replace the entry for that invocation. No Cargo messages, answers, VM state, JIT code or process addresses are saved.
+5. A hit goes through the same decoder, graph checks and VM. Native imports still require [fresh Cargo artifact matching and binding](#native-dependencies). A MIR hit cannot authorize a cached library by itself.
+
+A damaged or stale entry triggers a fresh analysis. Unsupported command shapes, response files, procedural macro inputs, unsupported search paths and incomplete dep-info disable reuse. A successful uncached run reports `mir_hit=0 mir_stored=0`. Invalid Rust, failed Cargo commands, a changed request or unsupported MIR stop before execution. Use a trusted local project, compiler and private cache. Keep inputs stable during a launch. Cargo still controls build-script reruns and dependency freshness. The cache cannot repair missing build-script declarations or track arbitrary external state accessed by a custom compiler.
+
+`mir_lookup_ns` includes installation identification, the wrapper's key and the lookup. Both caches share the installation work when enabled together. `mir_store_ns` covers atomic publication after graph validation. The [rust-analyzer measurements](perf/mir-cache.md) separate total startup from the portion spent in the root command.
+
 ## Native dependencies
 
 Two opt-in contracts let the interpreter call native code in library mode. The caller stays in MIR. Omit `--native` to refuse external calls. `--no-jit` disables promotion of local leaves and leaves explicitly requested dependencies enabled. Neither option changes regular Cargo or strict ZJIT builds.
@@ -59,7 +88,7 @@ mise run test-mir-native -- --source "$RA"
 - `core-char` requires both inherent `char::is_lowercase` and `char::is_uppercase` from the compiler's core crate. The adapter uses the same pinned sysroot. rustc can inline these methods. The two measured native edges are calls to the adapter.
 - `parser::is_rust_whitespace` requires the public function in a Cargo dependency named `parser`. The [test caller](../tests/mir/keep.rs) negates its result in MIR. The [harness](../scripts/bench_mir_native.py) adds that caller only to a private copy of the pinned workspace, checks the lockfile delta and selects `--package=t63-probe --root=t63_probe::keep --native=parser::is_rust_whitespace`. The checkout itself has no such package.
 
-The shim matches reachable definitions and rejects additional imports, missing slots, generics, unsafe functions, other ABIs, hidden caller arguments and target features. It emits one private `zrust-import` line per slot alongside the existing MIR envelope. The slot and symbol index refer only to this invocation. For Cargo the record also carries the hex-encoded path and BLAKE3 digest of the artifact rustc used and a flag for untracked native links. The [resolver](../src/mir/imports.zig) matches its canonical path to one Cargo library artifact. The archive and any separate metadata come from the same Cargo message. The check identifies the workspace's selected dependency. Pinning rust-analyzer itself is a separate harness check.
+The shim matches reachable definitions and rejects additional imports, missing slots, generics, unsafe functions, other ABIs, hidden caller arguments and target features. It emits one private `zrust-import` line per slot alongside the existing MIR envelope. The slot and symbol index refer only to that MIR unit. For Cargo the record also carries the hex-encoded path and BLAKE3 digest of the artifact rustc used and a flag for untracked native links. The [resolver](../src/mir/imports.zig) matches its canonical path to one Cargo library artifact. The archive and any separate metadata come from the same Cargo message. The check identifies the workspace's selected dependency. Pinning rust-analyzer itself is a separate harness check.
 
 [Preparation](../src/mir/program.zig) checks that every slot is used, that the call and target share a non-unwinding direct scalar Rust ABI, and that the argument and destination types agree with the checked layouts. A call has one `char` argument, one `bool` result and a normal successor. Boolean negation compares with zero. Integer complement remains unsupported.
 
@@ -84,7 +113,7 @@ cmp case-1.bin case-2.bin
 mise run test-mir-adapter -- --source "$RA"
 ```
 
-The first `native_bound` should report `cache_hit=0 cache_stored=1`. The second should report `cache_hit=1 cache_stored=0` and `build_ns=0`. The runner still invokes Cargo and the compiler, rechecks the reachable graph and resumes MIR after each native call. A hit skips only compilation and linking of the adapter. No caller MIR, VM state, answers, executable mappings or ZJIT code survive between runs.
+The first `native_bound` should report `cache_hit=0 cache_stored=1`. The second should report `cache_hit=1 cache_stored=0` and `build_ns=0`. With only the adapter cache enabled, the runner still invokes Cargo and the compiler, rechecks the reachable graph and resumes MIR after each native call. A hit skips only compilation and linking of the adapter. The adapter cache retains no caller MIR, VM state, answers, executable mappings or ZJIT code.
 
 ### Invalidation
 
@@ -103,9 +132,9 @@ On a hit the runner materializes verified bytes under a unique private path, rec
 
 ## Frontend and interpreter
 
-[The host tool](../src/mir_main.zig) starts the pinned rustc with the installed shim and waits for a successful exit. [The shim](../shim/src/backend.rs) takes a private branch only when both `ZRUST_ZRMIR_ONLY` and `ZRUST_RUN_MIR` are set. This enters rustc's backend callback after analysis. The callback exports data and returns an empty module list. The existing dump guard skips linking. For the selected root the runner points both the object generator and linker at `/dev/null`.
+On a fresh analysis [the host tool](../src/mir_main.zig) starts the pinned rustc with the installed shim and waits for a successful exit. [The shim](../shim/src/backend.rs) takes a private branch only when both `ZRUST_ZRMIR_ONLY` and `ZRUST_RUN_MIR` are set. This enters rustc's backend callback after analysis. The callback exports data and returns an empty module list. The existing dump guard skips linking. For the selected root the runner points both the object generator and linker at `/dev/null`.
 
-[The encoder](../shim/src/encode.rs) uses `collect_and_partition_mono_items`, local `MonoItem::Fn` instances and the same `Instance::body()`, ABI and layout queries as normal builds. A generic call refers to a concrete instance. rustc's `process_exit` diagnostic item identifies the exit boundary even with shadowing or renaming. The pinned sysroot supplies compiler metadata. Generic std startup bodies and the allocator shim are omitted. External code runs only through explicit native imports. A private stdout envelope carries export duration, the optional exit symbol index and one binary [ZRMIR](ZRMIR.md) unit. In library mode the symbol index identifies the requested root. Cargo relays compiler stdout as text, so the shim hex-encodes the envelope in a single tagged line. Missing or malformed output fails the run. Only a freshly spawned compiler supplies that stream. The CLI accepts no saved MIR or machine-code file.
+[The encoder](../shim/src/encode.rs) uses `collect_and_partition_mono_items`, local `MonoItem::Fn` instances and the same `Instance::body()`, ABI and layout queries as normal builds. A generic call refers to a concrete instance. rustc's `process_exit` diagnostic item identifies the exit boundary even with shadowing or renaming. The pinned sysroot supplies compiler metadata. Generic std startup bodies and the allocator shim are omitted. External code runs only through explicit native imports. A private stdout envelope carries export duration, the optional exit symbol index and one binary [ZRMIR](ZRMIR.md) unit. In library mode the symbol index identifies the requested root. Cargo relays compiler stdout as text, so the shim hex-encodes the envelope in a single tagged line. Missing or malformed output fails the run. The stream comes from the compiler or from a [verified MIR cache hit](#reusing-checked-mir). The CLI accepts no saved MIR or machine-code file.
 
 Directly walking decoded ZRMIR would avoid a second representation. It would still require a full supported-operation check before the first side effect, and would revisit hex constants, places and symbol references in the loop. [Preparation](../src/mir/program.zig) instead resolves them once during that check. It keeps the original MIR for promotion. This adds a measured preparation cost and avoids lowering every cold function to register IR. The pinned [ZJIT reference interpreter](https://github.com/pyrlyn/zjit/blob/bb4c7bb90755d8167e7281e4f34a9f789683aaf2/src/core/ir.zig) dispatches calls to real pointers, which would require another call mechanism here. No rustc-specific representation becomes a public API.
 
@@ -117,7 +146,7 @@ Directly walking decoded ZRMIR would avoid a second representation. It would sti
 
 For a library leaf the bridge checks the Rust calling convention, direct scalar layouts, validity ranges and local types of `char` and `bool`. It lowers the same body with a private C entry and verifies ZJIT produced exactly one full-width integer argument and one full-width integer result, without hidden arguments. The VM calls that generated entry as `i64 -> i64`. It validates the Unicode scalar before each native call and the complete returned register before narrowing to 0 or 1. No native Rust function pointer is cast to C.
 
-Trace timestamps are monotonic nanoseconds from inside the runner. `frontend_done` includes the compiler process and, in library mode, Cargo. It reports the nested export duration. `prepared` follows validation and lowering. `first_step` records the first executed assignment or terminator dispatch. `jit_attempt` and `jit_done` bound the synchronous attempt. `steady` follows scratch disposal and marks the same threshold in interpreter-only runs. `native_return` records the first returned native value and input. `result` counts completed calls. Single-file runs report host peak memory in `mir_memory`. Native library runs report runner and child peaks in `result`.
+Trace timestamps are monotonic nanoseconds from inside the runner. `frontend_done` includes any compiler process and, in library mode, Cargo. It reports the nested export duration. `prepared` follows validation and lowering. `first_step` records the first executed assignment or terminator dispatch. `jit_attempt` and `jit_done` bound the synchronous attempt. `steady` follows scratch disposal and marks the same threshold in interpreter-only runs. `native_return` records the first returned native value and input. `result` counts completed calls. Single-file runs report host peak memory in `mir_memory`. Native library runs report runner and child peaks in `result`.
 
 ## Verification
 

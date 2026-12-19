@@ -38,6 +38,8 @@
 | `mise run bench-mir-native -- --source PATH --out DIR` | Measure dependency preparation, binding, first result and the full sweep |
 | `mise run test-mir-adapter -- --source PATH` | Compare uncached and cached adapters before and after a parser edit |
 | `mise run bench-mir-adapter -- --source PATH --out DIR` | Measure [adapter reuse and invalidation](docs/perf/mir-adapter.md) |
+| `mise run test-mir-cache -- --source PATH` | Verify MIR reuse, edits and local promotion on rust-analyzer |
+| `mise run bench-mir-cache -- --source PATH --out DIR` | Measure [checked MIR reuse](docs/perf/mir-cache.md) with stock and fresh analysis baselines |
 | `mise run check-mir-backend` | Existing strict selection, Cargo JIT and linker tests |
 | `mise run bench-mir -- --out DIR` | Measure checked single-file launches after both builds |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |
