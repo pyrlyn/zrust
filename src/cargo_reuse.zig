@@ -277,6 +277,26 @@ const Unit = struct {
     }
 };
 
+// A miss in a wide graph can schedule many small libraries together.
+// Limit the number of loose objects for this experiment, keeping any
+// layout specifically requested by the compiler caller.
+fn compact(args: []const []const u8) bool {
+    for (args, 0..) |arg, i| {
+        if (cli.isResponseFile(arg)) return false;
+        const opt = cli.optionAt(args, i) orelse continue;
+        if (opt.name == .codegen and (cli.namedValue(opt.value, "codegen-units") != null or
+            cli.namedValue(opt.value, "codegen_units") != null)) return false;
+    }
+    return true;
+}
+
+test "reuse respects explicit codegen unit counts" {
+    try std.testing.expect(compact(&.{"--crate-type=rlib"}));
+    try std.testing.expect(!compact(&.{"-Ccodegen-units=12"}));
+    try std.testing.expect(!compact(&.{ "--codegen", "codegen_units=16" }));
+    try std.testing.expect(!compact(&.{"@args"}));
+}
+
 pub fn run(init: std.process.Init, args: []const []const u8, argv: []const []const u8, env: *Env) !?u8 {
     const native = cargo.nativeDevUnit(args, env) orelse return null;
     if (native.executable or native.incremental == null) return null;
@@ -307,7 +327,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, argv: []const []con
     // A dependent's own output cannot become a leaf proof, including after an interrupted build.
     u.parent.deleteFile(u.io, "out/" ++ proof_name) catch |err| if (err != error.FileNotFound) return null;
     // Forward immediately so T52 still pipelines cold misses. A long diagnostic stream only disables recording.
-    var child = std.process.spawn(u.io, .{ .argv = argv, .environ_map = env, .stderr = .pipe }) catch |err| {
+    const command = if (!u.leaf and eql(u8, env.get("ZRUST_REUSE_COMPACT") orelse "", "1") and compact(args))
+        try std.mem.concat(u.arena, []const u8, &.{ argv, &.{"-Ccodegen-units=4"} })
+    else
+        argv;
+    var child = std.process.spawn(u.io, .{ .argv = command, .environ_map = env, .stderr = .pipe }) catch |err| {
         report(env, u.name, @errorName(err));
         return null;
     };

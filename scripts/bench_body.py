@@ -78,6 +78,7 @@ def main(*, pairs=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--shape", default="wide:50")
     parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--compact", action="store_true")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("expected a positive round count")
@@ -101,6 +102,8 @@ def main(*, pairs=None):
                            cwd=out / "snapshot", env=env, check=True)
         if mode == "jit":
             env["ZRUST_BODY_REUSE"] = "1"
+            if args.compact:
+                env["ZRUST_REUSE_COMPACT"] = "1"
         prepared += bench_cold.prepare_sets(out, mode, config, bench_growth.SETS)
         bench_cold.write(out / "prepared.csv", prepared)
         configs[mode] = config

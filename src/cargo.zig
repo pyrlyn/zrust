@@ -66,7 +66,10 @@ fn namespace(init: std.process.Init, bin: []const u8, tools: ?[]const u8) ![]con
     hash.toolchain(options.rust_toolchain);
     hash.target(target);
     hash.codegen("zjit-debug");
-    if (tools) |identity| hash.toolchain(identity);
+    if (tools) |identity| {
+        hash.toolchain(identity);
+        if (eql(u8, init.environ_map.get("ZRUST_REUSE_COMPACT") orelse "", "1")) hash.flag("reuse-cgu-4");
+    }
     for ([_][]const u8{ "zrust-rustc", "zrust-codegen", "zrust-jit", "zrust-jit-ld", "../lib/libzrust_shim.dylib" }) |file| {
         const path = try std.fs.path.resolve(arena, &.{ bin, file });
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited);

@@ -1,4 +1,5 @@
 """Require live compiler calls, matching metadata and observable behavior on every edit."""
+import argparse
 import os
 import shlex
 from pathlib import Path
@@ -46,7 +47,7 @@ def metadata(target, name):
     return data[24:40], path.stat().st_ino, archive.stat().st_ino
 
 
-def workspace(root):
+def workspace(root, compact):
     log = root / "live"
     real = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
     wrapper = counter(root, real)
@@ -54,6 +55,8 @@ def workspace(root):
     env.update(CARGO_HOME=str(root / "home"), CARGO_INCREMENTAL="1", CARGO_NET_OFFLINE="true",
                ZRUST_BACKEND_AUDIT="1", CARGO_TARGET_DIR=str(root / "target"),
                ZRUST_REUSE_VERBOSE="1", ZRUST_BODY_REUSE="1", ZRUST_RUSTC=str(wrapper))
+    if compact:
+        env["ZRUST_REUSE_COMPACT"] = "1"
     (root / "Cargo.toml").write_text('[workspace]\nmembers=["c0","c1","app"]\nresolver="2"\n')
     for package, uses in (("c0", []), ("c1", [0]), ("app", [1])):
         (root / package / "src").mkdir(parents=True)
@@ -197,5 +200,8 @@ pub fn answer() -> u64 {
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compact", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as place:
-        workspace(Path(place).resolve())
+        workspace(Path(place).resolve(), args.compact)
