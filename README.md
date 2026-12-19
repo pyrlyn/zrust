@@ -111,4 +111,9 @@ mise run difftest
 - [Project plan](docs/PLAN.md), [roadmap](roadmap.md), and
   [implementation tasks](plan/README.md)
 
+## Related projects
+
+- [Rustx](https://github.com/pyrlyn/rustx) adds syntax sugar through Rust procedural macros.
+- [Cargo Slim](https://github.com/pyrlyn/cargo-slim) measures and reduces Cargo build artifacts.
+
 License: Apache License 2.0. See [LICENSE](LICENSE).
