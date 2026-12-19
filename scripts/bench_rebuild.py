@@ -44,12 +44,17 @@ def main():
     p.add_argument("--crate", default="rust_analyzer", help="regex of the crate names to time")
     a = p.parse_args()
     variants = [v.split("=", 1) for v in a.variant]
-    a.out.mkdir()
+    # A variant's name is the name of its directory under --out, so it must not lead anywhere else.
+    for variant in variants:
+        if len(variant) != 2 or not re.fullmatch(r"[A-Za-z0-9_-]+", variant[0]):
+            raise SystemExit(f"--variant {'='.join(variant)!r}: expected name=prefix, the name of letters, digits, - and _")
+    out_root = a.out.resolve()
+    out_root.mkdir()
     setups = {}
     for name, prefix in variants:
-        out = (a.out / name).resolve()
+        out = (out_root / name).resolve()
         out.mkdir()
-        bench_lsp.prepare(out, a.checkout, Path(prefix), Path(prefix))
+        bench_lsp.prepare(out, a.checkout.resolve(), Path(prefix).resolve(), Path(prefix).resolve())
         (out / "wrapper").write_text(WRAPPER)
         cmd, env, binary = bench_lsp.config(out, "jit", native=True)
         setups[name] = (out, cmd, dict(env, PROFILE=a.crate), binary)
@@ -78,7 +83,7 @@ def main():
         )
         rows.append(row)
         print(json.dumps(row), flush=True)
-        (a.out / "rows.json").write_text(json.dumps(rows, indent=1))
+        (out_root / "rows.json").write_text(json.dumps(rows, indent=1))
 
     for name, _ in variants:
         run(name, "cold", 0)

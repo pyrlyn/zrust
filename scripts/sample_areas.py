@@ -6,8 +6,10 @@ import argparse
 import csv
 import re
 import sys
+from pathlib import Path
 
-LINE = re.compile(r"^(?P<indent>[\s+!:|]*?)(?P<count>\d+) (?P<name>.+?)  \(in (?P<lib>[^)]+)\)")
+# The indent's characters are never digits, so the count starts where the indent ends and nothing backtracks.
+LINE = re.compile(r"^([\s+!:|]*)(\d+) (.*)$")
 # (area, the code it runs in, a pattern of its outermost frame's mangled name)
 AREAS = [
     ("reuse_object: link of each unchanged object", "shim backend.rs reuse_object", r"zrust_shim.*link_or_copy|link_or_copy.*zrust_shim"),
@@ -23,10 +25,19 @@ AREAS = [
 ]
 
 
+def frame(line):
+    """(depth, samples, name) of a call-graph line naming a function `(in <image>)`, or None for any other line."""
+    m = LINE.match(line)
+    if not m:
+        return None
+    name, found, _ = m[3].partition("  (in ")
+    return (len(m[1]), int(m[2]), name) if found else None
+
+
 def compiler_thread(report):
     """(depth, samples, name) of each frame of the thread rustc compiles on; the main thread only waits for it."""
     graph = report.split("Call graph:", 1)[1].split("Total number in stack", 1)[0]
-    lines = [(len(m["indent"]), int(m["count"]), m["name"]) for m in map(LINE.match, graph.splitlines()) if m]
+    lines = [found for found in map(frame, graph.splitlines()) if found]
     top = min(depth for depth, _, _ in lines)
     starts = [i for i, (depth, _, _) in enumerate(lines) if depth == top] + [len(lines)]
     threads = [lines[a:b] for a, b in zip(starts, starts[1:])]
@@ -55,7 +66,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("reports", nargs="+")
     a = p.parse_args()
-    found, total = areas([open(path, errors="replace").read() for path in a.reports])
+    found, total = areas([Path(path).resolve().read_text(errors="replace") for path in a.reports])
     w = csv.writer(sys.stdout)
     w.writerow(["area", "code", "ms_per_rebuild", "share_of_compiler_thread"])
     for label, code, _ in AREAS:
