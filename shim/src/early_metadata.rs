@@ -63,6 +63,9 @@ fn local_list<'tcx>(tcx: TyCtxt<'tcx>, key: LocalCrate) -> &'tcx [Exported<'tcx>
         tcx.dep_graph.read_index(DepNodeIndex::FOREVER_RED_NODE);
         if let Some(file) = lock_list_file(tcx) {
             *PENDING.lock().unwrap() = Some(file);
+            if std::env::var_os("ZRUST_BODY_LEAF").is_some_and(|value| value == "1") {
+                crate::interface_hash::arm(tcx);
+            }
             return &[];
         }
     }

@@ -83,6 +83,10 @@ fn counts(name: []const u8) bool {
     return false;
 }
 
+pub fn lessName(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
 const Input = struct { name: []const u8, value: []const u8 };
 
 /// The inputs as the store keeps them: a line each of a name and a hash. Hashes, because an environment can hold a
@@ -196,11 +200,7 @@ fn collect(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, na
     try inputs.append(arena, .{ .name = "the SDK", .value = try std.mem.concat(arena, u8, &.{ sdk, "\n", version }) });
 
     const names = try arena.dupe([]const u8, env.keys());
-    std.mem.sort([]const u8, names, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    std.mem.sort([]const u8, names, {}, lessName);
     for (names) |name| if (counts(name)) {
         try inputs.append(arena, .{ .name = try std.fmt.allocPrint(arena, "${s}", .{name}), .value = env.get(name).? });
     };
@@ -219,7 +219,7 @@ const Placing = enum {
     clone,
 };
 
-const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
+pub const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
 
 fn endsWithAny(path: []const u8, extensions: []const []const u8) bool {
     for (extensions) |ext| if (endsWith(u8, path, ext)) return true;
@@ -234,7 +234,7 @@ const linked_in_units = [_][]const u8{ ".rlib", ".rmeta", ".zrgenerics", ".dylib
 const linked_in_sessions = [_][]const u8{ ".o", ".bin", ".rmeta" };
 
 /// The largest files come first: hashing starts with them and no thread is left alone with one at the end.
-fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
+pub fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
     std.mem.sort(Entry, entries, {}, struct {
         fn lessThan(_: void, a: Entry, b: Entry) bool {
             return if (a.size != b.size) a.size > b.size else std.mem.lessThan(u8, a.path, b.path);
@@ -249,7 +249,7 @@ fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
 
 /// Null for anything `printManifest` did not write. A path that leaves the target directory is refused: the store is
 /// trusted, but nothing is written outside of the target because of a line in a file.
-fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
+pub fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
     const digits = cache.fingerprint_len * 2;
     const tail = "end ".len + digits + 1;
     if (text.len < tail) return null;
@@ -274,7 +274,7 @@ fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
     return out.items;
 }
 
-fn hashFile(io: std.Io, dir: Dir, path: []const u8) !cache.Fingerprint {
+pub fn hashFile(io: std.Io, dir: Dir, path: []const u8) !cache.Fingerprint {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     var hasher = std.crypto.hash.Blake3.init(.{});

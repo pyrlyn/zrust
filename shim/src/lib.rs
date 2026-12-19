@@ -13,10 +13,12 @@ extern crate rustc_data_structures;
 // Not used by name, but the dylib must link against rustc's own driver library
 // to resolve compiler symbols once rustc loads it.
 extern crate rustc_driver;
+extern crate rustc_errors;
 extern crate rustc_fs_util;
 extern crate rustc_incremental;
 extern crate rustc_hir;
 extern crate rustc_interface;
+extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_public;
@@ -38,6 +40,7 @@ mod collect_ahead;
 mod deferred_names;
 mod early_metadata;
 mod encode;
+mod interface_hash;
 mod stale_objects;
 mod zrmir;
 
