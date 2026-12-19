@@ -199,6 +199,16 @@ description = "Compare the pinned rust-analyzer predicate in stock Rust, MIR and
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_parser.py"
 
+[tasks.test-mir-native]
+description = "Check native calls from MIR against pinned rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_native.py --rounds 0"
+
+[tasks.bench-mir-native]
+description = "Measure native dependency preparation and calls from checked MIR"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_native.py"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"

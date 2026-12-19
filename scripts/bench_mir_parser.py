@@ -54,45 +54,49 @@ def trace_metrics(mode, log):
     return row
 
 
-def stock_link(root, env, target):
+def stock_link(root, env, target, package):
     # Cargo may use separate output directories for every dependency.
     build = [CARGO, "rustc", "--lib", "--offline", "--locked", "--timings", "--profile=dev",
-             "--message-format=json-render-diagnostics", "--target=" + TARGET, "-p", "parser", "--", *FLAGS]
+             "--message-format=json-render-diagnostics", "--target=" + TARGET, "-p", package, "--", *FLAGS]
     result = subprocess.run(build, cwd=root, env=env, capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(result.stderr)
     artifacts = [json.loads(line) for line in result.stdout.splitlines()]
     libraries = [a for a in artifacts if a["reason"] == "compiler-artifact"]
-    parser, = [a for a in libraries if a["target"]["name"] == "parser" and not a["fresh"]]
+    crate = package.replace("-", "_")
+    library, = [a for a in libraries if a["target"]["name"] == crate and not a["fresh"]]
     # This nightly puts full metadata in a separate file even for linked libraries.
-    externs = [f"--extern=parser={p}" for p in parser["filenames"] if p.endswith((".rmeta", ".rlib"))]
+    externs = [f"--extern={crate}={p}" for p in library["filenames"] if p.endswith((".rmeta", ".rlib"))]
     dirs = {Path(p).parent for a in libraries for p in a["filenames"] if p.endswith(".rlib")}
-    return [RUSTC, *PROFILE, ORACLE, *externs, *(f"-Ldependency={d}" for d in sorted(dirs)), "-o", target / "oracle"]
+    return [RUSTC, *PROFILE, ORACLE, "--cfg", crate, *externs, *(f"-Ldependency={d}" for d in sorted(dirs)),
+            "-o", target / "oracle"]
 
 
-def sample(root, target, mode, scenario, index):
-    env = dict(environment(), RUSTC=RUSTC, CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0")
+def cargo_env():
+    env = dict(environment(), RUSTC=RUSTC, CARGO_INCREMENTAL="0")
     if "CARGO_HOME" in os.environ:
         env["CARGO_HOME"] = os.environ["CARGO_HOME"]
     env.pop("RUSTFLAGS", None)
-    row = dict(case="parser", mode=mode, scenario=scenario, round=index)
+    return env
+
+
+def measure(root, target, mode, scenario, index, package, flags):
+    env = dict(cargo_env(), CARGO_TARGET_DIR=str(target))
+    row = dict(case=package, mode=mode, scenario=scenario, round=index)
     stock = mode == "stock"
     if stock:
         env["CARGO_BUILD_BUILD_DIR"] = str(target)
         cmd = [target / "oracle"]
     else:
         target /= "zrust-mir"
-        cmd = [RUNNER, "--trace", f"--threshold={THRESHOLD}", f"--manifest-path={root}/Cargo.toml",
-               "--package=parser", "--root=parser::is_rust_whitespace"]
-        if mode == "interp":
-            cmd.append("--no-jit")
+        cmd = [RUNNER, "--trace", f"--manifest-path={root}/Cargo.toml", f"--package={package}", *flags]
 
     # A common parent observes the first result before either mode writes its large answer buffer.
     # Redirect stdout to a file so the child cannot block waiting for a simultaneous pipe drain.
     with tempfile.TemporaryFile() as output:
         launch = start = time.perf_counter_ns()
         if stock:
-            link = stock_link(root, env, target)
+            link = stock_link(root, env, target, package)
             built = time.perf_counter_ns()
             subprocess.run(link, cwd=root, env=env, check=True)
             launch = time.perf_counter_ns()
@@ -108,45 +112,56 @@ def sample(root, target, mode, scenario, index):
         output.seek(0)
         answers = output.read()
     log = b"".join(lines).decode()
-    if (code or "first_result_ns" not in row or len(answers) != INPUTS or answers.count(1) != 11 or
-            answers.count(0) != INPUTS - 11 or not answers[0x200e] or answers[0xa0]):
+    if (code or "first_result_ns" not in row or len(answers) != INPUTS or
+            answers.count(0) + answers.count(1) != INPUTS):
         raise RuntimeError(f"invalid {mode} sweep ({len(answers)} bytes, status {code})\n{log}")
     if stock:
-        if log != "stock first_result value=0\n":
+        if log != f"stock first_result value={answers[0]}\n":
             raise RuntimeError(log)
         row.update(launch_ns=end - launch)
-    else:
-        row.update(trace_metrics(mode, log))
-        if any(target.rglob("libparser*.rlib")):
-            raise RuntimeError("MIR mode produced a parser archive")
-    # Cargo can start parser as soon as its dependencies' metadata is available.
-    # Its start offset is a wall-clock dependency estimate, not summed compiler CPU time.
+    elif any(target.rglob(f"lib{package.replace('-', '_')}*.rlib")):
+        raise RuntimeError(f"MIR mode produced an archive for {package}")
+    # Cargo can start the root as soon as its dependencies' metadata is available.
     data = units((target / "cargo-timings/cargo-timing.html").read_text())
-    parser, = [unit for unit in data if unit["name"] == "parser"]
+    unit, = [u for u in data if u["name"] == package]
     if (scenario == "cold") != (len(data) > 1):
         raise RuntimeError(f"unexpected Cargo units for {scenario}: {data}")
     # Bracket dependency work independently of Cargo's setup and any overlap
-    # with the final parser unit. Parallel units share the same wall clock.
-    dependencies = [unit for unit in data if unit is not parser]
+    # with the root unit. Parallel units share the same wall clock.
+    dependencies = [u for u in data if u is not unit]
     if dependencies:
         first = min(unit["start"] for unit in dependencies)
         last = max(unit["start"] + unit["duration"] for unit in dependencies)
         row["dependencies_ns"] = round((last - first) * 1e9)
-    phases, = breakdown(mode, [parser])
+    phases, = breakdown(mode, [unit])
+    prefix = "parser" if package == "parser" else "root"
     for phase in ("frontend", "codegen"):
         if phases[phase] != "":
-            row[f"parser_{phase}_ns"] = round(phases[phase] * 1e9)
-    row.update(total_ns=end - start, cargo_units=len(data), cargo_to_parser_ns=round(parser["start"] * 1e9),
-               parser_ns=round(parser["duration"] * 1e9), positives=answers.count(1), inputs=len(answers),
+            row[f"{prefix}_{phase}_ns"] = round(phases[phase] * 1e9)
+    row[f"cargo_to_{prefix}_ns"] = round(unit["start"] * 1e9)
+    row[f"{prefix}_ns"] = round(unit["duration"] * 1e9)
+    row.update(total_ns=end - start, cargo_units=len(data), positives=answers.count(1), inputs=len(answers),
                sha256=hashlib.sha256(answers).hexdigest())
+    return row, answers, log
+
+
+def sample(root, target, mode, scenario, index, package):
+    flags = [f"--threshold={THRESHOLD}", "--root=parser::is_rust_whitespace"]
+    if mode == "interp":
+        flags.append("--no-jit")
+    row, answers, log = measure(root, target, mode, scenario, index, package, flags)
+    if row["positives"] != 11 or not answers[0x200e] or answers[0xa0]:
+        raise RuntimeError(f"invalid {mode} whitespace table")
+    if mode != "stock":
+        row.update(trace_metrics(mode, log))
     return row, answers
 
 
-def group(root, scratch, scenario, index, idle_wait):
+def group(root, scratch, scenario, index, idle_wait, package, modes=MODES, run=sample):
     # Force another frontend run in the private git archive without changing any source bytes.
     if scenario == "prepared":
-        (root / "crates/parser/src/lib.rs").touch()
-    # Wait only before a complete triple. Keep every measured triple, including busy ones.
+        (root / f"crates/{package}/src/lib.rs").touch()
+    # Wait only before a complete group. Keep every measured group, including busy ones.
     pre = None
     for _ in range(idle_wait):
         before = cpu_ticks()
@@ -156,21 +171,22 @@ def group(root, scratch, scenario, index, idle_wait):
             break
     batch, answers = [], {}
     before = cpu_ticks()
-    for mode in order(MODES, index):
-        row, answers[mode] = sample(root, scratch / mode, mode, scenario, index)
+    for mode in order(modes, index):
+        row, answers[mode] = run(root, scratch / mode, mode, scenario, index, package)
         batch.append(row)
     during = idle(before)
-    if not answers["stock"] == answers["interp"] == answers["tiered"]:
+    if any(data != answers["stock"] for data in answers.values()):
         raise RuntimeError("Unicode sweep differs from the stock oracle")
-    print(f"{scenario} {index} matched {INPUTS} inputs, 11 true, idle {during}%", flush=True)
+    print(f"{package} {scenario} {index} matched {INPUTS} inputs, {batch[0]['positives']} true, idle {during}%",
+          flush=True)
     return [dict(row, pre_idle=pre, idle=during, accepted=1) for row in batch]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), **settings):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--source", required=True, type=Path, help="clean pinned rust-analyzer checkout")
-    parser.add_argument("--rounds", type=int, default=9, help="cold and prepared triples (default 9 each)")
-    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}% CPU idle per triple")
+    parser.add_argument("--rounds", type=int, default=rounds, help=f"cold and prepared groups (default {rounds} each)")
+    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}% CPU idle per group")
     parser.add_argument("--out", type=Path, help="new directory for raw data, summary and host details")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or min(args.rounds, args.idle_wait) < 0:
@@ -184,24 +200,27 @@ def main():
         info = dict(commit=read("git", "rev-parse", "HEAD"), source=cargo_external.RUST_ANALYZER["commit"],
                     rustc=read(RUSTC, "-vV"), cargo=read(CARGO, "-V"), zig=read("zig", "version"),
                     host=read("sw_vers"), cpu=read("sysctl", "-n", "machdep.cpu.brand_string"),
-                    cpus=os.cpu_count(), target=TARGET, flags=FLAGS, threshold=THRESHOLD, rounds=args.rounds,
+                    cpus=os.cpu_count(), target=TARGET, flags=FLAGS, rounds=args.rounds, **settings,
                     idle_wait=args.idle_wait, min_idle=MIN_IDLE,
                     sha256={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in
-                            (RUNNER, BIN.parent / "lib/libzrust_shim.dylib", ROOT / "build.zig.zon", ORACLE)})
+                            (RUNNER, BIN.parent / "lib/libzrust_shim.dylib", ROOT / "build.zig.zon", ORACLE, *fixtures)})
         (args.out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "rust-analyzer"
         cargo_external.create(root, args.source)
+        if prepare:
+            prepare(root)
         for index in range(max(1, args.rounds)):
             with tempfile.TemporaryDirectory(dir=tmp) as scratch:
-                rows.extend(group(root, Path(scratch), "cold", index, args.idle_wait))
-                if args.rounds:
-                    rows.extend(group(root, Path(scratch), "prepared", index, args.idle_wait))
+                for package in order(packages, index):
+                    cases = ("cold", "prepared") if args.rounds else ("cold",)
+                    for case in cases:
+                        rows.extend(run(root, Path(scratch) / package, case, index, args.idle_wait, package))
                 if args.out:
                     write_csv(args.out / "raw.csv", rows)
                     write_csv(args.out / "summary.csv", list(summarize(rows)))
 
 
 if __name__ == "__main__":
-    main()
+    benchmark(__doc__, 9, ["parser"], group, threshold=THRESHOLD)
