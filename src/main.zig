@@ -5,6 +5,7 @@ const executable_exports = @import("executable_exports.zig");
 const incremental = @import("incremental.zig");
 
 const cargo = @import("cargo.zig");
+const cargo_reuse = @import("cargo_reuse.zig");
 const cli = @import("rustc_args.zig");
 
 const usage =
@@ -31,6 +32,7 @@ const usage =
     \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
     \\  ZRUST_CARGO_PROFILE        custom profile mapping, e.g. quick=dev or ship=release
     \\  ZRUST_CARGO_SETS=<dir>     where `cargo prepare` keeps its sets and `cargo build` looks for one
+    \\  ZRUST_REUSE=1              opt-in strict debug reuse of dependent crates after regular body edits
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
     \\
@@ -318,6 +320,10 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
         try cargo.frontendArgs(arena, init.io, chosen, &environ, environ.get(incremental.size_file_env)),
     });
     const shown = try std.mem.join(arena, " ", rustc);
+
+    if (dev and options.replace) {
+        if (try cargo_reuse.run(init, chosen, argv, &environ)) |code| return code;
+    }
 
     if (options.replace and std.process.can_replace) {
         const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &environ });

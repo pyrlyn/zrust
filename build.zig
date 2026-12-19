@@ -163,6 +163,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(cargo_set_tests).step);
 
+    const cargo_reuse_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cargo_reuse.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    cargo_reuse_tests.root_module.addOptions("build_options", options);
+    const run_cargo_reuse_tests = b.addRunArtifact(cargo_reuse_tests);
+    test_step.dependOn(&run_cargo_reuse_tests.step);
+    b.step("test-reuse-unit", "Run unit tests for strict debug crate reuse").dependOn(&run_cargo_reuse_tests.step);
+
     // The runner's linker: objects, archives, relocations, thread-locals, unwind info (src/jit/).
     const jit_link_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -332,6 +345,15 @@ pub fn build(b: *std.Build) void {
         generics_list.expectExitCode(0);
         b.step("test-generics-list", "Check that libraries share generic functions through the list beside their metadata").dependOn(&generics_list.step);
         test_step.dependOn(&generics_list.step);
+        const reuse = b.addSystemCommand(&.{"python3"});
+        reuse.addFileArg(b.path("tests/support/reuse.py"));
+        reuse.addFileArg(b.graph.path(.install_bin, "zrust"));
+        reuse.step.dependOn(b.getInstallStep());
+        reuse.has_side_effects = true;
+        reuse.expectStdOutMatch("strict debug crate reuse ok");
+        reuse.expectExitCode(0);
+        b.step("test-reuse", "Check strict debug crate reuse, rmeta/rlib consistency, and invalidation").dependOn(&reuse.step);
+        test_step.dependOn(&reuse.step);
         const parallel_frontend = b.addSystemCommand(&.{"sh"});
         parallel_frontend.addFileArg(b.path("tests/support/parallel-frontend.sh"));
         parallel_frontend.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));

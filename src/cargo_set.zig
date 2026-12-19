@@ -66,7 +66,7 @@ const neutral_env = std.StaticStringMap(void).initComptime(.{
     .{"CARGO_LOG"},           .{"CARGO_MAKEFLAGS"},           .{"CARGO"},                  .{"RUST_LOG"},
     .{"RUST_BACKTRACE"},      .{"RUST_TEST_THREADS"},         .{"RUST_RECURSION_COUNT"},   .{store_env},
     .{"ZRUST_BACKEND_AUDIT"}, .{"ZRUST_CACHE_VERBOSE"},       .{"ZRUST_FRONTEND_JOBS"},    .{"ZRUST_CODEGEN_THREADS"},
-    .{"ZRUST_OBJECT_CACHE"},  .{"ZRUST_OBJECT_CACHE_MAX_MB"},
+    .{"ZRUST_OBJECT_CACHE"},  .{"ZRUST_OBJECT_CACHE_MAX_MB"}, .{"ZRUST_REUSE_TOOLS"},      .{"ZRUST_REUSE_VERBOSE"},
 });
 
 /// Build scripts find their tools in `PATH` and need not say so, hence it counts. So does everything Cargo, rustc,
@@ -81,6 +81,10 @@ fn counts(name: []const u8) bool {
         if (eql(u8, name, exact)) return true;
     }
     return false;
+}
+
+pub fn lessName(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 const Input = struct { name: []const u8, value: []const u8 };
@@ -196,11 +200,7 @@ fn collect(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, na
     try inputs.append(arena, .{ .name = "the SDK", .value = try std.mem.concat(arena, u8, &.{ sdk, "\n", version }) });
 
     const names = try arena.dupe([]const u8, env.keys());
-    std.mem.sort([]const u8, names, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    std.mem.sort([]const u8, names, {}, lessName);
     for (names) |name| if (counts(name)) {
         try inputs.append(arena, .{ .name = try std.fmt.allocPrint(arena, "${s}", .{name}), .value = env.get(name).? });
     };
@@ -219,7 +219,7 @@ const Placing = enum {
     clone,
 };
 
-const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
+pub const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
 
 fn endsWithAny(path: []const u8, extensions: []const []const u8) bool {
     for (extensions) |ext| if (endsWith(u8, path, ext)) return true;
@@ -234,7 +234,7 @@ const linked_in_units = [_][]const u8{ ".rlib", ".rmeta", ".zrgenerics", ".dylib
 const linked_in_sessions = [_][]const u8{ ".o", ".bin", ".rmeta" };
 
 /// The largest files come first: hashing starts with them and no thread is left alone with one at the end.
-fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
+pub fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
     std.mem.sort(Entry, entries, {}, struct {
         fn lessThan(_: void, a: Entry, b: Entry) bool {
             return if (a.size != b.size) a.size > b.size else std.mem.lessThan(u8, a.path, b.path);
@@ -249,7 +249,7 @@ fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
 
 /// Null for anything `printManifest` did not write. A path that leaves the target directory is refused: the store is
 /// trusted, but nothing is written outside of the target because of a line in a file.
-fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
+pub fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
     const digits = cache.fingerprint_len * 2;
     const tail = "end ".len + digits + 1;
     if (text.len < tail) return null;
@@ -274,7 +274,7 @@ fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
     return out.items;
 }
 
-fn hashFile(io: std.Io, dir: Dir, path: []const u8) !cache.Fingerprint {
+pub fn hashFile(io: std.Io, dir: Dir, path: []const u8) !cache.Fingerprint {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     var hasher = std.crypto.hash.Blake3.init(.{});
@@ -566,6 +566,10 @@ fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []con
     var walker = try dir.walk(arena);
     defer walker.deinit();
     while (try walker.next(io)) |found| {
+        // Keep local reuse caches and transient locks out of prepared sets so store size stays flat.
+        if (eql(u8, found.path, "zrust-reuse") or startsWith(u8, found.path, "zrust-reuse/") or
+            eql(u8, found.path, "zrust-stage") or startsWith(u8, found.path, "zrust-stage/") or
+            eql(u8, found.path, "zrust-compile.lock")) continue;
         const path = try std.fs.path.join(arena, &.{ root, found.path });
         if (std.mem.indexOfScalar(u8, path, '\n') != null) return error.Unsupported;
         switch (found.kind) {

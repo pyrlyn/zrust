@@ -29,6 +29,34 @@ fn optimized(args: []const []const u8) ?bool {
     return release;
 }
 
+// Check the installed frontend once per Cargo invocation, including a local rustc wrapper.
+// The channel name alone does not distinguish a replaced executable or reinstalled sysroot.
+fn frontendTools(init: std.process.Init) ![]const u8 {
+    const object = @import("object_cache.zig");
+    const arena = init.arena.allocator();
+    const bin = std.fs.path.dirname(options.rustc_path) orelse return error.UnknownToolchain;
+    var question = object.Question.init("native-cargo");
+    const rustc = init.environ_map.get("ZRUST_RUSTC") orelse options.rustc_path;
+    for ([_][]const u8{ options.rustc_path, rustc }) |path| {
+        if (!std.fs.path.isAbsolute(path)) return error.UnknownToolchain;
+        question.file(path, object.Stamp.of(init.io, path) orelse return error.UnknownToolchain);
+    }
+    for ([_][]const u8{ "../lib", "../lib/rustlib/" ++ target ++ "/lib" }) |relative| {
+        const base = try std.fs.path.resolve(arena, &.{ bin, relative });
+        var dir = try std.Io.Dir.cwd().openDir(init.io, base, .{ .iterate = true });
+        defer dir.close(init.io);
+        var entries = dir.iterate();
+        var paths: std.ArrayList([]const u8) = .empty;
+        while (try entries.next(init.io)) |entry| {
+            if (entry.kind == .directory) continue;
+            try paths.append(arena, try std.fs.path.join(arena, &.{ base, entry.name }));
+        }
+        std.mem.sort([]const u8, paths.items, {}, cargo_set.lessName);
+        for (paths.items) |path| question.file(path, object.Stamp.of(init.io, path) orelse return error.UnknownToolchain);
+    }
+    return std.fmt.allocPrint(arena, "{x}", .{question.final()});
+}
+
 // Cargo can decide that an entire crate is fresh without running rustc. Give
 // each native installation its own graph, including the host dependencies.
 // A launcher embeds paths, so an identical installation elsewhere must miss.
@@ -110,6 +138,9 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
                 }
             }
         }
+        if (eql(u8, env.get("ZRUST_REUSE") orelse "", "1") and env.get("ZRUST_REUSE_TOOLS") == null) {
+            try env.put("ZRUST_REUSE_TOOLS", frontendTools(init) catch "");
+        }
         const dir = try namespace(init, bin);
         native_dir = dir;
         try env.put("CARGO_TARGET_DIR", dir);
@@ -139,7 +170,7 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
 const Unit = struct { executable: bool = false, crate: []const u8 = "", incremental: ?[]const u8 = null, threads: bool = false };
 
 /// The native dev unit of a `zrust cargo` build that `args` compile, or null for any other compilation.
-fn nativeDevUnit(args: []const []const u8, env: *const std.process.Environ.Map) ?Unit {
+pub fn nativeDevUnit(args: []const []const u8, env: *const std.process.Environ.Map) ?Unit {
     if (!eql(u8, env.get(mode) orelse "", "1") or !eql(u8, env.get("ZRUST_DEV_UNIT") orelse "", "1")) return null;
     // With an explicit Cargo target, build scripts and proc macros have no
     // --target. Keep their native executables and dynamic libraries intact.

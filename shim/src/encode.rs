@@ -595,7 +595,12 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             }
             other => (String::new(), other.display(RemapPathScopeComponents::DEBUGINFO).to_string()),
         };
+        // Under opt-in dependent reuse (`ZRUST_REUSE=1`), a strict debug crate can be reused when
+        // only non-interface bodies below it changed; omitting imported source checksums avoids
+        // embedding stale foreign hashes in DWARF.
+        let own = !file.is_imported() || !crate::backend::zjit_debug(self.tcx.sess) || !crate::interface_hash::enabled();
         let kind = match file.src_hash.kind {
+            _ if !own => None,
             SourceFileHashAlgorithm::Md5 => Some(z::HashKind::Md5),
             SourceFileHashAlgorithm::Sha1 => Some(z::HashKind::Sha1),
             SourceFileHashAlgorithm::Sha256 => Some(z::HashKind::Sha256),
