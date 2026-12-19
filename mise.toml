@@ -179,3 +179,7 @@ run = "python3 -B scripts/bench_growth.py"
 [tasks.bench-answer]
 description = "Compare strict debug installations through a checked rust-analyzer answer"
 run = "python3 -B scripts/bench_answer.py"
+
+[tasks.bench-quiet]
+description = "Run paired observations with an external CPU check and retry interrupted pairs"
+run = "python3 -B scripts/bench_quiet.py"

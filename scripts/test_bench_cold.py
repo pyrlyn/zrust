@@ -89,6 +89,24 @@ class ColdBenchmark(unittest.TestCase):
         self.assertEqual([(s["mode"], s["total_median"], s["total_p95"]) for s in summary], [("jit", 3, 4), ("nightly", 10, 10)])
 
 
+class QuietPairs(unittest.TestCase):
+    def test_descendants_are_ignored_and_file_services_stay_visible(self):
+        import bench_quiet
+        lines = ["1 0 0.0 init", "9 7 600 /tools/rustc", "7 5 100 cargo", "5 1 20 python",
+                 "11 1 18 /path/to/zig", "12 1 7.5 An Application", "13 1 112 fseventsd"]
+        self.assertEqual(bench_quiet.activity(lines, 5), (25.5, 18, 112, 18))
+
+    def test_load_decision_is_independent_of_benchmark_times(self):
+        from bench_quiet import interrupted
+        light = (1, 210, 65, 20, 0)
+        busy = (2, 470, 115, 2, 0)
+        self.assertFalse(interrupted([light, busy, light]))
+        self.assertEqual(interrupted([light, busy, busy]), "sustained load")
+        self.assertEqual(interrupted([light, (2, 280, 42, 13, 19)]), "other compiler")
+        with self.assertRaises(RuntimeError):
+            interrupted([])
+
+
 class AnswerBenchmark(unittest.TestCase):
     def test_overlap_is_counted_once_across_workers_and_phases(self):
         from bench_answer import activity

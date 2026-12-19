@@ -94,7 +94,7 @@ def check_tools(out):
     (out / "artifacts.txt").write_text("".join(evidence))
 
 
-def compare(out, configs, rounds, experiment, cold_only):
+def compare(out, configs, rounds, experiment, cold_only, pairs=None):
     baseline, candidate = configs
     if experiment:
         configs[candidate][1][experiment] = "1"
@@ -103,7 +103,8 @@ def compare(out, configs, rounds, experiment, cold_only):
         for mode, config in configs.items():
             prepared += cold.prepare_sets(out, mode, config, {"crates": []})
             cold.write(out / "prepared.csv", prepared)
-    for index in range(1, rounds + 1):
+    indices = pairs(out, rounds) if pairs else range(1, rounds + 1)
+    for index in indices:
         for mode in cold.order([baseline, candidate], index - 1):
             config = configs[mode]
             for scenario in (["sources"] if cold_only else ["sources", "noop", "body", "api", "crates"]):
@@ -127,6 +128,8 @@ def compare(out, configs, rounds, experiment, cold_only):
                 cold.write(out / "answers.csv", rows)
                 print(mode, index, scenario, round(row["total"], 3), flush=True)
             shutil.rmtree(root)
+    if pairs:
+        rows = [row for row in rows if row["round"] in pairs.kept]
     summary = []
     for scenario in dict.fromkeys(r["scenario"] for r in rows):
         for mode in configs:
@@ -138,7 +141,7 @@ def compare(out, configs, rounds, experiment, cold_only):
     cold.write(out / "summary.csv", summary)
 
 
-def main():
+def main(*, pairs=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"))
@@ -165,7 +168,7 @@ def main():
             configs["jit"][1][args.experiment] = "1"
         trace(out, configs["jit"])
     else:
-        compare(out, configs, args.rounds, args.experiment, args.cold_only)
+        compare(out, configs, args.rounds, args.experiment, args.cold_only, pairs)
 
 
 if __name__ == "__main__":
