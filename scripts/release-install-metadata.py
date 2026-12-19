@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 
 TARGETS = (
-    ("aarch64-apple-darwin", "macos-arm64", "OS.mac? && Hardware::CPU.arm?"),
-    ("x86_64-unknown-linux-gnu", "linux-x64", "OS.linux? && Hardware::CPU.intel?"),
+    ("aarch64-apple-darwin", "macos-arm64", ("on_macos", "on_arm")),
+    ("x86_64-unknown-linux-gnu", "linux-x64", ("on_linux", "on_intel")),
 )
 REPO = "https://github.com/pyrlyn/zrust"
 
@@ -51,23 +51,27 @@ def generate(version, artifacts, output):
         "",
         '[tools."github:pyrlyn/zrust".platforms]',
     ]
-    for index, (target, platform, ruby_condition) in enumerate(TARGETS):
+    # Homebrew's platform blocks, not a class-level `if ... odie`: a formula is loaded on every platform that reads
+    # the tap, and only the matching block gets a URL.
+    for target, platform, (os_block, cpu_block) in TARGETS:
         name = f"zrust-v{version}-{target}.tar.gz"
         digest = sums[name]
         ruby.extend([
-            f"  {'if' if index == 0 else 'elsif'} {ruby_condition}",
-            f'    url "{REPO}/releases/download/v{version}/{name}"',
-            f'    sha256 "{digest}"',
+            f"  {os_block} do",
+            f"    {cpu_block} do",
+            f'      url "{REPO}/releases/download/v{version}/{name}"',
+            f'      sha256 "{digest}"',
+            "    end",
+            "  end",
         ])
         mise.append(f'{platform} = {{ asset_pattern = "{name}", checksum = "sha256:{digest}" }}')
     ruby.extend([
-        "  else",
-        '    odie "ZRust releases support macOS arm64 and Linux x86_64 only."',
-        "  end",
         "",
         "  def install",
-        '    bin.install Dir["bin/*"]',
-        '    lib.install Dir["lib/*"]',
+        # The archive's lib/ holds private copies of libLLVM, libc++, zlib and zstd. Linked into Homebrew's shared
+        # lib/ they would clash with those formulae; the driver finds lib/ next to the bin/ it runs from.
+        '    libexec.install "bin", "lib"',
+        '    bin.install_symlink Dir[libexec/"bin/*"]',
         '    pkgshare.install "LICENSE", "THIRD_PARTY_LICENSES"',
         '    pkgshare.install Dir["NOTICE", "LICENSE-APACHE", "LICENSE.spdx"]',
         "  end",

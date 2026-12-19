@@ -36,7 +36,14 @@ class MetadataTest(unittest.TestCase):
         spec = tomllib.loads((self.out / "zrust.mise.toml").read_text())["tools"]["github:pyrlyn/zrust"]
         self.assertEqual((spec["version"], spec["strip_components"], spec["bin_path"]), (VERSION, 1, "bin"))
         ruby = (self.out / "zrust.rb").read_text()
-        self.assertIn('lib.install Dir["lib/*"]', ruby)
+        # Bundled runtime libraries stay private to the keg instead of being linked into Homebrew's lib/.
+        self.assertIn('libexec.install "bin", "lib"', ruby)
+        self.assertIn('bin.install_symlink Dir[libexec/"bin/*"]', ruby)
+        self.assertNotIn("lib.install", ruby.replace("libexec.install", ""))
+        self.assertNotIn("odie", ruby)
+        self.assertNotIn("OS.mac?", ruby)
+        self.assertIn("  on_macos do\n    on_arm do\n", ruby)
+        self.assertIn("  on_linux do\n    on_intel do\n", ruby)
         for platform, name in (("macos-arm64", MAC), ("linux-x64", LINUX)):
             digest = self.hashes[name]
             self.assertEqual(spec["platforms"][platform], {"asset_pattern": name, "checksum": f"sha256:{digest}"})
