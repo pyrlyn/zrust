@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 5
-readiness: 10%
+readiness: 90%
 agent: Codex / GPT-6
 ---
 
@@ -17,3 +17,7 @@ Keep prepared dependencies separate and reject tradeoffs as defaults.
 2. Rank falsifiable hypotheses and prototype the best candidates in the strict path.
 3. Extend the existing cold and editor scripts for paired runs, audit the artifacts and test correctness.
 4. Publish observations and decisions, including noise and any missing evidence, in a draft PR.
+
+## Results
+
+[Code, measurements and decisions](../../docs/perf/t57/results.md). Neither switch is a default. A quiet repeat and review remain open.

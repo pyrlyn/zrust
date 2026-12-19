@@ -82,6 +82,7 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [Target directory size: where the bytes of a tokio test build go, and what brings it to 200 MB](perf/2026-12-target-size.md)
 - [T37. Cargo baseline on Apple Silicon, 2026-12-13](perf/cargo.md)
 - [Cold starts through a checked editor response](perf/cold-start.md)
+- [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)
 - [How builds grow with the number of crates](perf/growth.md)
 - [From a Rust edit to a Vim symbol result](perf/strict-lsp.md)
 - [T38. Stream incremental identity inputs](perf/t38/README.md)
