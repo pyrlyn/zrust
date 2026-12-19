@@ -30,6 +30,8 @@ Markdown links.
 
 ## Guides
 
+- [Release workflow and binary installation](release.md)
+
 - [Prepared Cargo sets](CARGO_SETS.md): `zrust cargo prepare`.
 - [A smaller target directory](SMALL_TARGET.md): Cargo and rustc settings and what each saves.
 - [Differential tests on generated programs](DIFFTEST.md): `mise run difftest`.

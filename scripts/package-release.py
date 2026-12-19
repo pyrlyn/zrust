@@ -1,5 +1,6 @@
 """Package a native distribution and relocate the LLVM runtime from its build prefix."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -72,15 +73,31 @@ def package(version, triple, built, out):
 
         relocate(built / "lib" / backend.name, backend)
         shutil.copyfile("LICENSE", root / "LICENSE")
-        notices = prefix / "share" / "licenses"
-        if notices.is_dir():
-            shutil.copytree(notices, root / "THIRD_PARTY_LICENSES")
+        notices = root / "THIRD_PARTY_LICENSES"
+        installed = prefix / "share" / "licenses"
+        if installed.is_dir():
+            shutil.copytree(installed, notices, dirs_exist_ok=True)
+        # Conda recipes may leave notices in their unpacked package metadata.
+        for meta in sorted((prefix / "conda-meta").glob("*.json")):
+            record = json.loads(meta.read_text())
+            extracted = record.get("extracted_package_dir") or (record.get("link") or {}).get("source")
+            package_name = record.get("name", "")
+            if not extracted or not re.fullmatch(r"[A-Za-z0-9._-]+", package_name):
+                continue
+            source = Path(extracted) / "info" / "licenses"
+            if source.is_dir():
+                shutil.copytree(source, notices / package_name, dirs_exist_ok=True)
+        if not any(p.is_file() and p.stat().st_size > 0 for p in notices.rglob("*")):
+            raise ValueError("bundled LLVM dependencies have no collected third-party notices")
         out.mkdir(parents=True, exist_ok=True)
         archive = out / (name + ".tar.gz")
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(root, arcname=name)
         with archive.open("rb") as stream:
-            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            checksum = digest.hexdigest()
         archive.with_suffix(".gz.sha256").write_text(f"{checksum}  {archive.name}\n")
         return archive
 

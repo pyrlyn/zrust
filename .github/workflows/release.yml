@@ -139,7 +139,7 @@ jobs:
           previous_args=()
           if [ -n "$PREVIOUS" ]; then previous_args+=(--notes-start-tag "$PREVIOUS"); fi
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "ZRust v$VERSION" \
-            --draft --generate-notes "${previous_args[@]}" \
+            --draft --generate-notes --notes "Binary archives: macOS arm64 and Linux x86-64. Verify SHA256SUMS. The matching Rust nightly is required; see docs/release.md." "${previous_args[@]}" \
             dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS dist/zrust.rb dist/zrust.mise.toml
           gh release edit "v$VERSION" --draft=false
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)" = "$GITHUB_SHA"
