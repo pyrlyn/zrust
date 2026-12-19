@@ -12,6 +12,11 @@ TARGETS = (
 REPO = "https://github.com/pyrlyn/zrust"
 
 def generate(version, artifacts, output):
+    # Encode the license of the checked-out release, not a pending license PR.
+    marker = Path("LICENSE.spdx")
+    spdx = marker.read_text(encoding="utf-8").strip() if marker.is_file() else "Apache-2.0"
+    if spdx not in ("Apache-2.0", "GPL-3.0-or-later"):
+        raise ValueError("unexpected project license identifier")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
         raise ValueError("expected an unprefixed stable major.minor.patch version")
     names = {f"zrust-v{version}-{target}.tar.gz" for target, _, _ in TARGETS}
@@ -36,7 +41,7 @@ def generate(version, artifacts, output):
         '  desc "Experimental Rust compiler backend written in Zig"',
         f'  homepage "{REPO}"',
         f'  version "{version}"',
-        '  license "Apache-2.0"',
+        f'  license "{spdx}"',
     ]
     mise = [
         '[tools."github:pyrlyn/zrust"]',
@@ -64,6 +69,7 @@ def generate(version, artifacts, output):
         '    bin.install Dir["bin/*"]',
         '    lib.install Dir["lib/*"]',
         '    pkgshare.install "LICENSE", "THIRD_PARTY_LICENSES"',
+        '    pkgshare.install Dir["NOTICE", "LICENSE-APACHE", "LICENSE.spdx"]',
         "  end",
         "",
         "  def caveats",

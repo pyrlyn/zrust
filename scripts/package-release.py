@@ -73,6 +73,9 @@ def package(version, triple, built, out):
 
         relocate(built / "lib" / backend.name, backend)
         shutil.copyfile("LICENSE", root / "LICENSE")
+        for optional_notice in ("NOTICE", "LICENSE-APACHE", "LICENSE.spdx"):
+            if Path(optional_notice).is_file():
+                shutil.copyfile(optional_notice, root / optional_notice)
         notices = root / "THIRD_PARTY_LICENSES"
         installed = prefix / "share" / "licenses"
         if installed.is_dir():
