@@ -1,5 +1,6 @@
 """Exercise the installed runner with the stock compiler as the exit-status oracle."""
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -279,6 +280,9 @@ class Mir(unittest.TestCase):
             ("check", [flag, flag], "usage:"),
             ("check", ["--mir-cache="], "usage:"),
             ("check", ["--mir-cache=mir", "--mir-cache=other"], "usage:"),
+            ("check", ["--warm"], "usage:"),
+            ("check", ["--mir-cache=mir", "--warm", "--warm"], "usage:"),
+            ("check", ["--mir-cache=mir", "--warm", flag], "usage:"),
             ("check", ["--adapter-cache=cache"], "usage:"),
             ("check", [flag, "--adapter-cache=cache", "--adapter-cache=other"], "usage:"),
             ("check", ["--native=parser::other"], "UnknownNativeImport"),
@@ -442,7 +446,7 @@ class Mir(unittest.TestCase):
             self.assertNotIn(event, dict(events(run.stderr.decode())))
         self.assertFalse(list(real.iterdir()))
         cache.unlink()
-        uncached = self.predicate("check", *extra)
+        uncached = self.predicate("check", *(arg for arg in extra if arg != "--warm"))
         self.assertEqual(uncached.returncode, 0, uncached.stderr)
         self.assertFalse(cache.exists())
 
@@ -479,6 +483,10 @@ class Mir(unittest.TestCase):
         self.assertIn("usage:", run.stderr)
         self.library("pub fn check(c: char) -> bool { c == 'q' }")
         self.check_private_store("--mir-cache", b"UnsafeMirCache", "*.zmc", "frontend_done", "mir")
+
+    def test_warm_private_directory_and_concurrent_publish(self):
+        self.library("pub fn check(c: char) -> bool { c == 'q' }")
+        self.check_private_store("--mir-cache", b"UnsafeMirCache", "*.zmw", "frontend_done", "warm", "--warm")
 
     def checked_mir(self, letters, hit, *flags, root="check", cacheable=True):
         run = self.predicate(root, "--mir-cache=mir", *flags)
@@ -569,11 +577,17 @@ class Mir(unittest.TestCase):
         lib.write_text("pub fn check(c: char) -> bool { c as u32 == 4 }")
         reject(b"UnsupportedLocalType")
 
-    def test_mir_cache_rechecks_transitive_dependencies(self):
+    def transitive_library(self):
+        # Make publication deterministic here. Cargo can otherwise finish an
+        # archive in a search directory while the root checks its metadata.
+        self.env["CARGO_BUILD_JOBS"] = "1"
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      "pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) }",
                      "pub fn accept(c: char) -> bool { c == 'x' }")
-        flags = ["--native=parser::is_rust_whitespace", "--adapter-cache=adapters"]
+        return ["--native=parser::is_rust_whitespace", "--adapter-cache=adapters"]
+
+    def test_mir_cache_rechecks_transitive_dependencies(self):
+        flags = self.transitive_library()
         for letter in "xy":
             if letter == "y":
                 self.edit_preserving_mtime(self.root / "parser/leaf/lib.rs", "'x'", "'y'")
@@ -617,10 +631,153 @@ class Mir(unittest.TestCase):
         """)
         manifest = self.root / "parser/Cargo.toml"
         manifest.write_text(manifest.read_text() + "proc-macro = true\n")
-        for letter in "ab":
-            (manifest.parent / "value").write_text(repr(letter))
-            self.checked_mir(letter, False, cacheable=False)
-        self.assertFalse(list((self.root / "mir").glob("*.zmc")))
+        for extra in ([], ["--warm"]):
+            for letter in "ab":
+                (manifest.parent / "value").write_text(repr(letter))
+                trace = self.checked_mir(letter, False, *extra, cacheable=False)
+                if extra:
+                    self.check_warm_path(trace, False, cacheable=False)
+        self.assertFalse(list((self.root / "mir").glob("*.zm[wc]")))
+
+    def observe_tools(self):
+        # Keep both tools and log outside the workspace. A log write must never
+        # turn a potential hit into a source edit.
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        tools = Path(scratch.name) / "bin"
+        tools.mkdir()
+        log = tools.parent / "invocations"
+        for name in ("rustup", "cargo", "rustc", "xcrun"):
+            real = RUSTC if name == "rustc" else shutil.which(name, path=self.env["PATH"])
+            self.assertTrue(real, name)
+            proxy = tools / name
+            proxy.write_text(f'#!/bin/sh\nset -eu\necho "{name} $*" >> {shlex.quote(str(log))}\n'
+                             f'exec {shlex.quote(str(real))} "$@"\n')
+            proxy.chmod(0o700)
+        self.env["ZRUST_RUSTC"] = str(tools / "rustc")
+        self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
+        return log
+
+    def check_warm_path(self, trace, hit, cacheable=True):
+        front = trace["frontend_done"]
+        self.assertEqual((front["warm_hit"], front["warm_stored"], front["cargo_runs"]),
+                         (int(hit), int(cacheable and not hit), int(not hit)), front)
+        self.assertGreaterEqual(front["warm_lookup_ns"], 0)
+        self.assertGreaterEqual(front["warm_store_ns"], 0)
+        if hit:
+            # Child RSS also covers tools called by absolute path, such as /usr/bin/xcrun.
+            self.assertEqual(front["rustc_rss"], 0)
+            self.assertEqual(front["warm_store_ns"], 0)
+            self.assertEqual(trace["result"]["children_rss"], 0)
+            if "native_bound" in trace:
+                self.assertEqual(trace["native_bound"]["cache_hit"], 1)
+                self.assertEqual(trace["native_bound"]["build_ns"], 0)
+
+    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check"):
+        log.write_text("")
+        trace = self.checked_mir(letters, hit or mir_hit, "--warm", *flags, root=root)
+        self.check_warm_path(trace, hit)
+        tools = log.read_text()
+        if hit:
+            self.assertEqual(tools, "")
+        else:
+            self.assertIn("rustup run ", tools)
+            self.assertIn(" cargo rustc ", tools)
+            self.assertIn("rustc --target=", tools)
+        return trace
+
+    def test_warm_rechecks_project_configuration_and_toolchain(self):
+        lib = self.library("""
+            const ENV: char = if option_env!("MIR_WARM_SET").is_some() { 'd' } else { 'c' };
+            const FEATURE: char = if cfg!(feature = "flip") { 'f' } else { 'e' };
+            pub fn check(c: char) -> bool { c == 'a' || c == ENV || c == FEATURE }
+            pub fn other(c: char) -> bool { c == 'o' }
+        """)
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text() + "[features]\nflip=[]\n")
+        self.env.pop("MIR_WARM_SET", None)
+        log = self.observe_tools()
+        self.warm_launch(log, "ace", False, "--no-jit")
+        warm = self.warm_launch(log, "ace", True, "--threshold=1")
+        self.assertEqual(warm["native_return"]["entry"], 2)
+        self.checked_mir("ace", True)
+        self.assertIn(" cargo rustc ", log.read_text())
+        self.edit_preserving_mtime(lib, "'a'", "'b'")
+        self.warm_launch(log, "bce", False)
+        self.env["MIR_WARM_SET"] = ""
+        self.warm_launch(log, "bde", False)
+        manifest.write_text(manifest.read_text() + 'default=["flip"]\n')
+        self.warm_launch(log, "bdf", False)
+        self.warm_launch(log, "bdf", True)
+        proxy = Path(self.env["ZRUST_RUSTC"])
+        proxy.write_text(proxy.read_text() + "# replacement compiler\n")
+        self.warm_launch(log, "bdf", False)
+        self.warm_launch(log, "o", False, root="other")
+        self.warm_launch(log, "o", True, root="other")
+        lib.write_text(lib.read_text() + "fn broken(){let mut x=0;let a=&x;x=2;let _b=*a;}")
+        run = self.predicate("other", "--mir-cache=mir", "--warm")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"E0506", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_warm_rechecks_native_inputs_and_all_three_entries(self):
+        flags = self.transitive_library()
+        log = self.observe_tools()
+        self.warm_launch(log, "x", False, *flags)
+        self.warm_launch(log, "x", True, *flags)
+        for directory, ext in [("mir", "zmw"), ("mir", "zmc"), ("adapters", "zma")]:
+            with self.subTest(damaged=ext):
+                entry, = (self.root / directory).glob(f"*.{ext}")
+                payload = entry.read_bytes()
+                entry.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+                trace = self.warm_launch(log, "x", False, *flags, mir_hit=ext != "zmc")
+                self.assertEqual(trace["native_bound"]["cache_hit"], int(ext != "zma"))
+                self.warm_launch(log, "x", True, *flags)
+        self.edit_preserving_mtime(self.root / "parser/leaf/lib.rs", "'x'", "'y'")
+        self.warm_launch(log, "y", False, *flags)
+        trace = self.warm_launch(log, "y", True, *flags)
+        self.assertEqual(trace["result"]["dependency_calls"], 0x110000 - 0x800)
+
+    def test_warm_rechecks_cargo_discovery(self):
+        self.library("""
+            #![allow(unexpected_cfgs)]
+            pub fn check(c: char) -> bool { c == if cfg!(flip) { 'f' } else { 'a' } }
+        """)
+        log = self.observe_tools()
+        self.warm_launch(log, "a", False)
+        self.warm_launch(log, "a", True)
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\nrustflags = ["--cfg=flip"]\n')
+        self.warm_launch(log, "f", False)
+        self.warm_launch(log, "f", True)
+        self.edit_preserving_mtime(config, "flip", "flop")
+        self.warm_launch(log, "a", False)
+        self.warm_launch(log, "a", True)
+        # Cargo must see a broken lockfile before any graph can execute.
+        (self.root / "Cargo.lock").write_text("version = [")
+        log.write_text("")
+        run = self.predicate("check", "--mir-cache=mir", "--warm")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(" cargo rustc ", log.read_text())
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_warm_bypasses_inputs_changed_during_analysis(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 's' }")
+        spy, _ = self.observe_compiler("-Zcodegen-backend=*")
+        # A successful compiler exit alone cannot authorize publication.
+        spy.write_text(spy.read_text().replace("echo build", f"touch {shlex.quote(str(lib))}; echo build"))
+        trace = self.checked_mir("s", False, "--warm", cacheable=False)
+        self.check_warm_path(trace, False, cacheable=False)
+        self.assertFalse(list((self.root / "mir").glob("*.zm[wc]")))
+
+    def test_warm_bypasses_workspace_build_scripts(self):
+        self.library("pub fn check(c: char) -> bool { c == 's' }")
+        (self.root / "build.rs").write_text('fn main(){println!("cargo::rerun-if-changed=build.rs");}')
+        for hit in (False, True):
+            trace = self.checked_mir("s", hit, "--warm")
+            self.check_warm_path(trace, False, cacheable=False)
+        self.assertFalse(list((self.root / "mir").glob("*.zmw")))
 
     def test_stale_dependency_stops_before_binding(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",

@@ -23,7 +23,16 @@ fn request(env: *const std.process.Environ.Map) Fingerprint {
     return hash.final();
 }
 
+// The parent needs the exact search set seen inside the wrapper. Cargo
+// artifact messages alone do not describe additional files in -L directories.
+pub const Evidence = struct {
+    command: inputs.Command,
+    deps: Fingerprint,
+    key: Fingerprint,
+};
+
 pub const Session = struct {
+    evidence: ?Evidence = null,
     expected: Fingerprint,
     store: Store,
     installation: cache.Hasher,
@@ -42,6 +51,7 @@ pub const Session = struct {
             else => return err,
         };
         errdefer store.close(io);
+        if (config.record != null) try env.put("ZRUST_MIR_WARM", "1");
         const installation = try config.identity(arena, io, rustc);
         var hash = installation;
         hash.codegen("zrust-checked-mir-1");
@@ -69,7 +79,11 @@ pub const Session = struct {
                 var parts = std.mem.splitScalar(u8, line[prefix.len..], ' ');
                 if (!eql(u8, parts.first(), &std.fmt.bytesToHex(self.expected, .lower))) return error.ChangedMirRequest;
                 self.lookup_ns += try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidMirReceipt, 10);
-                const status = parts.rest();
+                const status = parts.next() orelse return error.InvalidMirReceipt;
+                if (parts.next()) |data| {
+                    const bytes = try std.fmt.hexToBytes(try arena.alloc(u8, data.len / 2), data);
+                    self.evidence = try std.json.parseFromSliceLeaky(Evidence, arena, bytes, .{});
+                }
                 if (eql(u8, status, "hit")) {
                     self.hit = true;
                 } else if (!eql(u8, status, "skip")) {
@@ -104,6 +118,13 @@ fn elapsed(io: std.Io, begin: Timestamp) i96 {
 fn receipt(init: std.process.Init, ns: i96, status: Bytes) !void {
     const line = try std.fmt.allocPrint(init.arena.allocator(), prefix ++ "{x} {d} {s}\n", .{ request(init.environ_map), ns, status });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
+}
+
+fn checkedReceipt(init: std.process.Init, ns: i96, status: Bytes, evidence: Evidence) !void {
+    if (!init.environ_map.contains("ZRUST_MIR_WARM") or eql(u8, status, "skip")) return receipt(init, ns, status);
+    const arena = init.arena.allocator();
+    const data = try std.json.Stringify.valueAlloc(arena, evidence, .{});
+    try receipt(init, ns, try std.fmt.allocPrint(arena, "{s} {x}", .{ status, data }));
 }
 
 fn runFresh(init: std.process.Init, argv: []const Bytes, ns: i96) !u8 {
@@ -159,11 +180,12 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
     const command = inputs.Command.parse(arena, argv) catch return runFresh(init, argv, elapsed(io, start));
     const deps = command.dependencies(arena, io) catch return runFresh(init, argv, elapsed(io, start));
     const key = try commandKey(init, argv, deps);
+    const evidence: Evidence = .{ .key = key, .command = command, .deps = deps };
     const store = try Store.open(io, init.environ_map.get(directory) orelse return error.InvalidMirReceipt);
     defer store.close(io);
     if (try store.read(arena, io, .mir, key)) |pair| {
         if (inputs.current(init, pair.bytes[0..pair.split], null) catch false) {
-            try receipt(init, elapsed(io, start), "hit");
+            try checkedReceipt(init, elapsed(io, start), "hit", evidence);
             try std.Io.File.stdout().writeStreamingAll(io, pair.bytes[pair.split..]);
             return 0;
         }
@@ -175,7 +197,7 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
     if (term != .exited) return error.FrontendTerminated;
     if (term.exited != 0) return term.exited;
     const proof = proofFor(init, command, key, deps, started) catch "skip";
-    try receipt(init, ns, proof);
+    try checkedReceipt(init, ns, proof, evidence);
     return 0;
 }
 
