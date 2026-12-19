@@ -315,7 +315,7 @@ const Placer = struct {
             .clone => {},
             .retained => {
                 // Never link back into the shared set. Cargo owns this private clone.
-                const at = std.mem.indexOf(u8, entry.path, "/out/") orelse return error.Corrupt;
+                const at = std.mem.lastIndexOf(u8, entry.path, "/out/") orelse return error.Corrupt;
                 var buf: [std.fs.max_path_bytes]u8 = undefined;
                 const alias = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ entry.path[0..at], try aliasName(entry.path[at + 5 ..]) });
                 try placer.to.hardLink(entry.path, placer.to, alias, placer.io, .{});

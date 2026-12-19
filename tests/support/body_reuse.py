@@ -19,6 +19,16 @@ def counter(out, compiler):
     log = out / "live"
     wrapper.write_text(f"""#!/bin/sh
 if [ "$2" = "--crate-name" ]; then echo "$3" >> {shlex.quote(str(log))}; fi
+if [ "$2" = "--crate-name" ] && [ "$3" = c0 ] && [ -e {shlex.quote(str(out / "hold"))} ]; then
+    {shlex.quote(compiler)} "$@" || exit $?
+    n=0
+    while ! grep -qx c1 {shlex.quote(str(log))}; do
+        n=$((n+1))
+        if [ "$n" -gt 200 ]; then echo "API miss waited for the leaf" >&2; exit 1; fi
+        sleep 0.05
+    done
+    exit 0
+fi
 exec {shlex.quote(compiler)} "$@"
 """)
     wrapper.chmod(0o755)
@@ -71,7 +81,7 @@ pub fn answer() -> u64 {
 }
 """)
     (root / "app/src/main.rs").write_text('fn main() { println!("{}", c1::answer()); }\n')
-    flags = []
+    flags = ["-j2"]
 
     def build(scenario, expected, hit=False):
         log.write_text("")
@@ -114,7 +124,13 @@ pub fn answer() -> u64 {
         ("macro", "60", "61", 217),
     ):
         replace(old, new)
+        # The driver still holds c0's proof lock until its child exits. A
+        # definite API miss must be able to start c1 while that lock is held.
+        if scenario == "API":
+            (root / "hold").touch()
         current, _ = build(scenario, answer)
+        if scenario == "API":
+            (root / "hold").unlink()
         assert current[0] != second[0]
         second = current
         if scenario == "API":
