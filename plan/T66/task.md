@@ -2,7 +2,7 @@
 status: in progress
 priority: P2
 complexity: 5
-readiness: 65%
+readiness: 75%
 agent: OpenAI / GPT-6
 ---
 
