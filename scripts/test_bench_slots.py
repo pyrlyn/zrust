@@ -121,6 +121,16 @@ class Results(unittest.TestCase):
             row, = bench_slots.codegen_trace(live)
             self.assertEqual((row["threads"], row["units"]), (2, 1))
 
+    def test_row_fails_on_a_rejected_probe(self):
+        variant = bench_slots.parse_variant("main=base")
+        sampled = dict(build=2.0, total=2.5, rejected=0)
+        with mock.patch.object(bench_slots, "processes", return_value={}), \
+                mock.patch.object(bench_slots.bench_lsp, "sample", side_effect=lambda *_: dict(sampled)):
+            self.assertEqual(bench_slots.row(Path("/out"), variant, "cold", 1, None, None)["answer"], 0.5)
+            sampled["rejected"] = 1
+            with self.assertRaisesRegex(RuntimeError, "rejected 1 build script probes"):
+                bench_slots.row(Path("/out"), variant, "cold", 1, None, None)
+
     def test_summary_leaves_out_disturbed_rows(self):
         rows = [dict(variant="a", step="cold", build=b, answer=0.2, total=b + 0.2, cpu=100, foreign=f, blocked=k)
                 for b, f, k in ((10, "", ""), (12, "cargo", ""), (11, "", ""), (30, "zig", "zig"))]

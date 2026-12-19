@@ -168,6 +168,9 @@ def row(out, variant, step, index, config, owner):
     with Watch(owner) as watch:
         found = bench_lsp.sample(out, variant["name"], step, index, config)
     cpu = processor_seconds() - before
+    # bench_lsp refuses a rejected probe only in its own `jit` mode; every variant here is a ZRust build named otherwise.
+    if found["rejected"]:
+        raise RuntimeError(f"{variant['name']} {step} {index}: the driver rejected {found['rejected']} build script probes")
     found.update(variant=variant["name"], jobs=variant["jobs"], settings=" ".join(f"{k}={v}" for k, v in variant["env"].items()),
                  answer=round(found["total"] - found["build"], 3), cpu=round(cpu, 2),
                  parallelism=round(cpu / found["build"], 2), foreign=";".join(sorted(watch.seen)),
