@@ -295,6 +295,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        test_step.dependOn(addJitDylibFailureTest(b, false));
+        test_step.dependOn(addJitDylibFailureTest(b, true));
         test_step.dependOn(addJitModeTest(b, "jit_mode.rs", &.{"-Ztls-model=emulated"},
             \\args ["one", "two"]
             \\tls 42 1
@@ -1386,6 +1388,31 @@ fn addZjitObjectCacheTest(b: *std.Build) *std.Build.Step {
     const run = std.Build.Step.Run.create(b, "run atomics.rs linked from cached zjit objects");
     run.addFileArg(exe);
     run.expectStdOutMatch(atomics_last_line);
+    return &run.step;
+}
+
+/// A library the runner cannot load is named with `dlopen`'s own reason. It is loaded on a thread of its own, whose copy
+/// of that reason goes when the thread ends; the runner keeps the text. The library comes first even when an object
+/// cannot be linked either.
+fn addJitDylibFailureTest(b: *std.Build, with_missing_object: bool) *std.Build.Step {
+    const run = std.Build.Step.Run.create(b, if (with_missing_object)
+        "zrust-jit names a library it cannot load before an object it cannot read"
+    else
+        "zrust-jit names a library it cannot load with dlopen's reason");
+    run.addArgs(&.{
+        "sh", "-ec",
+        \\d=$(mktemp -d)
+        \\trap 'rm -r "$d"' EXIT
+        \\{ [ "$2" = no ] || echo "object $d/missing.o"; echo "dylib $d/libzrust-missing.dylib"; } > "$d/manifest"
+        \\"$1" "$d/manifest" 2>&1 | sed "s|$d|DIR|g"
+        ,
+        "sh",
+    });
+    run.addFileArg(b.graph.path(.install_bin, "zrust-jit"));
+    run.addArg(if (with_missing_object) "yes" else "no");
+    run.step.dependOn(b.getInstallStep());
+    run.expectStdOutMatch("zrust-jit: cannot load `DIR/libzrust-missing.dylib`: dlopen(DIR/libzrust-missing.dylib");
+    run.expectExitCode(0);
     return &run.step;
 }
 

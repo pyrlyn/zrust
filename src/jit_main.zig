@@ -365,16 +365,24 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     const DylibLoad = struct {
         paths: []const [:0]const u8,
         failed_path: ?[:0]const u8 = null,
-        failed_err: ?[:0]const u8 = null,
+        // `dlerror`'s text belongs to the thread that called `dlopen` and is freed when it exits: keep a copy.
+        failed_err_buf: [1024]u8 = undefined,
+        failed_err_len: usize = 0,
 
         fn run(state: *@This()) void {
             for (state.paths) |path| {
                 if (c.dlopen(path, c.RTLD_NOW | c.RTLD_GLOBAL) == null) {
+                    const text = std.mem.span(c.dlerror());
+                    state.failed_err_len = @min(text.len, state.failed_err_buf.len);
+                    @memcpy(state.failed_err_buf[0..state.failed_err_len], text[0..state.failed_err_len]);
                     state.failed_path = path;
-                    state.failed_err = std.mem.span(c.dlerror());
                     return;
                 }
             }
+        }
+
+        fn failedErr(state: *const @This()) []const u8 {
+            return state.failed_err_buf[0..state.failed_err_len];
         }
     };
     var dylib_load: DylibLoad = .{ .paths = dylibs.items };
@@ -385,13 +393,17 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     if (dylib_thread == null and dylibs.items.len > 0) dylib_load.run();
 
     var linker: native.Linker = .{ .gpa = arena };
-    const program = linkProgram(arena, &linker, manifest, dylib_thread, &dylib_load) catch |err| switch (err) {
-        error.DylibFailed => return fail("cannot load `{s}`: {s}", .{ dylib_load.failed_path.?, dylib_load.failed_err.? }),
-        error.LinkFailed => {
-            std.debug.print("zrust-jit: cannot link `{s}`:\n{s}", .{ manifest_path, linker.messages.items });
-            return 1;
-        },
-        else => |e| return e,
+    const program = linkProgram(arena, &linker, manifest, dylib_thread, &dylib_load) catch |err| {
+        // The loading thread has been joined on every error path. A library that did not load is the first thing to
+        // fix, even when linking objects failed too, as before loading moved to its own thread.
+        if (dylib_load.failed_path) |path| return fail("cannot load `{s}`: {s}", .{ path, dylib_load.failedErr() });
+        switch (err) {
+            error.LinkFailed => {
+                std.debug.print("zrust-jit: cannot link `{s}`:\n{s}", .{ manifest_path, linker.messages.items });
+                return 1;
+            },
+            else => |e| return e,
+        }
     };
 
     // Debug info is copied and relocated only for a debugger: when one runs the program, or when asked (to attach one
