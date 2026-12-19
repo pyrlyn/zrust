@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const cache = @import("frontend_cache.zig");
+const reuse = @import("cargo_reuse.zig");
 const object_cache = @import("object_cache.zig");
 const cli = @import("rustc_args.zig");
 const eql = std.mem.eql;
@@ -217,6 +218,8 @@ const Placing = enum {
     link,
     /// A copy of its own, for whatever Cargo or a build script may write to, and for units of the workspace.
     clone,
+    /// A workspace output with a second name in the local reuse record.
+    retained,
 };
 
 pub const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
@@ -310,6 +313,13 @@ const Placer = struct {
             .link => placer.from.hardLink(entry.path, placer.to, entry.path, placer.io, .{}) catch
                 try copy(placer.io, placer.from, placer.to, entry.path),
             .clone => {},
+            .retained => {
+                // Never link back into the shared set. Cargo owns this private clone.
+                const at = std.mem.indexOf(u8, entry.path, "/out/") orelse return error.Corrupt;
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const alias = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ entry.path[0..at], try aliasName(entry.path[at + 5 ..]) });
+                try placer.to.hardLink(entry.path, placer.to, alias, placer.io, .{});
+            },
         }
         if (!eql(u8, &try hashFile(placer.io, placer.to, entry.path), &entry.hash)) return error.Corrupt;
         if (endsWith(u8, entry.path, ".dylib")) placer.mapProcMacro(entry.path);
@@ -553,7 +563,22 @@ fn isBuildScript(message: Message) bool {
 const shared_files = [_][]const u8{ ".rustc_info.json", "CACHEDIR.TAG" };
 
 /// The two trees of a set being made.
-const Trees = struct { units: Dir, libraries: Dir };
+const Trees = struct { units: Dir, libraries: Dir, retain: bool };
+
+fn aliasName(path: []const u8) ![reuse.folder.len + 1 + @sizeOf(reuse.BlobName)]u8 {
+    if (path.len == 0) return error.Corrupt;
+    return (reuse.folder ++ "/").* ++ reuse.blobName(path);
+}
+
+// A cache entry can be stale. Only fold a second name for the very same
+// output. Missing aliases cause a normal miss when the record is opened.
+fn retained(io: std.Io, dir: Dir, path: []const u8) bool {
+    if (!startsWith(u8, path, "out/")) return false;
+    const alias = aliasName(path[4..]) catch return false;
+    const second = dir.statFile(io, &alias, .{}) catch return false;
+    const original = dir.statFile(io, path, .{}) catch return false;
+    return second.kind == .file and second.inode != 0 and second.inode == original.inode;
+}
 
 /// Copies the directory `root` into the set. The loose objects beside an rlib are left out: the rlib holds them too, with their
 /// debug information, and that is where the native runner reads them.
@@ -572,7 +597,10 @@ fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []con
             .directory => try to.units.createDirPath(io, path),
             .file => {
                 if (endsWith(u8, path, ".rcgu.o")) continue;
-                if (endsWithAny(path, linked)) {
+                if (to.retain and startsWith(u8, found.path, reuse.folder ++ "/") and endsWith(u8, found.path, ".zr")) continue;
+                if (to.retain and retained(io, dir, found.path)) {
+                    try keepFile(arena, io, from, to.units, path, .retained, entries);
+                } else if (endsWithAny(path, linked)) {
                     try to.libraries.createDirPath(io, std.fs.path.dirname(path).?);
                     try keepFile(arena, io, from, to.libraries, path, .link, entries);
                 } else try keepFile(arena, io, from, to.units, path, .clone, entries);
@@ -631,6 +659,7 @@ pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, n
     var from = try Dir.cwd().openDir(io, namespace, .{});
     defer from.close(io);
     const to: Trees = .{
+        .retain = env.get("ZRUST_REUSE_TOOLS") != null,
         .units = try store.createDirPathOpen(io, try std.fs.path.join(arena, &.{ partial, units_name }), .{}),
         .libraries = try store.createDirPathOpen(io, try std.fs.path.join(arena, &.{ partial, libraries_name }), .{}),
     };

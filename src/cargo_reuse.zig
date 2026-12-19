@@ -15,12 +15,19 @@ const eql = std.mem.eql;
 const ends = std.mem.endsWith;
 const starts = std.mem.startsWith;
 const limit = 16 * 1024 * 1024;
-const folder = "zrust-reuse";
+pub const folder = "zrust-reuse";
 const lock_name = "zrust-reuse.lock";
 const proof_name = "zrust-interface";
 const list_version = "zrust-generics-1";
-const Header = struct { flags: Digest, environment: Digest, dependencies: Digest, messages: Digest };
+const Dependencies = struct { interfaces: Digest, complete: Digest };
+const Header = struct { flags: Digest, environment: Digest, dependencies: Dependencies, messages: Digest };
 const Proof = struct { metadata: Digest, generics: Digest, flags: Digest, environment: Digest };
+
+pub const BlobName = [cache.fingerprint_len * 2 + ".zr".len]u8;
+
+pub fn blobName(path: []const u8) BlobName {
+    return std.fmt.bytesToHex(cache.contentsHash(path), .lower) ++ ".zr".*;
+}
 
 fn same(a: Digest, b: Digest) bool {
     return eql(u8, &a, &b);
@@ -58,7 +65,7 @@ const Unit = struct {
         var emit: ?[]const u8 = null;
         var suffix: []const u8 = "";
         var flags = cache.Hasher.init();
-        flags.flag("zrust-leaf-reuse-1");
+        flags.flag("zrust-leaf-reuse-2");
         var leaf = true;
         if (env.get("OUT_DIR") != null) return error.BuildScript;
         flags.flag(try Dir.cwd().realPathFileAlloc(io, ".", arena));
@@ -118,12 +125,33 @@ const Unit = struct {
         return dir.readFileAlloc(u.io, path, u.arena, .limited(limit));
     }
 
-    fn dependencies(u: Unit) !Digest {
+    // A changed crate hash is enough to rule a hit out as soon as Cargo sees
+    // metadata. A match here never authorizes reuse. Reopen under the producer
+    // lock below and require the final proof and generic list in that case.
+    fn interfaces(u: Unit) !Digest {
         var key = cache.Hasher.init();
         for (u.args, 0..) |arg, i| {
             if (!eql(u8, arg, "--extern")) continue;
-            const value = u.args[i + 1];
-            const path = value[(std.mem.indexOfScalar(u8, value, '=') orelse return error.UnknownExtern) + 1 ..];
+            const path = try externPath(u.args[i + 1]);
+            const file = try Dir.cwd().openFile(u.io, path, .{});
+            defer file.close(u.io);
+            var meta: [40]u8 = undefined;
+            if (try file.readPositionalAll(u.io, &meta, 0) != meta.len) return error.MetadataMismatch;
+            key.flag(meta[24..40]);
+        }
+        return key.final();
+    }
+
+    fn externPath(value: []const u8) ![]const u8 {
+        return value[(std.mem.indexOfScalar(u8, value, '=') orelse return error.UnknownExtern) + 1 ..];
+    }
+
+    fn dependencies(u: Unit) !Dependencies {
+        var hashes = cache.Hasher.init();
+        var key = cache.Hasher.init();
+        for (u.args, 0..) |arg, i| {
+            if (!eql(u8, arg, "--extern")) continue;
+            const path = try externPath(u.args[i + 1]);
             const out = std.fs.path.dirname(path) orelse return error.UnknownExtern;
             if (!ends(u8, out, "/out")) return error.UnknownExtern;
             var parent = try Dir.cwd().openDir(u.io, std.fs.path.dirname(out).?, .{});
@@ -141,12 +169,13 @@ const Unit = struct {
             const list = try u.read(parent, try std.fmt.allocPrint(u.arena, "out/{s}.zrgenerics", .{base}));
             if (!ends(u8, list, list_version) or !same(cache.contentsHash(list), proof.generics)) return error.GenericListMismatch;
             // Only a leaf publishes this proof. Its generic list follows the metadata and can change independently.
+            hashes.flag(meta[24..40]);
             key.flag(meta[24..40]);
             key.external(path, proof.generics);
             key.external(path, proof.flags);
             key.external(path, proof.environment);
         }
-        return key.final();
+        return .{ .interfaces = hashes.final(), .complete = key.final() };
     }
 
     // Check the hashes rustc actually read. Rehashing only after compilation could bless a concurrent source edit.
@@ -208,9 +237,9 @@ const Unit = struct {
             if (item.kind != .file or std.mem.indexOfScalar(u8, item.path, '\n') != null) return error.UnknownOutput;
             if (ends(u8, item.path, ".rcgu.o") and std.fs.path.dirname(item.path) == null) continue;
             const path = try u.arena.dupe(u8, item.path);
-            const blob = try std.fmt.allocPrint(u.arena, "{x}.zr", .{cache.contentsHash(path)});
-            try out.hardLink(path, store, blob, u.io, .{});
-            try entries.append(u.arena, .{ .path = path, .placing = .link, .size = (try out.statFile(u.io, path, .{})).size, .hash = try sets.hashFile(u.io, store, blob) });
+            const blob = blobName(path);
+            try out.hardLink(path, store, &blob, u.io, .{});
+            try entries.append(u.arena, .{ .path = path, .placing = .link, .size = (try out.statFile(u.io, path, .{})).size, .hash = try sets.hashFile(u.io, store, &blob) });
         }
         try store.writeFile(u.io, .{ .sub_path = "stderr", .data = messages });
         const header = Header{ .flags = u.flags, .environment = u.environment, .dependencies = deps, .messages = cache.contentsHash(messages) };
@@ -227,7 +256,8 @@ const Unit = struct {
         if (!same(header.flags, u.flags)) return error.FlagsChanged;
         if (!same(header.environment, u.environment)) return error.EnvironmentChanged;
         // An API miss should not stage or read any cached object.
-        if (!same(header.dependencies, try u.dependencies())) return error.DependencyChanged;
+        if (!same(header.dependencies.interfaces, try u.interfaces())) return error.InterfaceChanged;
+        if (!same(header.dependencies.complete, (try u.dependencies()).complete)) return error.DependencyChanged;
         const entries = try sets.parseManifest(u.arena, record[32 + @sizeOf(Header) ..]) orelse return error.BadRecord;
         const messages = try u.read(store, "stderr");
         if (!same(header.messages, cache.contentsHash(messages))) return error.BadMessages;
@@ -238,7 +268,7 @@ const Unit = struct {
         errdefer u.parent.deleteTree(u.io, stage) catch {};
         for (entries) |entry| {
             if (std.fs.path.dirname(entry.path)) |dir| try dest.createDirPath(u.io, dir);
-            try store.hardLink(try std.fmt.allocPrint(u.arena, "{x}.zr", .{cache.contentsHash(entry.path)}), dest, entry.path, u.io, .{});
+            try store.hardLink(&blobName(entry.path), dest, entry.path, u.io, .{});
             if (!same(entry.hash, try sets.hashFile(u.io, dest, entry.path))) return error.DamagedOutput;
         }
         try u.checkSources(try u.read(dest, try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem})));

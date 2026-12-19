@@ -82,6 +82,10 @@ pub fn answer() -> u64 {
         runs = log.read_text().splitlines()
         assert runs == (["c0", "app"] if hit else ["c0", "c1", "app"]), (runs, errors)
         assert ("zrust-reuse c1 hit" in errors) == hit, errors
+        if scenario in ("API", "prepared API"):
+            assert "zrust-reuse c1 InterfaceChanged" in errors, errors
+        if scenario.startswith("prepared "):
+            assert "prepared Cargo set" in errors and "files in " in errors, errors
         target = max((root / "target").glob("zrust-*"), key=lambda p: (p / "aarch64-apple-darwin/debug/app").stat().st_mtime_ns)
         binary = target / "aarch64-apple-darwin/debug/app"
         assert binary.read_text().startswith("#!/bin/sh\n# Written by zrust-jit-ld")
@@ -113,6 +117,11 @@ pub fn answer() -> u64 {
         current, _ = build(scenario, answer)
         assert current[0] != second[0]
         second = current
+        if scenario == "API":
+            replace("{ 11 }", "{ 12 }")
+            build("body after API", 213, True)
+            replace("{ 12 }", "{ 11 }")
+            build("undo body", 212, True)
     replace("{ 11 }", "{ 12 }")
     blob = next((root / "target").glob("*/aarch*/debug/build/c1/*/zrust-reuse/*.zr"))
     blob.unlink()
@@ -148,6 +157,27 @@ pub fn answer() -> u64 {
     assert subprocess.check_output([wrapper, "-vV"], text=True) == changed
     build("toolchain version", 224)
     assert len(set((root / "target").glob("zrust-*")) - before) == 1
+
+    # Start with a fresh target. Capture only a single payload for each output.
+    (root / "target").rename(root / "old")
+    store = root / "sets"
+    env["ZRUST_CARGO_SETS"] = str(store)
+    subprocess.run([DRIVER, "cargo", "prepare", "-p", "app", *flags], cwd=root, env=env,
+                   check=True, capture_output=True, timeout=90)
+    assert not list(store.rglob("*.zr"))
+    manifest_file, = store.glob("*/manifest")
+    assert "retained " in manifest_file.read_text()
+    lib, = store.rglob("libc1-*.rlib")
+    original = lib.read_bytes()
+    (root / "target").rename(root / "prepared")
+    replace("{ 16 }", "{ 17 }")
+    _, local = build("prepared body", 225, True)
+    assert local[2] != lib.stat().st_ino
+    assert any(p.stat().st_ino == local[2] for p in (root / "target").rglob("*.zr"))
+    (root / "target").rename(root / "used")
+    replace("pub const NUMBER: u32 = 41", "pub const NUMBER: u32 = 42")
+    build("prepared API", 226)
+    assert lib.read_bytes() == original
 
 
 if __name__ == "__main__":

@@ -20,3 +20,9 @@ Reuse unchanged dependent artifacts for a proven subset of strict debug builds. 
 ## Results
 
 [Prototype, checks, timings and limitations](../../docs/perf/t58/results.md). Keep it opt-in. API miss cost, storage and review remain open.
+
+## Follow-up
+
+1. Check why API misses wait for the leaf and why the prepared store contains repeated output.
+2. Reject changed interfaces before waiting for all artifacts. Store one copy of each prepared output. Keep full proofs on hits and test the next body change after an API miss.
+3. Repeat paired measurements with external-load checks. Compare API and storage against main and preserve the 40 to 2 compilation test.

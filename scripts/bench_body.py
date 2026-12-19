@@ -55,6 +55,10 @@ def measure(out, shape, config, mode, index):
             raise RuntimeError(f"unexpected reuse: {log}")
         if scenario == "body" and mode == "jit" and not row["hits"]:
             raise RuntimeError(f"expected dependent reuse: {log}")
+        if shape == ("wide", 50) and scenario.endswith(("body", "api")):
+            restored = 38 if mode == "jit" and scenario.endswith("body") else 0
+            if row["rustc"] != 40 or row["hits"] != restored or len(set(runs)) != 40 - restored:
+                raise RuntimeError(f"unexpected wide:50 compilation set in {log}")
         row["cargo_units"] = row.pop("rustc")
         row["rustc"] = len(runs)
         row["answer"] = expected.strip()
@@ -67,7 +71,7 @@ def measure(out, shape, config, mode, index):
     shutil.rmtree(root)
 
 
-def main():
+def main(*, pairs=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"))
@@ -75,6 +79,8 @@ def main():
     parser.add_argument("--shape", default="wide:50")
     parser.add_argument("--rounds", type=int, default=10)
     args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("expected a positive round count")
     shape, = bench_growth.shapes(args.shape)
     out = args.out.resolve()
     out.mkdir()
@@ -98,12 +104,15 @@ def main():
         prepared += bench_cold.prepare_sets(out, mode, config, bench_growth.SETS)
         bench_cold.write(out / "prepared.csv", prepared)
         configs[mode] = config
-    for index in range(1, args.rounds + 1):
+    indices = pairs(out, args.rounds) if pairs else range(1, args.rounds + 1)
+    for index in indices:
         for mode in bench_cold.order(list(configs), index - 1):
             for row in measure(out, shape, configs[mode], mode, index):
                 rows.append(row)
                 bench_cold.write(out / "reuse.csv", rows)
                 print(index, mode, row["scenario"], row["rustc"], round(row["total"], 3), flush=True)
+    if pairs:
+        rows = [row for row in rows if row["round"] in pairs.kept]
     summary = []
     for scenario in dict.fromkeys(r["scenario"] for r in rows):
         for mode in configs:
