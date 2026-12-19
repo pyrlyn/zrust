@@ -4,6 +4,8 @@ const zrmir = @import("../zrmir.zig");
 const program = @import("program.zig");
 const promote = @import("promote.zig");
 
+pub const Entry = program.Entry;
+
 pub const Options = struct {
     io: std.Io,
     start: std.Io.Timestamp,
@@ -22,6 +24,7 @@ const Vm = struct {
     options: Options,
     module: *const zrmir.schema.Module,
     functions: []program.Function,
+    predicate: bool,
     native: ?promote.Native = null,
     selected: bool = false,
     started: bool = false,
@@ -34,6 +37,13 @@ const Vm = struct {
         vm.options.event("first_step", "", .{});
     }
 
+    // A library root can itself be a leaf. Skip wrappers so they cannot
+    // consume the only attempt before a hot callee qualifies.
+    fn candidate(vm: *const Vm, id: usize, depth: usize) bool {
+        if (!vm.predicate) return depth != 0;
+        return promote.predicateAbi(vm.module, id) and promote.leaf(vm.functions[id].item);
+    }
+
     fn select(vm: *Vm, id: usize) void {
         vm.selected = true;
         const o = vm.options;
@@ -42,7 +52,7 @@ const Vm = struct {
             defer scratch.deinit();
             var diag: zrmir.Diagnostic = .{};
             o.event("jit_attempt", " id={d} entries={d}", .{ id, vm.functions[id].entries });
-            vm.native = promote.compile(scratch.allocator(), vm.module, id, &diag) catch |err| refused: {
+            vm.native = promote.compile(scratch.allocator(), vm.module, id, &diag, vm.predicate) catch |err| refused: {
                 std.debug.print("zrust-run-mir: JIT refused {s}: {s} {s} (continuing in interpreter)\n", .{
                     vm.module.symbols[vm.functions[id].item.symbol.index()].name, @errorName(err), diag.message,
                 });
@@ -54,7 +64,7 @@ const Vm = struct {
     }
 
     const max_depth = 64;
-    const Error = error{ CallDepthExceeded, Exited };
+    const Error = error{ CallDepthExceeded, Exited, InvalidChar, InvalidBool };
 
     fn invoke(vm: *Vm, id: usize, args: []const i32, depth: usize) Error!i32 {
         if (depth >= max_depth) return error.CallDepthExceeded;
@@ -62,7 +72,7 @@ const Vm = struct {
         f.entries +|= 1;
         if (vm.native) |native| {
             if (native.id == id) {
-                const result = native.call(args[0]);
+                const result = try native.call(args[0]);
                 vm.native_calls +|= 1;
                 if (vm.native_calls == 1) vm.options.event("native_return", " entry={d} arg={d} value={d}", .{ f.entries, args[0], result });
                 return result;
@@ -101,7 +111,8 @@ const Vm = struct {
                 },
                 .ret => {
                     vm.firstStep();
-                    if (depth != 0 and !vm.selected and f.entries == vm.options.threshold) vm.select(id);
+                    if (!vm.selected and f.entries == vm.options.threshold and vm.candidate(id, depth))
+                        vm.select(id);
                     return frame[0];
                 },
             }
@@ -110,12 +121,27 @@ const Vm = struct {
     }
 };
 
-pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, exit: u32, options: Options, diag: *zrmir.Diagnostic) !u8 {
-    const p = try program.prepare(arena, module, exit, diag);
-    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions };
+pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, options: Options, diag: *zrmir.Diagnostic) !u8 {
+    const p = try program.prepare(arena, module, entry, diag);
+    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions, .predicate = entry == .predicate };
     defer if (vm.native) |native| native.code.release();
+    if (vm.predicate) {
+        options.event("prepared", " functions={d} root={d}", .{ p.functions.len, p.root });
+        // Publish a complete table only after every scalar returned a valid bool.
+        const results = try arena.alloc(u8, 0x110000 - 0x800);
+        for (results, 0..) |*result, index| {
+            const c: i32 = @intCast(if (index < 0xd800) index else index + 0x800);
+            const value = try vm.invoke(p.root, &.{c}, 0);
+            if (value != 0 and value != 1) return error.InvalidBool;
+            result.* = @intCast(value);
+            if (index == 0) options.event("first_result", " arg={d} value={d}", .{ c, value });
+        }
+        try std.Io.File.stdout().writeStreamingAll(options.io, results);
+        options.event("result", " status=0 native_calls={d} inputs={d}", .{ vm.native_calls, results.len });
+        return 0;
+    }
     options.event("prepared", " functions={d}", .{p.functions.len});
-    _ = vm.invoke(p.main, &.{}, 0) catch |err| switch (err) {
+    _ = vm.invoke(p.root, &.{}, 0) catch |err| switch (err) {
         error.Exited => 0,
         else => return err,
     };
