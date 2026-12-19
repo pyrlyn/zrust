@@ -92,7 +92,7 @@ pub const Command = struct {
 
     // Cargo may partition the search path by package or use one deps
     // directory. Include changes to the transitive search set in either layout.
-    pub fn dependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
+    fn searchSet(self: Command, arena: std.mem.Allocator, io: std.Io) ![]Bytes {
         var files: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (self.files) |file| try files.put(arena, file, {});
         for (self.dirs) |path| {
@@ -109,8 +109,40 @@ pub const Command = struct {
                 try files.put(arena, file, {});
             }
         }
+        return files.keys();
+    }
+
+    // Cargo pipelines the root behind metadata, before some archives in -L
+    // have arrived. Give those producers one shared, bounded head start.
+    // Timing is only a hint. Always rescan and compare the full content
+    // fingerprints, including on timeout or if an archive is replaced.
+    pub fn initialDependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
+        const paths = try self.searchSet(arena, io);
+        const begin = std.Io.Timestamp.now(io, .awake);
+        const now = std.Io.Timestamp.now(io, .real).nanoseconds;
+        var waited = false;
+        for (paths) |path| {
+            if (!ends(u8, path, ".rmeta")) continue;
+            const meta = Stamp.of(io, path) orelse return error.UntrackedInput;
+            if (meta.settled(now)) continue;
+            const archive = try std.mem.concat(arena, u8, &.{ path[0 .. path.len - ".rmeta".len], ".rlib" });
+            while (begin.durationTo(.now(io, .awake)).toNanoseconds() < std.time.ns_per_s) {
+                if (Stamp.of(io, archive)) |lib| {
+                    if (lib.ctime_ns >= meta.ctime_ns and lib.size != 0) break;
+                }
+                waited = true;
+                try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+            }
+        }
+        return if (waited) self.dependencies(arena, io) else fingerprint(paths, io);
+    }
+
+    pub fn dependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
+        return fingerprint(try self.searchSet(arena, io), io);
+    }
+
+    fn fingerprint(paths: []Bytes, io: std.Io) !Fingerprint {
         var hash = cache.Hasher.init();
-        const paths = try arena.dupe(Bytes, files.keys());
         std.mem.sort(Bytes, paths, {}, lessThan);
         for (paths) |file| {
             _ = Stamp.of(io, file) orelse return error.UntrackedInput;

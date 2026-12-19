@@ -178,7 +178,7 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
     } else return std.process.replace(io, .{ .argv = argv });
     if (!identifiedCompiler(init.environ_map, argv)) return runFresh(init, argv, elapsed(io, start));
     const command = inputs.Command.parse(arena, argv) catch return runFresh(init, argv, elapsed(io, start));
-    const deps = command.dependencies(arena, io) catch return runFresh(init, argv, elapsed(io, start));
+    const deps = command.initialDependencies(arena, io) catch return runFresh(init, argv, elapsed(io, start));
     const key = try commandKey(init, argv, deps);
     const evidence: Evidence = .{ .key = key, .command = command, .deps = deps };
     const store = try Store.open(io, init.environ_map.get(directory) orelse return error.InvalidMirReceipt);

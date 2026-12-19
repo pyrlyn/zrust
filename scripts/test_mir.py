@@ -578,9 +578,6 @@ class Mir(unittest.TestCase):
         reject(b"UnsupportedLocalType")
 
     def transitive_library(self):
-        # Make publication deterministic here. Cargo can otherwise finish an
-        # archive in a search directory while the root checks its metadata.
-        self.env["CARGO_BUILD_JOBS"] = "1"
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      "pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) }",
                      "pub fn accept(c: char) -> bool { c == 'x' }")
@@ -764,12 +761,25 @@ class Mir(unittest.TestCase):
 
     def test_warm_bypasses_inputs_changed_during_analysis(self):
         lib = self.library("pub fn check(c: char) -> bool { c == 's' }")
+        search = self.root / "extra"
+        search.mkdir()
+        self.env["RUSTFLAGS"] = f"-L dependency={search}"
         spy, _ = self.observe_compiler("-Zcodegen-backend=*")
+        original = spy.read_text()
         # A successful compiler exit alone cannot authorize publication.
-        spy.write_text(spy.read_text().replace("echo build", f"touch {shlex.quote(str(lib))}; echo build"))
-        trace = self.checked_mir("s", False, "--warm", cacheable=False)
-        self.check_warm_path(trace, False, cacheable=False)
-        self.assertFalse(list((self.root / "mir").glob("*.zm[wc]")))
+        # Even a late archive outside the explicit --extern list matters.
+        archive = search / "liblate.rlib"
+        for path in (lib, archive):
+            spy.write_text(original.replace("echo build", f"touch {shlex.quote(str(path))}; echo build"))
+            trace = self.checked_mir("s", False, "--warm", cacheable=False)
+            self.check_warm_path(trace, False, cacheable=False)
+            self.assertFalse(list((self.root / "mir").glob("*.zm[wc]")))
+        self.assertTrue(archive.exists())
+        spy.write_text(original)
+        self.check_warm_path(self.checked_mir("s", False, "--warm"), False)
+        self.check_warm_path(self.checked_mir("s", True, "--warm"), True)
+        archive.unlink()
+        self.check_warm_path(self.checked_mir("s", False, "--warm"), False)
 
     def test_warm_bypasses_workspace_build_scripts(self):
         self.library("pub fn check(c: char) -> bool { c == 's' }")
