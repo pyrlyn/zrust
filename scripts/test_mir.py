@@ -149,20 +149,25 @@ class Mir(unittest.TestCase):
         self.assertFalse(backend_audit.read(run.stderr.splitlines()))
         self.assertEqual(list(self.root.iterdir()), [spy])
 
-    def library(self, src, parser=None, leaf=None):
-        def package(folder, name, source, dep=None):
+    def library(self, src, parser=None, leaf=None, *, bridge=None):
+        def package(folder, name, source, deps=()):
             folder.mkdir(exist_ok=True)
             manifest = f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n'
-            if dep:
-                manifest += f'[dependencies]\n{dep} = {{ path = "{dep}" }}\n'
+            if deps:
+                manifest += '[dependencies]\n'
+                for path in deps:
+                    manifest += f'{Path(path).name} = {{ path = "{path}" }}\n'
             (folder / "Cargo.toml").write_text(manifest)
             (folder / "lib.rs").write_text(source)
 
-        package(self.root, "probe", src, "parser" if parser is not None else None)
+        package(self.root, "probe", src, ["parser"] if parser is not None else [])
         if parser is not None:
-            package(self.root / "parser", "parser", parser, "leaf" if leaf is not None else None)
+            deps = [name for name, source in [("leaf", leaf), ("bridge", bridge)] if source is not None]
+            package(self.root / "parser", "parser", parser, deps)
         if leaf is not None:
             package(self.root / "parser/leaf", "leaf", leaf)
+        if bridge is not None:
+            package(self.root / "parser/bridge", "bridge", bridge, ["../leaf"])
         self.env["RUSTC"] = RUSTC
         lock = self.invoke(Path(RUSTC).with_name("cargo"), "generate-lockfile", "--offline")
         self.assertEqual(lock.returncode, 0, lock.stderr)
@@ -276,6 +281,8 @@ class Mir(unittest.TestCase):
         self.env["ZRUST_MIR_NATIVE"] = "parser::is_rust_whitespace"
         flag = "--native=parser::is_rust_whitespace"
         deps = ["--mir-cache=mir", "--warm", "--recheck-deps"]
+        native_recheck = ["--mir-cache=mir", "--warm", "--recheck", flag, "--adapter-cache=cache"]
+        transitive = "--recheck-transitive=leaf"
         for name, args, reason in [
             ("check", [], "expected a local non-generic function"),
             ("check", [flag, flag], "usage:"),
@@ -292,7 +299,10 @@ class Mir(unittest.TestCase):
             ("check", [*deps, "--recheck"], "usage:"),
             ("check", [*deps, "--recheck", flag], "usage:"),
             ("check", [*deps, "--recheck", "--native=core-char", "--adapter-cache=cache"], "usage:"),
-            ("check", [*deps, "--recheck", flag, "--adapter-cache=cache", "--recheck-deps"], "usage:"),
+            ("check", [*native_recheck, "--recheck-deps", "--recheck-deps"], "usage:"),
+            ("check", [*native_recheck, transitive], "usage:"),
+            ("check", [*native_recheck, "--recheck-deps", "--recheck-transitive="], "usage:"),
+            ("check", [*native_recheck, "--recheck-deps", transitive, transitive], "usage:"),
             ("check", ["--adapter-cache=cache"], "usage:"),
             ("check", [flag, "--adapter-cache=cache", "--adapter-cache=other"], "usage:"),
             ("check", ["--native=parser::other"], "UnknownNativeImport"),
@@ -592,10 +602,10 @@ class Mir(unittest.TestCase):
         lib.write_text("pub fn check(c: char) -> bool { c as u32 == 4 }")
         reject(b"UnsupportedLocalType")
 
-    def transitive_library(self, body="leaf::accept(c)", *, adapters="adapters"):
+    def transitive_library(self, body="leaf::accept(c)", *, bridge=None, adapters="adapters"):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      f"pub fn is_rust_whitespace(c: char) -> bool {{ {body} }}",
-                     "pub fn accept(c: char) -> bool { c == 'x' }")
+                     "pub fn accept(c: char) -> bool { c == 'x' }", bridge=bridge)
         return ["--native=parser::is_rust_whitespace", f"--adapter-cache={adapters}"]
 
     def test_mir_cache_rechecks_transitive_dependencies(self):
@@ -696,33 +706,46 @@ class Mir(unittest.TestCase):
         self.assertIn("-Zcodegen-backend=", tools)
         self.assertIn("-Clinker=/dev/null", tools)
 
-    def check_dependency_tools(self, tools, count):
+    def check_dependency_tools(self, tools, count, *, transitive=False):
         commands = tools.splitlines()
+        crates = (["leaf"] if transitive else []) + ["parser", "probe", "zrust_mir_adapter"]
         # Only the adapter links a dylib. Its linker may request the SDK.
-        if count == 3 and commands and commands[-1] == "xcrun --sdk macosx --show-sdk-path":
+        if count == len(crates) and commands and commands[-1] == "xcrun --sdk macosx --show-sdk-path":
             commands.pop()
         self.assertEqual(len(commands), count, tools)
-        for line, crate in zip(commands, ("parser", "probe", "zrust_mir_adapter")):
+        for line, crate in zip(commands, crates):
             self.assertRegex(line, rf"^rustc .*--crate-name[ =]{crate}\b")
-        self.assertNotIn("-Zcodegen-backend=", commands[0])
-        if count >= 2:
-            self.check_direct_rustc(commands[1])
-            self.assertRegex(commands[1], r"--extern[ =]parser=")
-        if count == 3:
-            self.assertIn("--extern=parser=", commands[2])
+            if crate in ("parser", "leaf"):
+                self.assertNotIn("-Zcodegen-backend=", line)
+            if crate == "probe":
+                self.check_direct_rustc(line)
+            if crate == "zrust_mir_adapter":
+                self.assertIn("--extern=parser=", line)
+            if crate == "probe" or (crate == "parser" and transitive):
+                dep = "parser" if crate == "probe" else "leaf"
+                self.assertRegex(line, rf"--extern[ =]{dep}=\S+\.rmeta\b")
+                self.assertNotRegex(line, rf"--extern[ =]{dep}=\S*/target/")
 
-    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check", rechecked=False, dependency=False, warm_cacheable=True):
+    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check", rechecked=False,
+                    dependency=False, transitive=False, warm_cacheable=True):
         log.write_text("")
         trace = self.checked_mir(letters, hit or mir_hit, "--warm", *flags, root=root)
+        dependency = dependency or transitive
         rechecked = rechecked or dependency
         self.check_warm_path(trace, hit, cacheable=warm_cacheable, rechecked=rechecked, dependency=dependency)
         front = trace["frontend_done"]
         if "--recheck-deps" in flags:
-            self.assertEqual(front["dep_analyses"], int(dependency), front)
+            self.assertEqual(front["dep_analyses"], int(dependency) + int(transitive), front)
             if dependency:
                 self.assertGreater(front["dep_recheck_ns"], 0, front)
             else:
                 self.assertEqual(front["dep_recheck_ns"], 0, front)
+        if any(flag.startswith("--recheck-transitive=") for flag in flags):
+            if transitive:
+                self.assertGreater(front["transitive_recheck_ns"], 0, front)
+                self.assertLess(front["transitive_recheck_ns"], front["dep_recheck_ns"], front)
+            else:
+                self.assertEqual(front["transitive_recheck_ns"], 0, front)
         if "--recheck" in flags:
             self.assertEqual(front["rechecked"], int(rechecked), front)
             if rechecked:
@@ -734,7 +757,7 @@ class Mir(unittest.TestCase):
         if hit:
             self.assertEqual(tools, "")
         elif dependency:
-            self.check_dependency_tools(tools, 3)
+            self.check_dependency_tools(tools, 4 if transitive else 3, transitive=transitive)
         elif rechecked:
             self.check_direct_rustc(tools)
         else:
@@ -805,6 +828,10 @@ class Mir(unittest.TestCase):
 
     def damage_entry(self, directory, ext, previous=()):
         entry, = set((self.root / directory).glob(f"*.{ext}")).difference(previous)
+        self.damage_file(entry)
+
+    @staticmethod
+    def damage_file(entry):
         payload = entry.read_bytes()
         entry.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
 
@@ -1043,20 +1070,46 @@ class Mir(unittest.TestCase):
         self.assertFalse(run.stdout or events(run.stderr.decode()))
         self.check_direct_rustc(log.read_text())
 
-    def dependency_workspace(self):
-        flags = self.transitive_library("leaf::accept(c) || c == 'a'")
-        # Cargo must send the parser command through the workspace wrapper.
+    def dependency_workspace(self, *, diamond=False):
+        call = "leaf::accept(c)"
+        bridge = None
+        if diamond:
+            bridge = "pub fn accept(c: char) -> bool { leaf::accept(c) }"
+            call += " && bridge::accept(c)"
+        flags = self.transitive_library(f"{call} || c == 'a'", bridge=bridge)
+        # Cargo must send the commands through the workspace wrapper.
         manifest = self.root / "Cargo.toml"
+        # Cargo also enrolls each local path dependency inside the workspace.
         manifest.write_text(manifest.read_text() + '[workspace]\nmembers=["parser"]\n')
         return self.root / "parser/lib.rs", ["--recheck", "--recheck-deps", *flags]
 
+    def transitive_workspace(self, selected="leaf", *, diamond=False):
+        parser, flags = self.dependency_workspace(diamond=diamond)
+        return parser, parser.parent / "leaf/lib.rs", [*flags, f"--recheck-transitive={selected}"]
+
     def test_recheck_deps_invalidates_caller_and_adapter(self):
         parser, flags = self.dependency_workspace()
-        # One body feeds both a folded constant in the caller and a native call.
-        # Using either stale implementation makes the new letter disappear.
         marker = parser.with_name("marker.rs")
         marker.write_text("pub const fn letter() -> char { 'a' }")
         parser.write_text("mod marker; pub use marker::letter;\n" + parser.read_text().replace("'a'", "letter()"))
+        self.check_dependency_invalidation(marker, flags)
+
+    def test_recheck_transitive_invalidates_parser_caller_and_adapter(self):
+        parser, leaf, flags = self.transitive_workspace()
+        # A stale leaf archive or either stale folded constant would suppress
+        # the new answer. Keep the cross-crate call observable at link time.
+        leaf.write_text("""
+            pub const fn letter() -> char { 'a' }
+            #[inline(never)] pub fn accept(c: char) -> bool { c == letter() }
+        """)
+        parser.write_text("""
+            const EXPECTED: char = leaf::letter();
+            pub const fn letter() -> char { EXPECTED }
+            pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) && c == EXPECTED }
+        """)
+        self.check_dependency_invalidation(leaf, flags, transitive=True)
+
+    def check_dependency_invalidation(self, marker, flags, *, transitive=False):
         lib = self.root / "lib.rs"
         lib.write_text("""
             const MARKER: char = parser::letter();
@@ -1069,11 +1122,12 @@ class Mir(unittest.TestCase):
         self.assertTrue(before)
         for generation, (old, new) in enumerate([("a", "b"), ("b", "c")], start=2):
             self.edit_preserving_mtime(marker, repr(old), repr(new))
-            edit = self.warm_launch(log, new, False, *flags, dependency=True)
+            edit = self.warm_launch(log, new, False, *flags, dependency=True, transitive=transitive)
             self.assertEqual(edit["result"]["parser_calls"], 0x110000 - 0x800)
             self.warm_launch(log, new, True, *flags)
             for pattern in ("mir/*.zmc", "adapters/*.zma"):
                 self.assertEqual(len(list(self.root.glob(pattern))), generation, pattern)
+            self.assertEqual(len(list(self.root.glob("mir/*.zmd"))), (generation - 1) * (2 if transitive else 1))
             self.assertEqual(len(list(self.root.glob("mir/*.zmw"))), 1)
             self.assertEqual(self.cargo_files(), before)
 
@@ -1086,46 +1140,63 @@ class Mir(unittest.TestCase):
 
     def test_recheck_deps_errors_keep_previous_generation(self):
         parser, flags = self.dependency_workspace()
-        log = self.observe_tools()
-        race = self.mutate_after_root_analysis(log, parser)
-        self.warm_launch(log, "xa", False, *flags)
-        self.edit_preserving_mtime(parser, "'a'", "'b'")
-        self.warm_launch(log, "xb", False, *flags, dependency=True)
-        previous = parser.read_text()
-        index, = self.root.glob("mir/*.zmw")
-        saved = index.read_bytes()
-        entries = {p: p.stat().st_mtime_ns for p in self.root.glob("*/*.zm?")}
-        for source, reason, calls in [
+        previous = parser.read_text().replace("'a'", "'b'")
+        self.check_dependency_failures(parser, flags, [
             ("pub fn is_rust_whitespace(c: char) -> bool { c }", b"E0308", 1),
             ("pub fn is_rust_whitespace(mut c: char) -> bool { let r=&c; c='y'; *r==c }", b"E0506", 1),
             (previous.replace("c == 'b'", 'option_env!("CARGO_PKG_NAME").is_some()'), b"ChangedInputs", 1),
             ("pub fn is_rust_whitespace(c: char) -> char { c }", b"E0308", 2),
             ("#[track_caller]\n" + previous, b"safe non-generic Rust fn(char) -> bool", 2),
             ("#[inline(always)] pub fn is_rust_whitespace(_: char) -> bool { true }", b"MissingNativeReference", 3),
-        ]:
+        ])
+
+    def test_recheck_transitive_errors_keep_previous_generation(self):
+        _, leaf, flags = self.transitive_workspace()
+        self.check_dependency_failures(leaf, flags, [
+            ("pub fn accept(c: char) -> bool { c }", b"E0308", 1),
+            ("pub fn accept(mut c: char) -> bool { let r=&c; c='y'; *r==c }", b"E0506", 1),
+            ('pub fn accept(_: char) -> bool { option_env!("CARGO_PKG_NAME").is_some() }', b"ChangedInputs", 1),
+            # The leaf is valid but the unchanged parser still expects a bool.
+            ("pub fn accept(c: char) -> char { c }", b"E0308", 2),
+        ], transitive=True)
+
+    def check_dependency_failures(self, path, flags, cases, *, transitive=False):
+        log = self.observe_tools()
+        race = self.mutate_after_root_analysis(log, path)
+        self.warm_launch(log, "xa", False, *flags)
+        before = self.cargo_files()
+        old, new, answers = ("'x'", "'y'", "ya") if transitive else ("'a'", "'b'", "xb")
+        self.edit_preserving_mtime(path, old, new)
+        self.warm_launch(log, answers, False, *flags, dependency=True, transitive=transitive)
+        previous = path.read_text()
+        index, = self.root.glob("mir/*.zmw")
+        saved = index.read_bytes()
+        entries = {p: p.stat().st_mtime_ns for p in self.root.glob("*/*.zm?")}
+        for source, reason, calls in cases:
             with self.subTest(source=source):
-                parser.write_text(source)
+                path.write_text(source)
                 log.write_text("")
                 run = self.predicate("check", "--mir-cache=mir", "--warm", *flags)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn(reason, run.stderr)
                 self.assertFalse(run.stdout or events(run.stderr.decode()))
-                self.check_dependency_tools(log.read_text(), calls)
+                self.check_dependency_tools(log.read_text(), calls, transitive=transitive)
                 self.assertTrue(index.read_bytes() == saved)
 
         race.touch()
-        source = previous.replace("'b'", "'z'")
-        parser.write_text(source)
+        source = previous.replace(new, "'z'")
+        path.write_text(source)
         log.write_text("")
         run = self.predicate("check", "--mir-cache=mir", "--warm", *flags)
         self.assertNotEqual(run.returncode, 0)
-        self.assertEqual(parser.read_text(), source + "\n")
+        self.assertEqual(path.read_text(), source + "\n")
         self.assertNotIn(" cargo rustc ", log.read_text())
         self.assertFalse(run.stdout or events(run.stderr.decode()))
         self.assertTrue(index.read_bytes() == saved)
         self.assertEqual(entries, {p: p.stat().st_mtime_ns for p in self.root.glob("*/*.zm?")})
-        parser.write_text(previous)
-        self.warm_launch(log, "xb", True, *flags)
+        self.assertEqual(self.cargo_files(), before)
+        path.write_text(previous)
+        self.warm_launch(log, answers, True, *flags)
 
     def test_recheck_deps_rejects_rewritten_transitive_metadata(self):
         parser, flags = self.dependency_workspace()
@@ -1158,6 +1229,88 @@ class Mir(unittest.TestCase):
         self.damage_entry("mir", "zmd", previous)
         self.warm_launch(log, "xb", False, *flags)
         self.warm_launch(log, "xb", True, *flags)
+
+    def test_recheck_transitive_parser_edit_keeps_verified_leaf(self):
+        parser, leaf, flags = self.transitive_workspace()
+        log = self.observe_tools()
+        self.warm_launch(log, "xa", False, *flags)
+        before = self.cargo_files()
+        self.edit_preserving_mtime(leaf, "'x'", "'y'")
+        self.warm_launch(log, "ya", False, *flags, transitive=True)
+        pairs = set(self.root.glob("mir/*.zmd"))
+        self.assertEqual(len(pairs), 2)
+        self.edit_preserving_mtime(parser, "'a'", "'b'")
+        self.warm_launch(log, "yb", False, *flags, dependency=True)
+        self.warm_launch(log, "yb", True, *flags)
+        self.assertEqual(self.cargo_files(), before)
+
+        # Only the leaf from the first pair of entries is still in use.
+        # Leave the current parser intact and damage that older generation.
+        self.assertEqual(len(set(self.root.glob("mir/*.zmd")) - pairs), 1)
+        for entry in pairs:
+            self.damage_file(entry)
+        self.warm_launch(log, "yb", False, *flags)
+        self.warm_launch(log, "yb", True, *flags)
+
+    def test_recheck_transitive_rejects_temporary_search_input(self):
+        _, leaf, flags = self.transitive_workspace()
+        log = self.observe_tools()
+        # Introduce an extra search candidate after compiling the leaf.
+        # A final rescan alone would miss its removal by the next compiler.
+        marker = log.parent / "inject"
+        proxy = Path(self.env["ZRUST_RUSTC"])
+        proxy.write_text(proxy.read_text().replace("exec ", "") +
+                         f'marker={shlex.quote(str(marker))}\n'
+                         'if test -f "$marker"; then\n'
+                         '  case "$*" in\n'
+                         '    *"--crate-name leaf "*) touch "$(cat "$marker")" ;;\n'
+                         '    *"--crate-name parser "*) rm -f "$(cat "$marker")" ;;\n'
+                         '  esac\nfi\n')
+        self.warm_launch(log, "xa", False, *flags)
+        parser, = [line for line in log.read_text().splitlines() if "--crate-name parser " in line]
+        search = next(arg.removeprefix("dependency=") for arg in shlex.split(parser) if arg.startswith("dependency="))
+        folder = Path(search)
+        folder.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(folder / "libextra.rmeta"))
+        log.write_text("")
+        self.edit_preserving_mtime(leaf, "'x'", "'y'")
+        run = self.predicate("check", "--mir-cache=mir", "--warm", *flags)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"ChangedInputs", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+        self.check_dependency_tools(log.read_text(), 1, transitive=True)
+        self.assertFalse(list(self.root.glob("mir/*.zmd")))
+
+    def test_recheck_transitive_combined_edits_require_cargo(self):
+        parser, leaf, flags = self.transitive_workspace()
+        log = self.observe_tools()
+        self.warm_launch(log, "xa", False, *flags)
+        self.edit_preserving_mtime(leaf, "'x'", "'y'")
+        self.edit_preserving_mtime(parser, "'a'", "'b'")
+        self.warm_launch(log, "yb", False, *flags)
+        self.edit_preserving_mtime(leaf, "'y'", "'z'")
+        lib = self.root / "lib.rs"
+        lib.write_text("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) || c == 'p' }")
+        self.warm_launch(log, "zbp", False, *flags)
+        self.warm_launch(log, "zbp", True, *flags)
+
+    def test_recheck_transitive_missing_selection_requires_cargo(self):
+        self.check_transitive_fallback(self.transitive_workspace("missing"))
+
+    def test_recheck_transitive_diamond_requires_cargo(self):
+        # The bridge also consumes the leaf. Rebuilding only the parser
+        # would leave two different leaf generations in the same graph.
+        self.check_transitive_fallback(self.transitive_workspace(diamond=True))
+
+    def check_transitive_fallback(self, workspace):
+        _, leaf, flags = workspace
+        log = self.observe_tools()
+        self.warm_launch(log, "xa", False, *flags)
+        self.warm_launch(log, "xa", True, *flags)
+        self.edit_preserving_mtime(leaf, "'x'", "'y'")
+        self.warm_launch(log, "ya", False, *flags)
+        self.assertFalse(list(self.root.glob("mir/*.zmd")))
+        self.warm_launch(log, "ya", True, *flags)
 
     def test_recheck_deps_other_inputs_require_cargo(self):
         parser, flags = self.dependency_workspace()
