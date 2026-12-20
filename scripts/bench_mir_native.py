@@ -83,5 +83,9 @@ def pair(root, scratch, scenario, index, idle_wait, package):
     return rows
 
 
-if __name__ == "__main__":
+def main():
     benchmark(__doc__, 8, list(CALLS), pair, prepare=prepare, fixtures=(KEEP,), native=CALLS)
+
+
+if __name__ == "__main__":
+    main()
