@@ -24,33 +24,37 @@ pub fn copyArtifact(arena: Allocator, io: std.Io, path: []const u8, dir: []const
 
 const Exclude = struct { rlib: Bytes, rmeta: ?Bytes };
 
-pub fn freeze(arena: Allocator, io: std.Io, dir: Bytes, paths: []Bytes, parser: Exclude, leaf: ?*const Binding, hash: ?*cache.Hasher) !Bytes {
+pub fn freeze(arena: Allocator, io: std.Io, dir: Bytes, paths: []Bytes, parser: Exclude, upstream: []const Binding, hash: ?*cache.Hasher) !Bytes {
     const deps = try Path.join(arena, &.{ dir, "deps" });
     try Dir.createDirAbsolute(io, deps, .fromMode(0o700));
     std.mem.sort(Bytes, paths, {}, @import("adapter_key.zig").lessThan);
     var names: std.StringHashMapUnmanaged(void) = .empty;
-    var metadata = false;
-    var archive = false;
+    var replacements: std.StringHashMapUnmanaged(Bytes) = .empty;
+    for (upstream) |dep| {
+        for ([_]Bytes{ dep.logical, dep.rlib }, [_]Bytes{ dep.metadata, dep.archive }) |original, bytes| {
+            const entry = try replacements.getOrPut(arena, original);
+            if (entry.found_existing) return error.AmbiguousNativeArtifact;
+            entry.value_ptr.* = bytes;
+        }
+    }
     for (paths) |input| {
         if (eql(u8, input, parser.rlib) or (parser.rmeta != null and eql(u8, input, parser.rmeta.?))) continue;
         const name = Path.basename(input);
         if ((try names.getOrPut(arena, name)).found_existing) return error.AmbiguousNativeArtifact;
-        const path = if (leaf != null and (eql(u8, input, leaf.?.logical) or eql(u8, input, leaf.?.rlib))) blk: {
+        const path = if (replacements.fetchRemove(input)) |replacement| blk: {
             const dest = try Path.join(arena, &.{ deps, name });
-            const meta = eql(u8, input, leaf.?.logical);
-            if (meta) metadata = true else archive = true;
-            try materialize(io, dest, if (meta) leaf.?.metadata else leaf.?.archive, 0o600);
+            try materialize(io, dest, replacement.value, 0o600);
             break :blk dest;
         } else try copyArtifact(arena, io, input, deps, name);
         if (hash) |h| h.external(input, try hashFile(io, Dir.cwd(), path));
     }
-    if (leaf) |l| {
-        // Adapter inputs come from complete Cargo artifact messages.
-        // A compiler search path may omit one or both explicit files
-        // when Cargo partitions the output directories by package.
-        if (hash != null and !(metadata and archive)) return error.MissingNativeArtifact;
-        if (!metadata) try materialize(io, try Path.join(arena, &.{ deps, Path.basename(l.logical) }), l.metadata, 0o600);
-        if (!archive) try materialize(io, try Path.join(arena, &.{ deps, Path.basename(l.rlib) }), l.archive, 0o600);
+    // The adapter requires both original paths for every replacement.
+    // Package-specific compiler search paths can omit explicit externs.
+    if (hash != null and replacements.count() != 0) return error.MissingNativeArtifact;
+    var it = replacements.iterator();
+    while (it.next()) |entry| {
+        const dest = try Path.join(arena, &.{ deps, Path.basename(entry.key_ptr.*) });
+        try materialize(io, dest, entry.value_ptr.*, 0o600);
     }
     return deps;
 }

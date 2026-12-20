@@ -217,8 +217,8 @@ fn cacheKey(arena: Allocator, io: std.Io, config: Cache, rustc: []const []const 
         hash.external(selected.rlib, try hashFile(io, Dir.cwd(), dep.rlib));
         if (dep.rmeta) |meta| hash.external(selected.rmeta.?, try hashFile(io, Dir.cwd(), meta));
 
-        const leaf = if (dep.replacement) |pair| pair.leaf else null;
-        const deps = try search.freeze(arena, io, dir, dep.inputs, .{ .rlib = selected.rlib, .rmeta = selected.rmeta }, leaf, &hash);
+        const upstream = if (dep.replacement) |pair| pair.upstream else &.{};
+        const deps = try search.freeze(arena, io, dir, dep.inputs, .{ .rlib = selected.rlib, .rmeta = selected.rmeta }, upstream, &hash);
         const dirs = try arena.alloc([]const u8, 1);
         dirs[0] = deps;
         dep.dirs = dirs;
