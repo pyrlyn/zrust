@@ -95,6 +95,8 @@ mise run test-mir-warm -- --source "$RA"
 
 The first launch uses Cargo and reports `cargo_runs=1 warm_hit=0`. A successful publication adds `warm_stored=1`. On an unchanged, supported repeat, expect `warm_hit=1 cargo_runs=0 mir_hit=1 root_analyses=0` and, for imports, `cache_hit=1 build_ns=0` at `native_bound`. The runner spawns no compiler, linker or discovery process. It still executes the complete table. Omit `--warm` to let Cargo check the project on every launch while retaining the other caches.
 
+For native imports, the runner publishes a new `.zmw` index only after an adapter cache hit or a successful `.zma` write. If that write fails, the loaded adapter still serves the current launch. The runner reports `cache_stored=0 warm_stored=0` and leaves any previous index untouched. While the adapter is missing, the next launch goes through Cargo and can reuse independently verified MIR.
+
 ### What the runner checks before dispatch
 
 - After a successful Cargo run, graph validation and any required binding, the [runner](../src/mir_main.zig) can publish a private [index](../src/mir/warm.zig) in the MIR directory. A `.zmw` entry binds the full `.zmc` contents to the wrapper's input record, a filtered Cargo artifact list and the expected adapter key. These entry types share [storage and trust rules](#storage-and-trust). No answers, loaded addresses or JIT mappings cross the process boundary.

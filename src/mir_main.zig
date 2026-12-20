@@ -200,7 +200,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         const store_ns = try c.publish(init.io);
         if (attempt) |*a| {
             try ready.bind(arena, init.io, diag);
-            a.publish(c, messages, if (ready.library) |lib| lib.stats.key else null) catch |err| {
+            a.publish(c, messages, ready.library) catch |err| {
                 if (options.trace) std.debug.print("zrust-run-mir: warm bypass: {s}\n", .{@errorName(err)});
             };
             ready.traceWarm(options, a, false, c.lookup_ns, store_ns);
