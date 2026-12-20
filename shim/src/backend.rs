@@ -871,6 +871,51 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
     file.flush()
 }
 
+/// A running `zrust-codegen` reading its modules from standard input, with its standard error drained all along: a
+/// process that fills that pipe would otherwise stop, and with it the reading of its input.
+struct StreamingCodegen {
+    child: std::process::Child,
+    reports: std::thread::JoinHandle<Vec<u8>>,
+    // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write
+    // error here, and its exit status and standard error the diagnostic.
+    _pipe: IgnoreSigpipe,
+}
+
+impl StreamingCodegen {
+    /// Starts `codegen` with `input` (`--stdin` or `--stdin-indexed`); when it cannot be run, what to say, as
+    /// `run_codegen` does.
+    fn spawn<'a>(
+        codegen: &OsStr,
+        threads: &str,
+        input: &str,
+        helper_args: impl FnOnce(&mut Command),
+        zrmirs: impl Iterator<Item = &'a PathBuf>,
+        objects: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<(Self, std::process::ChildStdin), String> {
+        let mut command = Command::new(codegen);
+        command.arg("--threads").arg(threads).arg(input).arg("--in").args(zrmirs).arg("--out").args(objects);
+        helper_args(&mut command);
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
+        let _pipe = IgnoreSigpipe::new();
+        let mut stderr = child.stderr.take().expect("a piped standard error");
+        let reports = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text
+        });
+        let stdin = child.stdin.take().expect("a piped standard input");
+        Ok((Self { child, reports, _pipe }, stdin))
+    }
+
+    /// How it exited and its standard error, once its standard input is closed.
+    fn finish(mut self) -> Result<(ExitStatus, String), String> {
+        let status = self.child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
+        let reports = self.reports.join().unwrap_or_default();
+        Ok((status, String::from_utf8_lossy(&reports).into_owned()))
+    }
+}
+
 /// Runs `zrust-codegen --stdin-indexed` while parallel encoder threads stream `(index, bytes)` over a bounded channel.
 /// Each module is written to the pipe as `(index: u32, len: u64, bytes)` and dropped immediately so peak memory stays
 /// bounded while encoding and code generation overlap.
@@ -883,19 +928,7 @@ fn stream_codegen_indexed<'a>(
     channel_bound: usize,
     produce: impl FnOnce(&std::sync::mpsc::SyncSender<(usize, Vec<u8>)>),
 ) -> Result<(ExitStatus, String), String> {
-    let mut command = Command::new(codegen);
-    command.arg("--threads").arg(threads).arg("--stdin-indexed").arg("--in").args(zrmirs).arg("--out").args(objects);
-    helper_args(&mut command);
-    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
-    let _pipe = IgnoreSigpipe::new();
-    let mut stderr = child.stderr.take().expect("a piped standard error");
-    let reports = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text);
-        text
-    });
-    let stdin_pipe = child.stdin.take().expect("a piped standard input");
+    let (process, stdin_pipe) = StreamingCodegen::spawn(codegen, threads, "--stdin-indexed", helper_args, zrmirs, objects)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(channel_bound.max(1));
     let writer = std::thread::spawn(move || {
         let mut stdin = BufWriter::with_capacity(256 * 1024, stdin_pipe);
@@ -911,9 +944,7 @@ fn stream_codegen_indexed<'a>(
     produce(&tx);
     drop(tx);
     let _ = writer.join();
-    let status = child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
-    let reports = reports.join().unwrap_or_default();
-    Ok((status, String::from_utf8_lossy(&reports).into_owned()))
+    process.finish()
 }
 
 /// Runs `zrust-codegen --stdin` and hands it each module `encode` sends, as soon as it is sent: its length (8 bytes,
@@ -928,23 +959,9 @@ fn stream_codegen<'a>(
     objects: impl Iterator<Item = &'a PathBuf>,
     encode: impl FnOnce(&mut dyn FnMut(&[u8])),
 ) -> Result<(ExitStatus, String), String> {
-    let mut command = Command::new(codegen);
-    command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
-    helper_args(&mut command);
-    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
-    // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write
-    // error here, and its exit status and standard error the diagnostic.
-    let _pipe = IgnoreSigpipe::new();
-    let mut stderr = child.stderr.take().expect("a piped standard error");
-    // Drained all along: a process that fills the pipe would otherwise stop, and with it the reading of its input.
-    let reports = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text);
-        text
-    });
+    let (process, stdin_pipe) = StreamingCodegen::spawn(codegen, threads, "--stdin", helper_args, zrmirs, objects)?;
     {
-        let mut stdin = BufWriter::new(child.stdin.take().expect("a piped standard input"));
+        let mut stdin = BufWriter::new(stdin_pipe);
         let mut broken = false;
         encode(&mut |module: &[u8]| {
             if broken {
@@ -956,9 +973,7 @@ fn stream_codegen<'a>(
         // A failure here is the process gone, which its status says.
         let _ = stdin.flush();
     }
-    let status = child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
-    let reports = reports.join().unwrap_or_default();
-    Ok((status, String::from_utf8_lossy(&reports).into_owned()))
+    process.finish()
 }
 
 /// SIGPIPE ignored for as long as it lives, then what it was before.
