@@ -47,7 +47,7 @@ pub fn has_case(c: char) -> bool {
         native.prepare(root, shared=self.shared)
 
 
-if __name__ == "__main__":
+def main():
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     options.add_argument("--shared", action="store_true")
     options.add_argument("--upstream-parser", action="store_true")
@@ -56,3 +56,7 @@ if __name__ == "__main__":
     modes = ["stock", "transitive" if edit.shared else "deps", edit.direct_mode]
     benchmark(__doc__, modes, native_packages=[native.PROBE], argv=rest,
               transitive=edit, prepare=edit.prepare)
+
+
+if __name__ == "__main__":
+    main()
