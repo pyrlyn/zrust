@@ -115,19 +115,20 @@ fn runFresh(init: std.process.Init, argv: []const Bytes, ns: i96) !u8 {
 // rustup fallback) Cargo runs a project's `build.rustc` instead, a program whose bytes no key covers.
 fn identifiedCompiler(env: *const std.process.Environ.Map, argv: []const Bytes) bool {
     const rustc = env.get("RUSTC") orelse return false;
-    return argv.len > 1 and rustc.len != 0 and eql(u8, argv[1], rustc);
+    return argv.len != 0 and rustc.len != 0 and eql(u8, argv[0], rustc);
 }
 
 test "only the identified compiler may use the checked MIR cache" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    const argv = [_]Bytes{ "zrust-run-mir", "/toolchain/bin/rustc", "--crate-name", "parser" };
+    // As the wrapper gets it: the compiler Cargo runs, then its arguments.
+    const argv = [_]Bytes{ "/toolchain/bin/rustc", "--crate-name", "parser" };
     try std.testing.expect(!identifiedCompiler(&env, &argv));
     try env.put("RUSTC", "");
     try std.testing.expect(!identifiedCompiler(&env, &argv));
     try env.put("RUSTC", "/project/tools/rustc-script");
     try std.testing.expect(!identifiedCompiler(&env, &argv));
-    try std.testing.expect(!identifiedCompiler(&env, argv[0..1]));
+    try std.testing.expect(!identifiedCompiler(&env, argv[0..0]));
     try env.put("RUSTC", "/toolchain/bin/rustc");
     try std.testing.expect(identifiedCompiler(&env, &argv));
 }

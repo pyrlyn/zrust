@@ -124,8 +124,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         try env.put("CARGO_INCREMENTAL", "0");
         const by_content = adapter_cache != null or mir_cache != null;
         if (by_content) try env.put("CARGO_BUILD_FINGERPRINT", "content");
-        if (mir_cache) |path| session = try checked.Session.start(init, .{ .path = path, .env = init.environ_map, .shim = shim }, rustc, &env);
+        // Before the session fingerprints the request, which RUSTC is part of.
         if (rustc.len == 1) try env.put("RUSTC", rustc[0]) else _ = env.swapRemove("RUSTC");
+        if (mir_cache) |path| session = try checked.Session.start(init, .{ .path = path, .env = init.environ_map, .shim = shim }, rustc, &env);
         break :blk try std.mem.concat(arena, []const u8, &.{
             &.{ "rustup", "run", toolchain, "cargo", "rustc", "--offline", "--locked", "--lib", "--target=" ++ target, path_arg, package orelse return error.Usage },
             // A same-size edit can preserve mtime. Get current Cargo inputs even in that case.
