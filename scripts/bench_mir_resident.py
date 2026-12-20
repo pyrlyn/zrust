@@ -72,17 +72,19 @@ def compare(base, source, rounds, distinct):
                     resident["pid"] != pid or resident["analyses"] != index + 1 or
                     resident["incremental_loaded"] != int(index > 0) or
                     resident["export_reused"] != int(not distinct and index >= 2) or
+                    (distinct and index and (resident["checked_leaf"] != 1 or front["export_ns"] <= 0)) or
                     front["cargo_runs"] != int(index == 0) or timing.exists() != (index == 0) or
                     not front["rechecked"] or not front["warm_stored"] or front["mir_hit"]):
                 raise AssertionError(trace)
             print(json.dumps(dict(index=index, added=extra, stock_first_ns=rust, stock_build_ns=build, first_ns=elapsed,
                                   sha256=hashlib.sha256(table).hexdigest(), **resident,
                                   **{k: front[k] for k in ("warm_lookup_ns", "recheck_ns", "warm_store_ns",
-                                                           "mir_store_ns", "cargo_runs")})), flush=True)
+                                                           "mir_store_ns", "export_ns", "cargo_runs")})), flush=True)
             if index:
                 times.append((rust, elapsed))
         _, hit, trace = request()
-        if hit != table or not trace["frontend_done"]["warm_hit"] or trace["resident"]["analyses"] != rounds + 1:
+        if (hit != table or not trace["frontend_done"]["warm_hit"] or trace["resident"]["checked_leaf"] or
+                trace["resident"]["analyses"] != rounds + 1):
             raise AssertionError(trace)
         before = mir_resident.snapshot(cache)
         good = file.read_text()

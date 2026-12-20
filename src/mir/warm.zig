@@ -125,7 +125,6 @@ pub const Attempt = struct {
         for (evidence.command.files) |file| if (!std.fs.path.isAbsolute(file)) return error.UntrackedInput;
         for (evidence.command.dirs) |dir| if (!std.fs.path.isAbsolute(dir)) return error.UntrackedInput;
         const pair = try store.read(arena, init.io, .mir, evidence.key) orelse return error.MissingMir;
-        try self.checkDependencies(evidence, null);
         return pair;
     }
 
@@ -166,6 +165,23 @@ pub const Attempt = struct {
         if (!eql(u8, &record.graph, &graph)) return error.ChangedProject;
     }
 
+    const Verified = struct { expected: Bytes, installation: cache.Hasher };
+
+    // The three read sets are independent. Tool and dependency digests
+    // have separate maps. No outstanding task may outlive this request.
+    fn residentInputs(self: Attempt, record: Record, messages: Bytes, manifest: Bytes, started: ?i96) !?Verified {
+        var tools = self;
+        tools.config.memo = &self.worker.?.tools;
+        const io = self.init.io;
+        var installation = io.async(verify, .{ tools, record, messages, started, true });
+        defer _ = installation.cancel(io) catch {};
+        var dependencies = io.async(checkDependencies, .{ self, record.evidence, started });
+        defer dependencies.cancel(io) catch {};
+        const expected = try inputs.observe(self.init, manifest, started, self.root, self.recheck and started == null) orelse return null;
+        try dependencies.await(io);
+        return .{ .expected = expected, .installation = try installation.await(io) };
+    }
+
     pub fn lookup(self: *Attempt, env: *const std.process.Environ.Map, adapter: ?Bytes) !?Hit {
         const init = self.init;
         const arena = init.arena.allocator();
@@ -179,11 +195,19 @@ pub const Attempt = struct {
         const entry = try self.source(store, record.evidence);
         if (!eql(u8, &record.mir, &cache.contentsHash(entry.bytes))) return null;
         const manifest = entry.bytes[0..entry.split];
-        const expected = try inputs.observe(init, manifest, null, self.root, self.recheck) orelse return null;
+        const verified: Verified = if (self.worker != null) blk: {
+            const checks = try self.residentInputs(record, messages, manifest, null) orelse return null;
+            if (self.worker.?.child == null or eql(u8, checks.expected, manifest))
+                try self.checkGraph(record, messages, null, null);
+            break :blk checks;
+        } else blk: {
+            try self.checkDependencies(record.evidence, null);
+            const observed = try inputs.observe(init, manifest, null, self.root, self.recheck) orelse return null;
+            break :blk .{ .expected = observed, .installation = try self.verify(record, messages, null, false) };
+        };
+        const expected = verified.expected;
         const root_changed = !eql(u8, expected, manifest);
-        const overlap = root_changed and self.worker != null and self.worker.?.child != null;
-        const installation = try self.verify(record, messages, null, overlap);
-        var hit: Hit = .{ .installation = installation, .payload = entry.bytes[entry.split..], .messages = messages, .adapter = record.adapter };
+        var hit: Hit = .{ .installation = verified.installation, .payload = entry.bytes[entry.split..], .messages = messages, .adapter = record.adapter };
         var dep_env: ?std.process.Environ.Map = null;
         var upstream_envs: []std.process.Environ.Map = &.{};
         if (record.parser) |*parser| {
@@ -304,12 +328,17 @@ pub const Attempt = struct {
         var record = edit.record;
         // Verify the unchanged Cargo baseline as well as the newly
         // checked inputs after all compiler invocations and binding.
-        _ = try self.verify(record, hit.messages, self.started, self.fence != null);
-        try self.checkDependencies(record.evidence, self.started);
-        if (!try inputs.currentAt(init, edit.expected, self.started, self.root)) return error.ChangedInputs;
         if (self.fence) |f| {
-            self.confirmed = try f.confirmed();
+            var paths = init.io.async(Fence.verifyPaths, .{f});
+            defer paths.cancel(init.io) catch {};
+            _ = try self.residentInputs(record, hit.messages, edit.expected, self.started) orelse return error.ChangedInputs;
+            try paths.await(init.io);
+            self.confirmed = try f.poll();
             if (!self.confirmed) try self.checkGraph(record, hit.messages, self.started, null);
+        } else {
+            _ = try self.verify(record, hit.messages, self.started, false);
+            try self.checkDependencies(record.evidence, self.started);
+            if (!try inputs.currentAt(init, edit.expected, self.started, self.root)) return error.ChangedInputs;
         }
         const store = try Store.open(init.io, self.config.path);
         defer store.close(init.io);
@@ -373,6 +402,7 @@ pub const Attempt = struct {
         // A concurrent writer can replace a .zmc at the same invocation key.
         // Bind the record to the exact stream the parent validated.
         const entry = try self.source(session.store, evidence);
+        try self.checkDependencies(evidence, null);
         if (!try inputs.currentAt(init, entry.bytes[0..entry.split], self.started, self.root)) return error.ChangedInputs;
         const payload = entry.bytes[entry.split..];
         if (!eql(u8, payload, session.payload)) return error.ChangedInputs;

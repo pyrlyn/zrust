@@ -25,7 +25,7 @@ def pending_dep_info(pid):
     return info
 
 
-def interrupt_undo(request, pid, directory):
+def interrupt_edit(request, pid, directory):
     info = pending_dep_info(pid)
     with ThreadPoolExecutor(1) as pool:
         os.kill(pid, signal.SIGSTOP)
@@ -37,7 +37,7 @@ def interrupt_undo(request, pid, directory):
             while info.exists() and time.monotonic() < end:
                 time.sleep(0.005)
             if info.exists():
-                raise AssertionError("the undo never reached the compiler")
+                raise AssertionError("the edit never reached the compiler")
             time.sleep(0.75)
             if result.done():
                 raise AssertionError("the runner accepted an incomplete recheck")
@@ -63,14 +63,51 @@ def check(base, source):
         _, table, trace = request()
         if not trace["resident"]["graph_confirmed"]:
             raise AssertionError("this test requires enough descriptors to watch the parser workspace")
+        if not trace["resident"]["checked_leaf"] or trace["resident"]["export_reused"]:
+            raise AssertionError("expected a fresh leaf export")
         if not table[parser.NBSP] or baseline[parser.NBSP]:
             raise AssertionError("the edit was not observed")
         before = mir_resident.snapshot(cache)
         file.write_text(original)
-        interrupt_undo(request, trace["resident"]["pid"], file.parent)
+        interrupt_edit(request, trace["resident"]["pid"], file.parent)
         if before != mir_resident.snapshot(cache):
             raise AssertionError("a rejected undo changed the cache")
         print("Transient module rejected during undo with no execution or cache change")
+
+    # The failed undo left the changed file as the last verified version.
+    # Start from it and race a third, never exported body.
+    file.write_text(changed)
+    with mir_resident.session(root, env, cache, "parser", "is_rust_whitespace") as request:
+        _, restored, trace = request()
+        if restored != table or trace["frontend_done"]["cargo_runs"]:
+            raise AssertionError("failed to restore the last good export")
+        before = mir_resident.snapshot(cache)
+        file.write_text(original.replace(arm, r"| '\u{00A1}' " + arm))
+        interrupt_edit(request, trace["resident"]["pid"], file.parent)
+        if before != mir_resident.snapshot(cache):
+            raise AssertionError("a rejected fresh export changed the cache")
+        print("Transient module rejected during a fresh export with no execution or cache change")
+
+    # Keep the surrounding module identical. Reject errors in the exact
+    # function whose verified placement was eligible on the previous edit.
+    header = "pub(crate) fn is_whitespace(c: char) -> bool {"
+    if changed.count(header) != 1:
+        raise AssertionError("missing parser leaf")
+    for bad, reason in [
+        (changed.replace(arm, "| 42 " + arm), "E0308"),
+        (changed.replace(header, header + ' let _ = env!("PATH");'), "ChangedInputs"),
+    ]:
+        file.write_text(changed)
+        with mir_resident.session(root, env, cache, "parser", "is_rust_whitespace") as request:
+            _, restored, trace = request()
+            if restored != table or trace["frontend_done"]["cargo_runs"]:
+                raise AssertionError("expected a verified warm restart")
+            before = mir_resident.snapshot(cache)
+            file.write_text(bad)
+            request(reject=reason)
+            if before != mir_resident.snapshot(cache):
+                raise AssertionError("a rejected leaf edit changed the cache")
+            print(f"Parser leaf rejected with {reason} and no execution or cache change")
 
     # Only this short-lived test process and its next runner inherit the cap.
     # The runner can raise its soft limit during startup, so bound both.

@@ -155,14 +155,19 @@ impl CodegenBackend for ZrustBackend {
         if is_set(ZRMIR_ONLY_ENV) && is_set("ZRUST_RUN_MIR") {
             // Stay inside the dump-only link guard. No object paths, helpers or codegen subprocess.
             let start = std::time::Instant::now();
-            let [unit] = tcx.collect_and_partition_mono_items(()).codegen_units else {
-                tcx.dcx()
-                    .fatal("zrust-run-mir needs exactly one codegen unit");
-            };
             // The runner knows which symbol its private stream carries: process::exit for
             // a binary, or the requested function for a library without a main entry.
             let root = std::env::var_os("ZRUST_MIR_ROOT");
             let native = std::env::var_os("ZRUST_MIR_NATIVE");
+            let leaf = root.as_deref()
+                .filter(|_| native.is_none())
+                .and_then(|name| crate::leaf::checked_unit(tcx, name.to_str()?));
+            let unit = leaf.as_ref().unwrap_or_else(|| {
+                let [unit] = tcx.collect_and_partition_mono_items(()).codegen_units else {
+                    tcx.dcx().fatal("zrust-run-mir needs exactly one codegen unit");
+                };
+                unit
+            });
             let (module, symbol, imports) = rustc_public::rustc_internal::run(tcx, || {
                 let cpu = self.target_cpu(tcx.sess);
                 if let Some(root) = &root {
@@ -238,6 +243,9 @@ impl CodegenBackend for ZrustBackend {
                     .and_then(|_| out.write_all(&bytes))
             }
             .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+            if leaf.is_some() {
+                return Box::new("zrust-checked-leaf");
+            }
             return dump_only();
         }
         let backend = codegen_backend(tcx.sess);

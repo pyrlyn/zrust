@@ -15,6 +15,8 @@ pub const Worker = struct {
     watches: ?Fence = null,
     watch_storage: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     memo: Memo,
+    tools: Memo,
+    checked_leaf: bool = false,
     dir: Bytes,
     exe: Bytes,
     child: ?std.process.Child = null,
@@ -109,6 +111,13 @@ pub const Worker = struct {
             if (std.mem.indexOfScalar(u8, chunk, 0)) |end| {
                 if (end + 1 != n) return error.InvalidMirResponse;
                 try bytes.appendSlice(arena, chunk[0..end]);
+                // Only an ASCII dump can be followed by the worker's
+                // checked-leaf marker. Never carry it into the MIR store.
+                self.checked_leaf = std.mem.endsWith(u8, bytes.items, "\x02");
+                if (self.checked_leaf) {
+                    if (self.analyses == 0 or !std.mem.endsWith(u8, bytes.items, "\n\x02")) return error.InvalidMirResponse;
+                    bytes.items.len -= 1;
+                }
                 self.analyses += 1;
                 return bytes.items;
             }

@@ -7,7 +7,44 @@ tags:
 
 # Resident rustc after a rust-analyzer parser edit
 
-## Edit latency
+## Fresh exports after distinct edits
+
+Seven distinct edits of rust-analyzer's `frontmatter::is_whitespace` reached the first
+scalar from `parser::is_rust_whitespace` in **81.06 ms** at the median, against
+**863.98 ms** for stock Rust. The ratio of medians was **10.66×**. All seven
+were below 100 ms. This measures a primed session on a single predicate. The
+stock time includes the incremental Cargo library build, linking the caller
+and starting it. The median library build alone took 557.11 ms.
+
+| Series | Stock first, ms | Resident first, ms | Speedup | Under 100 ms | Prior exports used |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Base at 3cba8f17](mir-resident/distinct-final.jsonl) | 845.54 | 95.17 | 8.88× | 5/7 | 0/7 |
+| [Full partitioning, early guard](mir-resident/distinct-early-mono.jsonl) | 916.32 | 96.40 | 9.51× | 5/7 | 0/7 |
+| [Full partitioning, scalar guard](mir-resident/distinct-full-mono.jsonl) | 812.86 | 84.04 | 9.67× | 7/7 | 0/7 |
+| [Checked placement](mir-resident/distinct-leaf.jsonl) | 863.98 | 81.06 | 10.66× | 7/7 | 0/7 |
+
+The last three runs used one Cargo job and started at one-minute loads of
+14.40, 10.39 and 8.63. Each row uses its own paired stock baseline. Host
+load varied, so the differences between rows include scheduling effects.
+For the final run, the cold times were 6.26 s resident and 6.53 s stock.
+Edits ranged from 78.41 to 86.53 ms resident and 832.47 to 905.16 ms stock.
+
+The [guard](../../shim/src/leaf.rs) permits reusing rustc's placement for the
+reachable functions only after proving that one scalar leaf changed with no
+new item edges. Each edit ran full incremental analysis and exported new MIR.
+The backend interval fell from 6.03 ms in the scalar guard experiment to
+0.30 ms with checked placement. Median recheck time was 73.35 ms including
+44.44 ms of overlapping project validation. Initial checks took 3.21 ms,
+final checks and index publication took 2.68 ms and writing MIR took 0.47 ms.
+These phase medians are independent.
+
+The [raw run](mir-resident/distinct-leaf.jsonl) covers U+00A0 through U+00A6.
+Every edit used the same compiler PID, loaded its initial graph and recorded
+`checked_leaf=1`, `export_reused=0`, `export_ns>0`, `graph_confirmed=1` and
+`cargo_runs=0`. All seven table hashes were distinct. The harness also
+rejects a MIR hit on an edit. See [reproduction](#reproduction) for the commands.
+
+## Edit latency at 3cba8f17
 
 The [resident runner](../MIR_RUN.md#resident-incremental-analysis) keeps the first incremental graph and discards the working directory after each repeat. Every edit runs full rustc analysis. Exact undo and redo can reuse one previously verified export after checking fresh dep-info. The distinct series forces fresh metadata and backend export every time.
 
@@ -61,4 +98,4 @@ The [harness](../../scripts/bench_mir_resident.py) edits a private Git archive. 
 
 Every edit loaded the incremental graph in the same PID, skipped Cargo and returned from ZJIT on entry 33. All 1,112,064 scalar answers matched stock Rust for each sweep. The harness also checks the expected scalar change independently against the original table. An unchanged request reused MIR. The harness triggered a type error (E0308) and a borrow error (E0506). Both requests stopped without execution events, table output or changes to the cached MIR and index. Between the failures a fresh session reproduced the last good table.
 
-The [race check](../../scripts/check_mir_resident.py) pauses its own compiler during an undo and adds and removes a module while the runner is waiting. It requires rejection even though the directory listing has been restored. A second session limits open descriptors to 256, checks that full verification accepts a valid edit, then changes the workspace manifest and requires rejection with intact cache entries.
+The [race check](../../scripts/check_mir_resident.py) pauses its own compiler during an undo and again during a previously unseen edit. It adds and removes a module while the runner is waiting. It requires rejection even though the directory listing has been restored. Two further sessions change only the parser leaf. One adds an invalid integer pattern and the other introduces an environment read. The runner must reject both without output or cache updates. A separate session limits open descriptors to 256, checks that full verification accepts a valid edit, then changes the workspace manifest and requires rejection with intact cache entries.

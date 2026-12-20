@@ -38,6 +38,7 @@ mod collect_ahead;
 mod deferred_names;
 mod early_metadata;
 mod encode;
+mod leaf;
 mod stale_objects;
 mod zrmir;
 

@@ -335,6 +335,9 @@ pub fn for_library_runner<'tcx>(
         }
         reachable.push((instance, data));
     }
+    if native.is_none() {
+        let _ = crate::leaf::prime(tcx, cgu, root, &reachable);
+    }
     // Encoding a call also resolves its ABI and symbol. All reachable edges must be checked first.
     let functions: Vec<_> = reachable
         .into_iter()

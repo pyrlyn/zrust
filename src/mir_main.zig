@@ -40,7 +40,12 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn serve(init: std.process.Init, diag: *zrmir.Diagnostic, bin: Bytes) !u8 {
     const exe = try std.fs.path.join(init.arena.allocator(), &.{ bin, "zrust-mir-rustc" });
-    var worker: Worker = .{ .memo = .{ .arena = init.arena.allocator() }, .dir = try @import("mir/recheck.zig").scratch(init), .exe = exe };
+    var worker: Worker = .{
+        .tools = .{ .arena = init.arena.allocator() },
+        .memo = .{ .arena = init.arena.allocator() },
+        .dir = try @import("mir/recheck.zig").scratch(init),
+        .exe = exe,
+    };
     defer worker.close(init.io);
     var input: [1]u8 = undefined;
     while (true) {
@@ -55,6 +60,8 @@ fn serve(init: std.process.Init, diag: *zrmir.Diagnostic, bin: Bytes) !u8 {
         request.arena = &arena;
         diag.* = .{};
         worker.memo.hits = 0;
+        worker.tools.hits = 0;
+        worker.checked_leaf = false;
         const code = run(request, diag, &worker, .now(init.io, .awake)) catch |err| {
             diag.message = init.arena.allocator().dupe(u8, diag.message) catch "";
             return err;
@@ -323,8 +330,8 @@ const Prepared = struct {
 
     fn traceWarm(self: Prepared, options: vm.Options, a: *const warm.Attempt, hit: bool, lookup_ns: i96, store_ns: i96) void {
         if (!options.trace) return;
-        if (a.worker) |w| options.eventAt(self.frontend_done, "resident", " pid={d} analyses={d} incremental_loaded={d} digest_hits={d} graph_overlap_ns={d} graph_confirmed={d} watches_reused={d} export_reused={d}", .{
-            w.child.?.id.?, w.analyses, @intFromBool(a.rechecked and w.analyses > 1), w.memo.hits, a.graph_overlap_ns, @intFromBool(a.confirmed), @intFromBool(a.watches_reused), @intFromBool(a.export_reused),
+        if (a.worker) |w| options.eventAt(self.frontend_done, "resident", " pid={d} analyses={d} incremental_loaded={d} digest_hits={d} graph_overlap_ns={d} graph_confirmed={d} watches_reused={d} export_reused={d} checked_leaf={d}", .{
+            w.child.?.id.?, w.analyses, @intFromBool(a.rechecked and w.analyses > 1), w.memo.hits + w.tools.hits, a.graph_overlap_ns, @intFromBool(a.confirmed), @intFromBool(a.watches_reused), @intFromBool(a.export_reused), @intFromBool(w.checked_leaf),
         });
         const seed = if (a.worker) |w| w.seeded else false;
         const seed_analyses = if (a.worker) |w| w.seed_analyses else 0;

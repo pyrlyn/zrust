@@ -76,7 +76,12 @@ pub const Fence = struct {
     }
 
     pub fn confirmed(self: *const Fence) !bool {
-        if (self.queue < 0) return false;
+        try self.verifyPaths();
+        return self.poll();
+    }
+
+    pub fn verifyPaths(self: *const Fence) !void {
+        if (self.queue < 0) return;
         var st: c.Stat = undefined;
         for (self.absent.items) |item| {
             if (c.errno(c.stat(item.path, &st)) != item.reason) return error.ChangedInputs;
@@ -87,6 +92,10 @@ pub const Fence = struct {
                 old.mode != st.mode or old.size != st.size or !std.meta.eql(old.ctime(), st.ctime()) or
                 !std.meta.eql(old.mtime(), st.mtime())) return error.ChangedInputs;
         }
+    }
+
+    pub fn poll(self: *const Fence) !bool {
+        if (self.queue < 0) return false;
         var event: [1]c.Kevent = undefined;
         const n = c.kevent(self.queue, &.{}, 0, &event, 1, &.{ .sec = 0, .nsec = 0 });
         if (n > 0) return error.ChangedInputs;

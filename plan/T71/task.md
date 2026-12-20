@@ -18,7 +18,7 @@ incremental analysis while preserving the Cargo, dep-info and MIR checks of T67.
    Rust for the same edit and verify all scalar answers and rejection paths.
    The performance targets are under 100 ms and at least 10x faster.
 
-## Current result
+## Baseline at 3cba8f17
 
 The [session](../../docs/MIR_RUN.md#resident-incremental-analysis) runs the
 real parser with a fixed rustc PID and a required incremental graph. The
@@ -28,7 +28,7 @@ edits. Six of seven edits could reuse a previous export after full analysis.
 
 Seven distinct edits needed fresh exports and measured 95.17 ms against
 845.54 ms (8.88×). Five finished below 100 ms. Reaching 10× for distinct
-edits remains open. At this baseline the remaining gap is 10.61 ms.
+edits was still open at that point. At this baseline the remaining gap is 10.61 ms.
 The median recheck alone took 81.94 ms.
 
 ## Changes from 6e558f78
@@ -41,3 +41,12 @@ The median recheck alone took 81.94 ms.
 - Exercise graph loss, atomic saves, late diagnostics, an in-flight module
   change and constrained file descriptors. Compare every answer to stock
   Rust for both repeated and distinct edits.
+
+## Follow-up from 3cba8f17
+
+1. Inspect the pinned driver's full analysis and late queries. Reduce work
+   for fresh exports only where the compiler can prove the change is local.
+2. Reuse the existing shim encoder, input checks and session protocol.
+   Test invalidation, diagnostics and complete fallback on other changes.
+3. Require fresh MIR on every distinct edit, compare against stock Rust
+   and record the paired measurements and fail-closed results.

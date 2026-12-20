@@ -825,6 +825,61 @@ class Mir(unittest.TestCase):
             request(reject="E0506")
             self.assertEqual(mir_resident.snapshot(cache), before)
 
+    def test_resident_fresh_leaf_exports_and_fallback(self):
+        helper = "fn helper(c: char) -> bool { c == 'h' }\n"
+        decl = "pub fn check(c: char) -> bool "
+        lib = self.library(helper + decl + "{ matches!(c, 'a' | 'b') }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            request()
+            for letter in "cd":
+                lib.write_text(helper + decl + "{ matches!(c, 'a' | 'b' | '" + letter + "') }")
+                _, table, trace = request()
+                self.assertEqual((table.count(1), table[ord(letter)]), (3, 1))
+                self.assertEqual(trace["resident"]["checked_leaf"], 1)
+                self.assertEqual(trace["resident"]["export_reused"], 0)
+                self.assertGreater(trace["frontend_done"]["export_ns"], 0)
+            # A different declaration, a new edge and a second changed owner
+            # must each use the full path, even after a successful leaf edit.
+            for text, letter in [
+                (helper + "#[allow(dead_code)] " + decl + "{ c == 'i' }", "i"),
+                (helper + decl + "{ helper(c) }", "h"),
+                (helper.replace("'h'", "'z'") + decl + "{ c == 'j' }", "j"),
+            ]:
+                lib.write_text(text)
+                _, table, trace = request()
+                self.assertEqual((table.count(1), table[ord(letter)]), (1, 1))
+                self.assertEqual(trace["resident"]["checked_leaf"], 0)
+                self.assertEqual(trace["resident"]["export_reused"], 0)
+                self.assertEqual(trace["frontend_done"]["cargo_runs"], 0)
+            before = mir_resident.snapshot(cache)
+            lib.write_text(helper + decl + "{ unsafe { c == 'x' } }")
+            request(reject="unsafe block in selected library code")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
+    def test_resident_leaf_requires_fresh_dep_info(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            request()
+            before = mir_resident.snapshot(cache)
+            # This read can disappear from optimized MIR. It must still
+            # appear in dep-info and prevent publication of the new body.
+            lib.write_text("""pub fn check(c: char) -> bool { let _ = env!("PATH"); c == 'b' }""")
+            request(reject="ChangedInputs")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
+    def test_resident_rejects_failing_instantiation(self):
+        source = "fn generic<const N: usize>() { const { assert!(N > 0) } }\n"
+        lib = self.library(source + "pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            request()
+            before = mir_resident.snapshot(cache)
+            lib.write_text(source + "pub fn check(c: char) -> bool { generic::<0>(); c == 'b' }")
+            request(reject="E0080")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
     def test_resident_reuses_watches_only_for_undisturbed_inputs(self):
         lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
         with tempfile.TemporaryDirectory() as outside:
