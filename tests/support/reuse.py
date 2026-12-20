@@ -74,6 +74,8 @@ pub fn answer() -> u64 {
 
     all_units = "c0 c1 app"
     build("prepare", 100, all_units, prepare=True)
+    # A set keeps each output of a record once and makes its second name again: "prepared body" below hits from it.
+    assert not list((root / "sets").rglob("*.zr")), "the set keeps outputs twice"
     low.write_text(low.read_text().replace("10", "11"))
     build("body", 101, "c0", "zrust-reuse app hit")
     # Restored files keep the times of the build that made them. `zrust cargo` has Cargo compare contents, so nothing

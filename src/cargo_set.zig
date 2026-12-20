@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const cache = @import("frontend_cache.zig");
+const reuse = @import("cargo_reuse.zig");
 const object_cache = @import("object_cache.zig");
 const cli = @import("rustc_args.zig");
 const eql = std.mem.eql;
@@ -217,6 +218,9 @@ const Placing = enum {
     link,
     /// A copy of its own, for whatever Cargo or a build script may write to, and for units of the workspace.
     clone,
+    /// A copy of its own of an output that the unit's reuse record has under a second name, which is made again in the
+    /// target instead of being kept twice.
+    retained,
 };
 
 pub const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
@@ -310,6 +314,12 @@ const Placer = struct {
             .link => placer.from.hardLink(entry.path, placer.to, entry.path, placer.io, .{}) catch
                 try copy(placer.io, placer.from, placer.to, entry.path),
             .clone => {},
+            .retained => {
+                const at = std.mem.lastIndexOf(u8, entry.path, "/out/") orelse return error.Corrupt;
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const second = try std.fmt.bufPrint(&buffer, "{s}/{s}/{s}", .{ entry.path[0..at], reuse.folder, &reuse.blobName(entry.path[at + "/out/".len ..]) });
+                try placer.to.hardLink(entry.path, placer.to, second, placer.io, .{});
+            },
         }
         if (!eql(u8, &try hashFile(placer.io, placer.to, entry.path), &entry.hash)) return error.Corrupt;
         if (endsWith(u8, entry.path, ".dylib")) placer.mapProcMacro(entry.path);
@@ -572,7 +582,12 @@ fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []con
             .directory => try to.units.createDirPath(io, path),
             .file => {
                 if (endsWith(u8, path, ".rcgu.o")) continue;
-                if (endsWithAny(path, linked)) {
+                // The outputs under their first name are kept below; a file of the record that is no longer one of
+                // them is left out, and the record then misses.
+                if (startsWith(u8, found.path, reuse.folder ++ "/") and endsWith(u8, found.path, ".zr")) continue;
+                if (retained(io, dir, found.path)) {
+                    try keepFile(arena, io, from, to.units, path, .retained, entries);
+                } else if (endsWithAny(path, linked)) {
                     try to.libraries.createDirPath(io, std.fs.path.dirname(path).?);
                     try keepFile(arena, io, from, to.libraries, path, .link, entries);
                 } else try keepFile(arena, io, from, to.units, path, .clone, entries);
@@ -581,6 +596,16 @@ fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []con
             else => return error.Unsupported,
         }
     }
+}
+
+/// Whether the reuse record holds the output at `path`, relative to the unit, under its second name.
+fn retained(io: std.Io, unit: Dir, path: []const u8) bool {
+    if (!startsWith(u8, path, "out/")) return false;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const second = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ reuse.folder, &reuse.blobName(path["out/".len..]) }) catch return false;
+    const record = unit.statFile(io, second, .{}) catch return false;
+    const output = unit.statFile(io, path, .{}) catch return false;
+    return record.kind == .file and record.inode == output.inode;
 }
 
 fn keepFile(arena: Allocator, io: std.Io, from: Dir, to: Dir, path: []const u8, placing: Placing, entries: *std.ArrayList(Entry)) !void {
