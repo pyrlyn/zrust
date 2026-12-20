@@ -57,6 +57,10 @@ fn frontendTools(init: std.process.Init) ![]const u8 {
     return arena.dupe(u8, &question.final());
 }
 
+pub fn adaptiveLayout(env: *const std.process.Environ.Map) bool {
+    return eql(u8, env.get("ZRUST_REUSE_COMPACT") orelse "", "adaptive");
+}
+
 // Cargo can decide that an entire crate is fresh without running rustc. Give
 // each native installation its own graph, including the host dependencies.
 // A launcher embeds paths, so an identical installation elsewhere must miss.
@@ -66,6 +70,7 @@ fn namespace(init: std.process.Init, bin: []const u8) ![]const u8 {
     hash.toolchain(options.rust_toolchain);
     hash.target(target);
     hash.codegen("zjit-debug");
+    if (adaptiveLayout(init.environ_map)) hash.flag("adaptive-layout-v1");
     for ([_][]const u8{ "zrust-rustc", "zrust-codegen", "zrust-jit", "zrust-jit-ld", "../lib/libzrust_shim.dylib" }) |file| {
         const path = try std.fs.path.resolve(arena, &.{ bin, file });
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited);

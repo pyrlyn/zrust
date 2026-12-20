@@ -439,6 +439,20 @@ notifications, omitting backend audit lines. Incremental sessions are left to ru
 for hits and miss reasons. Cargo can repeat old output for fresh units. Use the live compiler count from
 `mise run bench-reuse` for measurements.
 
+#### Optional layout for small dependents
+
+Set `ZRUST_REUSE_COMPACT=adaptive` to try four codegen units on a strict native debug miss.
+This experiment uses a distinct Cargo target and prepared set. Its extra compiler flag also enters
+the unit key, so crossing the size limit cannot restore an output from the other layout. All
+dependency and source proofs still apply. The default and release behavior are unchanged.
+
+A candidate library needs an incremental argument, at least one metadata dependency and a
+readable Rust root of at most 32 KiB. Explicit unit counts, other external inputs, `OUT_DIR`
+or a root containing `mod`, `include` or `macro` keep the ordinary layout. These are conservative
+byte checks. A comment can disqualify a small crate and generated code can outgrow a short root.
+Use `mise run test-reuse -- --adaptive` for the size boundary and
+`mise run bench-layout -- --help` for the three-way graph comparison.
+
 ## JIT mode (opt-in)
 
 A test build spends a large part of its time linking: one executable per test file, each with its own copy of the

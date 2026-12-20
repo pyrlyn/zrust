@@ -101,6 +101,66 @@ fn transient(name: []const u8) bool {
     return eql(u8, name, "CARGO_MAKEFLAGS") or eql(u8, name, "LIVE") or eql(u8, name, "_");
 }
 
+const compact_arg = "-Ccodegen-units=4";
+const compact_limit = 32 * 1024;
+
+// Source length is a cold-start hint only. It never substitutes for a reuse proof.
+// External modules and generated inputs can hide most of a library behind a tiny root.
+fn compactSource(source: []const u8) bool {
+    if (source.len == 0 or source.len > compact_limit) return false;
+    for ([_][]const u8{ "mod", "include", "macro" }) |marker| {
+        if (std.mem.indexOf(u8, source, marker) != null) return false;
+    }
+    return true;
+}
+
+fn dependentSource(args: []const []const u8) ?[]const u8 {
+    var source: ?[]const u8 = null;
+    var dependent = false;
+    for (args, 0..) |arg, i| {
+        if (cli.isResponseFile(arg) or eql(u8, arg, "--test")) return null;
+        if (eql(u8, arg, "--extern")) {
+            if (i + 1 == args.len or !ends(u8, args[i + 1], ".rmeta")) return null;
+            dependent = true;
+        }
+        if (cli.optionAt(args, i)) |opt| {
+            if (opt.name == .codegen and (cli.namedValue(opt.value, "codegen-units") != null or
+                cli.namedValue(opt.value, "codegen_units") != null)) return null;
+        }
+        if (!starts(u8, arg, "-") and ends(u8, arg, ".rs")) {
+            if (source != null) return null;
+            source = arg;
+        }
+    }
+    return if (dependent) source else null;
+}
+
+fn smallDependent(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) bool {
+    const source = dependentSource(args) orelse return false;
+    const bytes = Dir.cwd().readFileAlloc(io, source, arena, .limited(compact_limit + 1)) catch return false;
+    return compactSource(bytes);
+}
+
+test "the layout hint respects explicit flags, leaves and ambiguous inputs" {
+    const lib = [_][]const u8{ "lib.rs", "--extern", "a=liba.rmeta" };
+    try std.testing.expectEqualStrings("lib.rs", dependentSource(&lib).?);
+    try std.testing.expect(dependentSource(&.{"lib.rs"}) == null);
+    try std.testing.expect(dependentSource(&.{ "lib.rs", "--extern", "d=libd.dylib" }) == null);
+    for ([_][]const u8{ "-Ccodegen-units=3", "--codegen=codegen_units=2", "@more", "other.rs", "--test" }) |extra| {
+        try std.testing.expect(dependentSource(&(lib ++ .{extra})) == null);
+    }
+    try std.testing.expect(dependentSource(&(lib ++ .{ "-C", "codegen_units=5" })) == null);
+    try std.testing.expect(dependentSource(&(lib ++ .{ "--codegen", "codegen-units=6" })) == null);
+}
+
+test "large roots and likely generated or modular inputs keep rustc's layout" {
+    const input: [compact_limit + 1]u8 = @splat(' ');
+    try std.testing.expect(compactSource(input[0..compact_limit]));
+    try std.testing.expect(!compactSource(&input));
+    for ([_][]const u8{ "", "pub mod child;", "include!(path);", "macro_rules! x {}" }) |source|
+        try std.testing.expect(!compactSource(source));
+}
+
 const Unit = struct {
     arena: std.mem.Allocator,
     io: std.Io,
@@ -109,6 +169,7 @@ const Unit = struct {
     name: []const u8,
     parent: Dir,
     binary: bool,
+    compact: bool,
     stem: []const u8,
     flags: Digest,
     environment: Digest,
@@ -152,6 +213,10 @@ const Unit = struct {
         const out = dir orelse return error.NoOutput;
         if (!ends(u8, out, "/out") or std.mem.indexOf(u8, out, "/" ++ cargo.target ++ "/debug/build/") == null)
             return error.Unsupported;
+        const compact = !binary and cargo.adaptiveLayout(env) and env.get("OUT_DIR") == null and
+            incremental.Command.read(args).incremental != null and smallDependent(arena, io, args);
+        // A change in layout must miss even when the original Cargo flags are identical.
+        if (compact) flags.flag(compact_arg);
         const names = try arena.dupe([]const u8, env.keys());
         std.mem.sort([]const u8, names, {}, sets.lessName);
         var environment = cache.Hasher.init();
@@ -165,6 +230,7 @@ const Unit = struct {
             .args = args,
             .name = name,
             .binary = binary,
+            .compact = compact,
             .flags = flags.final(),
             .environment = environment.final(),
             .stem = try std.mem.concat(arena, u8, &.{ name, suffix }),
@@ -380,7 +446,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, argv: []const []con
     } else |err| report(env, u.name, @errorName(err));
 
     // Forward immediately so T52 still pipelines cold misses. A long diagnostic stream only disables recording.
-    var child = std.process.spawn(u.io, .{ .argv = argv, .environ_map = env, .stderr = .pipe }) catch |err| {
+    const command = if (u.compact)
+        try std.mem.concat(u.arena, []const u8, &.{ argv, &.{compact_arg} })
+    else
+        argv;
+    var child = std.process.spawn(u.io, .{ .argv = command, .environ_map = env, .stderr = .pipe }) catch |err| {
         report(env, u.name, @errorName(err));
         return null;
     };

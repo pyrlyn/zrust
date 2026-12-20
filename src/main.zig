@@ -31,6 +31,7 @@ const usage =
     \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
     \\  ZRUST_CARGO_PROFILE        custom profile mapping, e.g. quick=dev or ship=release
     \\  ZRUST_CARGO_SETS=<dir>     where `cargo prepare` keeps its sets and `cargo build` looks for one
+    \\  ZRUST_REUSE_COMPACT=adaptive   try four codegen units in small native debug dependencies
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
     \\

@@ -1,12 +1,18 @@
 """Exercise the installed shim, Cargo's real command lines and the native launcher."""
+import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 
-DRIVER = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/zrust").resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("driver", nargs="?", type=Path, default=Path("zig-out/bin/zrust"))
+parser.add_argument("--adaptive", action="store_true")
+args = parser.parse_args()
+DRIVER = args.driver.resolve()
 
 
 def publication(root, env):
@@ -41,15 +47,21 @@ def workspace(root, env):
         (root / package / "Cargo.toml").write_text(manifest(package, uses))
     low = root / "c0/src/lib.rs"
     mid = root / "c1/src/lib.rs"
+    manifest_path = root / "c0/Cargo.toml"
+    manifest_path.write_text(manifest_path.read_text() + "\n[features]\nextra = []\n")
     low.write_text("""fn hidden() -> u32 { 10 }
 pub fn value() -> u32 { hidden() }
 pub fn generic<T>() -> u32 { 20 }
 #[inline] pub fn inline() -> u32 { 30 }
 pub const NUMBER: u32 = 40;
+pub const fn fixed() -> u32 { 0 }
+#[macro_export] macro_rules! bonus { () => { 0u32 } }
+pub const EXTRA: u32 = cfg!(feature="extra") as u32;
 """)
     mid.write_text("""fn unused_warning() {}
 pub fn answer() -> u64 {
-    c0::value() as u64 + (c0::generic::<u8>() + c0::inline() + c0::NUMBER) as u64
+    let add = c0::fixed() + c0::bonus!() + c0::EXTRA;
+    c0::value() as u64 + (add + c0::generic::<u8>() + c0::inline() + c0::NUMBER) as u64
 }
 """)
     (root / "app/src/main.rs").write_text('fn main() { println!("{}", c1::answer()); }\n')
@@ -94,6 +106,12 @@ pub fn answer() -> u64 {
     ):
         low.write_text(low.read_text().replace(old, new))
         build(scenario, answer, all_units, "DependencyChanged")
+    saved = low.read_text()
+    for name, old, new in (("const fn", "u32 { 0 }", "u32 { 1 }"), ("macro", "0u32", "1u32")):
+        low.write_text(saved.replace(old, new))
+        build(name, 108, all_units, "DependencyChanged")
+    low.write_text(saved)
+    build("original definitions", 107, all_units, "DependencyChanged")
     env["ZRUST_REUSE_INPUT"] = "different"
     low.write_text(low.read_text().replace("12", "13"))
     build("environment", 108, all_units, "EnvironmentChanged")
@@ -130,6 +148,10 @@ pub fn answer() -> u64 {
     low.write_text(low.read_text().replace("18", "19"))
     # New flags give each unit a new directory of Cargo's, where nothing was kept.
     build("flags", 114, all_units, "zrust-reuse c1 NoRecord")
+    mid_manifest = root / "c1/Cargo.toml"
+    original = mid_manifest.read_text()
+    mid_manifest.write_text(original.replace('path = "../c0"', 'path = "../c0", features = ["extra"]'))
+    build("feature on", 115, all_units)
     # A search path a build script prints can hold a native library the archive takes in, and the inputs say nothing
     # of its contents: such a crate is compiled.
     (root / "c1/build.rs").write_text("""fn main() {
@@ -140,10 +162,58 @@ pub fn answer() -> u64 {
 }
 """)
     (root / "c1/native.txt").write_text("1")
-    build("search path", 114, "build_script_build c1 app", "zrust-reuse c1 Unsupported")
+    build("search path", 115, "build_script_build c1 app", "zrust-reuse c1 Unsupported")
     (root / "c1/native.txt").write_text("2")
     # Cargo passes the path on to the program too, which takes the library in as well.
-    build("native input", 114, "c1 app", "zrust-reuse c1 Unsupported")
+    build("native input", 115, "c1 app", "zrust-reuse c1 Unsupported")
+
+
+def layout(root, env):
+    import bench_growth
+    from bench_layout import metadata
+    from bench_lsp import TARGET
+
+    uses = bench_growth.dependencies("deep", 2)
+    bench_growth.generate(root, "deep", 2)
+    live = root / "cgus"
+    env.update(ZRUST_CACHE_VERBOSE=str(live), CARGO_TARGET_DIR=str(root / "target"))
+
+    def build(salt, size, adaptive=True, explicit=None):
+        source = bench_growth.library(1, [0], salt)
+        assert len(source) < size
+        (root / "c1/src/lib.rs").write_text(source.ljust(size))
+        live.write_text("")
+        active = dict(env)
+        if adaptive:
+            active["ZRUST_REUSE_COMPACT"] = "adaptive"
+        if explicit:
+            active["RUSTFLAGS"] = f"-Ccodegen-units={explicit}"
+        result = subprocess.run([DRIVER, "cargo", "build", "-p", "app"], cwd=root, env=active,
+                                capture_output=True, text=True, timeout=90)
+        assert result.returncode == 0, result.stderr
+        units = dict(re.findall(r"^zrust: (\w+): reused \d+ of (\d+) codegen units", live.read_text(), re.M))
+        return int(units["c1"])
+
+    def verify(target, salt):
+        metadata(target, "c1")
+        result = subprocess.check_output([target / TARGET / "debug/app"], text=True)
+        assert result == bench_growth.answer(uses, 1000, "m0", overrides={1: salt}), result
+
+    limit = 32 * 1024
+    ordinary = build(1000, limit, adaptive=False)
+    assert ordinary > 4
+    first, = (root / "target").glob("zrust-*")
+    verify(first, 1000)
+    assert build(1000, limit) == 4
+    second, = set((root / "target").glob("zrust-*")) - {first}
+    verify(second, 1000)
+    assert build(1001, limit + 1) == ordinary
+    verify(second, 1001)
+    assert build(1002, limit) == 4
+    verify(second, 1002)
+    assert build(1003, limit, explicit=8) == 8
+    verify(second, 1003)
+    print("separate targets, layout transitions", ordinary, 4, ordinary, 4, "explicit", 8)
 
 
 if __name__ == "__main__":
@@ -153,4 +223,9 @@ if __name__ == "__main__":
         env.update(CARGO_HOME=str(root / "home"), CARGO_INCREMENTAL="1", CARGO_NET_OFFLINE="true",
                    ZRUST_BACKEND_AUDIT="1", CARGO_TARGET_DIR=str(root / "target"))
         publication(root, env)
-        workspace(root, env)
+        if args.adaptive:
+            env["ZRUST_REUSE_COMPACT"] = "adaptive"
+        workspace(root, env.copy())
+        if args.adaptive:
+            del env["ZRUST_REUSE_COMPACT"]
+            layout(root / "boundary", env)
