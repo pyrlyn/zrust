@@ -19,6 +19,9 @@ CARGO = Path(RUSTC).with_name("cargo")
 ORACLE = FIXTURES / "whitespace.rs"
 FLAGS = [arg for arg in PROFILE if arg.startswith("-C")] + ["-Zinline-mir=no"]
 MODES = ["stock", "interp", "tiered"]
+WARM_MODES = ("warm", "recheck")
+MIR_MODES = ("mir", *WARM_MODES)
+NBSP = 0x00A0
 INPUTS = 0x110000 - 0x800  # Unicode scalar values exclude UTF-16 surrogates.
 
 
@@ -94,9 +97,8 @@ def measure(root, target, mode, scenario, index, package, flags):
         target /= "zrust-mir"
         cmd = [RUNNER, "--trace", f"--manifest-path={root}/Cargo.toml", f"--package={package}", *flags]
     timing = target / "cargo-timings/cargo-timing.html"
-    if mode == "warm":
-        # A hit must leave the report absent. Never reuse the cold launch's timings.
-        timing.unlink(missing_ok=True)
+    # Every Cargo launch must replace the report. A direct rustc run or hit must leave it absent.
+    timing.unlink(missing_ok=True)
 
     # A common parent observes the first result before either mode writes its large answer buffer.
     # Redirect stdout to a file so the child cannot block waiting for a simultaneous pipe drain.
@@ -130,18 +132,24 @@ def measure(root, target, mode, scenario, index, package, flags):
         raise RuntimeError(f"MIR mode produced an archive for {package}")
     row.update(total_ns=end - start, positives=answers.count(1), inputs=len(answers),
                sha256=hashlib.sha256(answers).hexdigest())
-    if mode in ("mir", "warm"):
+    if mode in MIR_MODES:
         trace = dict(events(log))
         done = trace["frontend_done"]
         row.update({k: done[k] for k in ("mir_hit", "mir_stored", "mir_lookup_ns", "mir_store_ns", "root_analyses")})
-        if mode == "warm":
+        if mode in WARM_MODES:
             row.update({k: done[k] for k in
                         ("warm_hit", "warm_stored", "warm_lookup_ns", "warm_store_ns", "cargo_runs", "rustc_rss")})
             if not row["warm_hit"] and not row["warm_stored"]:
                 raise RuntimeError(f"warm entry was not published for {package}: {log}")
-            if row["warm_hit"]:
-                if timing.exists() or row["rustc_rss"] or trace["result"]["children_rss"]:
-                    raise RuntimeError(f"unexpected tool activity on a warm hit for {package}: {log}")
+            if mode == "recheck":
+                row.update(rechecked=done["rechecked"], recheck_ns=done["recheck_ns"])
+            if not row["cargo_runs"]:
+                if timing.exists():
+                    raise RuntimeError(f"unexpected Cargo timing report for {package}: {log}")
+                # Direct checks must execute rustc. A warm hit must spawn no children.
+                compiler = bool(row.get("rechecked"))
+                if bool(row["rustc_rss"]) != compiler or bool(trace["result"]["children_rss"]) != compiler:
+                    raise RuntimeError(f"unexpected child activity for {package}: {log}")
                 row["cargo_units"] = 0
                 return row, answers, log
     # Cargo can start the root as soon as its dependencies' metadata is available.
@@ -149,7 +157,7 @@ def measure(root, target, mode, scenario, index, package, flags):
     row["cargo_units"] = len(data)
     unit, = [u for u in data if u["name"] == package]
     dependencies = [u for u in data if u is not unit]
-    if scenario == "edit" and package != "stdx":
+    if scenario == "edit" and package not in ("stdx", "parser"):
         if [u["name"] for u in dependencies] != ["parser"]:
             raise RuntimeError(f"expected only parser to rebuild before {package}: {data}")
     elif (scenario == "cold") != bool(dependencies):
@@ -161,7 +169,7 @@ def measure(root, target, mode, scenario, index, package, flags):
         last = max(unit["start"] + unit["duration"] for unit in dependencies)
         row["dependencies_ns"] = round((last - first) * 1e9)
     phases, = breakdown(mode, [unit])
-    if mode in ("mir", "warm"):
+    if mode in MIR_MODES:
         # Cargo times the wrapper on every run. A real rustc analysis also
         # reports a separate frontend section inside that interval.
         if (phases["frontend"] != "") != bool(row["root_analyses"]):
@@ -180,10 +188,11 @@ def sample(root, target, mode, scenario, index, package, *, extra=()):
     if mode == "interp":
         flags.append("--no-jit")
     row, answers, log = measure(root, target, mode, scenario, index, package, flags)
-    if row["positives"] != 11 or not answers[0x200e] or answers[0xa0]:
+    edited = scenario in ("edit", "edit_hit")
+    if row["positives"] != 11 + int(edited) or not answers[0x200e] or answers[NBSP] != edited:
         raise RuntimeError(f"invalid {mode} whitespace table")
     if mode != "stock":
-        row.update(trace_metrics("tiered" if mode in ("mir", "warm") else mode, log))
+        row.update(trace_metrics("tiered" if mode in MIR_MODES else mode, log))
     return row, answers
 
 

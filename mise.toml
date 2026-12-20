@@ -239,6 +239,16 @@ description = "Compare stock Rust, checked MIR reuse and launches without Cargo 
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_warm.py"
 
+[tasks.test-mir-recheck]
+description = "Check rustc reanalysis without Cargo after rust-analyzer edits (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_recheck.py --rounds 0"
+
+[tasks.bench-mir-recheck]
+description = "Compare stock Rust, warm MIR and direct rustc rechecks on rust-analyzer"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_recheck.py"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"
