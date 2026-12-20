@@ -42,6 +42,8 @@
 | `mise run bench-mir-cache -- --source PATH --out DIR` | Measure [checked MIR reuse](docs/perf/mir-cache.md) with stock and fresh analysis baselines |
 | `mise run test-mir-warm -- --source PATH` | Verify repeat launches without Cargo or rustc and invalidation on rust-analyzer |
 | `mise run bench-mir-warm -- --source PATH --out DIR` | Measure [repeat launches](docs/perf/mir-warm.md) against stock Rust and checked MIR with Cargo |
+| `mise run test-mir-recheck -- --source PATH` | Check direct rustc runs, dependency invalidation and repeats after rust-analyzer edits |
+| `mise run bench-mir-recheck -- --source PATH --out DIR` | Measure [library edits](docs/perf/mir-recheck.md) against stock Rust and warm MIR |
 | `mise run check-mir-backend` | Existing strict selection, Cargo JIT and linker tests |
 | `mise run bench-mir -- --out DIR` | Measure checked single-file launches after both builds |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |

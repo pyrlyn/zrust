@@ -283,6 +283,10 @@ class Mir(unittest.TestCase):
             ("check", ["--warm"], "usage:"),
             ("check", ["--mir-cache=mir", "--warm", "--warm"], "usage:"),
             ("check", ["--mir-cache=mir", "--warm", flag], "usage:"),
+            ("check", ["--mir-cache=mir", "--recheck"], "usage:"),
+            ("check", ["--warm", "--recheck"], "usage:"),
+            ("check", ["--mir-cache=mir", "--warm", "--recheck", "--recheck"], "usage:"),
+            ("check", ["--mir-cache=mir", "--warm", "--recheck", flag], "usage:"),
             ("check", ["--adapter-cache=cache"], "usage:"),
             ("check", [flag, "--adapter-cache=cache", "--adapter-cache=other"], "usage:"),
             ("check", ["--native=parser::other"], "UnknownNativeImport"),
@@ -655,10 +659,10 @@ class Mir(unittest.TestCase):
         self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
         return log
 
-    def check_warm_path(self, trace, hit, cacheable=True):
+    def check_warm_path(self, trace, hit, cacheable=True, *, rechecked=False):
         front = trace["frontend_done"]
         self.assertEqual((front["warm_hit"], front["warm_stored"], front["cargo_runs"]),
-                         (int(hit), int(cacheable and not hit), int(not hit)), front)
+                         (int(hit), int(cacheable and not hit), int(not (hit or rechecked))), front)
         self.assertGreaterEqual(front["warm_lookup_ns"], 0)
         self.assertGreaterEqual(front["warm_store_ns"], 0)
         if hit:
@@ -666,17 +670,34 @@ class Mir(unittest.TestCase):
             self.assertEqual(front["rustc_rss"], 0)
             self.assertEqual(front["warm_store_ns"], 0)
             self.assertEqual(trace["result"]["children_rss"], 0)
-            if "native_bound" in trace:
-                self.assertEqual(trace["native_bound"]["cache_hit"], 1)
-                self.assertEqual(trace["native_bound"]["build_ns"], 0)
+        if (hit or rechecked) and "native_bound" in trace:
+            self.assertEqual(trace["native_bound"]["cache_hit"], 1)
+            self.assertEqual(trace["native_bound"]["build_ns"], 0)
 
-    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check"):
+    def check_direct_rustc(self, tools):
+        # A compiler query, Cargo scheduling or adapter rebuild would add another invocation.
+        self.assertEqual(len(tools.splitlines()), 1, tools)
+        self.assertTrue(tools.startswith("rustc "), tools)
+        self.assertIn("-Zcodegen-backend=", tools)
+        self.assertIn("-Clinker=/dev/null", tools)
+
+    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check", rechecked=False):
         log.write_text("")
         trace = self.checked_mir(letters, hit or mir_hit, "--warm", *flags, root=root)
-        self.check_warm_path(trace, hit)
+        self.check_warm_path(trace, hit, rechecked=rechecked)
+        if "--recheck" in flags:
+            front = trace["frontend_done"]
+            self.assertEqual(front["rechecked"], int(rechecked), front)
+            if rechecked:
+                self.assertGreater(front["recheck_ns"], 0, front)
+                self.assertGreater(front["rustc_rss"], 0, front)
+            else:
+                self.assertEqual(front["recheck_ns"], 0, front)
         tools = log.read_text()
         if hit:
             self.assertEqual(tools, "")
+        elif rechecked:
+            self.check_direct_rustc(tools)
         else:
             self.assertIn("rustup run ", tools)
             self.assertIn(" cargo rustc ", tools)
@@ -717,6 +738,11 @@ class Mir(unittest.TestCase):
         self.assertIn(b"E0506", run.stderr)
         self.assertFalse(run.stdout or events(run.stderr.decode()))
 
+    def damage_entry(self, directory, ext):
+        entry, = (self.root / directory).glob(f"*.{ext}")
+        payload = entry.read_bytes()
+        entry.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+
     def test_warm_rechecks_native_inputs_and_all_three_entries(self):
         flags = self.transitive_library()
         log = self.observe_tools()
@@ -724,9 +750,7 @@ class Mir(unittest.TestCase):
         self.warm_launch(log, "x", True, *flags)
         for directory, ext in [("mir", "zmw"), ("mir", "zmc"), ("adapters", "zma")]:
             with self.subTest(damaged=ext):
-                entry, = (self.root / directory).glob(f"*.{ext}")
-                payload = entry.read_bytes()
-                entry.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+                self.damage_entry(directory, ext)
                 trace = self.warm_launch(log, "x", False, *flags, mir_hit=ext != "zmc")
                 self.assertEqual(trace["native_bound"]["cache_hit"], int(ext != "zma"))
                 self.warm_launch(log, "x", True, *flags)
@@ -788,6 +812,166 @@ class Mir(unittest.TestCase):
             trace = self.checked_mir("s", hit, "--warm")
             self.check_warm_path(trace, False, cacheable=False)
         self.assertFalse(list((self.root / "mir").glob("*.zmw")))
+
+    def test_recheck_module_edit_runs_rustc_and_promotes_again(self):
+        self.library("mod choice; pub fn check(c: char) -> bool { choice::accept(c) }")
+        module = self.root / "choice.rs"
+        module.write_text("pub fn accept(c: char) -> bool { c == 'a' }")
+        log = self.observe_tools()
+        self.warm_launch(log, "a", False, "--recheck")
+        self.warm_launch(log, "a", True, "--recheck")
+
+        def cargo_files():
+            return {p: p.stat().st_mtime_ns for p in (self.root / "target").rglob("*") if p.is_file()}
+
+        before = cargo_files()
+        self.assertTrue(before)
+        for old, new in [("a", "b"), ("b", "c")]:
+            self.edit_preserving_mtime(module, repr(old), repr(new))
+            for hit in (False, True):
+                trace = self.warm_launch(log, new, hit, "--recheck", "--threshold=1", rechecked=not hit)
+                self.assertEqual(trace["native_return"]["entry"], 2)
+                self.assertEqual(trace["result"]["native_calls"], 0x110000 - 0x800 - 1)
+                self.assertEqual(cargo_files(), before)
+
+    def test_recheck_keeps_last_good_entry_on_error(self):
+        source = "pub fn check(c: char) -> bool { c == 'a' }"
+        lib = self.library(source)
+        log = self.observe_tools()
+        # Enable the race after seeding the cache, without changing the recorded compiler.
+        marker = log.parent / "mutate"
+        proxy = Path(self.env["ZRUST_RUSTC"])
+        proxy.write_text(proxy.read_text().replace("exec ", "") +
+                         f'if test -f {shlex.quote(str(marker))}; then echo >> {shlex.quote(str(lib))}; fi\n')
+        self.warm_launch(log, "a", False, "--recheck")
+
+        def entries():
+            return {p: p.read_bytes() for p in (self.root / "mir").iterdir()}
+
+        before = entries()
+        for body, reason in [
+            ("c", b"E0308"),
+            ("let mut x=c; let r=&x; x='b'; *r == c", b"E0506"),
+            ("c as u32 == 4", b"UnsupportedLocalType"),
+            ("c == 'z'", b"ChangedInputs"),
+        ]:
+            with self.subTest(reason=reason):
+                if reason == b"ChangedInputs":
+                    marker.touch()
+                lib.write_text(source.replace("c == 'a'", body))
+                log.write_text("")
+                run = self.predicate("check", "--mir-cache=mir", "--warm", "--recheck")
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(reason, run.stderr)
+                self.assertFalse(run.stdout or events(run.stderr.decode()))
+                self.check_direct_rustc(log.read_text())
+                self.assertTrue(entries() == before)
+        lib.write_text(source)
+        self.warm_launch(log, "a", True, "--recheck")
+
+    def test_recheck_reuses_adapter_only_with_verified_dependencies(self):
+        flags = ["--recheck", *self.transitive_library()]
+        lib = self.root / "lib.rs"
+        lib.write_text("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) || c == 'a' }")
+        log = self.observe_tools()
+        self.warm_launch(log, "xa", False, *flags)
+        self.edit_preserving_mtime(lib, "'a'", "'b'")
+        edit = self.warm_launch(log, "xb", False, *flags, rechecked=True)
+        self.assertEqual(edit["result"]["dependency_calls"], 0x110000 - 0x800)
+        self.warm_launch(log, "xb", True, *flags)
+        # A simultaneous root edit must not mask missing evidence for any layer.
+        old = "b"
+        for directory, ext, new in [("mir", "zmw", "c"), ("mir", "zmc", "d"), ("adapters", "zma", "e")]:
+            with self.subTest(damaged=ext):
+                self.damage_entry(directory, ext)
+                self.edit_preserving_mtime(lib, repr(old), repr(new))
+                trace = self.warm_launch(log, "x" + new, False, *flags)
+                self.assertEqual(trace["native_bound"]["cache_hit"], int(ext != "zma"))
+                old = new
+        self.edit_preserving_mtime(self.root / "parser/leaf/lib.rs", "'x'", "'y'")
+        self.edit_preserving_mtime(lib, "'e'", "'f'")
+        changed = self.warm_launch(log, "yf", False, *flags)
+        self.assertEqual(changed["native_bound"]["cache_hit"], 0)
+        self.warm_launch(log, "yf", True, *flags)
+
+    def test_recheck_requires_dependency_source_evidence(self):
+        flags = ["--recheck", *self.transitive_library()]
+        log = self.observe_tools()
+        self.warm_launch(log, "x", False, *flags)
+        # The rlib can remain intact when the checksums for its sources disappear.
+        dep_info, = (self.root / "target").rglob("leaf-*.d")
+        dep_info.unlink()
+        (self.root / "lib.rs").write_text(
+            "pub fn check(c: char) -> bool { c == 'y' || parser::is_rust_whitespace(c) }")
+        log.write_text("")
+        trace = self.checked_mir("xy", False, "--warm", *flags)
+        self.assertIn(" cargo rustc ", log.read_text())
+        self.assertEqual(trace["frontend_done"]["rechecked"], 0)
+
+    def test_recheck_rejects_other_changes_alongside_source_edits(self):
+        lib = self.library("""
+            #![allow(unexpected_cfgs)]
+            const EXTRA: char = include!("extra.inc");
+            const CFG: char = if cfg!(flip) { 'f' } else { 'g' };
+            const FEATURE: char = if cfg!(feature = "enable") { 'h' } else { 'i' };
+            pub fn check(c: char) -> bool { c == 'a' || c == EXTRA || c == CFG || c == FEATURE }
+        """)
+        extra = self.root / "extra.inc"
+        extra.write_text("'x'")
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text() + "[features]\nenable=[]\n")
+        log = self.observe_tools()
+        self.warm_launch(log, "axgi", False, "--recheck")
+        self.edit_preserving_mtime(extra, "'x'", "'y'")
+        self.edit_preserving_mtime(lib, "'a'", "'b'")
+        self.warm_launch(log, "bygi", False, "--recheck")
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\nrustflags = ["--cfg=flip"]\n')
+        self.edit_preserving_mtime(lib, "'b'", "'c'")
+        self.warm_launch(log, "cyfi", False, "--recheck")
+        manifest.write_text(manifest.read_text() + 'default=["enable"]\n')
+        self.edit_preserving_mtime(lib, "'c'", "'d'")
+        self.warm_launch(log, "dyfh", False, "--recheck")
+        secret = "private-recheck-test-value"
+        self.env["MIR_RECHECK_SECRET"] = secret
+        self.edit_preserving_mtime(lib, "'d'", "'e'")
+        self.warm_launch(log, "eyfh", False, "--recheck")
+        self.warm_launch(log, "eyfh", True, "--recheck")
+        for p in (self.root / "mir").iterdir():
+            self.assertFalse(secret.encode() in p.read_bytes(), p)
+
+    def test_recheck_bypasses_unexpected_compiler_sysroot(self):
+        self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        log = self.observe_tools()
+        proxy = Path(self.env["ZRUST_RUSTC"])
+        other = log.parent / "other-toolchain"
+        other.symlink_to(Path(RUSTC).parent.parent, target_is_directory=True)
+        # Model a proxy resolving a different sysroot outside rustup run.
+        query = ('if test "$#" = 4 && test "$2" = "--print=sysroot"; then\n'
+                 f'  echo {shlex.quote(str(other))}\n  {shlex.quote(RUSTC)} "$@" | tail -n +2\n  exit 0\nfi\n')
+        proxy.write_text(proxy.read_text().replace("exec ", query + "exec "))
+        trace = self.checked_mir("a", False, "--warm", "--recheck")
+        self.check_warm_path(trace, False, cacheable=False)
+        self.assertFalse(list((self.root / "mir").glob("*.zmw")))
+
+    def test_recheck_new_cargo_env_read_never_uses_the_parent_value(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        log = self.observe_tools()
+        self.warm_launch(log, "a", False, "--recheck")
+        lib.write_text("""
+            const EXPECTED: char = match option_env!("CARGO_PKG_NAME") {
+                Some(name) if name.as_bytes()[0] == b'p' => 'x',
+                _ => 'y',
+            };
+            pub fn check(c: char) -> bool { c == EXPECTED }
+        """)
+        log.write_text("")
+        run = self.predicate("check", "--mir-cache=mir", "--warm", "--recheck")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"ChangedInputs", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+        self.check_direct_rustc(log.read_text())
 
     def test_stale_dependency_stops_before_binding(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",

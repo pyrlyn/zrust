@@ -122,14 +122,22 @@ fn rustupPath(arena: Allocator, io: std.Io, env: *const Env) !Bytes {
     return error.InvalidAdapterToolchain;
 }
 
+pub fn rustupHome(arena: Allocator, env: *const Env) !Bytes {
+    return env.get("RUSTUP_HOME") orelse try Path.join(arena, &.{ env.get("HOME") orelse return error.InvalidAdapterToolchain, ".rustup" });
+}
+
 // The ordinary adapter path has already queried the active developer tools
 // and started Cargo. Only the warm receipt needs evidence for skipping both.
 pub fn tools(arena: Allocator, io: std.Io, env: *const Env, queries: Queries) !cache.Fingerprint {
     var hash = cache.Hasher.init();
     for ([_]Bytes{ "PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS" }) |key|
         hash.env(key, env.get(key));
-    const home = env.get("RUSTUP_HOME") orelse try Path.join(arena, &.{ env.get("HOME") orelse return error.InvalidAdapterToolchain, ".rustup" });
+    const home = try rustupHome(arena, env);
     const root = try Path.join(arena, &.{ home, "toolchains", toolchain ++ "-" ++ target });
+    // A rustup proxy in the caller may select a different toolchain from
+    // Cargo. Its probe cannot vouch for the compiler used by the wrapper.
+    var lines = std.mem.splitScalar(u8, queries.compiler, '\n');
+    if (!std.mem.eql(u8, root, lines.first())) return error.InvalidAdapterToolchain;
     const cargo = try Path.join(arena, &.{ root, "bin/cargo" });
     const settings = try Path.join(arena, &.{ home, "settings.toml" });
     const rustup = try rustupPath(arena, io, env);

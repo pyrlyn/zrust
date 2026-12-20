@@ -1,10 +1,9 @@
 """Compare uncached and cached native imports. Zero rounds checks a full cold, hit, edit and hit cycle."""
 import bench_mir_native as native
-from bench_mir_parser import benchmark
+from bench_mir_parser import MIR_MODES, NBSP, benchmark
 from mir_common import ROOT
 
 MODES = ["stock", "native", "cached"]
-NBSP = 0x00A0
 
 
 def edit(source, before, after):
@@ -21,15 +20,26 @@ def edit(source, before, after):
             source.write_text(original)
 
 
-def scenarios(root, package):
+def scenarios(root, package, *, edit_parser=False):
     yield "cold"
     yield "prepared"
-    if package == native.PROBE:
-        # Only the private archive changes. Keep the caller and dependency paths
-        # fixed so a path-only cache would return stale code.
+    if package == native.PROBE or (package == "parser" and edit_parser):
+        # The same edit changes a native dependency for the probe and a local
+        # leaf for the direct parser run. Keep every artifact path fixed.
         source = root / "crates/parser/src/frontmatter.rs"
         arm = r"| '\u{0085}'"
         yield from edit(source, arm, rf"| '\u{{{NBSP:04X}}}' {arm}")
+
+
+def check_edit(target, package, scenario, answers):
+    # Require exactly the intended bit to change, independently of both runners.
+    baseline = target / "original.bin"
+    if scenario == "cold":
+        baseline.write_bytes(answers)
+    expected = bytearray(baseline.read_bytes())
+    expected[NBSP] = int((package == native.PROBE) != (scenario in ("edit", "edit_hit")))
+    if answers != expected:
+        raise RuntimeError(f"stock {package} edit must only change U+00A0")
 
 
 def entry_stats(cache, extension, expected):
@@ -42,20 +52,13 @@ def entry_stats(cache, extension, expected):
 def sample(root, target, mode, scenario, index, package, *, extra=()):
     edited = scenario in ("edit", "edit_hit")
     dependency_edit = package == native.PROBE and edited
-    cached = mode in ("cached", "mir", "warm")
+    cached = mode == "cached" or mode in MIR_MODES
     cache = target.parent / f"{mode}-adapter-cache"
     flags = [f"--adapter-cache={cache}"] if cached else []
     row, answers = native.sample(root, target, mode, scenario, index, package, extra=[*flags, *extra], edited=edited)
     if mode == "stock":
-        # Require exactly the intended bit to change, independently of both runners.
-        baseline = target / "original.bin"
-        if scenario == "cold":
-            baseline.write_bytes(answers)
-        expected = bytearray(baseline.read_bytes())
-        expected[NBSP] = int((package == native.PROBE) != edited)
-        if answers != expected:
-            raise RuntimeError(f"stock {package} edit must only change U+00A0")
-    if mode != "stock":
+        check_edit(target, package, scenario, answers)
+    else:
         # Changing the root alone preserves the adapter's import contract.
         hit = cached and scenario != "cold" and not (package == native.PROBE and scenario == "edit")
         if (row["cache_hit"] != hit or row["cache_stored"] != (cached and not hit) or
