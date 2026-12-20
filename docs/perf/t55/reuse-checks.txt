@@ -2,6 +2,7 @@
 second write failed before Cargo notification
 prepare 100 rustc c0 c1 app
 body 101 rustc c0 zrust-reuse app hit
+no-op 101 rustc
 prepared body 102 rustc c0 app zrust-reuse c1 hit
 incremental 103 rustc c1 app SourceChanged
 API 104 rustc c0 c1 app DependencyChanged
@@ -9,10 +10,12 @@ generic 105 rustc c0 c1 app DependencyChanged
 inline 106 rustc c0 c1 app DependencyChanged
 constant 107 rustc c0 c1 app DependencyChanged
 environment 108 rustc c0 c1 app EnvironmentChanged
-instantiate 108 rustc c0 c1 app
+instantiate 108 rustc c0 c1 app DependencyChanged
 T52 109 rustc c0 c1 app DependencyChanged
 damaged 110 rustc c0 c1 DamagedOutput
 tool 111 rustc c0 c1 app EnvironmentChanged
 retry 112 rustc c0 zrust-reuse c1 hit
 moved lines 113 rustc c0 c1 app DependencyChanged
-flags 114 rustc c0 c1 app
+flags 114 rustc c0 c1 app zrust-reuse c1 NoRecord
+search path 114 rustc build_script_build c1 app zrust-reuse c1 Unsupported
+native input 114 rustc c1 app zrust-reuse c1 Unsupported

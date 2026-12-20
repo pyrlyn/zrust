@@ -70,16 +70,43 @@ record and succeeds on retry. For the T52 case the test checks that the interfac
 differ, and the dependent and program both compile again. It also checks the warning on restored builds and an
 incremental edit of the restored library.
 
+## A chain of 200 crates
+
+Each crate uses the one below it, so an edit at the bottom used to recompile all 200. A is
+[#117](https://github.com/pyrlyn/zrust/pull/117) at `4a4e83f2e6fbc54f618742d91cad82904a844d0e`, as above. Seconds
+through the first checked answer, p50 / p95. Every answer matched, and all five LLVM counters were zero in every row.
+
+| Deep 200 + app | A | After #118 (`6c6b6d4`), 5 rounds | After the fixes (`87b4ce8`), 3 rounds | rustc A → fixes |
+| --- | ---: | ---: | ---: | ---: |
+| Body in place | 20.20 / 24.02 | 4.36 / 25.93 | 3.51 / 3.56 | 201 → 1 |
+| Body, empty target with set | 26.82 / 27.11 | 5.38 / 14.79 | 3.53 / 4.24 | 201 → 2 |
+| API in place | 19.97 / 24.13 | 62.49 / 215.83 | 20.54 / 22.49 | 201 → 201 |
+| API, empty target with set | 24.83 / 26.13 | 66.67 / 76.23 | 27.14 / 27.25 | 201 → 201 |
+| Sources only | 26.37 / 31.47 | 39.44 / 83.30 | 25.59 / 27.00 | 201 → 201 |
+
+The A column is from the run of the fixes; the run after #118 had its own A rows, with medians of 27.7 to 43.4 s, at
+load 13 to 61 against 12.6 to 37.6. Only rows of one run compare.
+
+After #118 an API edit took three times as long: every crate first waited for the whole compilation of the one below,
+before it learned that its dependency had changed, and the chain lost the pipelining of metadata. Since `950cc8d` the
+crate hashes below are compared first, without a lock. The API edit in place is now as fast as A; with a prepared set
+it is still 2.3 s slower, which is the remaining cost of the store. The prepared set holds 332,413,567 logical bytes.
+[Rows after the fixes](reuse-200.csv), [summary](reuse-200-summary.csv) and [rows after #118](reuse-200-before-fix.csv).
+
+```sh
+mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab200b --shape deep:200 --rounds 3
+```
+
 ## Outstanding work
 
 Free disk space on the shared machine fell from 6.4 to 4.0 GiB during this run. The
 [earlier rust-analyzer results](../t52/results.md) alone use about 3 GB for one target and 1 GB for one prepared
-set. The larger series were deferred. The following commands are unrun. The rust-analyzer mode uses the pinned
+set. The larger series were deferred. The following commands are unrun, and the wide 50 rows above are from before
+`950cc8d`. The rust-analyzer mode uses the pinned
 `ab4c80c6aaef780c7f046b53bf5ecb54be4715ea` checkout and the existing editor probe. The private variance edit
 preserves behaviour, so a valid LSP answer alone cannot distinguish it from the unedited implementation.
 
 ```sh
 mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab800 --shape wide:800 --rounds 10
-mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab200 --shape deep:200 --rounds 10
 mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab-ra --checkout "$RA" --rounds 10
 ```
