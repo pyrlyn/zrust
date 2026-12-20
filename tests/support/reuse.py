@@ -168,6 +168,50 @@ pub fn answer() -> u64 {
     build("native input", 115, "c1 app", "zrust-reuse c1 Unsupported")
 
 
+def archives(root, env):
+    """A launcher must check every archive even when its interface is unchanged."""
+    import bench_growth
+    from bench_layout import metadata
+    from bench_lsp import TARGET
+    from bench_reuse import counter
+
+    bench_growth.generate(root, "wide", 12)
+    uses = bench_growth.dependencies("wide", 12)
+    live = root / "live"
+    real = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
+    env.update(CARGO_TARGET_DIR=str(root / "target"), ZRUST_RUSTC=str(counter(root, real)),
+               ZRUST_REUSE_VERBOSE="1")
+
+    def build(salt, runs, reason):
+        live.write_text("")
+        (root / "c0/src/lib.rs").write_text(bench_growth.library(0, [], salt))
+        built = subprocess.run([DRIVER, "cargo", "build", "-p", "app"], cwd=root, env=env,
+                               capture_output=True, text=True, timeout=90)
+        actual = live.read_text().splitlines()
+        assert built.returncode == 0 and f"zrust-reuse app {reason}" in built.stderr, built.stderr
+        assert sorted(actual) == sorted(runs), (actual, built.stderr)
+        target, = (root / "target").glob("zrust-*")
+        answer = subprocess.check_output([target / TARGET / "debug/app"], text=True)
+        assert answer == bench_growth.answer(uses, salt, "m0"), answer
+        for name in ("c0", "c1", "c11"):
+            metadata(target, name)
+        print("launcher", salt, reason, len(actual), "compilations", flush=True)
+        return target
+
+    build(1000, [f"c{i}" for i in range(12)] + ["app"], "NoRecord")
+    target = build(1001, ["c0"], "hit")
+    # c1 is fresh on a c0 edit. Change just an ar timestamp, leaving a readable
+    # archive with the same metadata and length, without modifying its saved link.
+    path, = target.glob("aarch*/debug/build/c1/*/out/libc1-*.rlib")
+    data = path.read_bytes()
+    assert data.startswith(b"!<arch>\n")
+    path.unlink()
+    path.write_bytes(data[:24] + (b"1" if data[24:25] != b"1" else b"2") + data[25:])
+    build(1002, ["c0", "app"], "ArchiveMismatch")
+    path.write_bytes(data)
+    build(1003, ["c0"], "hit")
+
+
 def layout(root, env):
     import bench_growth
     from bench_layout import metadata
@@ -226,6 +270,7 @@ if __name__ == "__main__":
         if args.adaptive:
             env["ZRUST_REUSE_COMPACT"] = "adaptive"
         workspace(root, env.copy())
+        archives(root / "archives", env.copy())
         if args.adaptive:
             del env["ZRUST_REUSE_COMPACT"]
             layout(root / "boundary", env)

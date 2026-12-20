@@ -22,7 +22,35 @@ const ar = @import("jit/macho.zig");
 const launcher_head = @import("jit_main.zig").launcher_head;
 const metadata_magic = "rust\x00\x00\x00\x0c";
 const Header = struct { flags: Digest, environment: Digest, interfaces: Digest, dependencies: Digest, messages: Digest };
-const Proof = struct { metadata: Digest, generics: Digest, archive: Digest, dependencies: Digest };
+const Proof = struct {
+    metadata: Digest,
+    generics: Digest,
+    archive: Digest,
+    dependencies: Digest,
+
+    fn outputHash(proof: Proof, base: []const u8, path: []const u8) ?Digest {
+        if (!starts(u8, path, base)) return null;
+        const ext = path[base.len..];
+        if (eql(u8, ext, ".rmeta")) return proof.metadata;
+        if (eql(u8, ext, ".zrgenerics")) return proof.generics;
+        if (eql(u8, ext, ".rlib")) return proof.archive;
+        return null;
+    }
+};
+
+test "only the exact library outputs can use proof digests" {
+    const proof = Proof{
+        .metadata = cache.contentsHash("meta"),
+        .generics = cache.contentsHash("generics"),
+        .archive = cache.contentsHash("archive"),
+        .dependencies = cache.contentsHash("deps"),
+    };
+    try std.testing.expectEqual(proof.archive, proof.outputHash("liba", "liba.rlib").?);
+    try std.testing.expectEqual(proof.metadata, proof.outputHash("liba", "liba.rmeta").?);
+    try std.testing.expectEqual(proof.generics, proof.outputHash("liba", "liba.zrgenerics").?);
+    for ([_][]const u8{ "liba-other.rlib", "liba.rlib.o", "sub/liba.rmeta", "liba.d" }) |path|
+        try std.testing.expect(proof.outputHash("liba", path) == null);
+}
 
 /// The name in the record's folder of the output at `path` in out/. Prepared sets keep one copy of the two.
 pub const BlobName = [cache.fingerprint_len * 2 + ".zr".len]u8;
@@ -242,63 +270,192 @@ const Unit = struct {
         return dir.readFileAlloc(u.io, path, u.arena, .limited(limit));
     }
 
-    /// The crate hashes of the crates below, which are in their metadata once Cargo hears of it. Unlike
-    /// `dependencies` this takes no lock: a crate above a changed one starts compiling at once, without waiting for
-    /// the code of the one below.
-    fn interfaces(u: Unit) !Digest {
+    fn externPath(args: []const []const u8, i: usize) ![]const u8 {
+        if (i + 1 >= args.len) return error.UnknownExtern;
+        const value = args[i + 1];
+        return value[(std.mem.indexOfScalar(u8, value, '=') orelse return error.UnknownExtern) + 1 ..];
+    }
+
+    // This is only a fast rejection before the producer finishes. A hit still
+    // checks the complete metadata, generic list and proof under its lock.
+    fn interfaces(u: Unit, batch: *Archives) !Digest {
+        batch.start(u, .header);
+        try batch.finish(u, .header);
+        var n: usize = 0;
         var key = cache.Hasher.init();
         for (u.args, 0..) |arg, i| {
             if (!eql(u8, arg, "--extern")) continue;
-            const value = u.args[i + 1];
-            const path = value[(std.mem.indexOfScalar(u8, value, '=') orelse return error.UnknownExtern) + 1 ..];
+            const path = try externPath(u.args, i);
             key.flag(path);
             if (ends(u8, path, ".dylib")) {
                 key.external(path, try sets.hashFile(u.io, .cwd(), path));
                 continue;
             }
-            if (!ends(u8, path, ".rmeta") and !ends(u8, path, ".rlib")) return error.UnknownExtern;
-            const out = std.fs.path.dirname(path) orelse return error.UnknownExtern;
-            const meta = try u.read(.cwd(), try std.fmt.allocPrint(u.arena, "{s}/{s}.rmeta", .{ out, std.fs.path.stem(path) }));
-            if (meta.len < 40) return error.MetadataMismatch;
-            key.flag(meta[24..40]);
+            const hash = if (batch.jobs.len == 0) try u.interfaceHash(path) else try batch.jobs[batch.order[n]].header;
+            key.flag(&hash);
+            n += 1;
         }
         return key.final();
     }
 
-    fn dependencies(u: Unit) !Digest {
+    fn interfaceHash(u: Unit, path: []const u8) ![16]u8 {
+        const meta = if (ends(u8, path, ".rmeta")) path else if (ends(u8, path, ".rlib"))
+            try std.mem.concat(u.arena, u8, &.{ path[0 .. path.len - ".rlib".len], ".rmeta" })
+        else
+            return error.UnknownExtern;
+        const file = try Dir.cwd().openFile(u.io, meta, .{});
+        defer file.close(u.io);
+        var header: [40]u8 = undefined;
+        if (try file.readPositionalAll(u.io, &header, 0) != header.len or !starts(u8, &header, metadata_magic))
+            return error.MetadataMismatch;
+        return header[24..40].*;
+    }
+
+    const Checked = struct {
+        lock: File,
+        hash: [16]u8,
+        generics: Digest,
+        dependencies: Digest,
+    };
+
+    fn checkLibrary(u: Unit, path: []const u8) !Checked {
+        if (!ends(u8, path, ".rmeta") and !ends(u8, path, ".rlib")) return error.UnknownExtern;
+        const out = std.fs.path.dirname(path) orelse return error.UnknownExtern;
+        if (!ends(u8, out, "/out")) return error.UnknownExtern;
+        var parent = try Dir.cwd().openDir(u.io, std.fs.path.dirname(out).?, .{});
+        defer parent.close(u.io);
+        // Metadata can arrive before T52 or even before a late compilation failure.
+        const lock = try parent.openFile(u.io, lock_name, .{ .lock = .shared });
+        errdefer lock.close(u.io);
+        const data = try u.read(parent, "out/" ++ proof_name);
+        if (data.len != @sizeOf(Proof) + 32 or !same(cache.contentsHash(data[32..]), data[0..32].*)) return error.BadProof;
+        const proof = std.mem.bytesToValue(Proof, data[32..]);
+        const base = std.fs.path.stem(path);
+        const meta = try u.read(parent, try std.fmt.allocPrint(u.arena, "out/{s}.rmeta", .{base}));
+        if (!same(cache.contentsHash(meta), proof.metadata) or meta.len < 40 or !starts(u8, meta, metadata_magic))
+            return error.MetadataMismatch;
+        const list = try u.read(parent, try std.fmt.allocPrint(u.arena, "out/{s}.zrgenerics", .{base}));
+        if (!ends(u8, list, list_version) or !same(cache.contentsHash(list), proof.generics)) return error.GenericListMismatch;
+        if (ends(u8, path, ".rlib") and !same(try sets.hashFile(u.io, .cwd(), path), proof.archive)) return error.ArchiveMismatch;
+        return .{ .lock = lock, .hash = meta[24..40].*, .generics = proof.generics, .dependencies = proof.dependencies };
+    }
+
+    // Only a launcher has all its archives ready at invocation. Keep their
+    // producer locks through publication, even if a worker beats rustc to exit.
+    const Archives = struct {
+        const Phase = enum { header, full };
+        const Job = struct {
+            path: []const u8,
+            header: anyerror![16]u8 = error.Unchecked,
+            result: anyerror!Checked = error.Unchecked,
+        };
+        jobs: []Job = &.{},
+        order: []const usize = &.{},
+        next: std.atomic.Value(usize) = .init(0),
+        group: std.Io.Group = .init,
+
+        fn plan(u: Unit) Archives {
+            if (!u.binary) return .{};
+            return forArgs(u.arena, u.args);
+        }
+
+        fn forArgs(arena: std.mem.Allocator, args: []const []const u8) Archives {
+            var jobs: std.ArrayList(Job) = .empty;
+            var order: std.ArrayList(usize) = .empty;
+            var by_stem: std.StringHashMapUnmanaged(usize) = .empty;
+            for (args, 0..) |arg, i| {
+                if (!eql(u8, arg, "--extern")) continue;
+                const path = externPath(args, i) catch return .{};
+                const archive = ends(u8, path, ".rlib");
+                if (!archive and !ends(u8, path, ".rmeta")) return .{};
+                // Cargo passes both names. The archive check also verifies
+                // its sibling metadata. Never coalesce across directories.
+                const stem = path[0 .. path.len - std.fs.path.extension(path).len];
+                const entry = by_stem.getOrPut(arena, stem) catch return .{};
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = jobs.items.len;
+                    jobs.append(arena, .{ .path = path }) catch return .{};
+                } else if (archive) jobs.items[entry.value_ptr.*].path = path;
+                order.append(arena, entry.value_ptr.*) catch return .{};
+            }
+            if (jobs.items.len < 8) return .{};
+            // Leave descriptors for the workers and pipes, or check serially.
+            if (@import("builtin").os.tag == .macos) {
+                const files = std.posix.getrlimit(.NOFILE) catch return .{};
+                if (jobs.items.len + 64 > files.cur) return .{};
+            }
+            return .{ .jobs = jobs.items, .order = order.items };
+        }
+
+        fn start(batch: *Archives, u: Unit, phase: Phase) void {
+            if (batch.jobs.len == 0) return;
+            batch.next.store(0, .monotonic);
+            // Never block the thread that drains the child's stderr. If the
+            // runtime has no worker available, finish on the caller at join.
+            for (0..@min(8, std.Thread.getCpuCount() catch 1)) |_|
+                batch.group.concurrent(u.io, work, .{ batch, u, phase }) catch break;
+        }
+
+        fn finish(batch: *Archives, u: Unit, phase: Phase) !void {
+            if (batch.jobs.len == 0) return;
+            batch.work(u, phase);
+            try batch.group.await(u.io);
+        }
+
+        fn work(batch: *Archives, unit: Unit, phase: Phase) void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            var u = unit;
+            u.arena = scratch.allocator();
+            while (true) {
+                const index = batch.next.fetchAdd(1, .monotonic);
+                if (index >= batch.jobs.len) return;
+                const job = &batch.jobs[index];
+                switch (phase) {
+                    .header => job.header = u.interfaceHash(job.path),
+                    .full => job.result = u.checkLibrary(job.path),
+                }
+                _ = scratch.reset(.retain_capacity);
+            }
+        }
+
+        fn close(batch: *Archives, io: std.Io) void {
+            batch.group.cancel(io);
+            for (batch.jobs) |job| {
+                const result = job.result catch continue;
+                result.lock.close(io);
+            }
+        }
+    };
+
+    const Keys = struct { interfaces: Digest, dependencies: Digest };
+
+    fn dependencies(u: Unit, batch: *Archives) !Keys {
+        try batch.finish(u, .full);
+        // Fold in rustc argument order, independent of worker completion order.
+        var early = cache.Hasher.init();
         var key = cache.Hasher.init();
+        var n: usize = 0;
         for (u.args, 0..) |arg, i| {
             if (!eql(u8, arg, "--extern")) continue;
-            const value = u.args[i + 1];
-            const path = value[(std.mem.indexOfScalar(u8, value, '=') orelse return error.UnknownExtern) + 1 ..];
+            const path = try externPath(u.args, i);
+            early.flag(path);
             if (ends(u8, path, ".dylib")) {
-                key.external(path, try sets.hashFile(u.io, .cwd(), path));
+                const hash = try sets.hashFile(u.io, .cwd(), path);
+                early.external(path, hash);
+                key.external(path, hash);
                 continue;
             }
-            if (!ends(u8, path, ".rmeta") and !ends(u8, path, ".rlib")) return error.UnknownExtern;
-            const out = std.fs.path.dirname(path) orelse return error.UnknownExtern;
-            if (!ends(u8, out, "/out")) return error.UnknownExtern;
-            var parent = try Dir.cwd().openDir(u.io, std.fs.path.dirname(out).?, .{});
-            defer parent.close(u.io);
-            // The metadata notification can arrive before T52 or even before a late compilation failure.
-            const lock = try parent.openFile(u.io, lock_name, .{ .lock = .shared });
-            defer lock.close(u.io);
-            const data = try u.read(parent, "out/" ++ proof_name);
-            if (data.len != @sizeOf(Proof) + 32 or !same(cache.contentsHash(data[32..]), data[0..32].*)) return error.BadProof;
-            const proof = std.mem.bytesToValue(Proof, data[32..]);
-            const base = std.fs.path.stem(path);
-            const meta = try u.read(parent, try std.fmt.allocPrint(u.arena, "out/{s}.rmeta", .{base}));
-            if (!same(cache.contentsHash(meta), proof.metadata) or meta.len < 40 or !starts(u8, meta, "rust\x00\x00\x00\x0c"))
-                return error.MetadataMismatch;
-            const list = try u.read(parent, try std.fmt.allocPrint(u.arena, "out/{s}.zrgenerics", .{base}));
-            if (!ends(u8, list, list_version) or !same(cache.contentsHash(list), proof.generics)) return error.GenericListMismatch;
-            if (ends(u8, path, ".rlib") and !same(try sets.hashFile(u.io, .cwd(), path), proof.archive)) return error.ArchiveMismatch;
+            const checked = if (batch.jobs.len == 0) try u.checkLibrary(path) else try batch.jobs[batch.order[n]].result;
+            defer if (batch.jobs.len == 0) checked.lock.close(u.io);
+            n += 1;
+            early.flag(&checked.hash);
             // A grandchild can use a generic instantiated by a transitive dependency.
-            key.flag(meta[24..40]);
-            key.external(path, proof.generics);
-            key.external(path, proof.dependencies);
+            key.flag(&checked.hash);
+            key.external(path, checked.generics);
+            key.external(path, checked.dependencies);
         }
-        return key.final();
+        return .{ .interfaces = early.final(), .dependencies = key.final() };
     }
 
     // Check the hashes rustc actually read. Rehashing only after compilation could bless a concurrent source edit.
@@ -331,7 +488,7 @@ const Unit = struct {
 
     /// The crates above take the crate hash from the `.rmeta` and the code from the `.rlib`, so both must come from
     /// one publication of the hash.
-    fn checkArchive(u: Unit, out: Dir, base: []const u8) !void {
+    fn checkArchive(u: Unit, out: Dir, base: []const u8, deps: Digest) !Proof {
         const meta = try u.read(out, try std.mem.concat(u.arena, u8, &.{ base, ".rmeta" }));
         if (meta.len < 40 or !starts(u8, meta, metadata_magic)) return error.MetadataMismatch;
         const file = try out.openFile(u.io, try std.mem.concat(u.arena, u8, &.{ base, ".rlib" }), .{});
@@ -341,27 +498,27 @@ const Unit = struct {
         const bytes = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
         defer std.posix.munmap(bytes);
         if (!eql(u8, &try embeddedHash(bytes), meta[24..40])) return error.ArchiveMismatch;
+        const list = try u.read(out, try std.mem.concat(u.arena, u8, &.{ base, ".zrgenerics" }));
+        if (!ends(u8, list, list_version)) return error.GenericListMismatch;
+        return .{
+            .metadata = cache.contentsHash(meta),
+            .archive = cache.contentsHash(bytes),
+            .generics = cache.contentsHash(list),
+            .dependencies = deps,
+        };
     }
 
-    fn save(u: Unit, messages: []const u8) !void {
-        const deps = try u.dependencies();
+    fn save(u: Unit, messages: []const u8, batch: *Archives) !void {
+        const keys = try u.dependencies(batch);
         var out = try u.parent.openDir(u.io, "out", .{ .iterate = true });
         defer out.close(u.io);
         const dep = try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem});
         try u.checkSources(try u.read(out, dep));
         // A launcher loads the libraries below when the program starts. A linked program would keep their old code.
         if (u.binary and !starts(u8, u.read(out, u.stem) catch "", launcher_head)) return error.NotLauncher;
-        if (!u.binary) {
-            const base = try std.fmt.allocPrint(u.arena, "lib{s}", .{u.stem});
-            const list = try u.read(out, try std.mem.concat(u.arena, u8, &.{ base, ".zrgenerics" }));
-            if (!ends(u8, list, list_version)) return error.GenericListMismatch;
-            try u.checkArchive(out, base);
-            const proof = Proof{
-                .metadata = try sets.hashFile(u.io, out, try std.mem.concat(u.arena, u8, &.{ base, ".rmeta" })),
-                .generics = cache.contentsHash(list),
-                .archive = try sets.hashFile(u.io, out, try std.mem.concat(u.arena, u8, &.{ base, ".rlib" })),
-                .dependencies = deps,
-            };
+        const base = try std.fmt.allocPrint(u.arena, "lib{s}", .{u.stem});
+        const library = if (u.binary) null else try u.checkArchive(out, base, keys.dependencies);
+        if (library) |proof| {
             const bytes = std.mem.toBytes(proof);
             try out.writeFile(u.io, .{ .sub_path = proof_name, .data = &(cache.contentsHash(&bytes) ++ bytes) });
         }
@@ -378,14 +535,22 @@ const Unit = struct {
             const path = try u.arena.dupe(u8, item.path);
             const blob = blobName(path);
             try out.hardLink(path, store, &blob, u.io, .{});
-            try entries.append(u.arena, .{ .path = path, .placing = .link, .size = (try out.statFile(u.io, path, .{})).size, .hash = try sets.hashFile(u.io, store, &blob) });
+            // The manifest must describe exactly the bytes used for the proof.
+            // A later change to either name of the hard link fails the restore.
+            const hash = if (library) |proof| proof.outputHash(base, path) else null;
+            try entries.append(u.arena, .{
+                .path = path,
+                .placing = .link,
+                .size = (try out.statFile(u.io, path, .{})).size,
+                .hash = hash orelse try sets.hashFile(u.io, store, &blob),
+            });
         }
         try store.writeFile(u.io, .{ .sub_path = "stderr", .data = messages });
         const header = Header{
             .flags = u.flags,
             .environment = u.environment,
-            .interfaces = try u.interfaces(),
-            .dependencies = deps,
+            .interfaces = keys.interfaces,
+            .dependencies = keys.dependencies,
             .messages = cache.contentsHash(messages),
         };
         const body = try std.mem.concat(u.arena, u8, &.{ std.mem.asBytes(&header), try sets.printManifest(u.arena, entries.items) });
@@ -400,8 +565,20 @@ const Unit = struct {
         const header = std.mem.bytesToValue(Header, record[32..][0..@sizeOf(Header)]);
         if (!same(header.flags, u.flags)) return error.FlagsChanged;
         if (!same(header.environment, u.environment)) return error.EnvironmentChanged;
-        if (!same(header.interfaces, try u.interfaces())) return error.DependencyChanged;
+        var batch = Archives.plan(u);
+        defer batch.close(u.io);
+        if (!same(header.interfaces, try u.interfaces(&batch))) return error.DependencyChanged;
         const entries = try sets.parseManifest(u.arena, record[32 + @sizeOf(Header) ..]) orelse return error.BadRecord;
+        // A local source edit should miss before staging and hashing the old
+        // archive. Authenticate dep-info before following any path in it.
+        const dep = try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem});
+        for (entries) |entry| {
+            if (!eql(u8, entry.path, dep)) continue;
+            const bytes = try u.read(store, &blobName(dep));
+            if (!same(entry.hash, cache.contentsHash(bytes))) return error.DamagedOutput;
+            try u.checkSources(bytes);
+            break;
+        } else return error.BadRecord;
         const messages = try u.read(store, "stderr");
         if (!same(header.messages, cache.contentsHash(messages))) return error.BadMessages;
         const stage = "zrust-stage";
@@ -414,12 +591,32 @@ const Unit = struct {
             try store.hardLink(&blobName(entry.path), dest, entry.path, u.io, .{});
             if (!same(entry.hash, try sets.hashFile(u.io, dest, entry.path))) return error.DamagedOutput;
         }
-        try u.checkSources(try u.read(dest, try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem})));
-        if (!same(header.dependencies, try u.dependencies())) return error.DependencyChanged;
+        batch.start(u, .full);
+        const keys = try u.dependencies(&batch);
+        if (!same(header.interfaces, keys.interfaces) or !same(header.dependencies, keys.dependencies)) return error.DependencyChanged;
         try u.parent.rename(stage, u.parent, "out", u.io);
         return messages;
     }
 };
+
+test "coalesce only paired paths and keep the stronger check and the original positions" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const args = [_][]const u8{
+        "--extern", "a=p/out/liba.rmeta", "--extern", "b=p/out/libb.rlib",
+        "--extern", "a=p/out/liba.rlib",  "--extern", "b=p/out/libb.rmeta",
+        "--extern", "c=q/out/liba.rlib",  "--extern", "d=q/out/libd.rlib",
+        "--extern", "e=q/out/libe.rlib",  "--extern", "f=q/out/libf.rlib",
+        "--extern", "g=q/out/libg.rlib",  "--extern", "h=q/out/libh.rlib",
+    };
+    const batch = Unit.Archives.forArgs(state.allocator(), &args);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 2, 3, 4, 5, 6, 7 }, batch.order);
+    try std.testing.expectEqualStrings("p/out/liba.rlib", batch.jobs[0].path);
+    try std.testing.expectEqualStrings("p/out/libb.rlib", batch.jobs[1].path);
+    try std.testing.expectEqualStrings("q/out/liba.rlib", batch.jobs[2].path);
+    for ([_][]const []const u8{ args[0..4], &(args ++ .{"--extern"}), &(args ++ .{ "--extern", "p=proc.dylib" }) }) |other|
+        try std.testing.expectEqual(0, Unit.Archives.forArgs(state.allocator(), other).jobs.len);
+}
 
 pub fn run(init: std.process.Init, args: []const []const u8, argv: []const []const u8, env: *const Env) !?u8 {
     const native = cargo.nativeDevUnit(args, env) orelse return null;
@@ -455,6 +652,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, argv: []const []con
         return null;
     };
     defer child.kill(u.io);
+    var batch = Unit.Archives.plan(u);
+    batch.start(u, .full);
+    defer batch.close(u.io);
     var messages: std.ArrayList(u8) = .empty;
     var buffer: [16384]u8 = undefined;
     while (true) {
@@ -468,7 +668,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, argv: []const []con
     const term = try child.wait(u.io);
     if (term != .exited) return 1;
     if (term.exited == 0 and messages.items.len <= limit) {
-        u.save(messages.items) catch |err| report(env, u.name, @errorName(err));
+        u.save(messages.items, &batch) catch |err| report(env, u.name, @errorName(err));
     }
     return term.exited;
 }
