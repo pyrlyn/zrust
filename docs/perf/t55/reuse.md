@@ -97,6 +97,24 @@ it is still 2.3 s slower, which is the remaining cost of the store. The prepared
 mise run bench-reuse -- --base .zig-cache/before --out .zig-cache/ab200b --shape deep:200 --rounds 3
 ```
 
+## After the parts taken from #130 and #132
+
+`909841c` records a program only when it is a ZJIT launcher and a library only when its archive carries the crate hash
+of its `.rmeta` (from #132). `548596d` keeps each output of a record once in a prepared set (from #130). Five
+alternating rounds at `548596d`, load 19.5 to 28.0, seconds through the first checked answer, p50 / p95. Every answer
+matched and all LLVM counters were zero.
+
+| Wide 50 + app | A (`4a4e83f`) | `548596d` | rustc A → B | Set bytes A → B |
+| --- | ---: | ---: | ---: | ---: |
+| Body in place | 1.349 / 1.456 | 0.595 / 0.723 | 40 → 1 | |
+| Body, empty target with set | 1.765 / 1.841 | 0.807 / 0.821 | 40 → 2 | 43,729,508 → 43,854,147 |
+| API in place | 1.390 / 1.542 | 1.386 / 1.700 | 40 → 40 | |
+| API, empty target with set | 1.719 / 1.818 | 1.936 / 2.060 | 40 → 40 | 43,729,508 → 43,854,147 |
+| Sources only | 2.336 / 2.533 | 2.287 / 2.554 | 51 → 51 | |
+
+The set is now 0.3 % larger than before reuse instead of twice as large. An API edit with a set is still 0.22 s
+slower. [Rows](reuse-50-ported.csv) and [summary](reuse-50-ported-summary.csv).
+
 ## Outstanding work
 
 Free disk space on the shared machine fell from 6.4 to 4.0 GiB during this run. The
