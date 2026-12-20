@@ -65,7 +65,7 @@ tests alone.
 
 ## Code generator: `zrust-codegen`
 
-Root: `src/codegen_main.zig` (command line, threads, `--stdin` stream, object cache). Depends on the `pyrlyn_jit`
+Root: `src/codegen_main.zig` (command line, threads, `--stdin` and `--stdin-indexed` streams, object cache). Depends on the `pyrlyn_jit`
 module of the zjit package and on libc; it does not link LLVM itself.
 
 | File | What it holds |
