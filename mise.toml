@@ -28,6 +28,7 @@ zig-out/bin/zrust-codegen --version
 ls -l zig-out/lib
 python3 tests/support/docs.py
 python3 scripts/test_difftest.py
+python3 -B -m unittest discover -s scripts -p "test_release_*.py"
 python3 scripts/difftest.py --seed 1 --count 12 --jobs 4
 """
 
