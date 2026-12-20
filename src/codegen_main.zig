@@ -30,6 +30,8 @@ const usage =
     \\             each is its length in bytes (8, little-endian) followed by the module, in the order of --in.
     \\             A module is compiled as soon as it has arrived; nothing is read from or written to disk but the
     \\             --out files. The shim hands a build over this way, in the binary form of ZRMIR.
+    \\  --stdin-indexed  like --stdin, but each module is preceded by its 0-based u32 index in --in so parallel
+    \\             encoders can stream units out of order without head-of-line blocking.
     \\
     \\The modules are dealt with in parallel. The target, the CPU and the optimization level are the ones each
     \\module names.
@@ -194,6 +196,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var check = false;
     var from_stdin = false;
+    var stdin_indexed = false;
     var helpers: ?[]const u8 = null;
     var helpers_from: ?[]const u8 = null;
     var inputs: []const []const u8 = &.{};
@@ -239,6 +242,9 @@ pub fn main(init: std.process.Init) !u8 {
             helpers_from = args[at];
         } else if (std.mem.eql(u8, arg, "--stdin")) {
             from_stdin = true;
+        } else if (std.mem.eql(u8, arg, "--stdin-indexed")) {
+            from_stdin = true;
+            stdin_indexed = true;
         } else if (std.mem.eql(u8, arg, "--in")) {
             inputs = files(args, &at);
         } else if (std.mem.eql(u8, arg, "--out")) {
@@ -331,7 +337,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (limited) |*pool| pool.deinit();
     const io = if (limited) |*pool| pool.io() else init.io;
     if (from_stdin) {
-        if (try stream(init.gpa, results, io, units, workers, options)) |reason| {
+        if (try stream(init.gpa, results, io, units, workers, options, stdin_indexed)) |reason| {
             std.debug.print("zrust-codegen: {s}\n", .{reason});
             return 1;
         }
@@ -444,6 +450,7 @@ fn stream(
     units: []Unit,
     workers: usize,
     options: codegen.Options,
+    indexed: bool,
 ) !?[]const u8 {
     const ready_buffer = try results.alloc(usize, units.len);
     var ready: std.Io.Queue(usize) = .init(ready_buffer);
@@ -452,17 +459,32 @@ fn stream(
     // this thread never gets to read.
     for (0..workers) |_| try group.concurrent(io, streamWork, .{ gpa, results, io, &ready, units, options });
 
+    const seen: []bool = if (indexed) try results.alloc(bool, units.len) else &.{};
+    if (indexed) @memset(seen, false);
     var buffer: [stdin_buffer_len]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(io, &buffer);
     const reader = &stdin.interface;
     var failure: ?[]const u8 = null;
-    for (units, 0..) |*unit, index| {
+    for (0..units.len) |received| {
+        const index: usize = if (indexed) idx: {
+            const raw = reader.takeInt(u32, .little) catch |err| {
+                failure = try std.fmt.allocPrint(results, "the standard input ends before module {d} of {d}: {s}", .{ received + 1, units.len, @errorName(err) });
+                break;
+            };
+            if (raw >= units.len or seen[raw]) {
+                failure = try std.fmt.allocPrint(results, "invalid or duplicate module index {d} (of {d})", .{ raw, units.len });
+                break;
+            }
+            seen[raw] = true;
+            break :idx raw;
+        } else received;
+        const unit = &units[index];
         const len = reader.takeInt(u64, .little) catch |err| {
-            failure = try std.fmt.allocPrint(results, "the standard input ends before module {d} of {d} ({s}): {s}", .{ index + 1, units.len, unit.in, @errorName(err) });
+            failure = try std.fmt.allocPrint(results, "the standard input ends before module {d} of {d} ({s}): {s}", .{ received + 1, units.len, unit.in, @errorName(err) });
             break;
         };
         unit.data = reader.readAllocAll(gpa, @intCast(len)) catch |err| {
-            failure = try std.fmt.allocPrint(results, "the standard input ends in module {d} of {d} ({s}): {s}", .{ index + 1, units.len, unit.in, @errorName(err) });
+            failure = try std.fmt.allocPrint(results, "the standard input ends in module {d} of {d} ({s}): {s}", .{ received + 1, units.len, unit.in, @errorName(err) });
             break;
         };
         ready.putOneUncancelable(io, index) catch unreachable;
@@ -473,7 +495,7 @@ fn stream(
 }
 
 /// How much of the standard input is read at a time.
-const stdin_buffer_len = 1 << 16;
+const stdin_buffer_len = 1 << 18;
 
 fn streamWork(
     gpa: std.mem.Allocator,
