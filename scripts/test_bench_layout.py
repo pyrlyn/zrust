@@ -53,11 +53,19 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(check([high, high]), "sustained load")
         self.assertEqual(check([(0, 25, 15, 0, 10)]), "other compiler")
 
+    def test_default_candidate_keeps_all_six_orders(self):
+        from itertools import permutations
+        arms = ("main", "reuse", "fixed")
+        self.assertEqual(set(layout.orders(arms)), set(permutations(arms)))
+        graph = layout.Graph(("deep", 200), 32)
+        graph.check("stored-leaf-body", "fixed", 0, ["c0", "app"], 199)
+        graph.check("large-api", "fixed", 199, ["c199", "app"], 0)
+
     def test_paired_summary_ignores_rejected_attempts_and_order(self):
         rows = []
-        self.assertEqual(len(set(layout.ORDERS)), 6)
+        self.assertEqual(len(set(layout.orders(layout.ARMS))), 6)
         for scenario in layout.SCENARIOS:
-            for i, order in enumerate(layout.ORDERS, 1):
+            for i, order in enumerate(layout.orders(layout.ARMS), 1):
                 for arm in order:
                     value = i if arm == "adaptive" else 0
                     rows.append(dict(scenario=scenario, arm=arm, kept=i != 2, total=value, build=value,

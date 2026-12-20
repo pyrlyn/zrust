@@ -1,4 +1,4 @@
-"""Measure selective codegen layouts and transitive reuse on the T58 graphs."""
+"""Compare main, existing reuse and a candidate on the T58 graphs."""
 import argparse
 import itertools
 from pathlib import Path
@@ -14,11 +14,14 @@ import bench_lsp
 import bench_quiet
 
 ARMS = ("main", "reuse", "adaptive")
-# Consecutive triples reverse order, and each arm occupies each position twice.
-ORDERS = tuple(order for i in range(3) for rotation in [bench_cold.order(ARMS, i)]
-               for order in (rotation, rotation[::-1]))
 SCENARIOS = ("sources", "noop", "large-body", "large-api", "middle-body", "middle-api",
              "leaf-body", "leaf-api", "stored-large-body", "stored-leaf-body", "stored-leaf-api")
+
+
+def orders(arms):
+    # Consecutive triples reverse order, and each arm occupies each position twice.
+    return tuple(order for i in range(3) for rotation in [bench_cold.order(arms, i)]
+                 for order in (rotation, rotation[::-1]))
 
 
 class Graph:
@@ -202,15 +205,15 @@ def sample(place, mode, config, graph, arm, scenario, attempt, edited, source):
     return row
 
 
-def summarize(rows):
+def summarize(rows, arms=ARMS):
     summary = []
     for scenario in SCENARIOS:
         group = [r for r in rows if r["scenario"] == scenario and r["kept"]]
         for metric in ("build", "launch", "total", "rustc", "hits", "target_bytes", "new_object_bytes"):
-            values = [[r[metric] for r in group if r["arm"] == a] for a in ARMS]
+            values = [[r[metric] for r in group if r["arm"] == a] for a in arms]
             for a, b in itertools.combinations(range(3), 2):
                 diff = [y - x for x, y in zip(values[a], values[b], strict=True)]
-                summary.append(dict(scenario=scenario, metric=metric, baseline=ARMS[a], candidate=ARMS[b],
+                summary.append(dict(scenario=scenario, metric=metric, baseline=arms[a], candidate=arms[b],
                                     n=len(diff), before=statistics.median(values[a]), after=statistics.median(values[b]),
                                     before_min=min(values[a]), before_max=max(values[a]),
                                     after_min=min(values[b]), after_max=max(values[b]),
@@ -227,11 +230,13 @@ def compare(args):
     out = args.out.resolve()
     out.mkdir()
     configs = {}
-    for arm in ARMS:
+    arms = ("main", "reuse", args.candidate)
+    permutations = orders(arms)
+    for arm in arms:
         place = out / arm
         mode = "current" if arm == "main" else "jit"
         graph.generate(place / "snapshot")
-        prefix = {"main": args.base, "reuse": args.reuse, "adaptive": args.prefix}[arm]
+        prefix = {"main": args.base, "reuse": args.reuse, args.candidate: args.prefix}[arm]
         config = configure(place, mode, prefix, arm == "adaptive")
         configs[arm] = place, mode, config
 
@@ -253,7 +258,7 @@ def compare(args):
             # Rejections must not change the next permutation. They do consume a distinct literal.
             rank = len(kept) if args.monitor else attempt - 1
             edited, source = graph.edit(scenario, attempt)
-            for position, arm in enumerate(ORDERS[rank % len(ORDERS)]):
+            for position, arm in enumerate(permutations[rank % len(permutations)]):
                 row = sample(*configs[arm], graph, arm, scenario, attempt, edited, source)
                 rows.append(dict(shape=args.shape, modules=args.modules, scenario=scenario, attempt=attempt,
                                  position=position, arm=arm, kept=0, target_bytes=0, **row))
@@ -270,7 +275,7 @@ def compare(args):
             if row["scenario"] == scenario:
                 row["kept"] = int(not args.monitor or row["attempt"] in kept)
         bench_cold.write(out / "trials.csv", rows)
-    bench_cold.write(out / "summary.csv", summarize(rows))
+    bench_cold.write(out / "summary.csv", summarize(rows, arms))
     for place, mode, _ in configs.values():
         shutil.rmtree(place / mode)
 
@@ -280,6 +285,8 @@ if __name__ == "__main__":
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--reuse", type=Path, required=True)
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"))
+    parser.add_argument("--candidate", choices=("adaptive", "fixed"), default="adaptive",
+                        help="use the opt-in compact layout or test a fixed driver with its defaults")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--shape", required=True)
     parser.add_argument("--rounds", type=int, default=6)
