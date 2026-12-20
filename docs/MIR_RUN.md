@@ -165,9 +165,44 @@ mise run run-mir -- --warm --recheck --recheck-deps --trace --no-jit \
 
 Eligibility depends on the observed input set and fresh compiler checks. The runner does not attempt to classify a source diff as a body edit. The [project check](../src/mir/project.zig) keeps the original Cargo paths, dep-info and artifact digests as a baseline. It checks the newer parser source manifest separately. The [private store](../src/mir/adapter_store.zig) keeps the replacement archive and metadata together in a `.zmd` file beside the MIR. Its key includes the original invocation identity, current source checksums and both output digests. The warm index binds this generation to the caller MIR and adapter. Damage or missing evidence causes a miss. Entries from older generations can remain on disk under the same [storage and trust rules](#storage-and-trust).
 
-A change to another dependency, a simultaneous caller and parser edit, a workspace layout change or a configuration mismatch returns control to Cargo before direct compilation. The [recheck failure rules](#rechecking-edits-without-cargo) apply once either compiler invocation starts. A changed set of inputs, incompatible signature, unsupported ABI or failed symbol check stops dispatch. The runner never uses a previous result to hide the error.
+Without [a selected transitive dependency](#rechecking-a-transitive-dependency-without-cargo), a change to another dependency requires Cargo. A simultaneous caller and parser edit, a workspace layout change or a configuration mismatch returns control to Cargo before direct compilation. The [recheck failure rules](#rechecking-edits-without-cargo) apply once either compiler invocation starts. A changed set of inputs, incompatible signature, unsupported ABI or failed symbol check stops dispatch. The runner never uses a previous result to hide the error.
 
 `dep_analyses` counts only direct dependency compilations. `dep_recheck_ns` covers native compilation, dep-info validation and reading both files. `recheck_ns` covers the subsequent caller check. `warm_store_ns` includes final checks, deferred adapter publication, the dependency write and the index update. See the [rust-analyzer comparison](perf/mir-deps.md) for timing boundaries and cache sizes.
+
+## Rechecking a transitive dependency without Cargo
+
+For a chain from the caller to `parser` to a local library, pass `--recheck-transitive=CRATE` in addition to [the direct dependency flags](#rechecking-a-dependency-without-cargo). Use the library's Rust crate name as Cargo passes it to `--extern`. The caller must have only the parser as a direct dependency. The parser can have other dependencies. The selected library may have its own dependencies but must have only one consumer in this build.
+
+```sh
+CARGO_BUILD_JOBS=1 mise run test-mir-transitive -- --source "$RA"
+CARGO_BUILD_JOBS=1 mise run test-mir-transitive -- --source "$RA" --upstream-parser
+```
+
+The [differential](../scripts/bench_mir_transitive.py) creates a temporary copy of the pinned rust-analyzer source. The upstream whitespace predicate calls only a local helper. The fixture extends the predicate with `|| stdx::char_has_case(c)` before the first build so its existing `stdx` dependency affects the answer. Only the body of `stdx::char_has_case` changes during the experiment. The second command leaves the parser untouched and requires byte-identical answers despite fresh compilation. See the [timings and full reproduction](perf/mir-transitive.md).
+
+For another eligible workspace, use the same setup as for [a direct edit](#rechecking-a-dependency-without-cargo). Start with an empty target and fresh caches. Keep the flag and the rest of the environment identical across processes.
+
+```sh
+mise run run-mir -- --warm --recheck --recheck-deps --recheck-transitive=stdx \
+  --trace --no-jit --manifest-path="$MANIFEST" --package="$PACKAGE" --root="$ROOT_FN" \
+  --native=parser::is_rust_whitespace --mir-cache="$MIR" --adapter-cache="$ABI" > answers.bin
+```
+
+1. During the initial Cargo run, the [wrapper](../src/mir/checked.zig) observes all compiler commands, including registry crates. It retains the commands needed for the three requested libraries. For other libraries it reports only the dep-info path and extern files. The [project check](../src/mir/project.zig) requires evidence for each library to exclude a second consumer of the edited crate. Missing commands for fresh artifacts, an unmatched selection or a shared dependency can leave only ordinary warm hits and direct parser rechecks available.
+2. After an edit to an existing source of the selected dependency, the pinned compiler rebuilds that library and the parser in order. It checks the caller against the new parser metadata, exports fresh MIR and builds the ABI adapter for a new generation. The [private search directory](../src/mir/search.zig) keeps old Cargo outputs out of transitive resolution. The compiler and linker see matching replacements even when Cargo uses separate output directories.
+3. The [dependency store](../src/mir/dependency.zig) records one `.zmd` archive and metadata pair per rebuilt library. The parser key includes the key of its dependency. The caller MIR and adapter refer to the parser generation. Input and symbol checks precede publication and the [index](../src/mir/warm.zig) changes last. A subsequent caller or parser edit uses the same private dependency. The Cargo target remains available as the original baseline.
+
+| Launch | `cargo_runs` | `dep_analyses` | `root_analyses` | `warm_hit` |
+| --- | ---: | ---: | ---: | ---: |
+| Empty target and caches | 1 | 0 | 1 | 0 |
+| Transitive edit | 0 | 2 | 1 | 0 |
+| Parser edit | 0 | 1 | 1 | 0 |
+| Caller edit | 0 | 0 | 1 | 0 |
+| Unchanged repeat | 0 | 0 | 0 | 1 |
+
+`transitive_recheck_ns` is the portion of `dep_recheck_ns` spent compiling and checking the selected dependency. The difference covers the parser. The caller and adapter retain their separate timers.
+
+Only one crate may change per direct launch. More changes, incomplete evidence, a damaged pair or a graph mismatch send the request to Cargo before recompilation. After recompilation begins, a compiler error, a different input set, a concurrent mutation detected by the checks or an ABI failure stops execution. Keep inputs and private storage stable and trusted as described under [storage and trust](#storage-and-trust). Omit `--recheck-transitive` to let Cargo handle all transitive edits.
 
 ## Native dependencies
 
