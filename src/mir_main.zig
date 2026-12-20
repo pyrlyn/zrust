@@ -143,6 +143,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         try env.put("CARGO_INCREMENTAL", "0");
         const by_content = adapter_cache != null or mir_cache != null;
         if (by_content) try env.put("CARGO_BUILD_FINGERPRINT", "content");
+        // Before the session fingerprints the request, which RUSTC is part of.
         if (rustc.len == 1) try env.put("RUSTC", rustc[0]) else _ = env.swapRemove("RUSTC");
         if (recheck) try env.put(recheck_flag, "1");
         if (mir_cache) |path| {
@@ -303,4 +304,8 @@ fn cargoDump(arena: std.mem.Allocator, stdout: []const u8) ![]const u8 {
     if (!std.mem.startsWith(u8, stdout, prefix)) return error.MissingMir;
     const hex = stdout[prefix.len..];
     return try std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex);
+}
+
+test {
+    _ = checked;
 }

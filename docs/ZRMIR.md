@@ -62,7 +62,9 @@ There is no "unknown" or "other" value anywhere. What the shim cannot express st
 
 A build does not write ZRMIR files. The shim encodes every unit in the binary form and streams it to one
 `zrust-codegen --stdin` process per crate, which starts compiling a unit as soon as it has arrived, while the shim
-encodes the next (§8, §9). The binary form is the JSON tree written without names (`shim/src/binary.rs`,
+encodes the next (§8, §9). When rustc's frontend is parallel (the pinned nightly's default), the shim encodes units on
+several threads, largest first, and sends each as soon as it is ready with `--stdin-indexed`: every unit is preceded by
+its 0-based position in `--in` as a little-endian `u32`, and an index out of range or repeated is refused. The binary form is the JSON tree written without names (`shim/src/binary.rs`,
 `src/zrmir/binary.zig`):
 
 - the 8 bytes `ZRMIRBIN`, then the module;
