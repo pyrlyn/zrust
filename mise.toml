@@ -262,6 +262,16 @@ description = "Compare stock Rust and MIR restarts with and without Cargo after 
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_deps.py"
 
+[tasks.test-mir-transitive]
+description = "Check transitive stdx edits without Cargo on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py --rounds 0"
+
+[tasks.bench-mir-transitive]
+description = "Compare stock Rust and MIR restarts after editing a transitive dependency of the parser caller"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"
