@@ -135,22 +135,27 @@ pub const Library = struct {
         if (store) |s| {
             if (!stats.hit) {
                 const start = Timestamp.now(io, .awake);
-                const pending = try Pending.read(arena, io, cache.?.path, object, image);
-                // A dependency rebuild has more evidence to check after binding.
-                // A failed check must leave even the adapter cache untouched.
-                if (artifact != null and artifact.?.replacement != null) {
-                    lib.pending = pending;
-                } else if (s.write(io, .adapter, key, pending.object, pending.image)) |_| {
-                    lib.stats.stored = true;
-                } else |err| {
-                    // The adapter is built and loaded; a cache that cannot take it costs the next launch a rebuild,
-                    // not this one its result.
+                // A dependency edit must defer publication until the caller and inputs pass validation.
+                // An ordinary cache miss can still run the loaded library if caching fails.
+                const deferred = artifact != null and artifact.?.replacement != null;
+                lib.cacheBuilt(arena, io, if (deferred) null else s, cache.?.path, object, image) catch |err| {
+                    if (deferred) return err;
                     std.debug.print("zrust-run-mir: adapter cache not updated: {s}\n", .{@errorName(err)});
-                }
+                };
                 lib.stats.store_ns = start.durationTo(.now(io, .awake)).toNanoseconds();
             }
         }
         return lib;
+    }
+
+    fn cacheBuilt(self: *Library, arena: Allocator, io: std.Io, store: ?Store, path: []const u8, object: []const u8, image: []const u8) !void {
+        const pending = try Pending.read(arena, io, path, object, image);
+        if (store) |s| {
+            try s.write(io, .adapter, self.stats.key.?, pending.object, pending.image);
+            self.stats.stored = true;
+        } else {
+            self.pending = pending;
+        }
     }
 
     pub fn publishPending(self: *Library, io: std.Io) !void {

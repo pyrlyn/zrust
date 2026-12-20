@@ -190,7 +190,7 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
         // Only a successful Cargo build with a matching artifact can
         // authorize this command. Do not delay pipelined metadata delivery.
         const env = init.environ_map;
-        if (eql(u8, env.get(recheck.flag) orelse "", "deps") and eql(u8, env.get("CARGO_CRATE_NAME") orelse "", "parser")) {
+        if (identifiedCompiler(env, argv) and eql(u8, env.get(recheck.flag) orelse "", "deps") and eql(u8, env.get("CARGO_CRATE_NAME") orelse "", "parser")) {
             if (try recheck.Recipe.capture(init, argv)) |recipe| {
                 const data = try std.json.Stringify.valueAlloc(arena, recipe, .{});
                 const line = try std.fmt.allocPrint(arena, dep_prefix ++ "{x} {x}\n", .{ request(env), data });
