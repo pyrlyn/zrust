@@ -107,8 +107,9 @@ def package(version, triple, built, out):
 
 def workspace_dir(name):
     """A directory inside the checkout, named relative to it: the build output read from, or the archive folder."""
-    path = Path(name)
-    if not name or path.anchor or ".." in path.parts:
+    root = Path.cwd().resolve()
+    path = (root / name).resolve()
+    if not name or Path(name).anchor or not path.is_relative_to(root) or path == root:
         raise ValueError(f"expected a directory inside the checkout: {name!r}")
     return path
 

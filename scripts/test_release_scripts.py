@@ -54,14 +54,15 @@ class PackageArguments(unittest.TestCase):
         self.refused("1.2.3-rc.1", "aarch64-apple-darwin", "zig-out", "dist")
 
     def test_directories_stay_in_the_checkout(self):
-        for built, out in (("/tmp/zig-out", "dist"), ("zig-out", "../dist"), ("zig-out", "dist/../../x"), ("", "dist")):
+        for built, out in (("/tmp/zig-out", "dist"), ("zig-out", "../dist"), ("zig-out", "dist/../../x"), ("", "dist"), (".", "dist")):
             with self.subTest(built=built, out=out):
                 self.refused("1.2.3", "aarch64-apple-darwin", built, out)
 
     def test_accepted(self):
         with patch.object(packaging, "package") as package:
             packaging.main(["package-release.py", "1.2.3", "aarch64-apple-darwin", "zig-out", "dist"])
-        package.assert_called_once_with("1.2.3", "aarch64-apple-darwin", Path("zig-out"), Path("dist"))
+        root = Path.cwd().resolve()
+        package.assert_called_once_with("1.2.3", "aarch64-apple-darwin", root / "zig-out", root / "dist")
 
 
 if __name__ == "__main__":
