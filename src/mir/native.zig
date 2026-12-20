@@ -24,6 +24,7 @@ pub const Artifact = struct {
     symbol: []const u8,
     hash: [32]u8,
     metadata: bool,
+    replacement: ?@import("dependency.zig").Binding = null,
 };
 
 const Stats = struct {
@@ -37,7 +38,23 @@ const Stats = struct {
 
 const Entry = *const fn (u32) callconv(.c) u32;
 
+const Pending = struct {
+    path: []const u8,
+    object: []const u8,
+    image: []const u8,
+
+    fn read(arena: Allocator, io: std.Io, path: []const u8, object: []const u8, image: []const u8) !Pending {
+        const limit = @import("adapter_store.zig").limit;
+        return .{
+            .path = path,
+            .object = try Dir.cwd().readFileAlloc(io, object, arena, .limited(limit)),
+            .image = try Dir.cwd().readFileAlloc(io, image, arena, .limited(limit)),
+        };
+    }
+};
+
 pub const Library = struct {
+    pending: ?Pending = null,
     handle: *anyopaque,
     stats: Stats,
     entries: [3]?Entry = @splat(null),
@@ -56,8 +73,17 @@ pub const Library = struct {
         // even if another Cargo invocation replaces the original in the meantime.
         var snapshot = artifact;
         if (snapshot) |*dep| {
-            dep.rlib = try copyArtifact(arena, io, dep.rlib, dir, "libparser.rlib");
-            if (dep.rmeta) |meta| dep.rmeta = try copyArtifact(arena, io, meta, dir, "libparser.rmeta");
+            if (dep.replacement) |pair| {
+                if (!dep.metadata or dep.rmeta == null) return error.InvalidNativeArtifact;
+                dep.rlib = try std.fs.path.join(arena, &.{ dir, "libparser.rlib" });
+                dep.rmeta = try std.fs.path.join(arena, &.{ dir, "libparser.rmeta" });
+                const materialize = @import("adapter_store.zig").materialize;
+                try materialize(io, dep.rlib, pair.archive, 0o600);
+                try materialize(io, dep.rmeta.?, pair.metadata, 0o600);
+            } else {
+                dep.rlib = try copyArtifact(arena, io, dep.rlib, dir, "libparser.rlib");
+                if (dep.rmeta) |meta| dep.rmeta = try copyArtifact(arena, io, meta, dir, "libparser.rmeta");
+            }
             const selected = if (dep.metadata) dep.rmeta.? else dep.rlib;
             const hash = try hashFile(io, Dir.cwd(), selected);
             if (!std.mem.eql(u8, &hash, &dep.hash)) return error.StaleNativeArtifact;
@@ -109,15 +135,33 @@ pub const Library = struct {
         if (store) |s| {
             if (!stats.hit) {
                 const start = Timestamp.now(io, .awake);
-                // The adapter is built and loaded; a cache that cannot take it costs the next launch a rebuild, not
-                // this one its result.
-                if (s.publish(arena, io, key, object, image)) |_| {
+                const pending = try Pending.read(arena, io, cache.?.path, object, image);
+                // A dependency rebuild has more evidence to check after binding.
+                // A failed check must leave even the adapter cache untouched.
+                if (artifact != null and artifact.?.replacement != null) {
+                    lib.pending = pending;
+                } else if (s.write(io, .adapter, key, pending.object, pending.image)) |_| {
                     lib.stats.stored = true;
-                } else |err| std.debug.print("zrust-run-mir: adapter cache not updated: {s}\n", .{@errorName(err)});
+                } else |err| {
+                    // The adapter is built and loaded; a cache that cannot take it costs the next launch a rebuild,
+                    // not this one its result.
+                    std.debug.print("zrust-run-mir: adapter cache not updated: {s}\n", .{@errorName(err)});
+                }
                 lib.stats.store_ns = start.durationTo(.now(io, .awake)).toNanoseconds();
             }
         }
         return lib;
+    }
+
+    pub fn publishPending(self: *Library, io: std.Io) !void {
+        const pending = self.pending orelse return;
+        const start = Timestamp.now(io, .awake);
+        const store = try Store.open(io, pending.path);
+        defer store.close(io);
+        try store.write(io, .adapter, self.stats.key.?, pending.object, pending.image);
+        self.pending = null;
+        self.stats.stored = true;
+        self.stats.store_ns += start.durationTo(.now(io, .awake)).toNanoseconds();
     }
 
     pub fn close(self: *Library) void {
@@ -173,6 +217,7 @@ fn cacheKey(arena: Allocator, io: std.Io, config: Cache, rustc: []const []const 
     if (snapshot.*) |*dep| {
         for (parser_flags) |arg| hash.flag(arg);
         hash.codegen(dep.symbol);
+        if (dep.replacement) |pair| hash.external("checked parser", pair.key);
         const selected = original.?;
         hash.external(selected.rlib, try hashFile(io, Dir.cwd(), dep.rlib));
         if (dep.rmeta) |meta| hash.external(selected.rmeta.?, try hashFile(io, Dir.cwd(), meta));

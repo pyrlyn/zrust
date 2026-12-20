@@ -74,7 +74,7 @@ pub const Recipe = struct {
         return env;
     }
 
-    pub fn validate(self: Recipe, init: std.process.Init, rustc: Bytes, root: Bytes, shim: Bytes, command: inputs.Command) !void {
+    pub fn validate(self: Recipe, init: std.process.Init, rustc: Bytes, root: Bytes, shim: ?Bytes, command: inputs.Command) !void {
         const arena = init.arena.allocator();
         if (self.argv.len < 2 or !eql(u8, self.argv[0], rustc) or !eql(u8, self.cwd, root)) return error.ChangedCommand;
         const parsed = try inputs.Command.parse(arena, self.argv);
@@ -85,17 +85,23 @@ pub const Recipe = struct {
             for (lists[0], lists[1]) |a, b| if (!eql(u8, a, b)) return error.ChangedCommand;
         }
         var output = false;
+        var parser = false;
+        var target = false;
+        var emit = false;
         var backend = false;
         var linker = false;
         for (self.argv, 0..) |_, i| {
             const opt = cli.optionAt(self.argv, i) orelse continue;
             switch (opt.name) {
+                .crate_name => parser = eql(u8, opt.value, "parser"),
+                .target => target = true,
+                .emit => emit = true,
                 .out_dir => {
                     if (output or opt.args != 2) return error.ChangedCommand;
                     output = true;
                 },
                 .unstable => if (cli.namedValue(opt.value, "codegen-backend")) |value| {
-                    if (backend or !eql(u8, value, shim)) return error.ChangedCommand;
+                    if (backend or !eql(u8, value, shim orelse return error.ChangedCommand)) return error.ChangedCommand;
                     backend = true;
                 },
                 .codegen => {
@@ -110,17 +116,21 @@ pub const Recipe = struct {
                 else => {},
             }
         }
-        if (!output or !backend or !linker) return error.ChangedCommand;
+        if (!output or !target or !emit) return error.ChangedCommand;
+        if (shim != null) {
+            if (!backend or !linker) return error.ChangedCommand;
+        } else if (!parser or backend or linker) return error.ChangedCommand;
     }
 
     pub fn run(self: Recipe, init: std.process.Init, env: *const Env, rustc: Bytes, expected: Bytes) !Bytes {
+        const dir = try scratch(init);
+        defer cleanup(init.io, dir);
+        return self.runIn(init, env, rustc, expected, dir);
+    }
+
+    pub fn runIn(self: Recipe, init: std.process.Init, env: *const Env, rustc: Bytes, expected: Bytes, dir: Bytes) !Bytes {
         const arena = init.arena.allocator();
         const io = init.io;
-        var nonce: [16]u8 = undefined;
-        try io.randomSecure(&nonce);
-        const dir = try std.fmt.allocPrint(arena, "/tmp/zrust-recheck-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
-        try Dir.createDirAbsolute(io, dir, .fromMode(0o700));
-        defer Dir.cwd().deleteTree(io, dir) catch |err| std.debug.print("zrust-run-mir: cleanup {s}: {s}\n", .{ dir, @errorName(err) });
         var args: std.ArrayList(Bytes) = .empty;
         try args.append(arena, rustc);
         for (self.argv[1..], 1..) |arg, i| {
@@ -139,3 +149,17 @@ pub const Recipe = struct {
         return result.stdout;
     }
 };
+
+pub fn scratch(init: std.process.Init) !Bytes {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const dir = try std.fmt.allocPrint(arena, "/private/tmp/zrust-recheck-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+    try Dir.createDirAbsolute(io, dir, .fromMode(0o700));
+    return dir;
+}
+
+pub fn cleanup(io: std.Io, dir: Bytes) void {
+    Dir.cwd().deleteTree(io, dir) catch |err| std.debug.print("zrust-run-mir: cleanup {s}: {s}\n", .{ dir, @errorName(err) });
+}

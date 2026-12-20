@@ -7,11 +7,11 @@ const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
 
 // Bound allocation even if a length in a damaged entry is arbitrarily large.
-const limit = 64 * 1024 * 1024;
+pub const limit = 64 * 1024 * 1024;
 const Header = [12 + cache.fingerprint_len]u8;
 const Name = [2 * cache.fingerprint_len + 4]u8;
 
-pub const Kind = enum { adapter, mir, warm };
+pub const Kind = enum { adapter, mir, warm, dependency };
 pub const Pair = struct { bytes: []const u8, split: usize };
 
 fn name(kind: Kind, key: Fingerprint) Name {
@@ -19,6 +19,7 @@ fn name(kind: Kind, key: Fingerprint) Name {
         .adapter => ".zma".*,
         .mir => ".zmc".*,
         .warm => ".zmw".*,
+        .dependency => ".zmd".*,
     };
     return std.fmt.bytesToHex(key, .lower) ++ suffix;
 }
@@ -31,6 +32,7 @@ fn header(kind: Kind, key: Fingerprint, object: []const u8, image: []const u8) H
         .adapter => "ZMA1".*,
         .mir => "ZMC1".*,
         .warm => "ZMW1".*,
+        .dependency => "ZMD1".*,
     };
     std.mem.writeInt(u32, bytes[4..8], @intCast(object.len), .little);
     std.mem.writeInt(u32, bytes[8..12], @intCast(image.len), .little);
@@ -84,14 +86,6 @@ pub const Store = struct {
         return true;
     }
 
-    pub fn publish(self: Store, arena: Allocator, io: std.Io, key: Fingerprint, object: []const u8, image: []const u8) !void {
-        const a = try Dir.cwd().readFileAlloc(io, object, arena, .limited(limit + 1));
-        defer arena.free(a);
-        const b = try Dir.cwd().readFileAlloc(io, image, arena, .limited(limit + 1));
-        defer arena.free(b);
-        try self.write(io, .adapter, key, a, b);
-    }
-
     pub fn read(self: Store, arena: Allocator, io: std.Io, kind: Kind, key: Fingerprint) !?Pair {
         const entry = name(kind, key);
         const found = self.dir.statFile(io, &entry, .{ .follow_symlinks = false }) catch return null;
@@ -134,7 +128,7 @@ pub const Store = struct {
     }
 };
 
-fn materialize(io: std.Io, path: []const u8, data: []const u8, mode: std.posix.mode_t) !void {
+pub fn materialize(io: std.Io, path: []const u8, data: []const u8, mode: std.posix.mode_t) !void {
     const file = try Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(mode) });
     defer file.close(io);
     errdefer Dir.cwd().deleteFile(io, path) catch {};

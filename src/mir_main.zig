@@ -18,7 +18,7 @@ const target = @import("cargo.zig").target;
 const toolchain = @import("build_options").rust_toolchain;
 const usage =
     "usage: zrust-run-mir [--trace] [--no-jit] [--threshold=N] FILE.rs\n" ++
-    "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR [--warm [--recheck]]]\n" ++
+    "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR [--warm [--recheck [--recheck-deps]]]]\n" ++
     "       [--native=parser::is_rust_whitespace|core-char [--adapter-cache=PRIVATE_DIR]]\n" ++
     "       Library mode writes a byte per Unicode scalar in ascending order.\n";
 
@@ -49,6 +49,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         return checked.wrapper(init, args[1..], backend);
     var reuse = false;
     var recheck = false;
+    var recheck_deps = false;
     var mir_cache: ?[]const u8 = null;
     var file: ?[]const u8 = null;
     var manifest: ?[]const u8 = null;
@@ -73,6 +74,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         } else if (cli.namedValue(arg, "--native")) |v| {
             if (native != null) return error.Usage;
             native = v;
+        } else if (std.mem.eql(u8, arg, "--recheck-deps")) {
+            if (recheck_deps) return error.Usage;
+            recheck_deps = true;
         } else if (std.mem.eql(u8, arg, "--recheck")) {
             if (recheck) return error.Usage;
             recheck = true;
@@ -121,6 +125,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         "-Clinker=/dev/null",
     };
     const mode = if (native) |v| try imports.Mode.parse(v) else null;
+    if (recheck_deps and (!recheck or mode != .parser)) return error.Usage;
     var rustc = try driver.pinnedRustc(init, arena);
     if ((native != null or mir_cache != null) and rustc.len == 1 and !std.fs.path.isAbsolute(rustc[0]) and std.mem.indexOfScalar(u8, rustc[0], '/') != null) {
         const path = try std.Io.Dir.cwd().realPathFileAlloc(init.io, rustc[0], arena);
@@ -145,12 +150,12 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         if (by_content) try env.put("CARGO_BUILD_FINGERPRINT", "content");
         // Before the session fingerprints the request, which RUSTC is part of.
         if (rustc.len == 1) try env.put("RUSTC", rustc[0]) else _ = env.swapRemove("RUSTC");
-        if (recheck) try env.put(recheck_flag, "1");
+        if (recheck) try env.put(recheck_flag, if (recheck_deps) "deps" else "1");
         if (mir_cache) |path| {
             var config: dependency.Cache = .{ .path = path, .env = init.environ_map, .shim = shim };
             if (reuse) {
                 const start = Timestamp.now(init.io, .awake);
-                attempt = try warm.Attempt.begin(init, config, rustc, cli.namedValue(path_arg, "--manifest-path").?, package orelse return error.Usage, root.?, native, adapter_cache, recheck);
+                attempt = try warm.Attempt.begin(init, config, rustc, cli.namedValue(path_arg, "--manifest-path").?, package orelse return error.Usage, root.?, native, adapter_cache, recheck, recheck_deps);
                 var a = &attempt.?;
                 const ready = preflight(a, mode, adapter_cache, &env, start, diag) catch |err| failed: {
                     if (a.rechecked) return err;
@@ -212,21 +217,22 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     return ready.execute(arena, options);
 }
 
-// No fallback once execution begins. Binding on a warm attempt is strictly
-// cache-only, including when another process replaces the entry during lookup.
+// Binding stays cache-only unless rustc just rebuilt the dependency.
+// Never retry through Cargo once either compiler invocation has started.
 fn preflight(a: *warm.Attempt, mode: ?imports.Mode, adapter: ?Bytes, env: *const std.process.Environ.Map, start: Timestamp, diag: *zrmir.Diagnostic) !?Prepared {
-    const hit = try a.lookup(env, adapter) orelse return null;
+    var hit = try a.lookup(env, adapter) orelse return null;
     const init = a.init;
     a.lookup_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
-    const payload = try a.analyze(hit);
+    const payload = try a.analyze(&hit);
     var ready = try prepare(init, .{ .io = init.io, .start = .now(init.io, .awake) }, diag, true, mode, .{
         .messages = try std.mem.concat(init.arena.allocator(), u8, &.{ hit.messages, payload }),
+        .replacement = hit.replacement,
         .rustc = a.rustc,
         .cache = if (adapter) |path| .{ .path = path, .env = init.environ_map, .shim = a.config.shim, .installation = hit.installation, .required_key = hit.adapter } else null,
     }, payload, true);
     try ready.bind(init.arena.allocator(), init.io, diag);
     errdefer if (ready.library) |*lib| lib.close();
-    try a.refresh(hit, payload);
+    try a.refresh(hit, payload, if (ready.library) |*lib| lib else null);
     return ready;
 }
 
@@ -250,11 +256,11 @@ const Prepared = struct {
     fn traceWarm(self: Prepared, options: vm.Options, a: *const warm.Attempt, hit: bool, lookup_ns: i96, store_ns: i96) void {
         if (!options.trace) return;
         options.eventAt(self.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}" ++
-            " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d} rechecked={d} recheck_ns={d}", .{
-            if (hit or a.mir_hit) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit), @intFromBool(a.mir_stored),
-            @intFromBool(!hit and !a.mir_hit),           lookup_ns,                         store_ns,                       @intFromBool(hit),
-            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(!hit and !a.rechecked),
-            @intFromBool(a.rechecked),                   a.recheck_ns,
+            " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d} rechecked={d} recheck_ns={d} dep_analyses={d} dep_recheck_ns={d}", .{
+            if (hit or a.mir_hit) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit),      @intFromBool(a.mir_stored),
+            @intFromBool(!hit and !a.mir_hit),           lookup_ns,                         store_ns,                            @intFromBool(hit),
+            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                          @intFromBool(!hit and !a.rechecked),
+            @intFromBool(a.rechecked),                   a.recheck_ns,                      @intFromBool(a.dep_recheck_ns != 0), a.dep_recheck_ns,
         });
         options.eventAt(self.prepared, "prepared", " functions={d} root={d}", .{ self.graph.functions.len, self.graph.root });
     }
