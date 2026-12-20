@@ -46,6 +46,7 @@ dependency sources and the supported build scripts.
 For [source edits](MIR_RUN.md#rechecking-edits-without-cargo), `src/mir/recheck.zig` validates the recorded command,
 runs the pinned compiler in private output storage and checks the new dep-info against the expected inputs.
 For [native dependency edits](MIR_RUN.md#rechecking-a-dependency-without-cargo), `src/mir/dependency.zig` pairs a rebuilt parser archive with its metadata, supplies those bytes to the caller and binds the private generation to both caches.
+For [transitive edits](MIR_RUN.md#rechecking-a-transitive-dependency-without-cargo), `src/mir/search.zig` creates private library search paths for compiler checks and adapter linking. Both paths use the verified replacement archive and metadata.
 
 ## Shim: `libzrust_shim`
 
