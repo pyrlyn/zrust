@@ -3,6 +3,7 @@
 //! successfully and the runner accepts the complete reachable MIR graph.
 const std = @import("std");
 const cache = @import("../frontend_cache.zig");
+const recheck = @import("recheck.zig");
 const inputs = @import("inputs.zig");
 const Store = @import("adapter_store.zig").Store;
 const Cache = @import("adapter_key.zig").Cache;
@@ -19,13 +20,14 @@ const identity = "ZRUST_MIR_IDENTITY";
 // selected compiler process. Do not let one redirect the parent's request.
 fn request(env: *const std.process.Environ.Map) Fingerprint {
     var hash = cache.Hasher.init();
-    for ([_]Bytes{ identity, directory, "ZRUST_MIR_ROOT", "ZRUST_MIR_NATIVE", "ZRUST_RUN_MIR", "ZRUST_ZRMIR_ONLY", "ZRUST_CODEGEN", "RUSTC" }) |name| hash.env(name, env.get(name));
+    for ([_]Bytes{ identity, directory, recheck.flag, "ZRUST_MIR_ROOT", "ZRUST_MIR_NATIVE", "ZRUST_RUN_MIR", "ZRUST_ZRMIR_ONLY", "ZRUST_CODEGEN", "RUSTC" }) |name| hash.env(name, env.get(name));
     return hash.final();
 }
 
 // The parent needs the exact search set seen inside the wrapper. Cargo
 // artifact messages alone do not describe additional files in -L directories.
 pub const Evidence = struct {
+    recipe: ?recheck.Recipe = null,
     command: inputs.Command,
     deps: Fingerprint,
     key: Fingerprint,
@@ -180,7 +182,7 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
     const command = inputs.Command.parse(arena, argv) catch return runFresh(init, argv, elapsed(io, start));
     const deps = command.initialDependencies(arena, io) catch return runFresh(init, argv, elapsed(io, start));
     const key = try commandKey(init, argv, deps);
-    const evidence: Evidence = .{ .key = key, .command = command, .deps = deps };
+    const evidence: Evidence = .{ .recipe = try recheck.Recipe.capture(init, argv), .key = key, .command = command, .deps = deps };
     const store = try Store.open(io, init.environ_map.get(directory) orelse return error.InvalidMirReceipt);
     defer store.close(io);
     if (try store.read(arena, io, .mir, key)) |pair| {

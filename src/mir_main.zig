@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const driver = @import("main.zig");
 const zrmir = @import("zrmir.zig");
+const recheck_flag = @import("mir/recheck.zig").flag;
 const warm = @import("mir/warm.zig");
 const program = @import("mir/program.zig");
 const dependency = @import("mir/native.zig");
@@ -17,7 +18,7 @@ const target = @import("cargo.zig").target;
 const toolchain = @import("build_options").rust_toolchain;
 const usage =
     "usage: zrust-run-mir [--trace] [--no-jit] [--threshold=N] FILE.rs\n" ++
-    "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR [--warm]]\n" ++
+    "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR [--warm [--recheck]]]\n" ++
     "       [--native=parser::is_rust_whitespace|core-char [--adapter-cache=PRIVATE_DIR]]\n" ++
     "       Library mode writes a byte per Unicode scalar in ascending order.\n";
 
@@ -47,6 +48,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         std.mem.eql(u8, init.environ_map.get("RUSTC_WORKSPACE_WRAPPER") orelse "", exe))
         return checked.wrapper(init, args[1..], backend);
     var reuse = false;
+    var recheck = false;
     var mir_cache: ?[]const u8 = null;
     var file: ?[]const u8 = null;
     var manifest: ?[]const u8 = null;
@@ -71,6 +73,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         } else if (cli.namedValue(arg, "--native")) |v| {
             if (native != null) return error.Usage;
             native = v;
+        } else if (std.mem.eql(u8, arg, "--recheck")) {
+            if (recheck) return error.Usage;
+            recheck = true;
         } else if (std.mem.eql(u8, arg, "--warm")) {
             if (reuse) return error.Usage;
             reuse = true;
@@ -93,6 +98,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     }
     if (adapter_cache != null and native == null) return error.Usage;
     if (mir_cache != null and file != null) return error.Usage;
+    if (recheck and !reuse) return error.Usage;
     if (reuse and (mir_cache == null or (native != null and adapter_cache == null))) return error.Usage;
     var attempt: ?warm.Attempt = null;
     var session: ?checked.Session = null;
@@ -102,6 +108,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     try env.put("ZRUST_RUN_MIR", "1");
     try env.put("ZRUST_CODEGEN", "/dev/null");
     _ = env.swapRemove("ZRUST_MIR_WARM");
+    _ = env.swapRemove(recheck_flag);
     _ = env.swapRemove("ZRUST_MIR_ROOT");
     _ = env.swapRemove("ZRUST_MIR_NATIVE");
     const flags: []const []const u8 = &.{
@@ -138,20 +145,22 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         if (by_content) try env.put("CARGO_BUILD_FINGERPRINT", "content");
         // Before the session fingerprints the request, which RUSTC is part of.
         if (rustc.len == 1) try env.put("RUSTC", rustc[0]) else _ = env.swapRemove("RUSTC");
+        if (recheck) try env.put(recheck_flag, "1");
         if (mir_cache) |path| {
             var config: dependency.Cache = .{ .path = path, .env = init.environ_map, .shim = shim };
             if (reuse) {
                 const start = Timestamp.now(init.io, .awake);
-                attempt = try warm.Attempt.begin(init, config, rustc, cli.namedValue(path_arg, "--manifest-path").?, package orelse return error.Usage, root.?, native, adapter_cache);
+                attempt = try warm.Attempt.begin(init, config, rustc, cli.namedValue(path_arg, "--manifest-path").?, package orelse return error.Usage, root.?, native, adapter_cache, recheck);
                 var a = &attempt.?;
-                const ready = preflight(a, mode, adapter_cache, diag) catch |err| failed: {
+                const ready = preflight(a, mode, adapter_cache, &env, start, diag) catch |err| failed: {
+                    if (a.rechecked) return err;
                     if (options.trace) std.debug.print("zrust-run-mir: warm miss: {s}\n", .{@errorName(err)});
                     diag.* = .{};
                     break :failed null;
                 };
                 if (ready) |hit| {
-                    a.lookup_ns = start.durationTo(hit.frontend_done).toNanoseconds();
-                    hit.traceWarm(options, a, true, 0, 0);
+                    if (!a.rechecked) a.lookup_ns = start.durationTo(hit.frontend_done).toNanoseconds();
+                    hit.traceWarm(options, a, !a.rechecked, 0, a.mir_store_ns);
                     return hit.execute(arena, options);
                 }
                 a.lookup_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
@@ -205,16 +214,19 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
 
 // No fallback once execution begins. Binding on a warm attempt is strictly
 // cache-only, including when another process replaces the entry during lookup.
-fn preflight(a: *warm.Attempt, mode: ?imports.Mode, adapter: ?Bytes, diag: *zrmir.Diagnostic) !?Prepared {
-    const hit = try a.lookup() orelse return null;
-    if ((adapter != null) != (hit.adapter != null)) return null;
+fn preflight(a: *warm.Attempt, mode: ?imports.Mode, adapter: ?Bytes, env: *const std.process.Environ.Map, start: Timestamp, diag: *zrmir.Diagnostic) !?Prepared {
+    const hit = try a.lookup(env, adapter) orelse return null;
     const init = a.init;
+    a.lookup_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
+    const payload = try a.analyze(hit);
     var ready = try prepare(init, .{ .io = init.io, .start = .now(init.io, .awake) }, diag, true, mode, .{
-        .messages = hit.messages,
+        .messages = try std.mem.concat(init.arena.allocator(), u8, &.{ hit.messages, payload }),
         .rustc = a.rustc,
         .cache = if (adapter) |path| .{ .path = path, .env = init.environ_map, .shim = a.config.shim, .installation = hit.installation, .required_key = hit.adapter } else null,
-    }, hit.payload, true);
+    }, payload, true);
     try ready.bind(init.arena.allocator(), init.io, diag);
+    errdefer if (ready.library) |*lib| lib.close();
+    try a.refresh(hit, payload);
     return ready;
 }
 
@@ -238,10 +250,11 @@ const Prepared = struct {
     fn traceWarm(self: Prepared, options: vm.Options, a: *const warm.Attempt, hit: bool, lookup_ns: i96, store_ns: i96) void {
         if (!options.trace) return;
         options.eventAt(self.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}" ++
-            " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d}", .{
+            " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d} rechecked={d} recheck_ns={d}", .{
             if (hit or a.mir_hit) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit), @intFromBool(a.mir_stored),
             @intFromBool(!hit and !a.mir_hit),           lookup_ns,                         store_ns,                       @intFromBool(hit),
-            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(!hit),
+            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(!hit and !a.rechecked),
+            @intFromBool(a.rechecked),                   a.recheck_ns,
         });
         options.eventAt(self.prepared, "prepared", " functions={d} root={d}", .{ self.graph.functions.len, self.graph.root });
     }
