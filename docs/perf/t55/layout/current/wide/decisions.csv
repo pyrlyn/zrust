@@ -1,0 +1,42 @@
+scenario,attempt,kept,reason
+sources,1,0,other compiler
+sources,2,1,
+sources,3,1,
+noop,1,1,
+noop,2,1,
+large-body,1,1,
+large-body,2,0,sustained load
+large-body,3,0,sustained load
+large-body,4,1,
+large-api,1,1,
+large-api,2,1,
+middle-body,1,1,
+middle-body,2,1,
+middle-api,1,1,
+middle-api,2,1,
+leaf-body,1,0,other compiler
+leaf-body,2,0,sustained load
+leaf-body,3,0,other compiler
+leaf-body,4,1,
+leaf-body,5,0,sustained load
+leaf-body,6,1,
+leaf-api,1,1,
+leaf-api,2,1,
+stored-large-body,1,1,
+stored-large-body,2,0,other compiler
+stored-large-body,3,0,other compiler
+stored-large-body,4,1,
+stored-leaf-body,1,0,other compiler
+stored-leaf-body,2,0,other compiler
+stored-leaf-body,3,0,other compiler
+stored-leaf-body,4,0,other compiler
+stored-leaf-body,5,0,other compiler
+stored-leaf-body,6,0,other compiler
+stored-leaf-body,7,0,other compiler
+stored-leaf-body,8,0,sustained load
+stored-leaf-body,9,1,
+stored-leaf-body,10,1,
+stored-leaf-api,1,0,sustained load
+stored-leaf-api,2,0,other compiler
+stored-leaf-api,3,1,
+stored-leaf-api,4,1,

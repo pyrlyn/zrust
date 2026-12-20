@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 5
-readiness: 50%
+readiness: 90%
 agent: Codex / GPT-6
 ---
 
@@ -14,3 +14,5 @@ Test an opt-in strict debug layout in #117 without changing release or the defau
 2. Respect explicit compiler settings and separate layout identities. Exercise the size boundary, invalidation and real outputs.
 3. Compare current main, unmodified #117 and the candidate on wide and deep graphs, including local dependent edits, with monitored background activity.
 4. Publish raw observations, paired ranges, native counters and a decision in the same draft.
+
+The implementation remains opt-in. See the [measurements and decision](../../docs/perf/t55/layout/results.md). Pending review.

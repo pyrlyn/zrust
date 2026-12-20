@@ -4,6 +4,8 @@ The 50-library workspace reached its first checked answer in **0.757 s median, 1
 with an empty target and a prepared set. The 800-library comparison, the 200-library chain and rust-analyzer
 remain unmeasured. There is **no result for the under-3 s p95 goal**.
 
+See [the follow-up on small dependents](layout/results.md) for a three-way comparison on wide and deep graphs with local edits and prepared sets.
+
 ## Ten paired rounds
 
 Apple M3 Max, macOS 27.0.1, load average 7.0 to 23.1. A runs first in odd rounds, B in even rounds. Seconds
