@@ -22,7 +22,12 @@ it creates Actions artifacts only, not a Git tag or GitHub Release.
 The native macOS arm64 and Linux x86-64 jobs build, unpack and run a sample
 compiled by both strict ZJIT and the LLVM backend. The workflow checks archive
 SHA-256 digests, prepares the Homebrew formula and pinned mise config, and
-collects licenses. With **Publish** checked, the final job verifies the
+collects licenses: every library in the archive's `lib/` must match an entry in
+`scripts/package-release.py`, whose license text from `release/licenses/` goes
+into `THIRD_PARTY_LICENSES/`; a library without one stops packaging. Only GNU
+libiconv is LGPL (2.1), and its notice names the exact source archive. zlib,
+zstd (BSD-3-Clause), libxml2 (MIT), ICU and LLVM/libc++ carry their own
+permissive licenses. With **Publish** checked, the final job verifies the
 default branch and version again, attaches the tested files, and publishes a
 GitHub Release with generated notes. The separate Homebrew tap is not modified
 by the repository's default Actions token.

@@ -1,5 +1,6 @@
 """Check the release version bump and the packaging script's arguments without building or packaging anything."""
 import importlib.util
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -73,6 +74,36 @@ class PackageInputs(unittest.TestCase):
                     patch.object(packaging, "command", side_effect=AssertionError("ran llvm-config")):
                 with self.assertRaises(ValueError):
                     packaging.package(version, triple, Path("zig-out"), Path("dist"))
+
+class Notices(unittest.TestCase):
+    MAC = ["libLLVM.22.1.dylib", "libc++.1.dylib", "libiconv.2.dylib", "libicudata.78.dylib", "libicuuc.78.dylib",
+           "libxml2.16.dylib", "libz.1.dylib", "libzrust_codegen_llvm.dylib", "libzrust_shim.dylib", "libzstd.1.dylib"]
+
+    def test_every_bundled_library_has_its_own_notice(self):
+        self.assertEqual(packaging.notices_for(self.MAC), [
+            "ICU.txt", "LLVM.txt", "libiconv-LGPL-2.1.txt", "libiconv-SOURCE.txt", "libxml2.txt", "zlib.txt",
+            "zstd.txt"])
+        self.assertEqual(packaging.notices_for(["libz.so.1", "libzstd.so.1", "libLLVM-22.so"]),
+                         ["LLVM.txt", "zlib.txt", "zstd.txt"])
+
+    def test_one_notice_does_not_cover_another_library(self):
+        # Before, any one non-empty notice let the whole archive through.
+        for unknown in ("libstdc++.so.6", "liblzma.5.dylib", "libzz.dylib"):
+            with self.subTest(unknown=unknown), self.assertRaises(ValueError):
+                packaging.notices_for([*self.MAC, unknown])
+
+    def test_lgpl_library_names_its_source(self):
+        text = (packaging.LICENSES / "libiconv-SOURCE.txt").read_text()
+        self.assertIn("libiconv 1.18", text)
+        self.assertIn("https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz", text)
+        self.assertIn("Version 2.1, February 1999", (packaging.LICENSES / "libiconv-LGPL-2.1.txt").read_text())
+
+    def test_collect_copies_exactly_the_needed_texts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            notices = Path(temp) / "THIRD_PARTY_LICENSES"
+            packaging.collect_notices(["libz.1.dylib", "libzrust_shim.dylib"], notices)
+            self.assertEqual(sorted(p.name for p in notices.iterdir()), ["zlib.txt"])
+            self.assertEqual((notices / "zlib.txt").read_bytes(), (packaging.LICENSES / "zlib.txt").read_bytes())
 
 if __name__ == "__main__":
     unittest.main()

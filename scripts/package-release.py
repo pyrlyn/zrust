@@ -1,6 +1,5 @@
 """Package a native distribution and relocate the LLVM runtime from its build prefix."""
 import hashlib
-import json
 import os
 from pathlib import Path
 import platform
@@ -18,6 +17,42 @@ def command(*args):
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 TRIPLES = {"aarch64-apple-darwin": ("Darwin", "arm64"), "x86_64-unknown-linux-gnu": ("Linux", "x86_64")}
+
+
+LICENSES = Path(__file__).resolve().parent.parent / "release" / "licenses"
+# Each library the archive's lib/ can hold, by file name, and the license that covers it. The texts live in
+# release/licenses because the LLVM prefix (conda-forge via mise) ships none of them.
+NOTICES = (
+    (re.compile(r"libzrust_"), ()),  # This project's own, under LICENSE.
+    (re.compile(r"libLLVM[.-]"), ("LLVM.txt",)),
+    (re.compile(r"libc\+\+(abi)?\."), ("LLVM.txt",)),
+    (re.compile(r"libz\."), ("zlib.txt",)),
+    (re.compile(r"libzstd\."), ("zstd.txt",)),
+    (re.compile(r"libxml2\."), ("libxml2.txt",)),
+    (re.compile(r"libicu(uc|data|i18n)\."), ("ICU.txt",)),
+    # LGPL-2.1: the notice says where its source is, which the license requires.
+    (re.compile(r"libiconv\."), ("libiconv-LGPL-2.1.txt", "libiconv-SOURCE.txt")),
+)
+
+
+def notices_for(libraries):
+    """The license files that cover `libraries`; refuses a library that none covers."""
+    needed = set()
+    for name in libraries:
+        found = next((files for pattern, files in NOTICES if pattern.match(name)), None)
+        if found is None:
+            raise ValueError(f"no license notice for bundled library {name}")
+        needed.update(found)
+    for file in needed:
+        if not (LICENSES / file).is_file() or (LICENSES / file).stat().st_size == 0:
+            raise ValueError(f"missing license text release/licenses/{file}")
+    return sorted(needed)
+
+
+def collect_notices(libraries, notices):
+    notices.mkdir()
+    for file in notices_for(libraries):
+        shutil.copyfile(LICENSES / file, notices / file)
 
 
 def package(version, triple, built, out):
@@ -83,22 +118,7 @@ def package(version, triple, built, out):
         for optional_notice in ("NOTICE", "LICENSE-APACHE", "LICENSE.spdx"):
             if Path(optional_notice).is_file():
                 shutil.copyfile(optional_notice, root / optional_notice)
-        notices = root / "THIRD_PARTY_LICENSES"
-        installed = prefix / "share" / "licenses"
-        if installed.is_dir():
-            shutil.copytree(installed, notices, dirs_exist_ok=True)
-        # Conda recipes may leave notices in their unpacked package metadata.
-        for meta in sorted((prefix / "conda-meta").glob("*.json")):
-            record = json.loads(meta.read_text())
-            extracted = record.get("extracted_package_dir") or (record.get("link") or {}).get("source")
-            package_name = record.get("name", "")
-            if not extracted or not re.fullmatch(r"[A-Za-z0-9._-]+", package_name):
-                continue
-            source = Path(extracted) / "info" / "licenses"
-            if source.is_dir():
-                shutil.copytree(source, notices / package_name, dirs_exist_ok=True)
-        if not any(p.is_file() and p.stat().st_size > 0 for p in notices.rglob("*")):
-            raise ValueError("bundled LLVM dependencies have no collected third-party notices")
+        collect_notices(sorted(f.name for f in lib.iterdir()), root / "THIRD_PARTY_LICENSES")
         out.mkdir(parents=True, exist_ok=True)
         archive = out / (name + ".tar.gz")
         with tarfile.open(archive, "w:gz") as tar:
