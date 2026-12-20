@@ -20,7 +20,8 @@ CARGO = Path(RUSTC).with_name("cargo")
 ORACLE = FIXTURES / "whitespace.rs"
 FLAGS = [arg for arg in PROFILE if arg.startswith("-C")] + ["-Zinline-mir=no"]
 MODES = ["stock", "interp", "tiered"]
-DEP_MODES = ("deps", "transitive")
+TRANSITIVE_MODES = ("transitive", "shared")
+DEP_MODES = ("deps", *TRANSITIVE_MODES)
 RECHECK_MODES = ("recheck", *DEP_MODES)
 WARM_MODES = ("warm", *RECHECK_MODES)
 MIR_MODES = ("mir", *WARM_MODES)
@@ -89,7 +90,7 @@ def cargo_env():
     return env
 
 
-def measure(root, target, mode, scenario, index, package, flags, *, transitive=False):
+def measure(root, target, mode, scenario, index, package, flags, *, transitive=None):
     env = dict(cargo_env(), CARGO_TARGET_DIR=str(target))
     row = dict(case=package, mode=mode, scenario=scenario, round=index)
     stock = mode == "stock"
@@ -148,8 +149,10 @@ def measure(root, target, mode, scenario, index, package, flags, *, transitive=F
                 row.update(rechecked=done["rechecked"], recheck_ns=done["recheck_ns"])
             if mode in DEP_MODES:
                 row.update(dep_analyses=done["dep_analyses"], dep_recheck_ns=done["dep_recheck_ns"])
-            if mode == "transitive":
+            if mode in TRANSITIVE_MODES:
                 row["transitive_recheck_ns"] = done["transitive_recheck_ns"]
+            if transitive and transitive.shared:
+                row["consumer_recheck_ns"] = done["consumer_recheck_ns"]
             if not row["cargo_runs"]:
                 if timing.exists():
                     raise RuntimeError(f"unexpected Cargo timing report for {package}: {log}")
@@ -165,11 +168,13 @@ def measure(root, target, mode, scenario, index, package, flags, *, transitive=F
     unit, = [u for u in data if u["name"] == package]
     dependencies = [u for u in data if u is not unit]
     if scenario == "edit" and package not in ("stdx", "parser"):
-        expected = ["parser", "stdx"] if transitive else ["parser"]
+        expected = transitive.dependencies if transitive else ["parser"]
         if sorted(u["name"] for u in dependencies) != expected:
             raise RuntimeError(f"expected {expected} to rebuild before {package}: {data}")
         if transitive:
             for dep in dependencies:
+                if dep["duration"] <= 0:
+                    raise RuntimeError(f"invalid Cargo unit timing for {dep}")
                 row[dep["name"] + "_unit_ns"] = round(dep["duration"] * 1e9)
     elif (scenario == "cold") != bool(dependencies):
         raise RuntimeError(f"unexpected Cargo units for {scenario}: {data}")

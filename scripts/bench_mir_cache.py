@@ -28,8 +28,10 @@ def sample(root, target, mode, scenario, index, package, *, transitive=None):
         extra.append("--recheck")
     if mode in parser.DEP_MODES:
         extra.append("--recheck-deps")
-    if mode == "transitive":
+    if mode in parser.TRANSITIVE_MODES:
         extra.append("--recheck-transitive=stdx")
+    if mode == "shared":
+        extra.append("--recheck-shared")
     run = parser.sample if package == "parser" else partial(adapter.sample, transitive=transitive)
     row, answers = run(root, target, mode, scenario, index, package, extra=extra)
     if package == "parser" and mode == "stock":
@@ -43,9 +45,10 @@ def sample(root, target, mode, scenario, index, package, *, transitive=None):
             raise RuntimeError(f"wrong MIR path for {package} {scenario}: {row}")
         edited = scenario in ("edit", "edit_hit")
         expected = {1, 2} if edited else {1}
-        # T68 falls back to Cargo for a transitive edit. T69 must replace
-        # both the edited crate and the parser that consumes its metadata.
-        depth = 2 if mode == "transitive" else int(mode == "deps" and not transitive)
+        # The previous mode must fall back to Cargo on the larger graph.
+        depth = int(mode == "deps")
+        if transitive:
+            depth = len(transitive.dependencies) if mode == transitive.direct_mode else 0
         if mode in parser.DEP_MODES:
             row["dep_entries"], row["dep_bytes"] = adapter.entry_stats(cache, "zmd", {depth if edited else 0})
             if edited:
@@ -59,9 +62,13 @@ def sample(root, target, mode, scenario, index, package, *, transitive=None):
                 elapsed = row.get(duration, 0)
                 if row.get(count, 0) != required or (elapsed <= 0 if required else elapsed != 0):
                     raise RuntimeError(f"wrong {count} for {package} {scenario}: {row}")
-            if mode == "transitive":
-                leaf = row["transitive_recheck_ns"]
-                if not (0 < leaf < row["dep_recheck_ns"] if dependency else leaf == 0):
+            if mode in parser.TRANSITIVE_MODES:
+                stages = [row["transitive_recheck_ns"]]
+                if transitive.shared:
+                    stages.append(row["consumer_recheck_ns"])
+                # The remaining interval includes the final parser compilation.
+                valid = min(stages) > 0 and sum(stages) < row["dep_recheck_ns"] if dependency else not any(stages)
+                if not valid:
                     raise RuntimeError(f"wrong transitive timing for {scenario}: {row}")
             if (row["warm_hit"] != hit or row["warm_stored"] != (not hit) or
                     row["cargo_runs"] != int(not (hit or direct)) or (hit and row["warm_store_ns"])):
@@ -81,7 +88,7 @@ def benchmark(description, modes, parser_modes=(), *, native_packages=tuple(nati
 
     edits = {"stdx": "add U+00A0 to char_has_case", native.PROBE: "add U+00A0 to parser whitespace"}
     if transitive:
-        edits[native.PROBE] = f"add U+00A0 to stdx::char_has_case with {transitive}"
+        edits[native.PROBE] = f"add U+00A0 to stdx::char_has_case with {transitive.description}"
     if "recheck" in parser_modes:
         edits["parser"] = "add U+00A0 to the local is_whitespace leaf"
     calls = {p: native.CALLS[p] for p in native_packages}

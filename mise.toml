@@ -272,6 +272,16 @@ description = "Compare stock Rust and MIR restarts after editing a transitive de
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_transitive.py"
 
+[tasks.test-mir-shared]
+description = "Check stdx edits with two consumers in rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py --shared --rounds 0"
+
+[tasks.bench-mir-shared]
+description = "Compare stock Rust and MIR restarts after editing stdx shared by parser and a local bridge"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py --shared"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"

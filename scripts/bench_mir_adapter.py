@@ -62,7 +62,7 @@ def sample(root, target, mode, scenario, index, package, *, extra=(), transitive
     cache = target.parent / f"{mode}-adapter-cache"
     flags = [f"--adapter-cache={cache}"] if cached else []
     # An unchanged result still requires fresh dependency artifacts.
-    unchanged = transitive == native.UPSTREAM
+    unchanged = transitive is not None and transitive.upstream
     row, answers = native.sample(root, target, mode, scenario, index, package, extra=[*flags, *extra],
                                  edited=edited and not unchanged, transitive=transitive)
     if mode == "stock":
