@@ -97,7 +97,7 @@ The first launch uses Cargo and reports `cargo_runs=1 warm_hit=0`. A successful 
 
 ### What the runner checks before dispatch
 
-- After a successful Cargo run, graph validation and any required binding, the [runner](../src/mir_main.zig) can publish a private [index](../src/mir/warm.zig) in the MIR directory. A `.zmw` entry binds the full `.zmc` contents to the wrapper's input record, a filtered Cargo artifact list and the expected adapter key. The three entry types share [storage and trust rules](#storage-and-trust). No answers, loaded addresses or JIT mappings cross the process boundary.
+- After a successful Cargo run, graph validation and any required binding, the [runner](../src/mir_main.zig) can publish a private [index](../src/mir/warm.zig) in the MIR directory. A `.zmw` entry binds the full `.zmc` contents to the wrapper's input record, a filtered Cargo artifact list and the expected adapter key. These entry types share [storage and trust rules](#storage-and-trust). No answers, loaded addresses or JIT mappings cross the process boundary.
 - Before calling Cargo or querying rustc, the runner checks the request, working directory, manifest, package, root, import, cache paths and a digest of the entire inherited environment. Even unrelated environment changes may cause a miss. It rechecks the [installation](../src/mir/adapter_key.zig) using the recorded probe replies, current files, rustup resolution and settings, pinned Cargo, compiler, sysroot libraries, developer tools and SDK selection.
 - The [project check](../src/mir/project.zig) covers workspace discovery, manifests, the lockfile, Cargo configuration, root and dependency source checksums, environment inputs and Rust artifacts. Keep the target directory and dependency dep-info available. The check can reject an unrelated change, including a new directory or Rust file. An mtime-only touch of an unchanged source between runs is fine.
 - A hit still decodes and validates the graph. For imports, the loader must match the recorded Cargo artifact, reconstruct the expected key from current snapshots, read the checked adapter and repeat its symbol and loader checks. A missing, damaged or stale entry returns control to the ordinary Cargo path **before execution**. That path can reuse an independently verified MIR or adapter. No retry occurs after dispatch starts.
@@ -110,7 +110,7 @@ For `--warm`, `frontend_done` records time through receipt of the MIR envelope. 
 
 ## Rechecking edits without Cargo
 
-Add `--recheck` to `--warm` on **both** the initial launch and the restart. This library-only option uses a separate cache key. It can skip Cargo when an existing Rust source of the selected library changes. It always sends the changed crate through rustc, including type and borrow checking. The runner does not try to classify Rust syntax or prove that only the body changed.
+For edits in the selected crate, add `--recheck` to `--warm` on **both** the initial launch and the restart. This library-only option uses a separate cache key. It can skip Cargo when an existing Rust source of the selected library changes. It always sends the changed crate through rustc, including type and borrow checking. The runner does not try to classify Rust syntax or prove that only the body changed.
 
 ```sh
 MIR=$(mktemp -d)
@@ -127,7 +127,7 @@ After editing the local leaf, repeat only the `mise run run-mir` command with th
 | First run with empty caches | 1 | 1 | 0 | 0 |
 | Unchanged repeat | 0 | 0 | 0 | 1 |
 | Supported source edit | 0 | 1 | 1 | 0 |
-| Change to a used dependency that requires fresh MIR | 1 | 1 | 0 | 0 |
+| Dependency edit with `--recheck` alone | 1 | 1 | 0 | 0 |
 
 - The [wrapper](../src/mir/checked.zig) records the eligible library command, its working directory and an environment digest in the private index. Keep this directory private even for pure MIR. Commands include local paths and feature names. Custom cfg values or nonempty rustflags can disable direct rechecks.
 - The [input check](../src/mir/inputs.zig) allows changed checksums only for previously recorded `.rs` files inside the workspace. The [warm checks](#what-the-runner-checks-before-dispatch) still cover dependencies, configuration, the pinned sysroot, workspace layout and private entries. Missing evidence or a mismatch here sends the request to Cargo.
@@ -136,6 +136,36 @@ After editing the local leaf, repeat only the `mise run run-mir` command with th
 - The runner validates the new reachable graph, binds any imports using only the expected adapter, then rechecks the installation, project and input evidence before execution. The [publisher](../src/mir/warm.zig) atomically replaces each file. A mixed pair of MIR and index generations misses because the index binds the complete MIR entry. An unchanged restart uses the refreshed entry. ZJIT promotion starts over in every process.
 
 On a direct run, `warm_lookup_ns` measures the initial checks. `recheck_ns` includes isolated output setup, rustc, dep-info validation and cleanup. `export_ns` is inside that interval. `warm_store_ns` includes the final checks and index update, excluding the MIR write reported as `mir_store_ns`. See the [edit measurements](perf/mir-recheck.md) for a comparison with Cargo and with ordinary warm launches.
+
+## Rechecking a dependency without Cargo
+
+Use `--recheck-deps` with `--warm --recheck`, both private caches and `--native=parser::is_rust_whitespace`. This experiment covers a caller with a single direct extern, the local workspace library `parser`. Other libraries may be dependencies of `parser`. The [test](../scripts/bench_mir_deps.py) creates the [caller](../tests/mir/keep.rs) in a private copy of the [pinned checkout](#cargo-library-mode) and edits the actual parser leaf.
+
+```sh
+CARGO_BUILD_JOBS=1 mise run test-mir-deps -- --source "$RA"
+```
+
+For your own eligible workspace, set `MANIFEST` to the workspace manifest, `PACKAGE` to the caller package and `ROOT_FN` to its public `fn(char) -> bool` path. Keep the same target, caches, command and environment across restarts.
+
+```sh
+MIR=$(mktemp -d)
+ABI=$(mktemp -d)
+export CARGO_TARGET_DIR=$(mktemp -d)
+mise run run-mir -- --warm --recheck --recheck-deps --trace --no-jit \
+  --manifest-path="$MANIFEST" --package="$PACKAGE" --root="$ROOT_FN" \
+  --native=parser::is_rust_whitespace --mir-cache="$MIR" --adapter-cache="$ABI" > answers.bin
+```
+
+1. Start with an empty project target so Cargo invokes the [workspace wrapper](../src/mir/checked.zig) for the dependency. A fresh Cargo artifact by itself cannot supply the original rustc invocation. Without a supported command in the index, an edit goes to Cargo. Omit `--recheck-deps` to restore this behavior for every dependency edit.
+2. Change the body of a function in an existing Rust source of `parser`. Repeat only the runner command. Expect `cargo_runs=0 dep_analyses=1 rechecked=1 root_analyses=1 mir_hit=0`. The [dependency check](../src/mir/dependency.zig) runs rustc in a private directory and validates the resulting dep-info. A second rustc invocation checks the caller and exports fresh MIR against those exact metadata bytes. No caller archive or executable is linked.
+3. [Binding](../src/mir/imports.zig) requires the shim to identify that metadata by path and digest. The [native loader](../src/mir/native.zig) uses the matching new archive and metadata pair, the checked transitive artifacts and a generation-specific adapter key. For a new generation expect `cache_hit=0 cache_stored=1` at `native_bound`. This step compiles and links the adapter with rustc. The linker may query the platform SDK.
+4. After final input verification the runner publishes the new entries and replaces the warm index last. Repeat again without editing. Expect `warm_hit=1 cargo_runs=0 dep_analyses=0 root_analyses=0` and a checked adapter hit. A subsequent edit to the caller alone uses the new metadata even though Cargo's target still contains the original build.
+
+Eligibility depends on the observed input set and fresh compiler checks. The runner does not attempt to classify a source diff as a body edit. The [project check](../src/mir/project.zig) keeps the original Cargo paths, dep-info and artifact digests as a baseline. It checks the newer parser source manifest separately. The [private store](../src/mir/adapter_store.zig) keeps the replacement archive and metadata together in a `.zmd` file beside the MIR. Its key includes the original invocation identity, current source checksums and both output digests. The warm index binds this generation to the caller MIR and adapter. Damage or missing evidence causes a miss. Entries from older generations can remain on disk under the same [storage and trust rules](#storage-and-trust).
+
+A change to another dependency, a simultaneous caller and parser edit, a workspace layout change or a configuration mismatch returns control to Cargo before direct compilation. The [recheck failure rules](#rechecking-edits-without-cargo) apply once either compiler invocation starts. A changed set of inputs, incompatible signature, unsupported ABI or failed symbol check stops dispatch. The runner never uses a previous result to hide the error.
+
+`dep_analyses` counts only direct dependency compilations. `dep_recheck_ns` covers native compilation, dep-info validation and reading both files. `recheck_ns` covers the subsequent caller check. `warm_store_ns` includes final checks, deferred adapter publication, the dependency write and the index update. See the [rust-analyzer comparison](perf/mir-deps.md) for timing boundaries and cache sizes.
 
 ## Native dependencies
 
@@ -190,7 +220,7 @@ Use a dedicated local directory under a trusted parent. The [store](../src/mir/a
 
 On a hit the runner materializes verified bytes under a unique private path, rechecks the parser reference against the current archive and resolves the C entries again. It never loads the mutable cache pathname. The digest detects corruption. It cannot authenticate a writer with access to the same account. Trust the cache producers, toolchain, SDK, dependencies and build scripts. This local store has no eviction policy. To reclaim space, remove its dedicated directory when no runner is using it.
 
-`cache_lookup_ns` includes key construction, checking the entry and materializing a hit. `build_ns` times the adapter compiler and linker. `cache_store_ns` measures publication. `bind_ns` includes these stages plus artifact resolution, snapshot checks, symbol validation, loading and cleanup. See the [reuse and edit measurements](perf/mir-adapter.md).
+`cache_lookup_ns` includes key construction, checking the entry and materializing a hit. `build_ns` times the adapter compiler and linker. `cache_store_ns` measures publication. `bind_ns` includes these stages plus artifact resolution, snapshot checks, symbol validation, loading and cleanup. For [direct dependency edits](#rechecking-a-dependency-without-cargo), the final adapter write happens after binding. That write contributes to both `cache_store_ns` and `warm_store_ns`. See the [reuse and edit measurements](perf/mir-adapter.md).
 
 ## Frontend and interpreter
 

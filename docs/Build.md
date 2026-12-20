@@ -48,6 +48,7 @@ On Apple Silicon, build the separate [experimental MIR runner](MIR_RUN.md) with 
 | [Checked MIR reuse, edits and promotion](perf/mir-cache.md) | `mise run test-mir-cache -- --source "$RA"` |
 | [Repeat launches without Cargo or rustc](perf/mir-warm.md) | `mise run test-mir-warm -- --source "$RA"` |
 | [Recheck library edits with rustc](perf/mir-recheck.md) | `mise run test-mir-recheck -- --source "$RA"` |
+| [Recheck native dependency edits with rustc](perf/mir-deps.md) | `mise run test-mir-deps -- --source "$RA"` |
 
 Options of `build.zig`:
 
