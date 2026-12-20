@@ -386,6 +386,22 @@ class Mir(unittest.TestCase):
                 bound = dict(events(run.stderr.decode()))["native_bound"]
                 self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
 
+    def test_adapter_cache_publish_failure_keeps_the_result(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
+        flags = ["--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache"]
+        self.assertEqual(self.predicate("check", *flags).returncode, 0)
+        # A non-empty directory where the entry goes: the lookup misses and the atomic replace cannot land.
+        entry, = (self.root / "cache").glob("*.zma")
+        entry.unlink()
+        (entry / "blocker").mkdir(parents=True)
+        run = self.predicate("check", *flags)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+        self.assertIn(b"adapter cache not updated", run.stderr)
+        bound = dict(events(run.stderr.decode()))["native_bound"]
+        self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (0, 0))
+
     def test_adapter_cache_refuses_untracked_native_archive(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }", parser="""
             #[link(name = "untracked_t64", kind = "static", modifiers = "-bundle")]
