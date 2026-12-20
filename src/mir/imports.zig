@@ -1,4 +1,4 @@
-//! Library imports come from a fresh compiler invocation. The caller names a
+//! Library imports come from a checked shim stream. The caller names a
 //! contract, never a file, linker name or address to call.
 const std = @import("std");
 const zrmir = @import("../zrmir.zig");

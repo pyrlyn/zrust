@@ -1,4 +1,4 @@
-//! The object and dylib are one publication. A reader pins one inode while
+//! Each cache publishes two payloads together. A reader pins one inode while
 //! another process can replace the entry without exposing a partial image.
 const std = @import("std");
 const cache = @import("../frontend_cache.zig");
@@ -11,15 +11,25 @@ const limit = 64 * 1024 * 1024;
 const Header = [12 + cache.fingerprint_len]u8;
 const Name = [2 * cache.fingerprint_len + 4]u8;
 
-fn name(key: Fingerprint) Name {
-    return std.fmt.bytesToHex(key, .lower) ++ ".zma".*;
+pub const Kind = enum { adapter, mir };
+pub const Pair = struct { bytes: []const u8, split: usize };
+
+fn name(kind: Kind, key: Fingerprint) Name {
+    const suffix = switch (kind) {
+        .adapter => ".zma".*,
+        .mir => ".zmc".*,
+    };
+    return std.fmt.bytesToHex(key, .lower) ++ suffix;
 }
 
 // Binding the full key and both lengths also detects a valid entry moved to
 // another filename, or a changed boundary between the object and the image.
-fn header(key: Fingerprint, object: []const u8, image: []const u8) Header {
+fn header(kind: Kind, key: Fingerprint, object: []const u8, image: []const u8) Header {
     var bytes: Header = undefined;
-    bytes[0..4].* = "ZMA1".*;
+    bytes[0..4].* = switch (kind) {
+        .adapter => "ZMA1".*,
+        .mir => "ZMC1".*,
+    };
     std.mem.writeInt(u32, bytes[4..8], @intCast(object.len), .little);
     std.mem.writeInt(u32, bytes[8..12], @intCast(image.len), .little);
     var hash = std.crypto.hash.Blake3.init(.{});
@@ -64,36 +74,11 @@ pub const Store = struct {
     }
 
     pub fn fetch(self: Store, arena: Allocator, io: std.Io, key: Fingerprint, object: []const u8, image: []const u8) !bool {
-        const entry = name(key);
-        const found = self.dir.statFile(io, &entry, .{ .follow_symlinks = false }) catch return false;
-        if (found.kind != .file) return false;
-        // A FIFO substituted between stat and open must never stall startup.
-        const file: std.Io.File = .{
-            .handle = std.posix.openat(self.dir.handle, &entry, .{
-                .CLOEXEC = true,
-                .NOFOLLOW = true,
-                .NONBLOCK = true,
-                .NOCTTY = true,
-            }, 0) catch return false,
-            .flags = .{ .nonblocking = true },
-        };
-        defer file.close(io);
-        const st = privateStat(file.handle, 0o600) orelse return false;
-        if (!std.c.S.ISREG(st.mode) or st.nlink > 1) return false;
-
-        var stored: Header = undefined;
-        if (try file.readPositionalAll(io, &stored, 0) != stored.len) return false;
-        const a: usize = std.mem.readInt(u32, stored[4..8], .little);
-        const b: usize = std.mem.readInt(u32, stored[8..12], .little);
-        if (a == 0 or b == 0 or a > limit or b > limit or st.size != stored.len + a + b) return false;
-        const data = try arena.alloc(u8, a + b);
-        defer arena.free(data);
-        if (try file.readPositionalAll(io, data, stored.len) != data.len) return false;
-        if (!std.mem.eql(u8, &stored, &header(key, data[0..a], data[a..]))) return false;
-
-        try materialize(io, object, data[0..a], 0o600);
+        const pair = try self.read(arena, io, .adapter, key) orelse return false;
+        defer arena.free(pair.bytes);
+        try materialize(io, object, pair.bytes[0..pair.split], 0o600);
         errdefer Dir.cwd().deleteFile(io, object) catch {};
-        try materialize(io, image, data[a..], 0o700);
+        try materialize(io, image, pair.bytes[pair.split..], 0o700);
         return true;
     }
 
@@ -102,11 +87,45 @@ pub const Store = struct {
         defer arena.free(a);
         const b = try Dir.cwd().readFileAlloc(io, image, arena, .limited(limit + 1));
         defer arena.free(b);
+        try self.write(io, .adapter, key, a, b);
+    }
+
+    pub fn read(self: Store, arena: Allocator, io: std.Io, kind: Kind, key: Fingerprint) !?Pair {
+        const entry = name(kind, key);
+        const found = self.dir.statFile(io, &entry, .{ .follow_symlinks = false }) catch return null;
+        if (found.kind != .file) return null;
+        // A FIFO substituted between stat and open must never stall startup.
+        const file: std.Io.File = .{
+            .handle = std.posix.openat(self.dir.handle, &entry, .{
+                .CLOEXEC = true,
+                .NOFOLLOW = true,
+                .NONBLOCK = true,
+                .NOCTTY = true,
+            }, 0) catch return null,
+            .flags = .{ .nonblocking = true },
+        };
+        defer file.close(io);
+        const st = privateStat(file.handle, 0o600) orelse return null;
+        if (!std.c.S.ISREG(st.mode) or st.nlink > 1) return null;
+
+        var stored: Header = undefined;
+        if (try file.readPositionalAll(io, &stored, 0) != stored.len) return null;
+        const a: usize = std.mem.readInt(u32, stored[4..8], .little);
+        const b: usize = std.mem.readInt(u32, stored[8..12], .little);
+        if (a == 0 or b == 0 or a > limit or b > limit or st.size != stored.len + a + b) return null;
+        const data = try arena.alloc(u8, a + b);
+        if (try file.readPositionalAll(io, data, stored.len) != data.len) return null;
+        if (!std.mem.eql(u8, &stored, &header(kind, key, data[0..a], data[a..]))) return null;
+
+        return .{ .bytes = data, .split = a };
+    }
+
+    pub fn write(self: Store, io: std.Io, kind: Kind, key: Fingerprint, a: []const u8, b: []const u8) !void {
         if (a.len == 0 or b.len == 0 or a.len > limit or b.len > limit) return error.InvalidAdapterSize;
-        const entry = name(key);
+        const entry = name(kind, key);
         var pending = try self.dir.createFileAtomic(io, &entry, .{ .replace = true, .permissions = .fromMode(0o600) });
         defer pending.deinit(io);
-        try pending.file.writeStreamingAll(io, &header(key, a, b));
+        try pending.file.writeStreamingAll(io, &header(kind, key, a, b));
         try pending.file.writeStreamingAll(io, a);
         try pending.file.writeStreamingAll(io, b);
         try pending.replace(io);

@@ -148,6 +148,10 @@ pub fn build(b: *std.Build) void {
 
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = zrust.root_module }));
     test_step.dependOn(&driver_tests.step);
+
+    const mir_tests = b.addRunArtifact(b.addTest(.{ .root_module = mir.root_module }));
+    test_step.dependOn(&mir_tests.step);
+    b.step("test-mir-unit", "Run the MIR runner's unit tests").dependOn(&mir_tests.step);
     b.step("test-driver", "Run driver argument tests").dependOn(&driver_tests.step);
 
     const zrmir_tests = b.addTest(.{

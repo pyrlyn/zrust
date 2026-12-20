@@ -17,7 +17,11 @@ pub const Options = struct {
 
     pub fn event(o: Options, comptime name: []const u8, comptime fmt: []const u8, args: anytype) void {
         if (!o.trace) return;
-        const ns = o.start.durationTo(.now(o.io, .awake)).toNanoseconds();
+        o.eventAt(.now(o.io, .awake), name, fmt, args);
+    }
+
+    pub fn eventAt(o: Options, stamp: std.Io.Timestamp, comptime name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        const ns = o.start.durationTo(stamp).toNanoseconds();
         std.debug.print("mir " ++ name ++ " ns={d}" ++ fmt ++ "\n", .{ns} ++ args);
     }
 };
@@ -136,8 +140,7 @@ const Vm = struct {
     }
 };
 
-pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, options: Options, diag: *zrmir.Diagnostic, bindings: ?*const imports.Bindings) !u8 {
-    const p = try program.prepare(arena, module, entry, diag, bindings);
+pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, p: program.Program, options: Options, diag: *zrmir.Diagnostic, bindings: ?*const imports.Bindings) !u8 {
     var vm: Vm = .{ .options = options, .module = module, .functions = p.functions, .predicate = entry == .predicate };
     defer if (vm.library) |*lib| lib.close();
     defer if (vm.native) |native| native.code.release();
