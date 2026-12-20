@@ -1,3 +1,10 @@
+---
+title: "ZRust frontend cache (design)"
+tags:
+  - zrust
+  - spec
+---
+
 # ZRust frontend cache (design)
 
 Status: design, plus step 1 (hashing and dependency graph, `src/frontend_cache.zig`). Plan entry: "Step 8" in

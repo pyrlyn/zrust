@@ -1,3 +1,10 @@
+---
+title: "rust-analyzer: ZRust, nightly, Forge and stable"
+tags:
+  - zrust
+  - research
+---
+
 # rust-analyzer: ZRust, nightly, Forge and stable
 
 Debug builds of the `rust-analyzer` binary of rust-analyzer at commit

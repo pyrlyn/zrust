@@ -1,3 +1,10 @@
+---
+title: "T30: branches on comparisons, checked arithmetic in registers (unoptimized builds)"
+tags:
+  - zrust
+  - research
+---
+
 # T30: branches on comparisons, checked arithmetic in registers (unoptimized builds)
 
 After T29 ([`2026-12-t29-register-locals.md`](2026-12-t29-register-locals.md)) a counting loop built by zjit still

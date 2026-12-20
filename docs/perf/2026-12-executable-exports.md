@@ -1,3 +1,10 @@
+---
+title: "Executables without exported symbols"
+tags:
+  - zrust
+  - research
+---
+
 # Executables without exported symbols
 
 Measurements for T22.10. On macOS the linker exports every global symbol of an executable, and rustc does not ask

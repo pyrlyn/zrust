@@ -92,6 +92,38 @@ pub fn encode_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cpu: String,
     encoder.finish(cgu.name().to_string(), cpu, functions, statics, entry, Vec::new())
 }
 
+/// Keep std startup out of the private runner stream. Resolve exit by compiler identity so a
+/// similarly named local function can never acquire the semantics of process termination.
+pub fn for_runner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu: &CodegenUnit<'tcx>,
+    cpu: String,
+) -> (Encoded<'tcx>, Option<z::SymbolId>) {
+    let mut cache = CrateCache::new(TypeNaming::Deferred);
+    let mut encoder = Encoder::new(tcx, &mut cache);
+    let mut functions = Vec::new();
+    for (item, data) in cgu.items_in_deterministic_order(tcx) {
+        match item {
+            mono::MonoItem::Fn(instance) if instance.def_id().is_local() => {
+                functions.push(encoder.function(stable(instance), &data));
+            }
+            mono::MonoItem::Fn(_) => {}
+            _ => encoder.unsupported("zrust-run-mir does not support statics or global assembly"),
+        }
+    }
+    let exit = tcx
+        .get_diagnostic_item(rustc_span::Symbol::intern("process_exit"))
+        .and_then(|id| {
+            encoder
+                .symbols
+                .get(&SymbolKey::Fn(stable(ty::Instance::mono(tcx, id))))
+        });
+    let entry = encoder.entry(cgu);
+    let name = cgu.name().to_string();
+    let encoded = encoder.finish(name, cpu, functions, Vec::new(), entry, Vec::new());
+    (encoded, exit)
+}
+
 /// The module of the functions the allocator is called through, which rustc asks a code generator to make up when
 /// the program is the one to bring them: `methods` is rustc's list of what the module has to route where.
 pub fn encode_allocator<'tcx>(

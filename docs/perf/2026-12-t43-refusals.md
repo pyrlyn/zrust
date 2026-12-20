@@ -1,3 +1,10 @@
+---
+title: "What zjit refuses in strict debug builds of Tokio and rust-analyzer (T43)"
+tags:
+  - zrust
+  - research
+---
+
 # What zjit refuses in strict debug builds of Tokio and rust-analyzer (T43)
 
 T43 makes zjit compile everything that a debug build of Tokio's tests and of rust-analyzer needs, so that

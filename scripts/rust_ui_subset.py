@@ -197,9 +197,10 @@ def run(args):
                 row[backend] = suite.skip("no result to compare with")
                 continue
             candidate = suite.run_case(case, source, work / backend, [driver, "rustc"], backend, args.timeout)
+            compared = candidate
             if not printed and candidate[1]:
-                candidate = candidate[0], {**candidate[1], **{key: expected[1][key] for key in ("stdout", "stderr")}}
-            row[backend] = suite.compare(case, expected, candidate, backend)
+                compared = candidate[0], {**candidate[1], **{key: expected[1][key] for key in ("stdout", "stderr")}}
+            row[backend] = suite.compare(case, expected, compared, backend)
             if row[backend]["status"] != "PASS":
                 row[backend]["reason"] += why(*candidate)
         return row

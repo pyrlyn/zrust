@@ -48,7 +48,7 @@ pub fn applies(args: []const []const u8, host_is_apple: bool) bool {
             },
             .target => apple = isAppleTriple(option.value),
             .codegen => if (choosesLinker(option.value) or linksWithExports(option.value)) return false,
-            .unstable => if (std.mem.startsWith(u8, option.value, export_executable_symbols) or linksWithExports(option.value)) return false,
+            .unstable => if (nameIs(option.value, export_executable_symbols) or linksWithExports(option.value)) return false,
             else => {},
         }
     }
@@ -76,7 +76,36 @@ const linker_options = [_][]const u8{ "linker", "linker-flavor" };
 
 fn choosesLinker(option: []const u8) bool {
     for (linker_options) |name| {
-        if (rustc_args.namedValue(option, name) != null) return true;
+        if (nameIs(option, name)) return true;
+    }
+    return false;
+}
+
+/// The name of a `-C` or `-Z` option: what comes before its `=`, if it has one.
+fn nameOf(option: []const u8) []const u8 {
+    return option[0 .. std.mem.indexOfScalar(u8, option, '=') orelse option.len];
+}
+
+/// Whether `written` is `name`, which is spelled with hyphens. rustc reads a `_` in the name of a `-C` or `-Z`
+/// option as a `-`, so `linker_flavor` is `linker-flavor`.
+fn sameSpelling(written: []const u8, name: []const u8) bool {
+    if (written.len != name.len) return false;
+    for (written, name) |w, n| {
+        if (w != n and !(w == '_' and n == '-')) return false;
+    }
+    return true;
+}
+
+fn nameIs(option: []const u8, name: []const u8) bool {
+    return sameSpelling(nameOf(option), name);
+}
+
+/// Whether the name of `option` has `word` in it, in either spelling.
+fn nameHas(option: []const u8, word: []const u8) bool {
+    const written = nameOf(option);
+    if (written.len < word.len) return false;
+    for (0..written.len - word.len + 1) |start| {
+        if (sameSpelling(written[start..][0..word.len], word)) return true;
     }
     return false;
 }
@@ -88,7 +117,7 @@ const link_arg_word = "link-arg";
 const export_word = "export";
 
 fn linksWithExports(option: []const u8) bool {
-    return std.mem.indexOf(u8, option, link_arg_word) != null and std.mem.indexOf(u8, option, export_word) != null;
+    return nameHas(option, link_arg_word) and std.mem.indexOf(u8, option, export_word) != null;
 }
 
 const testing = std.testing;
@@ -153,6 +182,14 @@ test "a command line that asks for exports keeps them" {
     try expectRule(false, &cargo_bin, &.{"-Clink-args=-Wl,-export_dynamic"}, true);
     try expectRule(false, &cargo_bin, &.{"-Zpre-link-args=-Wl,-exported_symbol,_main"}, true);
     try expectRule(true, &cargo_bin, &.{ "-C", "link-arg=-Wl,-dead_strip" }, true);
+}
+
+test "an option name spelled with underscores is the same option" {
+    try expectRule(false, &cargo_bin, &.{"-Zexport_executable_symbols"}, true);
+    try expectRule(false, &cargo_bin, &.{ "-C", "link_arg=-Wl,-exported_symbols_list,list.txt" }, true);
+    try expectRule(false, &cargo_bin, &.{"-Zpre_link_args=-Wl,-exported_symbol,_main"}, true);
+    try expectRule(false, &cargo_bin, &.{"-Clinker_flavor=ld"}, true);
+    try expectRule(true, &cargo_bin, &.{ "-C", "link_arg=-Wl,-dead_strip" }, true);
 }
 
 test "a command line that is partly in a file is left alone" {

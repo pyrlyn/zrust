@@ -1,3 +1,10 @@
+---
+title: "T55: what makes a cold start grow with the project"
+tags:
+  - zrust
+  - research
+---
+
 # T55: what makes a cold start grow with the project
 
 The analysis behind [T55](../../../plan/T55/task.md). It builds on [T47](../t47/results.md) and on T52

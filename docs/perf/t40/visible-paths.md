@@ -1,3 +1,10 @@
+---
+title: "T40.4: units without visible paths"
+tags:
+  - zrust
+  - research
+---
+
 # T40.4: units without visible paths
 
 A/B on rust-analyzer `ab4c80c`, debug, `-j16`, `ZRUST_INCREMENTAL=always`, one source copy and one target

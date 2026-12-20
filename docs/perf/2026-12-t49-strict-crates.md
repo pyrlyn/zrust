@@ -1,3 +1,10 @@
+---
+title: "T49: serde, regex and ripgrep through zjit alone"
+tags:
+  - zrust
+  - research
+---
+
 # T49: serde, regex and ripgrep through zjit alone
 
 Phase A8 names these crates. Each was tested with stock rustc, then with strict `zrust cargo test`, which has no LLVM

@@ -20,7 +20,10 @@ native --crate-type=lib --emit=obj "$callee" -o "$work/native.o" 2>"$work/callee
 grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/callee-native.log"
 # The shim may retain the CGU-qualified object filename rather than the requested basename.
 set -- "$work"/native*.o
-test "$#" -eq 1 && test -f "$1"
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    printf '%s\n' 'expected one native object from the callee build' >&2
+    exit 1
+fi
 stock "$caller" -Clink-arg="$1" -o "$work/stock-caller"
 "$work/stock-caller" >"$work/stock-caller.stdout"
 cmp "$work/stock.stdout" "$work/stock-caller.stdout"

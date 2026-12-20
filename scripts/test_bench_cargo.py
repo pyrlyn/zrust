@@ -169,6 +169,31 @@ class CargoTrials(unittest.TestCase):
         self.assertFalse(runner.breakpoint_resolved("  1.1: where = x`main + 4 at main.rs:30:5\n", "main.rs", 3))
         self.assertTrue(runner.breakpoint_resolved("  1.1: where = x`main + 4 at main.rs:3:5\n", "main.rs", 3))
 
+    def test_large_trial_breaks_on_the_executable_value_line(self):
+        root = self.root.resolve()
+        binary = root / "storage/target/debug/probe"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        args = SimpleNamespace(stock=root / "cargo", jobs=1, trace=False, peak=False, cross=False, check=True)
+        seen = []
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["xcrun", "lldb"]:
+                seen.append(argv)
+                return SimpleNamespace(returncode=0, stdout="1.1: where = probe`probe::value at main.rs:131:5")
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(runner, "setup", return_value=(args.stock, {})), \
+                patch.object(runner, "measure", side_effect=lambda *a: dict(rc=0, ms=0)), \
+                patch.object(runner, "observe", return_value={}), \
+                patch.object(runner, "verify", return_value={}), \
+                patch.object(runner.subprocess, "run", side_effect=run), \
+                patch.object(runner.sys, "platform", "darwin"):
+            rows = list(runner.trial(args, root, "large", "debug", "nightly", 0))
+        self.assertEqual(len(seen), 1)
+        self.assertIn("breakpoint set -f main.rs -l 131", seen[0])
+        self.assertEqual(next(row["rc"] for row in rows if row["step"] == "breakpoint"), 0)
+
     def test_no_version_manager_shims(self):
         with patch.dict(os.environ, PATH="/home/u/.local/share/mise/shims:/usr/bin"), patch.object(
                 runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):

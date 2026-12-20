@@ -771,6 +771,8 @@ pub const Linker = struct {
     /// The GOT entry of a relocation's symbol.
     fn gotEntry(l: *Linker, loaded: Loaded, r: Reloc, layout: Layout) Error!u64 {
         if (r.r_extern == 0) return l.fail("{s}: a GOT relocation that names no symbol", .{loaded.object.name});
+        if (r.r_symbolnum >= loaded.globals.len)
+            return l.fail("{s}: a relocation names symbol {d}, which does not exist", .{ loaded.object.name, r.r_symbolnum });
         const g = loaded.globals[r.r_symbolnum];
         const index = if (g != none) l.globals.items[g].got else loaded.local_got.get(r.r_symbolnum) orelse none;
         if (index == none) return l.fail("{s}: a GOT relocation the linker gave no entry", .{loaded.object.name});
@@ -849,6 +851,7 @@ pub const Linker = struct {
                     std.mem.writeInt(u32, field[0..4], (inst & 0xfc00_0000) | (@as(u32, @bitCast(@as(i32, @intCast(delta >> 2)))) & 0x03ff_ffff), .little);
                 },
                 .ARM64_RELOC_PAGE21, .ARM64_RELOC_GOT_LOAD_PAGE21, .ARM64_RELOC_TLVP_LOAD_PAGE21 => {
+                    if (width != 4) return l.fail("{s}: a PAGE21 relocation of {d} bytes", .{ name, width });
                     if (r.r_extern == 0) return l.fail("{s}: a PAGE21 relocation that names no symbol", .{name});
                     const to = if (kind == .ARM64_RELOC_PAGE21) (try l.target(loaded, r, in_debug)).run +% @as(u64, @bitCast(this_addend)) else try l.gotEntry(loaded, r, layout);
                     const pages: i64 = @as(i64, @bitCast(to >> 12)) - @as(i64, @bitCast(pc >> 12));
@@ -858,6 +861,7 @@ pub const Linker = struct {
                     std.mem.writeInt(u32, field[0..4], (inst & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5), .little);
                 },
                 .ARM64_RELOC_PAGEOFF12, .ARM64_RELOC_GOT_LOAD_PAGEOFF12, .ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => {
+                    if (width != 4) return l.fail("{s}: a PAGEOFF12 relocation of {d} bytes", .{ name, width });
                     if (r.r_extern == 0) return l.fail("{s}: a PAGEOFF12 relocation that names no symbol", .{name});
                     const to = if (kind == .ARM64_RELOC_PAGEOFF12) (try l.target(loaded, r, in_debug)).run +% @as(u64, @bitCast(this_addend)) else try l.gotEntry(loaded, r, layout);
                     var inst = std.mem.readInt(u32, field[0..4], .little);
@@ -908,7 +912,8 @@ pub const Linker = struct {
                 var personalities = try arena.alloc(u64, copy.len / compact_entry_len);
                 @memset(personalities, 0);
                 for (loaded.object.relocs(s)) |r| {
-                    if (r.r_extern == 0 or r.r_address < 0 or @mod(r.r_address, compact_entry_len) != personality_at) continue;
+                    if (r.r_extern == 0 or r.r_type != @backingInt(Arm64.ARM64_RELOC_UNSIGNED) or r.r_address < 0 or
+                        @as(usize, @intCast(r.r_address)) >= copy.len or @mod(r.r_address, compact_entry_len) != personality_at) continue;
                     personalities[@intCast(@divTrunc(r.r_address, compact_entry_len))] = try l.gotEntry(loaded, r, layout);
                 }
                 for (0..copy.len / compact_entry_len) |e| {
@@ -1009,6 +1014,7 @@ fn groupOf(section: *align(1) const macho.section_64) Group {
 fn localAddress(loaded: Loaded, index: u32) u64 {
     const symbol = loaded.object.symbols[index];
     if (symbol.n_type.bits.type == .abs) return symbol.n_value;
+    if (symbol.n_sect == 0 or symbol.n_sect > loaded.addresses.len) return 0;
     const s = symbol.n_sect - 1;
     const base = loaded.addresses[s];
     if (base == 0) return 0;
@@ -1297,5 +1303,97 @@ test "the link does not depend on its thread count: load order, code and the fir
             try t.expectEqualStrings(serial.objects, outcome.objects);
             try t.expectEqualSlices(u8, serial.code, outcome.code);
         }
+    }
+}
+
+test "malformed relocations and local symbols return LinkFailed or 0 instead of panicking" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var linker: Linker = .{ .gpa = arena };
+    var bad_sym = std.mem.zeroes(macho.nlist_64);
+    bad_sym.n_type = @bitCast(@as(u8, 0x0e)); // N_SECT, local (not external)
+    bad_sym.n_sect = 0; // invalid section ordinal 0
+    var bad_sym2 = bad_sym;
+    bad_sym2.n_sect = 5; // past sections.len
+
+    var text_sect = std.mem.zeroes(macho.section_64);
+    @memcpy(text_sect.sectname[0..6], "__text");
+    @memcpy(text_sect.segname[0..6], "__TEXT");
+    text_sect.size = 4;
+    text_sect.flags = macho.S_ATTR_PURE_INSTRUCTIONS;
+
+    // 1. localAddress must not underflow/panic on n_sect == 0 or n_sect > sections.len.
+    const syms = [_]macho.nlist_64{ bad_sym, bad_sym2 };
+    const sects = [_]macho.section_64{text_sect};
+    var globals_map = [_]u32{ none, none };
+    var addrs = [_]u64{0x1000};
+    const loaded_local: Loaded = .{
+        .object = .{
+            .name = "bad.o",
+            .bytes = &.{},
+            .sections = &sects,
+            .symbols = &syms,
+            .strings = &.{},
+            .indirect = &.{},
+        },
+        .addresses = &addrs,
+        .globals = &globals_map,
+    };
+    try t.expectEqual(@as(u64, 0), localAddress(loaded_local, 0));
+    try t.expectEqual(@as(u64, 0), localAddress(loaded_local, 1));
+
+    // 2. gotEntry must return LinkFailed on out-of-range r_symbolnum instead of panicking.
+    const bad_got_reloc: Reloc = .{
+        .r_address = 0,
+        .r_symbolnum = 99,
+        .r_pcrel = 1,
+        .r_length = 2,
+        .r_extern = 1,
+        .r_type = @backingInt(Arm64.ARM64_RELOC_GOT_LOAD_PAGE21),
+    };
+    try t.expectError(error.LinkFailed, linker.gotEntry(loaded_local, bad_got_reloc, .{ .got = 0x2000, .stubs = 0x3000 }));
+
+    // 3. PAGE21 and PAGEOFF12 with r_length != 2 (width != 4) must return LinkFailed instead of panicking.
+    const narrow_relocs = [_]Reloc{
+        .{
+            .r_address = 0,
+            .r_symbolnum = 0,
+            .r_pcrel = 1,
+            .r_length = 0, // width = 1 byte
+            .r_extern = 1,
+            .r_type = @backingInt(Arm64.ARM64_RELOC_PAGE21),
+        },
+        .{
+            .r_address = 0,
+            .r_symbolnum = 0,
+            .r_pcrel = 0,
+            .r_length = 1, // width = 2 bytes
+            .r_extern = 1,
+            .r_type = @backingInt(Arm64.ARM64_RELOC_PAGEOFF12),
+        },
+    };
+    for (narrow_relocs) |r| {
+        const reloc_bytes = std.mem.asBytes(&r);
+        var sect = text_sect;
+        sect.reloff = 0;
+        sect.nreloc = 1;
+        const one_sect = [_]macho.section_64{sect};
+        const loaded_reloc: Loaded = .{
+            .object = .{
+                .name = "narrow.o",
+                .bytes = reloc_bytes,
+                .sections = &one_sect,
+                .symbols = &syms,
+                .strings = &.{},
+                .indirect = &.{},
+            },
+            .addresses = &addrs,
+            .globals = &globals_map,
+        };
+        var buf = [_]u8{ 0, 0, 0, 0 };
+        try t.expectError(error.LinkFailed, linker.relocateAs(loaded_reloc, 0, &buf, 0x1000, .{ .got = 0x2000, .stubs = 0x3000 }, false));
     }
 }

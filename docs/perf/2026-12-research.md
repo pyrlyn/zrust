@@ -1,3 +1,10 @@
+---
+title: "Compile speed and memory after #29 and #30: where the time goes"
+tags:
+  - zrust
+  - research
+---
+
 # Compile speed and memory after #29 and #30: where the time goes
 
 Research for T22. It measures `main` at `db70a38` (after #29, the per-item scratch arena and fewer line rows, and #30,

@@ -1,3 +1,10 @@
+---
+title: "zjit: the code generator of unoptimized builds"
+tags:
+  - zrust
+  - reference
+---
+
 # zjit: the code generator of unoptimized builds
 
 At opt-level 0 ZRust compiles a codegen unit without LLVM: `src/codegen/zjit.zig` and `src/codegen/zjit/body.zig`

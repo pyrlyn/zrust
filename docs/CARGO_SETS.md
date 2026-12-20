@@ -1,3 +1,10 @@
+---
+title: "Prepared Cargo sets"
+tags:
+  - zrust
+  - guide
+---
+
 # Prepared Cargo sets
 
 A build in an empty target directory spends most of its time on crates nobody changed. `zrust cargo prepare` keeps

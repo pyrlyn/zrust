@@ -1,3 +1,10 @@
+---
+title: "How builds grow with the number of crates"
+tags:
+  - zrust
+  - research
+---
+
 # How builds grow with the number of crates
 
 Run on Apple Silicon with nothing else that loads the machine.

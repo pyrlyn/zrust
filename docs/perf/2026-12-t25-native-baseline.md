@@ -1,3 +1,10 @@
+---
+title: "T25: cold provider baseline on Dec 3, 2026"
+tags:
+  - zrust
+  - research
+---
+
 # T25: cold provider baseline on Dec 3, 2026
 
 This is a diagnostic baseline, not a controlled speed comparison or a measurement of the 200 MB storage goal.

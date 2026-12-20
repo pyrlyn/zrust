@@ -12,6 +12,24 @@ pub struct Twelve { a: u32, b: u32, c: u32 }
 #[repr(C)]
 struct Three { a: f32, b: f32, c: f32 }
 
+// Keep these cases separate: either the call or the definition can refuse
+// a four-register return before the other one is ever lowered.
+#[cfg(all(
+    any(with_hfa4_from_clang, with_hfa4_from_rust),
+    not(all(target_os = "macos", target_arch = "aarch64"))
+))]
+compile_error!("four-register HFA return is an Apple AArch64 check");
+
+#[cfg(any(with_hfa4_from_clang, with_hfa4_from_rust))]
+#[repr(C)]
+struct Hfa4 { a: f64, b: f64, c: f64, d: f64 }
+
+#[cfg(with_hfa4_from_rust)]
+#[inline(never)]
+extern "C" fn rust_hfa4(x: f64) -> Hfa4 {
+    Hfa4 { a: x, b: x + 1.5, c: x * -2.0, d: x + 8.0 }
+}
+
 type PackedFn = unsafe extern "C" fn(i64,i64,i64,i64,i64,i64,i64,i64,i8,u8,i16,u16,i32,u32) -> Big;
 unsafe extern "C" {
     fn c_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i8,j:u8,k:i16,l:u16,m:i32,n:u32) -> Big;
@@ -22,6 +40,10 @@ unsafe extern "C" {
     fn c_straddle(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,t:Twelve,i:i8) -> i64;
     #[cfg(with_three_results)]
     fn c_three(a:f32) -> Three;
+    #[cfg(with_hfa4_from_clang)]
+    fn c_hfa4(x: f64) -> Hfa4;
+    #[cfg(with_hfa4_from_rust)]
+    fn c_read_rust_hfa4(get: extern "C" fn(f64) -> Hfa4, x: f64, out: *mut f64);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_packed(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i8,j:u8,k:i16,l:u16,m:i32,n:u32) -> Big {
@@ -70,4 +92,23 @@ fn main() {
         assert!(three.a==1.5 && three.b==3.0 && three.c==4.5);
     }
     println!("packed named stack ABI ok");
+    #[cfg(with_hfa4_from_clang)]
+    {
+        let v = unsafe { c_hfa4(black_box(1.25)) };
+        check_hfa4("from_clang", [v.a, v.b, v.c, v.d]);
+    }
+    #[cfg(with_hfa4_from_rust)]
+    {
+        let mut values = [0.0; 4];
+        unsafe { c_read_rust_hfa4(black_box(rust_hfa4), black_box(1.25), values.as_mut_ptr()) };
+        check_hfa4("from_rust", values);
+    }
+}
+
+
+#[cfg(any(with_hfa4_from_clang, with_hfa4_from_rust))]
+fn check_hfa4(direction: &str, values: [f64; 4]) {
+    assert_eq!(values, [1.25, 2.75, -2.5, 9.25]);
+    let [a, b, c, d] = values.map(f64::to_bits);
+    println!("hfa4 {direction} {a:016x} {b:016x} {c:016x} {d:016x}");
 }

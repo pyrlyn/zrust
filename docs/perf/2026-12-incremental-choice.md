@@ -1,3 +1,10 @@
+---
+title: "Which crates are compiled incrementally"
+tags:
+  - zrust
+  - research
+---
+
 # Which crates are compiled incrementally
 
 Measurements for T22.9. Cargo passes `-C incremental` to every crate of a workspace. This note records which crates of

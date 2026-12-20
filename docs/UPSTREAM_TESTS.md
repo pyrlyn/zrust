@@ -1,3 +1,10 @@
+---
+title: "Pinned upstream Rust compiler tests"
+tags:
+  - zrust
+  - guide
+---
+
 # Pinned upstream Rust compiler tests
 
 `rustc` has a much larger compiler conformance suite than ZRust's own tests.

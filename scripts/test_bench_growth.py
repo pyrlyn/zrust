@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,6 +39,29 @@ class GrowthBenchmark(unittest.TestCase):
             self.assertEqual(len(bottom.read_text()), len(original))
             bench_growth.edit(root, uses, state, "line", 4)
             self.assertEqual(bottom.read_text().count("\n"), original.count("\n") + 1)
+
+    def fixture_build(self, log_text, **options):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "app"
+            binary.write_text("#!/bin/sh\nprintf 'm0 42\\n'\n")
+            binary.chmod(0o700)
+            cmd = [sys.executable, "-c", "import sys; sys.stderr.write(sys.argv[1])", log_text]
+            return bench_growth.build(root, (cmd, None, binary), root / "build.log", "m0 42\n", **options)
+
+    def test_successful_compile_without_backend_audit_does_not_count(self):
+        with self.assertRaisesRegex(RuntimeError, "missing backend audit"):
+            self.fixture_build("   Compiling app v0.1.0\n")
+
+    def test_a_native_audit_counts_without_an_exact_compile_count(self):
+        audit = ("zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 "
+                 "llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0\n")
+        row = self.fixture_build("   Compiling c0 v0.1.0\n   Compiling app v0.1.0\n" + audit)
+        self.assertEqual(row["rustc"], 2)
+
+    def test_noop_may_have_no_backend_audit(self):
+        row = self.fixture_build("", require_audit=False)
+        self.assertEqual(row["rustc"], 0)
 
     def test_files_with_two_names_count_once(self):
         with tempfile.TemporaryDirectory() as tmp:

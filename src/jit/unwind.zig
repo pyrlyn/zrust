@@ -157,10 +157,11 @@ pub fn fdes(gpa: std.mem.Allocator, bytes: []const u8, address: u64) Error![]Fde
             if (id > body_at) return error.BadEhFrame;
             const cie = body_at - id;
             const encoding = encodings.get(cie) orelse return error.BadEhFrame;
+            const record = bytes[0 .. body_at + length];
             const field = body_at + 4;
-            const pc = try readPointer(bytes, field, address + field, encoding);
+            const pc = try readPointer(record, field, address + field, encoding);
             // The range: the same size, never relative.
-            const range = try readPointer(bytes, field + try pointerSize(encoding), 0, encoding & 0x0f);
+            const range = try readPointer(record, field + try pointerSize(encoding), 0, encoding & 0x0f);
             try out.append(gpa, .{ .pc = pc, .length = range, .offset = std.math.cast(u32, at) orelse return error.BadEhFrame });
         }
         at = body_at + length;
@@ -183,7 +184,9 @@ fn cieFdeEncoding(body: []const u8) Error!u8 {
         'L' => _ = try r.byte(),
         'P' => {
             const encoding = try r.byte();
-            r.at += try pointerSize(encoding);
+            const size = try pointerSize(encoding);
+            if (size > r.bytes.len - r.at) return error.BadEhFrame;
+            r.at += size;
         },
         'S', 'B' => {},
         else => return error.BadEhFrame,
@@ -414,4 +417,34 @@ test "eh_frame: the FDEs and the functions they start at" {
     try t.expectEqual(@as(usize, 2), found.len);
     try t.expectEqual(Fde{ .pc = 0x5000 + 20 + 8 - 0x100, .length = 16, .offset = 20 }, found[0]);
     try t.expectEqual(Fde{ .pc = 0x5000 + 36 + 8 + 0x40, .length = 16, .offset = 36 }, found[1]);
+}
+
+test "eh_frame: rejects an FDE truncated before its pc and range, and a truncated CIE P augmentation" {
+    const t = std.testing;
+    // A valid CIE "zR" with sdata4 pointers, followed by a truncated FDE (length = 4, only the CIE pointer)
+    // and trailing bytes from a following record.
+    const cie = [_]u8{ 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 0x1e, 1, 0x1b, 0x0c, 0x1f, 0 };
+    var truncated_fde: std.ArrayList(u8) = .empty;
+    defer truncated_fde.deinit(t.allocator);
+    try truncated_fde.appendSlice(t.allocator, &cie);
+    const fde_at = truncated_fde.items.len;
+    try truncated_fde.appendSlice(t.allocator, &std.mem.toBytes(@as(u32, 4))); // length = 4 (no pc/range)
+    try truncated_fde.appendSlice(t.allocator, &std.mem.toBytes(@as(u32, @intCast(fde_at + 4)))); // cie id
+    // Trailing bytes that would be read if fdes() ignored the FDE's own length.
+    try truncated_fde.appendSlice(t.allocator, &.{ 0, 0, 0, 0, 16, 0, 0, 0 });
+    try t.expectError(error.BadEhFrame, fdes(t.allocator, truncated_fde.items, 0x5000));
+
+    // A CIE with "zP" whose personality pointer encoding (u64) runs past the end of the CIE body.
+    const bad_cie = [_]u8{
+        0x0d, 0, 0, 0, // length = 13
+        0, 0, 0, 0, // id = 0 (CIE)
+        1, // version
+        'z', 'P', 0, // augmentation
+        1, // code alignment
+        0x78, // data alignment
+        0x1e, // return register
+        2, // aug data len
+        0x04, // encoding = udata8 (8 bytes needed, only 0 remain)
+    };
+    try t.expectError(error.BadEhFrame, fdes(t.allocator, &bad_cie, 0x5000));
 }

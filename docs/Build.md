@@ -1,0 +1,120 @@
+---
+title: Build and test
+tags:
+  - zrust
+  - guide
+---
+
+# Build and test
+
+[toolchain.md](../toolchain.md) is the maintained list of tools, versions and tasks; this note is the short path
+through it.
+
+## Toolchain
+
+`mise install` at the repository root installs what `mise.toml` pins:
+
+| Tool | Version | Notes |
+| --- | --- | --- |
+| Zig | 0.17.1 | Builds everything but the shim, and runs the build. |
+| LLVM (`conda:llvmdev`) | 22.1.8 | Headers, `llvm-config` and `libLLVM-22`. Linux and macOS only. The major version must be the one Zig is built against. |
+| Rust | `nightly-2026-11-24` with `rust-src`, `rustc-dev`, `llvm-tools` | Installed through rustup; `rust-toolchain.toml` holds the same pin. |
+
+`python3` comes from the host and needs only its standard library. The one Zig dependency is the zjit package,
+pinned by commit in `build.zig.zon`.
+
+Supported hosts for a full build are macOS arm64 and Linux x86_64. A full build on Windows is not supported;
+[toolchain.md](../toolchain.md) lists what it would need.
+
+## Build
+
+```sh
+mise install       # Zig, LLVM 22 and the pinned nightly
+mise run build     # zig build
+```
+
+`zig build` installs into `zig-out/`:
+
+- `bin/zrust`, `bin/zrust-rustc`, `bin/zrust-codegen`, `bin/zrust-jit`, `bin/zrust-jit-ld`
+- `lib/libzrust_codegen_llvm` and `lib/libzrust_shim` (`.dylib` or `.so`)
+
+The separate [experimental MIR runner](MIR_RUN.md) uses `mise run build-mir` and `mise run test-mir` on Apple Silicon.
+
+Options of `build.zig`:
+
+- `-Doptimize=<mode>`: the default is `safe` (optimized, safety checks on). `-Doptimize=debug` builds for a debugger
+  and compiles a crate several times slower.
+- `-Dllvm-config=<path>`: the `llvm-config` of another LLVM 22 install. The build stops if it reports another major
+  version.
+
+`zig build jit` builds only `zrust-jit` and `zrust-jit-ld`.
+
+The shim is built by Cargo (`cargo build --release --locked` in `shim/`) as a step of `zig build`, always for the
+host. `zig build` also asks `rustup which` for the pinned nightly's rustc and stores the path in the driver.
+
+## Test
+
+```sh
+mise run test            # zig build test: everything below
+zig build test-run-pass  # only the programs in tests/run-pass
+```
+
+`zig build test` runs:
+
+- the unit tests of the driver, ZRMIR, the frontend cache, prepared Cargo sets, the JIT linker, the incremental
+  choice, the exported-symbols rule, the atomic writers, and both halves of the code generator;
+- the shim's unit tests (`cargo test --release --locked`);
+- a ZRMIR dump of every program in `tests/run-pass/` and of the shim crate itself, with and without `-O`;
+- `test-run-pass`: every program is built and run by stock rustc and by ZRust (twice, with and without `-O`), and
+  compared with the directives in its header comments;
+- zjit refusals, LTO refusals, multi-crate builds, incremental reuse, the object cache, loading LLVM on demand;
+- on Apple Silicon also JIT mode, `zrust cargo`, prepared sets and the native ABI checks.
+
+Tests compile with `ZRUST_VERIFY_IR=1`, which has LLVM verify every module.
+
+The header directives of a run-pass program (`runPassPrograms` in `build.zig`): `expect-stdout`, `expect-exit`,
+`expect-panic`, `rustc-flags`, `unsupported`, `zjit: strict`. An unknown directive stops the build. The table with
+their meaning is in the [README](../README.md), "Tests".
+
+Narrower tasks that need no LLVM: `mise run test-zrmir`, `mise run test-frontend-cache`,
+`mise run test-object-cache`. `build.zig` also declares named steps for single groups, such as `test-driver` and
+`test-jit-link`.
+
+## Other checks
+
+| Task | What it does |
+| --- | --- |
+| `mise run smoke` | Prints the versions of the built binaries, runs `tests/support/docs.py`, the tests of the differential tester, and 12 generated programs. |
+| `mise run difftest -- --seed 1 --count 20` | Differential tests on generated programs ([DIFFTEST](DIFFTEST.md)). |
+| `mise run ui-subset` | The rustc UI tests listed in `tests/ui-subset.txt`; fails below 90% or on a failure that is not listed ([UPSTREAM_TESTS](UPSTREAM_TESTS.md)). |
+| `mise run rust-upstream-suite` | Reviewed, pinned rustc UI tests against stock rustc and ZRust. |
+| `mise run bench-backend-audit` | Native, mixed and optimized fixtures against the pinned stock rustc. |
+
+`tests/support/docs.py` checks every relative Markdown link, and its `#anchor`, in `README.md`, `toolchain.md` and
+all of `docs/`. It also builds `tests/run-pass/hello.rs` and compares the documented command with what it produced,
+so it needs a finished build. Notes in this vault link to each other with relative Markdown links so that this check
+covers them.
+
+Benchmark tasks (`bench-tokio`, `bench-tokio-incremental`, `bench`, `bench-cargo`, `bench-lsp`, `bench-cold`,
+`bench-growth`, `target-size`) are described with their reports: see [Home](Home.md), "Measurements".
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests. Tools come from `jdx/mise-action`.
+
+| Job | Runs | Steps |
+| --- | --- | --- |
+| `build (ubuntu-latest)` | first; the gate | `mise run ci`, then `mise run bench-backend-audit`, then `mise run ui-subset` (Linux only, 15 minute limit) |
+| `build (macos-latest)` | after Linux is green | `mise run ci`, then `mise run bench-backend-audit` |
+| `build (windows-latest)` | after Linux is green | `mise run ci-windows` |
+
+The Linux job has one more step that runs only for pull request 52 (`mise run rust-upstream-suite`); the workflow
+marks it as temporary.
+
+`mise run ci` runs, in order, the script and encoding tests that need no compiler build (`test-zjit-coverage`,
+`test-backend-audit`, `test-bench-backend-audit`, `test-rust-upstream-suite`, `test-native-atomic-encoding`,
+`test-bench-cargo`, `test-target-size`), then `build`, `test` and `smoke`.
+
+`mise run ci-windows` (`scripts/ci-windows.sh`) checks the Zig and nightly pins and runs `zig test` on
+`src/zrmir.zig`, `src/frontend_cache.zig`, `src/incremental.zig`, `src/executable_exports.zig` and
+`src/object_cache.zig`.

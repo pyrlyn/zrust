@@ -1,3 +1,10 @@
+---
+title: "ZRMIR"
+tags:
+  - zrust
+  - spec
+---
+
 # ZRMIR
 
 ZRMIR is the interchange format between the two halves of ZRust: the Rust shim (`shim/`), which runs inside rustc, writes it, and `zrust-codegen`, the Zig backend, reads it. It carries everything rustc knows that code generation needs — monomorphic MIR bodies, types, layouts, function ABIs, constants and global memory — so that the Zig side never has to ask rustc anything.

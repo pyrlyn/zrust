@@ -30,14 +30,24 @@ for provider in stock native; do
     grep -E '\[no dead strip\].*_ZRUST_KEEP_POINTER$' "$work/$provider.symbols"
     grep -q '_ZRUST_KEEP_COMPILER$' "$work/$provider.symbols"
     grep -q '_ZRUST_KEEP_ORDINARY$' "$work/$provider.symbols"
-    ! grep -E '\[no dead strip\].*_ZRUST_KEEP_(COMPILER|ORDINARY|DEP)$' "$work/$provider.symbols"
+    if grep -E '\[no dead strip\].*_ZRUST_KEEP_(COMPILER|ORDINARY|DEP)$' "$work/$provider.symbols"; then
+        printf '%s\n' "unexpected no-dead-strip symbol in $provider object" >&2
+        exit 1
+    else
+        test "$?" -eq 1
+    fi
     "$clang" -isysroot "$sdk" -target arm64-apple-macosx11.0.0 "$work/main.o" "$work/$provider.o" -Wl,-dead_strip -Wl,-exported_symbol,_main -o "$work/$provider"
     "$work/$provider"
     "$nm" "$work/$provider" >"$work/$provider.linked"
     grep -q '_ZRUST_KEEP_LINKER$' "$work/$provider.linked"
     grep -q '_ZRUST_KEEP_POINTER$' "$work/$provider.linked"
     grep -q '_ZRUST_KEEP_DEP$' "$work/$provider.linked"
-    ! grep -E '_ZRUST_KEEP_(COMPILER|ORDINARY)$' "$work/$provider.linked"
+    if grep -E '_ZRUST_KEEP_(COMPILER|ORDINARY)$' "$work/$provider.linked"; then
+        printf '%s\n' "unexpected retained symbol in $provider executable" >&2
+        exit 1
+    else
+        test "$?" -eq 1
+    fi
 done
 
 # Real proc-macro registration, compiled without any LLVM request and consumed by pinned stock rustc.

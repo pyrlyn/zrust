@@ -125,6 +125,21 @@ pub fn build(b: *std.Build) void {
     jit_step.dependOn(&install_jit_ld.step);
 
     const shim = installShim(b);
+    // A separate host tool keeps the experiment out of regular builds and release packages.
+    const mir = b.addExecutable(.{
+        .name = "zrust-run-mir",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mir_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    mir.root_module.addOptions("build_options", options);
+    mir.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    const mir_step = b.step("mir-runner", "Build the experimental MIR runner and its shim");
+    mir_step.dependOn(&b.addInstallArtifact(mir, .{}).step);
+    mir_step.dependOn(shim.install);
 
     const test_step = b.step("test", "Run the tests");
     const run_pass_step = b.step("test-run-pass", "Build and run the programs in tests/run-pass");
@@ -641,6 +656,7 @@ const Shim = struct {
     path: std.Build.LazyPath,
     /// The cargo invocation that produces `path`.
     build: *std.Build.Step,
+    install: *std.Build.Step,
 };
 
 /// Builds the rustc backend shim with cargo and copies it to `zig-out/lib`.
@@ -657,7 +673,7 @@ fn installShim(b: *std.Build) Shim {
     install.step.dependOn(&cargo.step);
     b.getInstallStep().dependOn(&install.step);
 
-    return .{ .path = path, .build = &cargo.step };
+    return .{ .path = path, .build = &cargo.step, .install = &install.step };
 }
 
 /// A program in `tests/run-pass` and what its header says about it. The header is the comment lines the file starts

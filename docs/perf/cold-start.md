@@ -1,3 +1,10 @@
+---
+title: "Cold starts through a checked editor response"
+tags:
+  - zrust
+  - research
+---
+
 # Cold starts through a checked editor response
 
 Run on Apple Silicon. Keep a clean checkout of rust-analyzer at
@@ -56,6 +63,23 @@ The median averages the two middle values. The p95 is the nearest rank.
 
 - `units.csv` is Cargo's own `--timings` report of one more build by mode,
   which is not among the rows. The log prints the critical path.
+- `--keep-timings` (with `sources`) also retains each mode's original
+  `timings/<mode>/cargo-timing.html`, the unchanged embedded JSON in
+  `unit-data.json`, and `critical-edges.json` before deleting the build
+  directory. It does not add a build or include the extra profiling builds
+  in the timed rows. The JSON describes Cargo's recorded **unblocking**
+  edges, not all prerequisites. A `full` edge uses producer completion.
+  An `rmeta` edge uses Cargo's frontend end as a proxy for metadata
+  readiness, not an exact compiler publication timestamp. See the
+  [pinned Cargo timing implementation](https://github.com/rust-lang/cargo/blob/ae8f06eb41b8c4a534d0f280f1b9d287f45ead73/src/compiler/timings/report.rs#L412-L428).
+  `scheduler_slack_s` is the nonnegative observed release-to-start gap, not
+  attributed scheduler time or proof of jobserver delay. If the dependent
+  starts before the reported milestone, `release_overlap_s` records that
+  difference. Cargo's centisecond rounding can produce small such gaps.
+  `execution_overlap_s` measures the intersection of the unit
+  lifetimes. Missing or invalid frontend timing leaves the milestone and
+  release gap null. Path selection still ranks that edge conservatively by
+  producer completion.
 - `phases.csv` sums rustc's passes by the part of the graph they belong to,
   from one instrumented build by mode and scenario. They are sums over
   parallel processes, so they show where work is, not what the wall time

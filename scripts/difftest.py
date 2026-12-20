@@ -1035,17 +1035,29 @@ def minimize(tools: Tools, program: Program, config: str, record: dict, log=prin
 
 
 def fixture(tools: Tools, text: str, name: str, strict: bool) -> str:
+    """A `tests/run-pass` program with expectations from stock rustc."""
     if Path(name).name != name or not name.endswith(".rs"):
         raise ValueError(f"not a file name of a Rust source: {name}")
-    """A `tests/run-pass` program: the minimized text with the header stock rustc's behaviour gives it."""
     flags = " ".join(COMMON_FLAGS[:-2])
     with tempfile.TemporaryDirectory(prefix="difftest-fixture-") as tmp:
-        source = Path(tmp) / name
-        source.write_text(text)
-        outcome = build_and_run(tools, CONFIGS["stock-O0"], source, Path(tmp))
-    lines = outcome.output.splitlines()
-    header = [f"// expect-stdout: {line}" for line in lines[:-1]]
-    exit_code = lines[-1].split()[-1]
+        work = Path(tmp)
+        source = work / name
+
+        def stock_output(header_lines: int) -> tuple[list[str], str]:
+            source.write_text("//\n" * header_lines + text)
+            outcome = build_and_run(tools, CONFIGS["stock-O0"], source, work)
+            lines = outcome.output.splitlines()
+            if outcome.result or not lines or not re.fullmatch(r"exit -?\d+", lines[-1]):
+                raise ValueError(f"stock fixture {outcome.result or 'has no exit status'}: {outcome.detail}")
+            return lines[:-1], lines[-1].split()[-1]
+
+        stdout, exit_code = stock_output(0)
+        header_lines = len(stdout) + 1 + (exit_code != "0") + strict
+        # Compile with the final header's line count to preserve caller and panic locations.
+        shifted, shifted_exit = stock_output(header_lines)
+        if (len(shifted), shifted_exit) != (len(stdout), exit_code):
+            raise ValueError("stock fixture output shape changed after adding its header")
+    header = [f"// expect-stdout: {line}" for line in shifted]
     if exit_code != "0":
         header.append(f"// expect-exit: {exit_code}")
     header.append(f"// rustc-flags: {flags}")
@@ -1152,6 +1164,8 @@ def main(argv=None) -> int:
         indices = [index]
     else:
         seed, indices = args.seed, list(range(args.start, args.start + args.count))
+    if args.keep and len(indices) != 1:
+        parser.error("--keep takes one program: --program S:I or --count 1")
     if args.print:
         for i in indices:
             sys.stdout.write(generate(seed, i).text())

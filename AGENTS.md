@@ -11,3 +11,20 @@ Instructions for AI agents and contributors working in this repository.
 - This is an unofficial project, not affiliated with the official Rust project or Rust Foundation. Keep that notice in `README.md`.
 - If an `AGENTS.md` or `CLAUDE.md` exists higher in the directory tree, follow it too; on conflict, ask the owner.
 - Tasks live in `plan/` (one folder per task), approved future work in `roadmap.md`, unapproved ideas in `ideas.md`, tools and versions in `toolchain.md`.
+
+## Documentation
+
+Docs and specs are kept in Obsidian format. The repository root is the vault (`.obsidian/`);
+notes live in `docs/` and start from `docs/Home.md`.
+
+- Every note starts with YAML frontmatter: `title` and `tags` (the repository name plus the note
+  type: `moc`, `overview`, `architecture`, `module`, `guide`, `reference`, `spec`, `research` or
+  `adr`).
+- Link notes with relative Markdown links (`[text](Other.md#heading)`), not wiki-links:
+  `tests/support/docs.py`, which `mise run smoke` runs in CI, checks every relative link and anchor
+  under `docs/`. `.obsidian/app.json` sets `useMarkdownLinks` so Obsidian writes them this way.
+- Every new note is linked from `docs/Home.md` or from a note it links to. No orphan notes and no
+  broken links.
+- `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, the changelog and the plan files stay plain GitHub
+  Markdown.
+- A change that alters behavior a note describes updates that note in the same pull request.

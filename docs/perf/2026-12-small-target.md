@@ -1,3 +1,10 @@
+---
+title: "The settings for a small target directory"
+tags:
+  - zrust
+  - research
+---
+
 # The settings for a small target directory
 
 Measurements for T22.11, behind [`../SMALL_TARGET.md`](../SMALL_TARGET.md). T22.7 measured what each setting of

@@ -55,6 +55,8 @@ REFUSAL = re.compile(
     + r"(?: (?P<at>bb\d+\[\d+\]))?(?: at (?P<span>.+?:\d+:\d+))?: (?P<reason>.*)$"
 )
 SNIPPET = re.compile(PREFIX + r"    zrmir: (?P<snippet>.*)$")
+# What `ZRUST_CACHE_VERBOSE` has the backend print of its object cache: a line about no unit.
+CACHE = re.compile(r"^zrust-codegen: object cache: \d+ hits, \d+ misses$")
 
 # What every refusal ends with, which says nothing about the reason.
 SUFFIX = " is not supported by zjit"
@@ -136,6 +138,8 @@ def read(lines: typing.Iterable[str], families: bool) -> dict:
                     "reason": reason_of(match["reason"], families),
                 }
             )
+        elif CACHE.match(line):
+            continue
         elif not SNIPPET.match(line) and (match := re.match(PREFIX, line)):
             # Strict failures and partial records have no known provider outcome.
             uncertain.add(crate_of(match["unit"]))
