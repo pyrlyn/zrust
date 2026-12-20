@@ -10,6 +10,7 @@ import tempfile
 import time
 
 import backend_audit
+from bench_cargo import create_output
 import cargo_external
 from bench_cold import breakdown, order, units
 from bench_mir import MIN_IDLE, THRESHOLD, cpu_ticks, idle, summarize, write_csv
@@ -197,13 +198,16 @@ def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), 
     parser.add_argument("--source", required=True, type=Path, help="clean pinned rust-analyzer checkout")
     parser.add_argument("--rounds", type=int, default=rounds,
                         help=f"measurement rounds (default {rounds}, 0 for a correctness pass)")
-    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}% CPU idle per group")
-    parser.add_argument("--out", type=Path, help="new directory for raw data, summary and host details")
+    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}%% CPU idle per group")
+    parser.add_argument("--out", help="new directory for raw data, summary and host details, under an existing parent only you can write to")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or min(args.rounds, args.idle_wait) < 0:
         parser.error("requires Apple Silicon and nonnegative rounds and wait")
     if args.out:
-        args.out.mkdir(parents=True)
+        try:
+            args.out = create_output(args.out)
+        except (OSError, argparse.ArgumentTypeError) as error:
+            parser.error(str(error))
 
         def read(*cmd):
             return subprocess.check_output(cmd, text=True, cwd=ROOT).strip()
@@ -234,5 +238,9 @@ def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), 
                     write_csv(args.out / "summary.csv", list(summarize(rows)))
 
 
-if __name__ == "__main__":
+def main():
     benchmark(__doc__, 9, ["parser"], group, threshold=THRESHOLD)
+
+
+if __name__ == "__main__":
+    main()
