@@ -323,19 +323,19 @@ const Prepared = struct {
 
     fn traceWarm(self: Prepared, options: vm.Options, a: *const warm.Attempt, hit: bool, lookup_ns: i96, store_ns: i96) void {
         if (!options.trace) return;
-        if (a.worker) |w| options.eventAt(self.frontend_done, "resident", " pid={d} analyses={d} incremental_loaded={d} digest_hits={d} graph_overlap_ns={d}", .{
-            w.child.?.id.?, w.analyses, @intFromBool(a.rechecked and w.analyses > 1), w.memo.hits, a.graph_overlap_ns,
+        if (a.worker) |w| options.eventAt(self.frontend_done, "resident", " pid={d} analyses={d} incremental_loaded={d} digest_hits={d} graph_overlap_ns={d} graph_confirmed={d} watches_reused={d} export_reused={d}", .{
+            w.child.?.id.?, w.analyses, @intFromBool(a.rechecked and w.analyses > 1), w.memo.hits, a.graph_overlap_ns, @intFromBool(a.confirmed), @intFromBool(a.watches_reused), @intFromBool(a.export_reused),
         });
         const seed = if (a.worker) |w| w.seeded else false;
         const seed_analyses = if (a.worker) |w| w.seed_analyses else 0;
         const analyses = seed_analyses + @as(usize, @intFromBool(!hit and !a.mir_hit));
         options.eventAt(self.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}" ++
             " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d} rechecked={d} recheck_ns={d} dep_analyses={d} dep_recheck_ns={d} transitive_recheck_ns={d} consumer_recheck_ns={d}", .{
-            if (hit or a.mir_hit) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit), @intFromBool(a.mir_stored),
-            analyses,                                    lookup_ns,                         store_ns,                       @intFromBool(hit),
-            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(seed or (!hit and !a.rechecked)),
-            @intFromBool(a.rechecked),                   a.recheck_ns,                      a.dep_analyses,                 a.dep_recheck_ns,
-            a.transitive_recheck_ns,                     a.consumer_recheck_ns,
+            if (hit or a.mir_hit or a.export_reused) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit), @intFromBool(a.mir_stored),
+            analyses,                                                       lookup_ns,                         store_ns,                       @intFromBool(hit),
+            @intFromBool(a.stored),                                         a.lookup_ns,                       a.store_ns,                     @intFromBool(seed or (!hit and !a.rechecked)),
+            @intFromBool(a.rechecked),                                      a.recheck_ns,                      a.dep_analyses,                 a.dep_recheck_ns,
+            a.transitive_recheck_ns,                                        a.consumer_recheck_ns,
         });
         options.eventAt(self.prepared, "prepared", " functions={d} root={d}", .{ self.graph.functions.len, self.graph.root });
     }
@@ -389,4 +389,5 @@ fn cargoDump(arena: std.mem.Allocator, stdout: []const u8) ![]const u8 {
 
 test {
     _ = checked;
+    _ = @import("mir/fence.zig");
 }

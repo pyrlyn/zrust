@@ -2,7 +2,7 @@
 status: in progress
 priority: P1
 complexity: 5
-readiness: 85%
+readiness: 95%
 agent: OpenAI / GPT-6
 ---
 
@@ -22,9 +22,22 @@ incremental analysis while preserving the Cargo, dep-info and MIR checks of T67.
 
 The [session](../../docs/MIR_RUN.md#resident-incremental-analysis) runs the
 real parser with a fixed rustc PID and a required incremental graph. The
-[paired edit run](../../docs/perf/mir-resident.md) verified the outputs and
-rejection paths. Both speed targets remain open. Median time to first result
-was 163.4 ms against 898.9 ms for incremental stock Rust. The 105.9 ms
-recheck alone exceeds the full budget. The next performance work needs to
-reduce rustc's per-request work and the 50.9 ms final verification interval
-without weakening the checks.
+[paired measurements](../../docs/perf/mir-resident.md) reached 81.72 ms
+against 837.41 ms for stock Rust (10.25×) with alternating add and restore
+edits. Six of seven edits could reuse a previous export after full analysis.
+
+Seven distinct edits needed fresh exports and measured 95.17 ms against
+845.54 ms (8.88×). Five finished below 100 ms. Reaching 10× for distinct
+edits remains open. At this baseline the remaining gap is 10.61 ms.
+The median recheck alone took 81.94 ms.
+
+## Changes from 6e558f78
+
+- Keep the primed graph immutable. Run full analysis and check fresh dep-info
+  even on an exact undo. Discard per-edit incremental outputs after use.
+- Retain complete vnode registrations for overlapping project checks. Check
+  paths, metadata, negative lookups and events before publication. Repeat
+  the full walk when coverage is incomplete.
+- Exercise graph loss, atomic saves, late diagnostics, an in-flight module
+  change and constrained file descriptors. Compare every answer to stock
+  Rust for both repeated and distinct edits.

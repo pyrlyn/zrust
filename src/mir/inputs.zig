@@ -2,6 +2,7 @@
 //! authority to skip one. Retain only names and digests and check them again
 //! in Cargo's actual working directory and environment on every lookup.
 const std = @import("std");
+const Fence = @import("fence.zig").Fence;
 const Memo = @import("digests.zig").Memo;
 const cache = @import("../frontend_cache.zig");
 const cli = @import("../rustc_args.zig");
@@ -219,16 +220,19 @@ fn envHash(name: Bytes, value: ?Bytes) Fingerprint {
 
 // A new sibling can turn a formerly valid mod foo; into E0761 even if
 // every previously read file is byte-identical.
-fn ambiguous(arena: std.mem.Allocator, io: std.Io, path: Bytes) !bool {
+fn ambiguous(arena: std.mem.Allocator, io: std.Io, path: Bytes, fence: ?*Fence) !bool {
     if (!ends(u8, path, ".rs")) return false;
-    if (try exists(io, try std.mem.concat(arena, u8, &.{ path[0 .. path.len - 3], "/mod.rs" }))) return true;
+    if (try exists(fence, io, try std.mem.concat(arena, u8, &.{ path[0 .. path.len - 3], "/mod.rs" }))) return true;
     if (!ends(u8, path, "/mod.rs")) return false;
-    return exists(io, try std.mem.concat(arena, u8, &.{ path[0 .. path.len - "/mod.rs".len], ".rs" }));
+    return exists(fence, io, try std.mem.concat(arena, u8, &.{ path[0 .. path.len - "/mod.rs".len], ".rs" }));
 }
 
-fn exists(io: std.Io, other: Bytes) !bool {
+fn exists(fence: ?*Fence, io: std.Io, other: Bytes) !bool {
     _ = Dir.cwd().statFile(io, other, .{}) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
+        error.FileNotFound, error.NotDir => {
+            Fence.missing(fence, other, if (err == error.NotDir) .NOTDIR else .NOENT);
+            return false;
+        },
         else => return err,
     };
     return true;
@@ -246,6 +250,10 @@ pub fn currentAt(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: By
 // the edit path. All other entries must match, including absent env vars.
 // Return the exact input set that the new compiler must report.
 pub fn observe(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: Bytes, allow_edit: bool) !?Bytes {
+    return observeGuarded(init, manifest, started, cwd, allow_edit, null);
+}
+
+pub fn observeGuarded(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: Bytes, allow_edit: bool, fence: ?*Fence) !?Bytes {
     const arena = init.arena.allocator();
     var edited: ?[]u8 = null;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
@@ -258,7 +266,8 @@ pub fn observe(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: Byte
             'e' => envHash(name, init.environ_map.get(name)),
             's' => blk: {
                 const file = if (cwd.len == 0 or Path.isAbsolute(name)) name else try Path.join(init.arena.allocator(), &.{ cwd, name });
-                if (try ambiguous(init.arena.allocator(), init.io, file)) return null;
+                if (try ambiguous(init.arena.allocator(), init.io, file, fence)) return null;
+                Fence.watch(fence, file);
                 // rustc can reread an include_bytes! input to produce its
                 // checksum after expansion. Never publish across such an edit.
                 const stamp = Stamp.of(init.io, file) orelse return null;

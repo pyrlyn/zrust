@@ -816,10 +816,43 @@ class Mir(unittest.TestCase):
                 self.assertEqual((front["cargo_runs"], front["warm_hit"], front["rechecked"]),
                                  (int(count == 1), int(hit), int(not hit)))
                 self.assertEqual(worker["graph_overlap_ns"] > 0, count > 1 and not hit)
+                self.assertEqual(worker["export_reused"], int(count == 3))
+                if worker["export_reused"]:
+                    self.assertEqual(front["export_ns"], 0)
                 self.assertEqual((table.count(1), table[ord(letter)]), (1, 1))
             before = mir_resident.snapshot(cache)
             lib.write_text(lib.read_text() + "fn broken(){let mut x=0;let a=&x;x=2;let _b=*a;}")
             request(reject="E0506")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
+    def test_resident_reuses_watches_only_for_undisturbed_inputs(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        with tempfile.TemporaryDirectory() as outside:
+            cache = Path(outside) / "mir"
+            with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+                request()
+                for old, new, reuse in [("a", "b", 0), ("b", "c", 1), ("c", "d", 0)]:
+                    if new == "d":
+                        # An editor's atomic replacement invalidates the directory watch.
+                        copy = lib.with_suffix(".new")
+                        copy.write_bytes(lib.read_bytes())
+                        copy.replace(lib)
+                    self.edit_preserving_mtime(lib, repr(old), repr(new))
+                    _, table, trace = request()
+                    self.assertEqual(table[ord(new)], 1)
+                    self.assertEqual(trace["resident"]["watches_reused"], reuse)
+                    self.assertEqual(trace["resident"]["graph_confirmed"], 1)
+                    self.assertEqual(trace["resident"]["export_reused"], 0)
+
+    def test_resident_rejects_late_unused_feature_lint(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            request()
+            before = mir_resident.snapshot(cache)
+            # rustc reports this lint after the backend has emitted MIR.
+            lib.write_text("#![deny(unused_features)]\n#![feature(test)]\n" + lib.read_text())
+            request(reject="declared but not used")
             self.assertEqual(mir_resident.snapshot(cache), before)
 
     def test_resident_rejects_changed_artifact_with_restored_mtime(self):
@@ -859,8 +892,18 @@ class Mir(unittest.TestCase):
             self.assertIsNotNone(match, command)
             scratch = Path(match[1])
             graph, = scratch.rglob("dep-graph.bin")
-            graph.rename(graph.with_suffix(".missing"))
+            initial = graph.stat()
+            files = set(scratch.rglob("*"))
             self.edit_preserving_mtime(lib, "'a'", "'b'")
+            _, answers, trace = request()
+            self.assertEqual(answers[ord("b")], 1)
+            self.assertEqual(trace["resident"]["incremental_loaded"], 1)
+            self.assertEqual(set(scratch.rglob("*")), files)
+            self.assertTrue(os.path.samestat(initial, graph.stat()))
+            self.assertEqual(initial.st_mtime_ns, graph.stat().st_mtime_ns)
+            graph.rename(graph.with_suffix(".missing"))
+            # Even an exact undo must reload the graph and pass analysis.
+            self.edit_preserving_mtime(lib, "'b'", "'a'")
             before = mir_resident.snapshot(cache)
             request(reject="existing incremental cache directory")
             self.assertEqual(mir_resident.snapshot(cache), before)

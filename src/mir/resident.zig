@@ -1,12 +1,19 @@
 //! One compiler per immutable library command. Pipes and incremental data
 //! belong to this runner only. No socket, reconnect or shared query cache.
 const std = @import("std");
+const Fence = @import("fence.zig").Fence;
 const Memo = @import("digests.zig").Memo;
 const cache = @import("../frontend_cache.zig");
 const recheck = @import("recheck.zig");
 const Bytes = []const u8;
 
 pub const Worker = struct {
+    // One undo slot. Its command, environment, project and dependency
+    // keys are pinned by the same receipt for the lifetime of this child.
+    const Export = struct { inputs: cache.Fingerprint, payload: Bytes };
+    prior: ?Export = null,
+    watches: ?Fence = null,
+    watch_storage: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     memo: Memo,
     dir: Bytes,
     exe: Bytes,
@@ -22,7 +29,38 @@ pub const Worker = struct {
 
     pub fn close(self: *Worker, io: std.Io) void {
         if (self.child) |*child| child.kill(io);
+        if (self.prior) |old| std.heap.page_allocator.free(old.payload);
+        if (self.watches) |*f| f.close();
+        self.watch_storage.deinit();
         recheck.cleanup(io, self.dir);
+    }
+
+    // A notification between requests invalidates the registrations. A
+    // notification during a guarded walk must instead reject that request.
+    // Always perform the full graph walk and compare it to the pinned hash.
+    pub fn beginGraph(self: *Worker) ?*Fence {
+        if (self.watches) |*f| {
+            if (f.confirmed() catch false) return null;
+            f.close();
+            _ = self.watch_storage.reset(.free_all);
+        }
+        self.watches = Fence.init(self.watch_storage.allocator());
+        return &self.watches.?;
+    }
+
+    pub fn remember(self: *Worker, manifest: Bytes, payload: Bytes) void {
+        if (self.prior) |old| std.heap.page_allocator.free(old.payload);
+        self.prior = null;
+        self.prior = .{
+            .inputs = cache.contentsHash(manifest),
+            .payload = std.heap.page_allocator.dupe(u8, payload) catch return,
+        };
+    }
+
+    pub fn recalled(self: Worker, expected: Bytes) ?Bytes {
+        const old = self.prior orelse return null;
+        if (!std.mem.eql(u8, &old.inputs, &cache.contentsHash(expected))) return null;
+        return old.payload;
     }
 
     // Pin the exact warm receipt we published, including the command,
@@ -33,7 +71,7 @@ pub const Worker = struct {
         }
     }
 
-    pub fn start(self: *Worker, init: std.process.Init, env: *const std.process.Environ.Map, args: []const Bytes, cwd: Bytes) !void {
+    pub fn start(self: *Worker, init: std.process.Init, env: *const std.process.Environ.Map, args: []const Bytes, cwd: Bytes, reuse_export: bool) !void {
         const arena = init.arena.allocator();
         if (self.child == null) {
             const bin = std.fs.path.dirname(args[0]) orelse return error.UntrackedCompiler;
@@ -56,7 +94,7 @@ pub const Worker = struct {
                 .stderr = .inherit,
             });
         }
-        try self.child.?.stdin.?.writeStreamingAll(init.io, "\x01");
+        try self.child.?.stdin.?.writeStreamingAll(init.io, if (reuse_export) "\x02" else "\x01");
     }
 
     pub fn finish(self: *Worker, init: std.process.Init) !Bytes {

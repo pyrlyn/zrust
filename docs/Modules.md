@@ -46,7 +46,9 @@ dependency sources and the supported build scripts.
 For [source edits](MIR_RUN.md#rechecking-edits-without-cargo), `src/mir/recheck.zig` validates the recorded command,
 runs the pinned compiler in private output storage and checks the new dep-info against the expected inputs.
 For [resident analysis](MIR_RUN.md#resident-incremental-analysis), `src/mir/resident.zig` controls the lifetime and pipes of
-`shim/src/bin/zrust-mir-rustc.rs`. The shim calls the pinned rustc driver for each analysis. `src/mir/digests.zig`
+`shim/src/bin/zrust-mir-rustc.rs` and retains one prior export for exact reversions. The shim calls the pinned
+rustc driver against the primed graph for each analysis. [Project input checks](../src/mir/fence.zig) watch
+the overlapping graph walk and confirm path identities before publication. `src/mir/digests.zig`
 keeps session-local digests of settled tools and Cargo artifacts.
 For [native dependency edits](MIR_RUN.md#rechecking-a-dependency-without-cargo), `src/mir/dependency.zig` pairs a rebuilt parser archive with its metadata, supplies those bytes to the caller and binds the private generation to both caches.
 For [transitive edits](MIR_RUN.md#rechecking-a-transitive-dependency-without-cargo), `src/mir/search.zig` creates private library search paths for compiler checks and adapter linking. Both paths use the verified replacement archive and metadata.

@@ -15,6 +15,8 @@ const Dir = std.Io.Dir;
 const Timestamp = std.Io.Timestamp;
 const eql = std.mem.eql;
 
+const Fence = @import("fence.zig").Fence;
+
 const Record = struct {
     queries: keying.Queries,
     installation: Fingerprint,
@@ -47,6 +49,7 @@ pub const Hit = struct {
 const Edit = struct {
     env: std.process.Environ.Map,
     expected: Bytes,
+    previous: Bytes,
     dep_env: ?std.process.Environ.Map = null,
     upstream_envs: []std.process.Environ.Map = &.{},
     record: Record,
@@ -71,6 +74,10 @@ pub const Attempt = struct {
     dep_recheck_ns: i96 = 0,
     recheck_ns: i96 = 0,
     graph_overlap_ns: i96 = 0,
+    fence: ?*Fence = null,
+    watches_reused: bool = false,
+    confirmed: bool = false,
+    export_reused: bool = false,
     mir_store_ns: i96 = 0,
     init: std.process.Init,
     config: keying.Cache,
@@ -147,13 +154,14 @@ pub const Attempt = struct {
                 try dep.verify(init, self.root, self.rustc[0], started);
             }
         }
-        if (!overlap) try self.checkGraph(record, messages, started);
+        if (!overlap) try self.checkGraph(record, messages, started, null);
         return installation;
     }
 
-    fn checkGraph(self: Attempt, record: Record, messages: Bytes, started: ?i96) !void {
+    fn checkGraph(self: Attempt, record: Record, messages: Bytes, started: ?i96, fence: ?*Fence) !void {
         var chain = record.chain();
         chain.memo = self.config.memo;
+        chain.fence = fence;
         const graph = try project.fingerprint(self.init, self.root, messages, record.evidence.command, started, chain);
         if (!eql(u8, &record.graph, &graph)) return error.ChangedProject;
     }
@@ -221,7 +229,7 @@ pub const Attempt = struct {
                 defer adapters.close(init.io);
                 _ = try adapters.read(arena, init.io, .adapter, record.adapter.?) orelse return null;
             }
-            hit.edit = .{ .upstream_envs = upstream_envs, .dep_env = dep_env, .env = try recipe.directEnv(init, env, record.queries.compiler), .expected = expected, .record = record };
+            hit.edit = .{ .upstream_envs = upstream_envs, .dep_env = dep_env, .env = try recipe.directEnv(init, env, record.queries.compiler), .expected = expected, .previous = manifest, .record = record };
         }
         return hit;
     }
@@ -261,17 +269,28 @@ pub const Attempt = struct {
             const call = try recipe.invocation(self.init, self.rustc[0], w.dir);
             const repeat = w.child != null;
             if (repeat) try Dir.cwd().deleteFile(self.init.io, call.command.dep_info);
-            try w.start(self.init, &edit.env, call.args, recipe.cwd);
+            const prior = w.recalled(edit.expected);
+            try w.start(self.init, &edit.env, call.args, recipe.cwd, prior != null);
             if (repeat) {
                 // Only a pinned command with verified tools, search set and
                 // binary dependencies can get here. Reject a changed project
                 // before accepting even one byte of compiler output.
                 const graph_start = Timestamp.now(self.init.io, .awake);
-                try self.checkGraph(edit.record, hit.messages, null);
+                const fresh = w.beginGraph();
+                self.watches_reused = fresh == null;
+                self.fence = &w.watches.?;
+                try self.checkGraph(edit.record, hit.messages, self.started, fresh);
                 self.graph_overlap_ns = graph_start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
             }
             const payload = try w.finish(self.init);
             try call.verify(self.init, edit.expected);
+            if (prior) |bytes| {
+                // Fresh full analysis and matching dep-info are mandatory
+                // even when the backend already exported this exact input.
+                if (payload.len != 0) return error.InvalidMirResponse;
+                self.export_reused = true;
+                return self.init.arena.allocator().dupe(u8, bytes);
+            }
             return payload;
         }
         return recipe.run(self.init, &edit.env, self.rustc[0], edit.expected);
@@ -285,9 +304,13 @@ pub const Attempt = struct {
         var record = edit.record;
         // Verify the unchanged Cargo baseline as well as the newly
         // checked inputs after all compiler invocations and binding.
-        _ = try self.verify(record, hit.messages, self.started, false);
+        _ = try self.verify(record, hit.messages, self.started, self.fence != null);
         try self.checkDependencies(record.evidence, self.started);
         if (!try inputs.currentAt(init, edit.expected, self.started, self.root)) return error.ChangedInputs;
+        if (self.fence) |f| {
+            self.confirmed = try f.confirmed();
+            if (!self.confirmed) try self.checkGraph(record, hit.messages, self.started, null);
+        }
         const store = try Store.open(init.io, self.config.path);
         defer store.close(init.io);
         if (edit.dep_env != null) {
@@ -306,7 +329,10 @@ pub const Attempt = struct {
         self.mir_store_ns = before.durationTo(.now(init.io, .awake)).toNanoseconds();
         self.mir_stored = true;
         try store.write(init.io, .warm, self.key, data, hit.messages);
-        if (self.worker) |w| w.generation = cache.contentsHash(try std.mem.concat(arena, u8, &.{ data, hit.messages }));
+        if (self.worker) |w| {
+            if (w.generation != null) w.remember(edit.previous, hit.payload);
+            w.generation = cache.contentsHash(try std.mem.concat(arena, u8, &.{ data, hit.messages }));
+        }
         self.store_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds() - self.mir_store_ns;
         self.stored = true;
     }

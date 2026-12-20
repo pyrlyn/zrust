@@ -294,3 +294,8 @@ run = "zig-out/bin/zrust-run-mir"
 description = "Check incremental rustc sessions and compare parser edit latency with stock Rust"
 depends = ["build-mir"]
 run = "python3 -B -u scripts/bench_mir_resident.py"
+
+[tasks.test-mir-resident]
+description = "Reject a transient workspace change during a rust-analyzer parser undo"
+depends = ["build-mir"]
+run = "python3 -B scripts/check_mir_resident.py"

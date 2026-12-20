@@ -31,7 +31,7 @@ def stock(root, target):
         return first - start, built - start, output.read()
 
 
-def compare(base, source, rounds):
+def compare(base, source, rounds, distinct):
     root = base / "ra"
     cargo_external.create(root, source)
     file = root / "crates/parser/src/frontmatter.rs"
@@ -39,7 +39,6 @@ def compare(base, source, rounds):
     arm = r"| '\u{0085}'"
     if original.count(arm) != 1:
         raise AssertionError("missing parser whitespace arm")
-    changed = original.replace(arm, rf"| '\u{{00A0}}' {arm}")
     cache, target = base / "mir", base / "target"
     env = dict(parser.cargo_env(), CARGO_TARGET_DIR=str(target))
     timing = target / "zrust-mir/cargo-timings/cargo-timing.html"
@@ -47,8 +46,12 @@ def compare(base, source, rounds):
     baseline = None
     with mir_resident.session(root, env, cache, "parser", "is_rust_whitespace") as request:
         for index in range(rounds + 1):
+            extra = parser.NBSP if index % 2 else None
+            if distinct and index:
+                extra = parser.NBSP + index - 1
             if index:
-                file.write_text(changed if index % 2 else original)
+                text = original if extra is None else original.replace(arm, rf"| '\u{{{extra:04X}}}' {arm}")
+                file.write_text(text)
             timing.unlink(missing_ok=True)
             # Alternate order. Both tools read the identical edit and use separate targets.
             if index % 2:
@@ -60,16 +63,19 @@ def compare(base, source, rounds):
             resident, front = trace["resident"], trace["frontend_done"]
             if not index:
                 pid = resident["pid"]
-                baseline = bytearray(oracle)
-            baseline[parser.NBSP] = index % 2
-            if (table != oracle or table != baseline or table.count(1) != 11 + index % 2 or
+                baseline = oracle
+            expected = bytearray(baseline)
+            if extra is not None:
+                expected[extra] = 1
+            if (table != oracle or table != expected or table.count(1) != 11 + int(extra is not None) or
                     trace["native_return"]["entry"] != 33 or trace["result"]["native_calls"] != parser.INPUTS - 32 or
                     resident["pid"] != pid or resident["analyses"] != index + 1 or
                     resident["incremental_loaded"] != int(index > 0) or
+                    resident["export_reused"] != int(not distinct and index >= 2) or
                     front["cargo_runs"] != int(index == 0) or timing.exists() != (index == 0) or
                     not front["rechecked"] or not front["warm_stored"] or front["mir_hit"]):
                 raise AssertionError(trace)
-            print(json.dumps(dict(index=index, stock_first_ns=rust, stock_build_ns=build, first_ns=elapsed,
+            print(json.dumps(dict(index=index, added=extra, stock_first_ns=rust, stock_build_ns=build, first_ns=elapsed,
                                   sha256=hashlib.sha256(table).hexdigest(), **resident,
                                   **{k: front[k] for k in ("warm_lookup_ns", "recheck_ns", "warm_store_ns",
                                                            "mir_store_ns", "cargo_runs")})), flush=True)
@@ -104,10 +110,13 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--source", required=True, type=Path)
     cli.add_argument("--rounds", type=int, default=5)
+    cli.add_argument("--distinct", action="store_true", help="use a new scalar and source body on every edit")
     args = cli.parse_args()
+    if args.distinct and args.rounds > 256:
+        cli.error("distinct mode supports up to 256 edits")
     if args.rounds < 1:
         cli.error("at least one edit is required")
-    print(json.dumps(dict(commit=cargo_external.RUST_ANALYZER["commit"], load=os.getloadavg(),
+    print(json.dumps(dict(commit=cargo_external.RUST_ANALYZER["commit"], distinct=args.distinct, load=os.getloadavg(),
                           jobs=os.environ.get("CARGO_BUILD_JOBS"), rustc=Path(parser.RUSTC).parents[1].name)))
     with tempfile.TemporaryDirectory() as tmp:
-        compare(Path(tmp).resolve(), args.source, args.rounds)
+        compare(Path(tmp).resolve(), args.source, args.rounds, args.distinct)
