@@ -13,7 +13,9 @@ use rustc_ast::expand::allocator::{
 use rustc_attr_ir::{InlineAttr, LangItem, Linkage, OptimizeAttr, find_attr};
 use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
 use rustc_codegen_ssa::debuginfo::type_names;
-use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def::DefKind;
+use rustc_hir::intravisit::{self, Visitor};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{AssertKind, BasicBlock, SourceInfo, TerminatorKind, UnwindTerminateReason};
 use rustc_middle::mono::{self, CodegenUnit, MonoItemData};
@@ -122,6 +124,154 @@ pub fn for_runner<'tcx>(
     let name = cgu.name().to_string();
     let encoded = encoder.finish(name, cpu, functions, Vec::new(), entry, Vec::new());
     (encoded, exit)
+}
+
+/// A library can contain unrelated unsafe code. Inspect the selected bodies in HIR,
+/// where an unsafe block still has a boundary even if MIR no longer contains the operation.
+struct SafeBody<'tcx>(TyCtxt<'tcx>);
+
+impl<'tcx> Visitor<'tcx> for SafeBody<'tcx> {
+    type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
+
+    fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
+        self.0
+    }
+
+    fn visit_block(&mut self, block: &'tcx rustc_hir::Block<'tcx>) {
+        if let rustc_hir::BlockCheckMode::UnsafeBlock(_) = block.rules {
+            self.0.dcx().span_fatal(
+                block.span,
+                "zrust-run-mir: unsafe block in selected library code",
+            );
+        }
+        intravisit::walk_block(self, block);
+    }
+}
+
+/// Use definition paths, never display names or mangled symbols. Only the selected
+/// local call graph may populate the runner's type, symbol and allocation tables.
+pub fn for_library_runner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu: &CodegenUnit<'tcx>,
+    cpu: String,
+    root: &str,
+) -> (Encoded<'tcx>, Option<z::SymbolId>) {
+    let mut cache = CrateCache::new(TypeNaming::Deferred);
+    let mut encoder = Encoder::new(tcx, &mut cache);
+    let crate_name = tcx.crate_name(LOCAL_CRATE);
+    let visible = tcx.effective_visibilities(());
+    let selected = tcx
+        .hir_free_items()
+        .map(|item| item.owner_id.def_id)
+        .find(|&id| {
+            tcx.def_kind(id) == DefKind::Fn
+                && visible.is_directly_public(id)
+                && root
+                    == format!(
+                        "{crate_name}{}",
+                        tcx.def_path(id.to_def_id()).to_string_no_crate_verbose()
+                    )
+        });
+    let Some(selected) = selected else {
+        encoder.unsupported(format!(
+            "zrust-run-mir: no public library function `{root}` in `{crate_name}`"
+        ));
+    };
+
+    let mut pending = vec![selected.to_def_id()];
+    let mut seen = FxHashSet::default();
+    let mut reachable = Vec::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if !id.is_local() || tcx.def_kind(id) != DefKind::Fn || tcx.generics_of(id).count() != 0 {
+            encoder.unsupported(format!(
+                "zrust-run-mir: expected a local non-generic function, found `{}`",
+                tcx.def_path_str(id)
+            ));
+        }
+        let sig = tcx.fn_sig(id).instantiate_identity().skip_norm_wip();
+        if !sig.safety().is_safe() || sig.abi() != rustc_abi::ExternAbi::Rust {
+            encoder.unsupported(format!(
+                "zrust-run-mir: expected a safe Rust function, found `{}`",
+                tcx.def_path_str(id)
+            ));
+        }
+        let Some(hir) = tcx.hir_maybe_body_owned_by(id.expect_local()) else {
+            encoder.unsupported(format!(
+                "zrust-run-mir: no local body for `{}`",
+                tcx.def_path_str(id)
+            ));
+        };
+        SafeBody(tcx).visit_body(hir);
+        let instance = ty::Instance::mono(tcx, id);
+        let Some(data) = cgu.items().get(&mono::MonoItem::Fn(instance)) else {
+            encoder.unsupported(format!(
+                "zrust-run-mir: missing local instance `{}`",
+                tcx.def_path_str(id)
+            ));
+        };
+        let body = tcx.instance_mir(instance.def);
+        if body
+            .source_scopes
+            .iter()
+            .any(|scope| scope.inlined.is_some())
+        {
+            encoder.unsupported(format!(
+                "zrust-run-mir: inlined MIR in `{}` cannot be checked independently",
+                tcx.def_path_str(id)
+            ));
+        }
+        for block in body.basic_blocks.iter() {
+            let term = block.terminator();
+            match &term.kind {
+                TerminatorKind::Goto { .. }
+                | TerminatorKind::SwitchInt { .. }
+                | TerminatorKind::Return => {}
+                TerminatorKind::Call { func, .. } => {
+                    let Some((callee, _)) = func.const_fn_def() else {
+                        tcx.dcx().span_fatal(
+                            term.source_info.span,
+                            "zrust-run-mir: expected a direct local call",
+                        );
+                    };
+                    pending.push(callee);
+                }
+                kind => tcx.dcx().span_fatal(
+                    term.source_info.span,
+                    format!(
+                        "zrust-run-mir: unsupported library terminator `{}`",
+                        kind.name()
+                    ),
+                ),
+            }
+        }
+        reachable.push((instance, data));
+    }
+    // Encoding a call also resolves its ABI and symbol. Do this only for a closed graph.
+    let functions: Vec<_> = reachable
+        .into_iter()
+        .map(|(instance, data)| encoder.function(stable(instance), data))
+        .collect();
+    if encoder
+        .symbols
+        .ids
+        .keys()
+        .any(|key| matches!(key, SymbolKey::Static(_)))
+    {
+        encoder.unsupported("zrust-run-mir: static reference in selected library code");
+    }
+    let symbol = functions[0].symbol;
+    let encoded = encoder.finish(
+        cgu.name().to_string(),
+        cpu,
+        functions,
+        Vec::new(),
+        None,
+        Vec::new(),
+    );
+    (encoded, Some(symbol))
 }
 
 /// The module of the functions the allocator is called through, which rustc asks a code generator to make up when
@@ -1767,11 +1917,13 @@ fn written(cx: &BodyCx<'_, '_>, span: Span) -> Span {
     hygiene::walk_chain_collapsed(span, cx.original.span)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        write!(hex, "{byte:02x}").unwrap();
-        hex
-    })
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        })
 }
 
 fn bytes(size: MachineSize) -> u64 {

@@ -146,6 +146,84 @@ class Mir(unittest.TestCase):
         self.assertFalse(backend_audit.read(run.stderr.splitlines()))
         self.assertEqual(list(self.root.iterdir()), [spy])
 
+    def library(self, src):
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname="probe"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
+        lib = self.root / "lib.rs"
+        lib.write_text(src)
+        self.env["RUSTC"] = RUSTC
+        lock = self.invoke(Path(RUSTC).with_name("cargo"), "generate-lockfile", "--offline")
+        self.assertEqual(lock.returncode, 0, lock.stderr)
+        return lib
+
+    def predicate(self, root, *args):
+        return subprocess.run([RUNNER, "--trace", "--manifest-path=Cargo.toml", "--package=probe",
+                               f"--root=probe::{root}", *args], cwd=self.root, env=self.env,
+                              capture_output=True, timeout=30)
+
+    def test_library_root_repeat_and_edit(self):
+        lib = self.library(r"""
+            pub static UNUSED: i32 = 5;
+            pub fn unrelated(p: *const bool) -> bool { unsafe { *p } }
+            pub fn test(c: char) -> bool {
+                matches!(c, '\0' | '\u{d7ff}' | '\u{e000}' | '\u{10ffff}')
+            }
+        """)
+        expected = bytearray(0x110000 - 0x800)
+        for i in (0, 0xd7ff, 0xd800, -1):
+            expected[i] = 1
+        for extra in ([], ["--no-jit"], ["--threshold=1112065"]):
+            run = self.predicate("test", *extra)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(run.stdout == expected)
+            trace = dict(events(run.stderr.decode()))
+            self.assertEqual(trace["prepared"]["functions"], 1)
+            self.assertEqual(trace["result"]["native_calls"], 0 if extra else len(expected) - 32)
+            self.assertEqual("jit_attempt" in trace, not extra)
+            if not extra:
+                self.assertEqual(trace["native_return"]["entry"], 33)
+        lib.write_text("pub fn test(c: char) -> bool { c == 'x' }")
+        run = self.predicate("test", "--threshold=1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[120]), (len(expected), 1, 1))
+        self.assertFalse(list(self.root.rglob("libprobe*.rlib")))
+
+    def test_library_guards_before_execution(self):
+        lib = self.library("""
+            pub fn wrong(c: i32) -> bool { c > 0 }
+            pub fn bad(c: char) -> bool { if c == 'z' { nested(c) } else { false } }
+            fn nested(c: char) -> bool { (unsafe { *(&c as *const char) }) == 'x' }
+            pub static VALUE: char = 'x';
+            pub fn uses_static(c: char) -> bool { c == VALUE }
+            pub extern "C" fn foreign(_: u32) -> bool { true }
+            pub fn nonlocal(c: char) -> bool { c.is_whitespace() }
+            pub fn cast(c: char) -> bool { c as u32 == 4 }
+            pub fn unsupported(c: char) -> bool { (c as u32) / 5 == 3 }
+            pub fn generic<T>(_: T) -> bool { false }
+            pub fn otherwise_ok(_: char) -> bool { true }
+        """)
+        for name, reason in [
+            ("wrong", "ExpectedCharPredicate"), ("nested", "no public library function"),
+            ("missing", "no public library function"), ("bad", "unsafe block"),
+            ("nonlocal", "expected a local non-generic function"),
+            ("generic", "expected a local non-generic function"),
+            ("foreign", "expected a safe Rust function"), ("uses_static", "static reference"),
+            ("unsupported", "unsupported library terminator `Assert`"), ("cast", "UnsupportedLocalType"),
+        ]:
+            with self.subTest(name=name):
+                run = self.predicate(name)
+                log = run.stderr.decode()
+                self.assertNotEqual(run.returncode, 0, log)
+                self.assertIn(reason, log)
+                self.assertFalse(run.stdout)
+                self.assertNotIn("prepared", dict(events(log)))
+        # A bad borrow outside the chosen graph still fails rustc's whole-crate checks.
+        lib.write_text(lib.read_text() + "fn broken(){let mut x=0;let a=&x;x=2;let _b=*a;}")
+        run = self.predicate("otherwise_ok")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"E0506", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -159,16 +159,47 @@ impl CodegenBackend for ZrustBackend {
                 tcx.dcx()
                     .fatal("zrust-run-mir needs exactly one codegen unit");
             };
-            let (module, exit) = rustc_public::rustc_internal::run(tcx, || {
-                encode::for_runner(tcx, unit, self.target_cpu(tcx.sess))
+            // The runner knows which symbol its private stream carries: process::exit for
+            // a binary, or the requested function for a library without a main entry.
+            let root = std::env::var_os("ZRUST_MIR_ROOT");
+            let (module, symbol) = rustc_public::rustc_internal::run(tcx, || {
+                let cpu = self.target_cpu(tcx.sess);
+                if let Some(root) = &root {
+                    if tcx.crate_types() != [CrateType::Rlib] {
+                        tcx.dcx()
+                            .fatal("zrust-run-mir: a library root requires --crate-type=lib");
+                    }
+                    let root = root
+                        .to_str()
+                        .unwrap_or_else(|| tcx.dcx().fatal("zrust-run-mir: invalid library root"));
+                    encode::for_library_runner(tcx, unit, cpu, root)
+                } else {
+                    encode::for_runner(tcx, unit, cpu)
+                }
             })
             .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
             let (bytes, _) = to_bytes(tcx, module);
+            let elapsed = start.elapsed().as_nanos().to_le_bytes();
+            let symbol = symbol.unwrap_or(u32::MAX).to_le_bytes();
             let mut out = std::io::stdout().lock();
-            out.write_all(&start.elapsed().as_nanos().to_le_bytes())
-                .and_then(|_| out.write_all(&exit.unwrap_or(u32::MAX).to_le_bytes()))
-                .and_then(|_| out.write_all(&bytes))
-                .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+            if root.is_some() {
+                // Cargo relays rustc stdout as UTF-8 lines. Keep the private binary envelope
+                // intact across that boundary, including embedded NULs.
+                let mut out = BufWriter::new(out);
+                writeln!(
+                    out,
+                    "zrust-mir {}{}{}",
+                    encode::hex(&elapsed),
+                    encode::hex(&symbol),
+                    encode::hex(&bytes)
+                )
+                .and_then(|_| out.flush())
+            } else {
+                out.write_all(&elapsed)
+                    .and_then(|_| out.write_all(&symbol))
+                    .and_then(|_| out.write_all(&bytes))
+            }
+            .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
             return dump_only();
         }
         let backend = codegen_backend(tcx.sess);

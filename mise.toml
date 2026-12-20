@@ -163,6 +163,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_mir_parser.py",
 ]
 
 [tasks.bench-lsp]
@@ -190,10 +191,20 @@ run = "python3 scripts/test_mir.py"
 description = "Measure checked exit status in stock, strict and MIR modes"
 run = "python3 scripts/bench_mir.py"
 
+[tasks.test-mir-parser]
+description = "Differentially test every Unicode scalar against rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_parser.py --rounds 0"
+
+[tasks.bench-mir-parser]
+description = "Compare the pinned rust-analyzer predicate in stock Rust, MIR and ZJIT"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_parser.py"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"
 
 [tasks.run-mir]
-description = "Run a single checked source file with the experimental MIR runner"
+description = "Run a checked source file or Cargo predicate with the experimental MIR runner"
 run = "zig-out/bin/zrust-run-mir"

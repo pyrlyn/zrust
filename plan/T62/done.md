@@ -1,0 +1,9 @@
+# T62. Cargo library execution and measured ZJIT promotion
+
+[Implementation](https://github.com/pyrlyn/zrust/commit/d8c9f4e), [differential and benchmark](https://github.com/pyrlyn/zrust/commit/26040e5), [final scalar check](https://github.com/pyrlyn/zrust/commit/262c984), [runner guide](../../docs/MIR_RUN.md#cargo-library-mode) and [measurements](../../docs/perf/mir-parser.md). This work builds on T61 at `e7ff716`.
+
+The shared packages had no Cargo MIR executor. The implementation reuses the project's pinned Cargo and rustc, the target and flag helpers, the shim's dump-only path and hex encoder, ZRMIR validation, scalar decoding, ZJIT lowering and executable memory management. The benchmark reuses the verified rust-analyzer archive reader, Cargo timings, CPU sampling, ordering and CSV helpers. No dependencies were added.
+
+Cargo resolves the pinned parser crate. The shim checks the requested local graph and sends the two selected functions through Cargo as a text-safe envelope. The wrapper stays interpreted. With a threshold of 32, the private leaf returns through native code on call 33. All three modes agree on every Unicode scalar, with 11 positive results. The experiment covers neither a general Rust ABI bridge nor the complete server.
+
+On Apple Silicon, `mise run test-mir` passed 13 tests. `mise run test-mir-parser` passed against the pinned checkout. The full `mise run test` passed 1,071 build steps and 221 tests. Smoke, strict backend, ZRMIR, ZJIT coverage and backend audit checks passed. The shim had 18 passing nextest tests with one skipped. Clippy completed with 12 existing warnings. The pinned rustfmt still reports differences in existing code. The formatting edits suggested in the two changed shim files match the base. Zig formatting and Git whitespace checks passed.
