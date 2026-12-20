@@ -84,7 +84,7 @@ through the first checked answer, p50 / p95. Every answer matched, and all five 
 | API, empty target with set | 24.83 / 26.13 | 66.67 / 76.23 | 27.14 / 27.25 | 201 → 201 |
 | Sources only | 26.37 / 31.47 | 39.44 / 83.30 | 25.59 / 27.00 | 201 → 201 |
 
-The A column is from the run of the fixes; the run after #118 had its own A rows, with medians of 27.7 to 43.4 s, at
+The A column is from the run of the fixes; the run after #118 had its own A rows, with medians of 27.8 to 43.7 s, at
 load 13 to 61 against 12.6 to 37.6. Only rows of one run compare.
 
 After #118 an API edit took three times as long: every crate first waited for the whole compilation of the one below,
