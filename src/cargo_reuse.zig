@@ -18,7 +18,7 @@ const folder = "zrust-reuse";
 const lock_name = "zrust-reuse.lock";
 const proof_name = "zrust-interface";
 const list_version = "zrust-generics-1";
-const Header = struct { flags: Digest, environment: Digest, dependencies: Digest, messages: Digest };
+const Header = struct { flags: Digest, environment: Digest, interfaces: Digest, dependencies: Digest, messages: Digest };
 const Proof = struct { metadata: Digest, generics: Digest, archive: Digest, dependencies: Digest };
 
 fn same(a: Digest, b: Digest) bool {
@@ -81,7 +81,7 @@ const Unit = struct {
         var emit: ?[]const u8 = null;
         var suffix: []const u8 = "";
         var flags = cache.Hasher.init();
-        flags.flag("zrust-reuse-1");
+        flags.flag("zrust-reuse-2");
         flags.flag(try Dir.cwd().realPathFileAlloc(io, ".", arena));
         for (args, 0..) |arg, i| {
             flags.flag(arg);
@@ -132,6 +132,29 @@ const Unit = struct {
 
     fn read(u: Unit, dir: Dir, path: []const u8) ![]const u8 {
         return dir.readFileAlloc(u.io, path, u.arena, .limited(limit));
+    }
+
+    /// The crate hashes of the crates below, which are in their metadata once Cargo hears of it. Unlike
+    /// `dependencies` this takes no lock: a crate above a changed one starts compiling at once, without waiting for
+    /// the code of the one below.
+    fn interfaces(u: Unit) !Digest {
+        var key = cache.Hasher.init();
+        for (u.args, 0..) |arg, i| {
+            if (!eql(u8, arg, "--extern")) continue;
+            const value = u.args[i + 1];
+            const path = value[(std.mem.indexOfScalar(u8, value, '=') orelse return error.UnknownExtern) + 1 ..];
+            key.flag(path);
+            if (ends(u8, path, ".dylib")) {
+                key.external(path, try sets.hashFile(u.io, .cwd(), path));
+                continue;
+            }
+            if (!ends(u8, path, ".rmeta") and !ends(u8, path, ".rlib")) return error.UnknownExtern;
+            const out = std.fs.path.dirname(path) orelse return error.UnknownExtern;
+            const meta = try u.read(.cwd(), try std.fmt.allocPrint(u.arena, "{s}/{s}.rmeta", .{ out, std.fs.path.stem(path) }));
+            if (meta.len < 40) return error.MetadataMismatch;
+            key.flag(meta[24..40]);
+        }
+        return key.final();
     }
 
     fn dependencies(u: Unit) !Digest {
@@ -233,7 +256,13 @@ const Unit = struct {
             try entries.append(u.arena, .{ .path = path, .placing = .link, .size = (try out.statFile(u.io, path, .{})).size, .hash = try sets.hashFile(u.io, store, blob) });
         }
         try store.writeFile(u.io, .{ .sub_path = "stderr", .data = messages });
-        const header = Header{ .flags = u.flags, .environment = u.environment, .dependencies = deps, .messages = cache.contentsHash(messages) };
+        const header = Header{
+            .flags = u.flags,
+            .environment = u.environment,
+            .interfaces = try u.interfaces(),
+            .dependencies = deps,
+            .messages = cache.contentsHash(messages),
+        };
         const body = try std.mem.concat(u.arena, u8, &.{ std.mem.asBytes(&header), try sets.printManifest(u.arena, entries.items) });
         try store.writeFile(u.io, .{ .sub_path = "record", .data = try std.mem.concat(u.arena, u8, &.{ &cache.contentsHash(body), body }) });
     }
@@ -246,6 +275,7 @@ const Unit = struct {
         const header = std.mem.bytesToValue(Header, record[32..][0..@sizeOf(Header)]);
         if (!same(header.flags, u.flags)) return error.FlagsChanged;
         if (!same(header.environment, u.environment)) return error.EnvironmentChanged;
+        if (!same(header.interfaces, try u.interfaces())) return error.DependencyChanged;
         const entries = try sets.parseManifest(u.arena, record[32 + @sizeOf(Header) ..]) orelse return error.BadRecord;
         const messages = try u.read(store, "stderr");
         if (!same(header.messages, cache.contentsHash(messages))) return error.BadMessages;
