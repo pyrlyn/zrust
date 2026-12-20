@@ -1,5 +1,5 @@
-//! A verified path from the caller through parser to one optional
-//! workspace dependency. Cargo's original artifacts remain immutable.
+//! The selected library feeds independent consumers and finally parser.
+//! Cargo's original artifacts remain immutable.
 const std = @import("std");
 const cache = @import("../frontend_cache.zig");
 const inputs = @import("inputs.zig");
@@ -15,7 +15,7 @@ pub const Binding = struct {
     name: Bytes,
     logical: Bytes,
     rlib: Bytes,
-    leaf: ?*const Binding,
+    upstream: []const Binding,
     emitted: Bytes,
     key: Fingerprint,
     archive: Bytes,
@@ -43,7 +43,7 @@ pub const Record = struct {
     seed: Fingerprint,
     generation: ?Generation = null,
 
-    pub fn capture(init: std.process.Init, root: Bytes, rustc: Bytes, recipe: recheck.Recipe, name: Bytes, consumer: recheck.Recipe, seed: Fingerprint) !Record {
+    pub fn capture(init: std.process.Init, root: Bytes, rustc: Bytes, recipe: recheck.Recipe, name: Bytes, consumer: ?recheck.Recipe, seed: Fingerprint) !Record {
         const arena = init.arena.allocator();
         const command = try inputs.Command.parse(arena, recipe.argv);
         try recipe.validate(init, rustc, root, .{ .dependency = name }, command);
@@ -54,7 +54,7 @@ pub const Record = struct {
         const dir = Path.dirname(command.dep_info) orelse return error.ChangedCommand;
         const stem = Path.stem(command.dep_info);
         const meta = try std.fmt.allocPrint(arena, "{s}/lib{s}.rmeta", .{ dir, stem });
-        _ = try externIndex(consumer.argv, name, meta);
+        if (consumer) |c| _ = try externIndex(c.argv, name, meta) orelse return error.ChangedCommand;
         return .{
             .name = name,
             .recipe = recipe,
@@ -67,50 +67,51 @@ pub const Record = struct {
         };
     }
 
+    pub fn referencedBy(self: Record, consumer: recheck.Recipe) !bool {
+        return try externIndex(consumer.argv, self.name, self.metadata) != null;
+    }
+
     pub fn verify(self: Record, init: std.process.Init, root: Bytes, rustc: Bytes, started: ?i96) !void {
         try self.recipe.validate(init, rustc, root, .{ .dependency = self.name }, self.command);
         const deps = try self.command.dependenciesSince(init.arena.allocator(), init.io, started);
         if (!eql(u8, &self.deps, &deps)) return error.ChangedInputs;
     }
 
-    fn binding(self: Record, archive: Bytes, metadata: Bytes, emitted: Bytes, leaf: ?*const Binding) Binding {
+    fn binding(self: Record, archive: Bytes, metadata: Bytes, emitted: Bytes, upstream: []const Binding) Binding {
         var hash = cache.Hasher.init();
-        hash.codegen("zrust-mir-dependency-1");
+        hash.codegen("zrust-mir-dependency-2");
         hash.external("caller", self.seed);
         for (self.recipe.argv) |arg| hash.flag(arg);
         hash.external("environment", self.recipe.env);
-        if (leaf) |l| hash.external("transitive", l.key);
+        // A consumer can fold constants or inline code. Bind the whole
+        // checked generation even when its own bytes happen to match.
+        for (upstream) |dep| hash.external(dep.logical, dep.key);
         hash.source(self.command.root, cache.contentsHash(self.manifest));
         hash.external(self.archive, cache.contentsHash(archive));
         hash.external(self.metadata, cache.contentsHash(metadata));
-        return .{ .key = hash.final(), .name = self.name, .logical = self.metadata, .rlib = self.archive, .leaf = leaf, .emitted = emitted, .archive = archive, .metadata = metadata };
+        return .{ .key = hash.final(), .name = self.name, .logical = self.metadata, .rlib = self.archive, .upstream = upstream, .emitted = emitted, .archive = archive, .metadata = metadata };
     }
 
-    pub fn load(self: Record, init: std.process.Init, store: storage.Store, leaf: ?*const Binding) !?Binding {
+    pub fn load(self: Record, init: std.process.Init, store: storage.Store, upstream: []const Binding) !?Binding {
         const gen = self.generation orelse return null;
         const pair = try store.read(init.arena.allocator(), init.io, .dependency, gen.key) orelse return error.MissingNativeArtifact;
-        const result = self.binding(pair.bytes[0..pair.split], pair.bytes[pair.split..], gen.emitted, leaf);
+        const result = self.binding(pair.bytes[0..pair.split], pair.bytes[pair.split..], gen.emitted, upstream);
         if (!eql(u8, &gen.key, &result.key)) return error.ChangedInputs;
         return result;
     }
 
-    pub fn compile(self: *Record, init: std.process.Init, env: *const Env, rustc: Bytes, leaf: ?*const Binding) !Binding {
+    pub fn compile(self: *Record, init: std.process.Init, env: *const Env, rustc: Bytes, upstream: []const Binding) !Binding {
         const dir = try recheck.scratch(init);
         defer recheck.cleanup(init.io, dir);
         var recipe = self.recipe;
-        if (leaf) |l| {
-            const deps = try self.redirect(init, &recipe, dir, l, self.deps);
-            const path = try Path.join(init.arena.allocator(), &.{ deps, Path.basename(l.logical) });
-            try redirectExtern(init, &recipe, l, path);
-        } else if (!eql(u8, self.name, "parser")) {
-            _ = try self.redirect(init, &recipe, dir, null, self.deps);
-        }
+        if (upstream.len != 0 or !eql(u8, self.name, "parser"))
+            try self.redirect(init, &recipe, dir, upstream, self.deps);
         _ = try recipe.runIn(init, env, rustc, self.manifest, dir);
         const arena = init.arena.allocator();
         const archive = try Path.join(arena, &.{ dir, Path.basename(self.archive) });
         const meta = try Path.join(arena, &.{ dir, Path.basename(self.metadata) });
         const cwd = std.Io.Dir.cwd();
-        const result = self.binding(try cwd.readFileAlloc(init.io, archive, arena, .limited(storage.limit)), try cwd.readFileAlloc(init.io, meta, arena, .limited(storage.limit)), "", leaf);
+        const result = self.binding(try cwd.readFileAlloc(init.io, archive, arena, .limited(storage.limit)), try cwd.readFileAlloc(init.io, meta, arena, .limited(storage.limit)), "", upstream);
         self.generation = .{ .key = result.key, .emitted = "" };
         return result;
     }
@@ -124,17 +125,20 @@ pub const Record = struct {
         dep.emitted = try Path.join(arena, &.{ dir, Path.basename(self.metadata) });
         try storage.materialize(init.io, dep.emitted, dep.metadata, 0o600);
         var rerun = root;
-        if (dep.leaf) |leaf| _ = try self.redirect(init, &rerun, dir, leaf, root_deps);
-        try redirectExtern(init, &rerun, dep, dep.emitted);
+        if (dep.upstream.len != 0) try self.redirect(init, &rerun, dir, dep.upstream, root_deps);
+        const argv = try arena.dupe(Bytes, rerun.argv);
+        const i = try externIndex(argv, dep.name, dep.logical) orelse return error.ChangedCommand;
+        argv[i] = try std.mem.concat(arena, u8, &.{ dep.name, "=", dep.emitted });
+        rerun.argv = argv;
         self.generation = .{ .key = dep.key, .emitted = dep.emitted };
         return rerun.runIn(init, env, rustc, expected, dir);
     }
 
-    fn redirect(self: Record, init: std.process.Init, recipe: *recheck.Recipe, dir: Bytes, leaf: ?*const Binding, expected: Fingerprint) !Bytes {
+    fn redirect(self: Record, init: std.process.Init, recipe: *recheck.Recipe, dir: Bytes, upstream: []const Binding, expected: Fingerprint) !void {
         const arena = init.arena.allocator();
         const cmd = try inputs.Command.parse(arena, recipe.argv);
         const paths = try cmd.verifiedSearch(arena, init.io, expected);
-        const deps = try @import("search.zig").freeze(arena, init.io, dir, paths, .{ .rlib = self.archive, .rmeta = self.metadata }, leaf, null);
+        const deps = try @import("search.zig").freeze(arena, init.io, dir, paths, .{ .rlib = self.archive, .rmeta = self.metadata }, upstream, null);
         const argv = try arena.dupe(Bytes, recipe.argv);
         const search = try std.mem.concat(arena, u8, &.{ "dependency=", deps });
         var replaced: usize = 0;
@@ -144,30 +148,28 @@ pub const Record = struct {
             replaced += 1;
         }
         if (replaced == 0 or replaced != cmd.dirs.len) return error.ChangedCommand;
+        // Indirect dependencies are visible only through -L. Redirect
+        // direct externs only after matching both the name and original path.
+        for (upstream) |dep| {
+            const i = try externIndex(recipe.argv, dep.name, dep.logical) orelse continue;
+            const path = try Path.join(arena, &.{ deps, Path.basename(dep.logical) });
+            argv[i] = try std.mem.concat(arena, u8, &.{ dep.name, "=", path });
+        }
         recipe.argv = argv;
-        return deps;
     }
 };
 
 // A path match alone could authorize a renamed or duplicate edge.
-fn externIndex(argv: []const Bytes, name: Bytes, metadata: Bytes) !usize {
+fn externIndex(argv: []const Bytes, name: Bytes, metadata: Bytes) !?usize {
     var found: ?usize = null;
     for (argv[1..], 1..) |arg, i| {
         if (!eql(u8, argv[i - 1], "--extern")) continue;
         const path = @import("../rustc_args.zig").namedValue(arg, name) orelse {
-            if (eql(u8, name, "parser") or std.mem.endsWith(u8, arg, metadata)) return error.ChangedCommand;
+            if (eql(u8, name, "parser") or std.ascii.eqlIgnoreCase(Path.stem(arg), Path.stem(metadata))) return error.ChangedCommand;
             continue;
         };
         if (found != null or !eql(u8, path, metadata)) return error.ChangedCommand;
         found = i;
     }
-    return found orelse error.ChangedCommand;
-}
-
-fn redirectExtern(init: std.process.Init, recipe: *recheck.Recipe, dep: *const Binding, path: Bytes) !void {
-    const arena = init.arena.allocator();
-    const argv = try arena.dupe(Bytes, recipe.argv);
-    const i = try externIndex(argv, dep.name, dep.logical);
-    argv[i] = try std.mem.concat(arena, u8, &.{ dep.name, "=", path });
-    recipe.argv = argv;
+    return found;
 }
