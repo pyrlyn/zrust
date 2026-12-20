@@ -14,12 +14,54 @@ const eql = std.mem.eql;
 const ends = std.mem.endsWith;
 const starts = std.mem.startsWith;
 const limit = 16 * 1024 * 1024;
-const folder = "zrust-reuse";
+pub const folder = "zrust-reuse";
 const lock_name = "zrust-reuse.lock";
 const proof_name = "zrust-interface";
 const list_version = "zrust-generics-1";
+const ar = @import("jit/macho.zig");
+const launcher_head = @import("jit_main.zig").launcher_head;
+const metadata_magic = "rust\x00\x00\x00\x0c";
 const Header = struct { flags: Digest, environment: Digest, interfaces: Digest, dependencies: Digest, messages: Digest };
 const Proof = struct { metadata: Digest, generics: Digest, archive: Digest, dependencies: Digest };
+
+/// The name in the record's folder of the output at `path` in out/. Prepared sets keep one copy of the two.
+pub const BlobName = [cache.fingerprint_len * 2 + ".zr".len]u8;
+pub fn blobName(path: []const u8) BlobName {
+    var name: BlobName = undefined;
+    _ = std.fmt.bufPrint(&name, "{x}.zr", .{cache.contentsHash(path)}) catch unreachable;
+    return name;
+}
+
+/// The crate hash of the metadata inside a library archive: raw, or in the section of an object file around it.
+fn embeddedHash(bytes: []const u8) ![16]u8 {
+    const archive = try ar.Archive.open(bytes);
+    var offset: ?u64 = ar.ar_magic.len;
+    while (offset) |at| : (offset = try archive.next(at)) {
+        const member = try archive.memberAt(at);
+        if (!eql(u8, member.name, "lib.rmeta")) continue;
+        const start = std.mem.indexOf(u8, member.bytes, metadata_magic) orelse return error.ArchiveMismatch;
+        if (member.bytes.len - start < 40) return error.ArchiveMismatch;
+        return member.bytes[start + 24 ..][0..16].*;
+    }
+    return error.ArchiveMismatch;
+}
+
+test "the crate hash in an archive is read from its metadata member" {
+    var metadata = metadata_magic.* ++ @as([16]u8, @splat(0)) ++ @as([16]u8, @splat(7));
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try bytes.appendSlice(std.testing.allocator, ar.ar_magic);
+    try ar.appendMember(std.testing.allocator, &bytes, "c0.o", "odd");
+    // An object file around the metadata, as on macOS.
+    try ar.appendMember(std.testing.allocator, &bytes, "lib.rmeta", "\xcf\xfa\xed\xfe header " ++ metadata);
+    try std.testing.expectEqual(@as([16]u8, @splat(7)), try embeddedHash(bytes.items));
+    metadata[0] = 'R';
+    bytes.items.len = 0;
+    try bytes.appendSlice(std.testing.allocator, ar.ar_magic);
+    try ar.appendMember(std.testing.allocator, &bytes, "lib.rmeta", &metadata);
+    try std.testing.expectError(error.ArchiveMismatch, embeddedHash(bytes.items));
+    try std.testing.expectError(error.BadArchive, embeddedHash("not an archive"));
+}
 
 fn same(a: Digest, b: Digest) bool {
     return eql(u8, &a, &b);
@@ -221,16 +263,33 @@ const Unit = struct {
         if (missing.count() != 0) return error.MissingChecksums;
     }
 
+    /// The crates above take the crate hash from the `.rmeta` and the code from the `.rlib`, so both must come from
+    /// one publication of the hash.
+    fn checkArchive(u: Unit, out: Dir, base: []const u8) !void {
+        const meta = try u.read(out, try std.mem.concat(u.arena, u8, &.{ base, ".rmeta" }));
+        if (meta.len < 40 or !starts(u8, meta, metadata_magic)) return error.MetadataMismatch;
+        const file = try out.openFile(u.io, try std.mem.concat(u.arena, u8, &.{ base, ".rlib" }), .{});
+        defer file.close(u.io);
+        const size = try file.length(u.io);
+        if (size == 0) return error.ArchiveMismatch;
+        const bytes = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+        defer std.posix.munmap(bytes);
+        if (!eql(u8, &try embeddedHash(bytes), meta[24..40])) return error.ArchiveMismatch;
+    }
+
     fn save(u: Unit, messages: []const u8) !void {
         const deps = try u.dependencies();
         var out = try u.parent.openDir(u.io, "out", .{ .iterate = true });
         defer out.close(u.io);
         const dep = try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem});
         try u.checkSources(try u.read(out, dep));
+        // A launcher loads the libraries below when the program starts. A linked program would keep their old code.
+        if (u.binary and !starts(u8, u.read(out, u.stem) catch "", launcher_head)) return error.NotLauncher;
         if (!u.binary) {
             const base = try std.fmt.allocPrint(u.arena, "lib{s}", .{u.stem});
             const list = try u.read(out, try std.mem.concat(u.arena, u8, &.{ base, ".zrgenerics" }));
             if (!ends(u8, list, list_version)) return error.GenericListMismatch;
+            try u.checkArchive(out, base);
             const proof = Proof{
                 .metadata = try sets.hashFile(u.io, out, try std.mem.concat(u.arena, u8, &.{ base, ".rmeta" })),
                 .generics = cache.contentsHash(list),
@@ -251,9 +310,9 @@ const Unit = struct {
             if (item.kind != .file or std.mem.indexOfScalar(u8, item.path, '\n') != null) return error.UnknownOutput;
             if (ends(u8, item.path, ".rcgu.o") and std.fs.path.dirname(item.path) == null) continue;
             const path = try u.arena.dupe(u8, item.path);
-            const blob = try std.fmt.allocPrint(u.arena, "{x}.zr", .{cache.contentsHash(path)});
-            try out.hardLink(path, store, blob, u.io, .{});
-            try entries.append(u.arena, .{ .path = path, .placing = .link, .size = (try out.statFile(u.io, path, .{})).size, .hash = try sets.hashFile(u.io, store, blob) });
+            const blob = blobName(path);
+            try out.hardLink(path, store, &blob, u.io, .{});
+            try entries.append(u.arena, .{ .path = path, .placing = .link, .size = (try out.statFile(u.io, path, .{})).size, .hash = try sets.hashFile(u.io, store, &blob) });
         }
         try store.writeFile(u.io, .{ .sub_path = "stderr", .data = messages });
         const header = Header{
@@ -286,7 +345,7 @@ const Unit = struct {
         errdefer u.parent.deleteTree(u.io, stage) catch {};
         for (entries) |entry| {
             if (std.fs.path.dirname(entry.path)) |dir| try dest.createDirPath(u.io, dir);
-            try store.hardLink(try std.fmt.allocPrint(u.arena, "{x}.zr", .{cache.contentsHash(entry.path)}), dest, entry.path, u.io, .{});
+            try store.hardLink(&blobName(entry.path), dest, entry.path, u.io, .{});
             if (!same(entry.hash, try sets.hashFile(u.io, dest, entry.path))) return error.DamagedOutput;
         }
         try u.checkSources(try u.read(dest, try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem})));

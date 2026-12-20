@@ -54,7 +54,7 @@ const manifest_env = "ZRUST_JIT_MANIFEST";
 const debug_env = "ZRUST_JIT_DEBUG";
 /// How a launcher begins, which tells it from a manifest. It names the program to run, so it drops the manifest that a
 /// program started by another one inherits: the runner would take the start for the other one running itself again.
-const launcher_head =
+pub const launcher_head =
     \\#!/bin/sh
     \\# Written by zrust-jit-ld: this program is not linked; zrust-jit loads its objects into memory and runs it.
 ++ "\nunset " ++ manifest_env;
