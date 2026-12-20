@@ -5,13 +5,14 @@ const builtin = @import("builtin");
 const driver = @import("main.zig");
 const zrmir = @import("zrmir.zig");
 const vm = @import("mir/vm.zig");
-
+const imports = @import("mir/imports.zig");
 const cli = @import("rustc_args.zig");
 const target = @import("cargo.zig").target;
 const toolchain = @import("build_options").rust_toolchain;
 const usage =
     "usage: zrust-run-mir [--trace] [--no-jit] [--threshold=N] FILE.rs\n" ++
     "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION\n" ++
+    "       [--native=parser::is_rust_whitespace|core-char] (library only)\n" ++
     "       Library mode writes a byte per Unicode scalar in ascending order.\n";
 
 pub fn main(init: std.process.Init) !u8 {
@@ -36,6 +37,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     var manifest: ?[]const u8 = null;
     var package: ?[]const u8 = null;
     var root: ?[]const u8 = null;
+    var native: ?[]const u8 = null;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--trace")) {
             options.trace = true;
@@ -50,6 +52,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         } else if (cli.namedValue(arg, "--root")) |v| {
             if (root != null or v.len == 0) return error.Usage;
             root = v;
+        } else if (cli.namedValue(arg, "--native")) |v| {
+            if (native != null) return error.Usage;
+            native = v;
         } else if (cli.namedValue(arg, "--threshold")) |v| {
             options.threshold = std.fmt.parseInt(u64, v, 10) catch return error.Usage;
             if (options.threshold == 0) return error.Usage;
@@ -68,6 +73,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     try env.put("ZRUST_RUN_MIR", "1");
     try env.put("ZRUST_CODEGEN", "/dev/null");
     _ = env.swapRemove("ZRUST_MIR_ROOT");
+    _ = env.swapRemove("ZRUST_MIR_NATIVE");
     const flags: []const []const u8 = &.{
         try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim}),
         "-Copt-level=0",
@@ -77,15 +83,17 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         "-Ccodegen-units=1",
         "-Clinker=/dev/null",
     };
+    const mode = if (native) |v| try imports.Mode.parse(v) else null;
     const rustc = try driver.pinnedRustc(init, arena);
     const argv = if (file) |source| blk: {
-        if (manifest != null or package != null or root != null) return error.Usage;
+        if (manifest != null or package != null or root != null or native != null) return error.Usage;
         break :blk try std.mem.concat(arena, []const u8, &.{
             rustc, flags, &.{ "--edition=2024", "--target=" ++ target, "--crate-type=bin", "-Funsafe-code", source },
         });
     } else blk: {
         const path_arg = manifest orelse return error.Usage;
         try env.put("ZRUST_MIR_ROOT", root orelse return error.Usage);
+        if (native) |v| try env.put("ZRUST_MIR_NATIVE", v);
         // Cargo prepares host tools and dependencies normally. Only the selected
         // library gets the backend flags. Keep dump-only builds out of normal targets.
         const dir = try std.fs.path.join(arena, &.{ env.get("CARGO_TARGET_DIR") orelse "target", "zrust-mir" });
@@ -96,6 +104,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         break :blk try std.mem.concat(arena, []const u8, &.{
             &.{ "rustup", "run", toolchain, "cargo", "rustc", "--offline", "--locked", "--lib", "--target=" ++ target, path_arg, package orelse return error.Usage },
             if (options.trace) &.{"--timings"} else &.{},
+            if (native != null) &.{"--message-format=json-render-diagnostics"} else &.{},
             &.{ "--", "-Zinline-mir=no" },
             flags,
         });
@@ -106,7 +115,12 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
     if (child.term.exited != 0) return child.term.exited;
 
     // Private shim envelope. The unit itself still uses the checked binary ZRMIR codec.
-    const dump = if (root != null) try cargoDump(arena, child.stdout) else child.stdout;
+    var bindings: imports.Bindings = .{ .messages = child.stdout, .rustc = rustc };
+    const dump = if (root != null) blk: {
+        if (!std.mem.endsWith(u8, child.stdout, "\n")) return error.MissingMir;
+        const line = if (mode) |m| try bindings.parse(arena, m) else child.stdout[0 .. child.stdout.len - 1];
+        break :blk try cargoDump(arena, line);
+    } else child.stdout;
     const header = @sizeOf(u128) + @sizeOf(u32);
     if (dump.len <= header or !zrmir.binary.isBinary(dump[header..])) return error.MissingMir;
     const export_ns = std.mem.readInt(u128, dump[0..16], .little);
@@ -120,14 +134,14 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         module.target.pointer_width != 64 or module.opt_level != .none or module.overflow_checks or
         module.panic_strategy != .abort) return error.UnexpectedProfile;
     const entry: vm.Entry = if (root != null) .{ .predicate = symbol } else .{ .binary_exit = symbol };
-    return vm.execute(arena, &module, entry, options, diag);
+    return vm.execute(arena, &module, entry, options, diag, if (native != null) &bindings else null);
 }
 
 // Cargo treats compiler stdout as text. Require one fresh, intact envelope,
 // including on a repeated launch where Cargo might consider a unit fresh.
 fn cargoDump(arena: std.mem.Allocator, stdout: []const u8) ![]const u8 {
     const prefix = "zrust-mir ";
-    if (!std.mem.startsWith(u8, stdout, prefix) or !std.mem.endsWith(u8, stdout, "\n")) return error.MissingMir;
-    const hex = stdout[prefix.len .. stdout.len - 1];
+    if (!std.mem.startsWith(u8, stdout, prefix)) return error.MissingMir;
+    const hex = stdout[prefix.len..];
     return try std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex);
 }

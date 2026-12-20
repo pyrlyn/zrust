@@ -38,7 +38,7 @@ mise run build     # zig build
 - `bin/zrust`, `bin/zrust-rustc`, `bin/zrust-codegen`, `bin/zrust-jit`, `bin/zrust-jit-ld`
 - `lib/libzrust_codegen_llvm` and `lib/libzrust_shim` (`.dylib` or `.so`)
 
-The separate [experimental MIR runner](MIR_RUN.md) uses `mise run build-mir` and `mise run test-mir` on Apple Silicon. The [parser differential](perf/mir-parser.md) also needs a clean, pinned rust-analyzer checkout and Cargo downloads.
+The separate [experimental MIR runner](MIR_RUN.md) uses `mise run build-mir` and `mise run test-mir` on Apple Silicon. The [parser differential](perf/mir-parser.md) and [native dependency differential](perf/mir-native.md) also need a clean, pinned rust-analyzer checkout and Cargo downloads. With `RA` set to its absolute path, run `mise run test-mir-parser -- --source "$RA"` and `mise run test-mir-native -- --source "$RA"`.
 
 Options of `build.zig`:
 

@@ -13,6 +13,9 @@ class OutputCases:
     def argv(self, out):
         raise NotImplementedError
 
+    def main(self):
+        self.module.main()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -25,7 +28,7 @@ class OutputCases:
                 patch("platform.system", return_value="Darwin"), patch("platform.machine", return_value="arm64"), \
                 patch.object(self.module.subprocess, "check_output", side_effect=AssertionError("ran past the check")):
             with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
-                self.module.main()
+                self.main()
         self.assertEqual(raised.exception.code, 2)
 
     def test_traversal(self):

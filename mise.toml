@@ -164,6 +164,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir_parser.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_mir_native.py",
 ]
 
 [tasks.bench-lsp]
@@ -200,6 +201,16 @@ run = "python3 -B scripts/bench_mir_parser.py --rounds 0"
 description = "Compare the pinned rust-analyzer predicate in stock Rust, MIR and ZJIT"
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_parser.py"
+
+[tasks.test-mir-native]
+description = "Check native calls from MIR against pinned rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_native.py --rounds 0"
+
+[tasks.bench-mir-native]
+description = "Measure native dependency preparation and calls from checked MIR"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_native.py"
 
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"

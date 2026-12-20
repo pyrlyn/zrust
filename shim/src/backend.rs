@@ -162,7 +162,8 @@ impl CodegenBackend for ZrustBackend {
             // The runner knows which symbol its private stream carries: process::exit for
             // a binary, or the requested function for a library without a main entry.
             let root = std::env::var_os("ZRUST_MIR_ROOT");
-            let (module, symbol) = rustc_public::rustc_internal::run(tcx, || {
+            let native = std::env::var_os("ZRUST_MIR_NATIVE");
+            let (module, symbol, imports) = rustc_public::rustc_internal::run(tcx, || {
                 let cpu = self.target_cpu(tcx.sess);
                 if let Some(root) = &root {
                     if tcx.crate_types() != [CrateType::Rlib] {
@@ -172,9 +173,19 @@ impl CodegenBackend for ZrustBackend {
                     let root = root
                         .to_str()
                         .unwrap_or_else(|| tcx.dcx().fatal("zrust-run-mir: invalid library root"));
-                    encode::for_library_runner(tcx, unit, cpu, root)
+                    let native = native.as_ref().map(|name| {
+                        name.to_str().unwrap_or_else(|| {
+                            tcx.dcx().fatal("zrust-run-mir: invalid native import")
+                        })
+                    });
+                    encode::for_library_runner(tcx, unit, cpu, root, native)
                 } else {
-                    encode::for_runner(tcx, unit, cpu)
+                    if native.is_some() {
+                        tcx.dcx()
+                            .fatal("zrust-run-mir: native imports require a library root");
+                    }
+                    let (module, symbol) = encode::for_runner(tcx, unit, cpu);
+                    (module, symbol, Vec::new())
                 }
             })
             .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
@@ -186,6 +197,31 @@ impl CodegenBackend for ZrustBackend {
                 // Cargo relays rustc stdout as UTF-8 lines. Keep the private binary envelope
                 // intact across that boundary, including embedded NULs.
                 let mut out = BufWriter::new(out);
+                for import in imports {
+                    let path = match import.artifact {
+                        Some(path) => {
+                            // Cargo may replace a dependency between the root compile and binding.
+                            let hash = std::fs::File::open(&path)
+                                .and_then(|file| {
+                                    rustc_span::SourceFileHash::new(
+                                        rustc_span::SourceFileHashAlgorithm::Blake3,
+                                        file,
+                                    )
+                                })
+                                .unwrap_or_else(|error| {
+                                    tcx.dcx().fatal(format!(
+                                        "zrust-run-mir: {}: {error}",
+                                        path.display()
+                                    ))
+                                });
+                            let name = encode::hex(path.as_os_str().as_encoded_bytes());
+                            format!("{name} {}", encode::hex(hash.hash_bytes()))
+                        }
+                        None => "-".to_owned(),
+                    };
+                    writeln!(out, "zrust-import {} {} {path}", import.slot, import.symbol)
+                        .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+                }
                 writeln!(
                     out,
                     "zrust-mir {}{}{}",
