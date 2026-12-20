@@ -162,6 +162,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_layout.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir.py",
 ]
 
@@ -180,6 +181,10 @@ run = "python3 -B scripts/bench_growth.py"
 [tasks.test-reuse]
 description = "Check metadata publication and strict debug dependent reuse"
 run = "python3 tests/support/reuse.py"
+
+[tasks.bench-layout]
+description = "Compare main, T55 reuse and adaptive codegen on generated graphs"
+run = "python3 -B scripts/bench_layout.py"
 
 [tasks.bench-reuse]
 description = "Alternate strict debug builds and count rustc behind the driver"
