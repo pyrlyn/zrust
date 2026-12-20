@@ -96,7 +96,7 @@ pub fn eligible(m: *const s.Module, id: usize) bool {
     const item = &m.functions[id];
     const kind = m.symbols[item.symbol.index()].kind.@"fn";
     const abi = &m.fn_abis[kind.abi.index()];
-    return abi.conv == .c and unary(item, abi) and directI32(m, abi.args[0]) and directI32(m, abi.ret) and
+    return abi.conv == .c and item.body.arg_count == 1 and unary(abi) and directI32(m, abi.args[0]) and directI32(m, abi.ret) and
         plainAttributes(m.fn_attrs[kind.attrs.index()]) and leaf(item);
 }
 
