@@ -6,6 +6,8 @@ import backend_audit
 from bench_mir_parser import CARGO, INPUTS, benchmark, cargo_env, group, measure
 from mir_common import FIXTURES, TARGET, events
 
+UPSTREAM = "unmodified parser"
+OBSERVABLE = "parser extended to call stdx::char_has_case"
 PROBE = "t63-probe"
 KEEP = FIXTURES / "keep.rs"
 CALLS = {
@@ -60,12 +62,14 @@ def metrics(package, log):
     return row
 
 
-def sample(root, target, mode, scenario, index, package, *, extra=(), edited=False):
+def sample(root, target, mode, scenario, index, package, *, extra=(), edited=False, transitive=None):
     path, native = CALLS[package]
     flags = ["--no-jit", f"--root={path}", f"--native={native}", *extra]
-    row, answers, log = measure(root, target, mode, scenario, index, package, flags)
-    if package == PROBE and row["positives"] != INPUTS - 11 - int(edited):
-        raise RuntimeError("unexpected number of non-whitespace scalars")
+    row, answers, log = measure(root, target, mode, scenario, index, package, flags, transitive=transitive)
+    # The pinned stdx predicate excludes another 4,766 cased scalars in this fixture.
+    extra_cased = 4_766 if transitive == OBSERVABLE else 0
+    if package == PROBE and row["positives"] != INPUTS - 11 - extra_cased - int(edited):
+        raise RuntimeError("unexpected number of scalars accepted by the probe")
     if mode != "stock":
         row.update(metrics(package, log))
     return row, answers
