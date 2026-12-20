@@ -2,7 +2,7 @@
 //! Only rustc links the dependency and calls its Rust ABI.
 const std = @import("std");
 const macho = @import("../jit/macho.zig");
-const cloneFile = @import("../object_cache.zig").cloneFile;
+const search = @import("search.zig");
 const zrmir = @import("../zrmir.zig");
 const target = @import("../cargo.zig").target;
 const promote = @import("promote.zig");
@@ -81,8 +81,8 @@ pub const Library = struct {
                 try materialize(io, dep.rlib, pair.archive, 0o600);
                 try materialize(io, dep.rmeta.?, pair.metadata, 0o600);
             } else {
-                dep.rlib = try copyArtifact(arena, io, dep.rlib, dir, "libparser.rlib");
-                if (dep.rmeta) |meta| dep.rmeta = try copyArtifact(arena, io, meta, dir, "libparser.rmeta");
+                dep.rlib = try search.copyArtifact(arena, io, dep.rlib, dir, "libparser.rlib");
+                if (dep.rmeta) |meta| dep.rmeta = try search.copyArtifact(arena, io, meta, dir, "libparser.rmeta");
             }
             const selected = if (dep.metadata) dep.rmeta.? else dep.rlib;
             const hash = try hashFile(io, Dir.cwd(), selected);
@@ -185,16 +185,6 @@ pub const Library = struct {
     }
 };
 
-fn copyArtifact(arena: Allocator, io: std.Io, path: []const u8, dir: []const u8, name: []const u8) ![]const u8 {
-    const cwd = Dir.cwd();
-    const source = try cwd.realPathFileAlloc(io, path, arena);
-    const dest = try std.fs.path.join(arena, &.{ dir, name });
-    cloneFile(cwd, source, cwd, dest) catch try cwd.copyFile(source, cwd, dest, io, .{});
-    const stat = try cwd.statFile(io, dest, .{});
-    if (stat.kind != .file or stat.size == 0) return error.InvalidNativeArtifact;
-    return dest;
-}
-
 fn loaderError(arena: Allocator, diag: *zrmir.Diagnostic, name: []const u8) error{ NativeLoadFailed, OutOfMemory } {
     const reason = if (std.c.dlerror()) |msg| std.mem.span(msg) else "unknown loader error";
     diag.message = try std.fmt.allocPrint(arena, "{s}: {s}", .{ name, reason });
@@ -227,20 +217,8 @@ fn cacheKey(arena: Allocator, io: std.Io, config: Cache, rustc: []const []const 
         hash.external(selected.rlib, try hashFile(io, Dir.cwd(), dep.rlib));
         if (dep.rmeta) |meta| hash.external(selected.rmeta.?, try hashFile(io, Dir.cwd(), meta));
 
-        // Cargo messages arrive in completion order. Freeze the complete library
-        // search set and give rustc only copies whose bytes went into the key.
-        const deps = try std.fs.path.join(arena, &.{ dir, "deps" });
-        try Dir.createDirAbsolute(io, deps, .fromMode(0o700));
-        std.mem.sort([]const u8, dep.inputs, {}, keying.lessThan);
-        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
-        for (dep.inputs) |input| {
-            if (std.mem.eql(u8, input, selected.rlib) or
-                (selected.rmeta != null and std.mem.eql(u8, input, selected.rmeta.?))) continue;
-            const name = std.fs.path.basename(input);
-            if ((try names.getOrPut(arena, name)).found_existing) return error.AmbiguousNativeArtifact;
-            const path = try copyArtifact(arena, io, input, deps, name);
-            hash.external(input, try hashFile(io, Dir.cwd(), path));
-        }
+        const leaf = if (dep.replacement) |pair| pair.leaf else null;
+        const deps = try search.freeze(arena, io, dir, dep.inputs, .{ .rlib = selected.rlib, .rmeta = selected.rmeta }, leaf, &hash);
         const dirs = try arena.alloc([]const u8, 1);
         dirs[0] = deps;
         dep.dirs = dirs;
