@@ -134,18 +134,23 @@ pub const Command = struct {
                 try std.Io.sleep(io, .fromMilliseconds(5), .awake);
             }
         }
-        return if (waited) self.dependencies(arena, io) else fingerprint(paths, io);
+        return if (waited) self.dependencies(arena, io) else fingerprint(paths, io, null);
     }
 
     pub fn dependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
-        return fingerprint(try self.searchSet(arena, io), io);
+        return self.dependenciesSince(arena, io, null);
     }
 
-    fn fingerprint(paths: []Bytes, io: std.Io) !Fingerprint {
+    pub fn dependenciesSince(self: Command, arena: std.mem.Allocator, io: std.Io, started: ?i96) !Fingerprint {
+        return fingerprint(try self.searchSet(arena, io), io, started);
+    }
+
+    fn fingerprint(paths: []Bytes, io: std.Io, started: ?i96) !Fingerprint {
         var hash = cache.Hasher.init();
         std.mem.sort(Bytes, paths, {}, lessThan);
         for (paths) |file| {
-            _ = Stamp.of(io, file) orelse return error.UntrackedInput;
+            const stamp = Stamp.of(io, file) orelse return error.UntrackedInput;
+            if (started) |ns| if (stamp.ctime_ns >= ns) return error.ChangedInputs;
             hash.external(file, try hashFile(io, Dir.cwd(), file));
         }
         return hash.final();

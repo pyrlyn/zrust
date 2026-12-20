@@ -13,6 +13,7 @@ const Timestamp = std.Io.Timestamp;
 const Fingerprint = cache.Fingerprint;
 const eql = std.mem.eql;
 const prefix = "zrust-cache ";
+const dep_prefix = "zrust-parser ";
 const directory = "ZRUST_MIR_STORE";
 const identity = "ZRUST_MIR_IDENTITY";
 
@@ -35,6 +36,7 @@ pub const Evidence = struct {
 
 pub const Session = struct {
     evidence: ?Evidence = null,
+    parser: ?recheck.Recipe = null,
     expected: Fingerprint,
     store: Store,
     installation: cache.Hasher,
@@ -93,6 +95,13 @@ pub const Session = struct {
                     _ = try std.fmt.hexToBytes(&self.key, status[0..64]);
                     self.manifest = try std.fmt.hexToBytes(try arena.alloc(u8, (status.len - 64) / 2), status[64..]);
                 }
+            } else if (std.mem.startsWith(u8, line, dep_prefix)) {
+                if (self.parser != null) return error.AmbiguousNativeArtifact;
+                var parts = std.mem.splitScalar(u8, line[dep_prefix.len..], ' ');
+                if (!eql(u8, parts.first(), &std.fmt.bytesToHex(self.expected, .lower))) return error.ChangedMirRequest;
+                const data = parts.rest();
+                const bytes = try std.fmt.hexToBytes(try arena.alloc(u8, data.len / 2), data);
+                self.parser = try std.json.parseFromSliceLeaky(recheck.Recipe, arena, bytes, .{});
             } else if (line[0] == '{') {
                 try messages.print(arena, "{s}\n", .{line});
             } else {
@@ -155,7 +164,19 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
     // Probes and other workspace members must run exactly as Cargo requested.
     for (argv[1..]) |arg| {
         if (eql(u8, arg, backend)) break;
-    } else return std.process.replace(io, .{ .argv = argv });
+    } else {
+        // Only a successful Cargo build with a matching artifact can
+        // authorize this command. Do not delay pipelined metadata delivery.
+        const env = init.environ_map;
+        if (eql(u8, env.get(recheck.flag) orelse "", "deps") and eql(u8, env.get("CARGO_CRATE_NAME") orelse "", "parser")) {
+            if (try recheck.Recipe.capture(init, argv)) |recipe| {
+                const data = try std.json.Stringify.valueAlloc(arena, recipe, .{});
+                const line = try std.fmt.allocPrint(arena, dep_prefix ++ "{x} {x}\n", .{ request(env), data });
+                try std.Io.File.stdout().writeStreamingAll(io, line);
+            }
+        }
+        return std.process.replace(io, .{ .argv = argv });
+    }
     const command = inputs.Command.parse(arena, argv) catch return runFresh(init, argv, elapsed(io, start));
     const deps = command.initialDependencies(arena, io) catch return runFresh(init, argv, elapsed(io, start));
     const key = try commandKey(init, argv, deps);
