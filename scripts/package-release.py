@@ -16,11 +16,18 @@ def command(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+TRIPLES = {"aarch64-apple-darwin": ("Darwin", "arm64"), "x86_64-unknown-linux-gnu": ("Linux", "x86_64")}
+
+
 def package(version, triple, built, out):
-    mac = triple == "aarch64-apple-darwin"
-    expected = ("Darwin", "arm64") if mac else ("Linux", "x86_64")
-    if triple not in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu") or expected != (platform.system(), platform.machine()):
+    # Both go into the archive's path: only a stable version and a known triple may.
+    if not VERSION.fullmatch(version):
+        raise ValueError("invalid stable version")
+    triple = next((known for known in TRIPLES if known == triple), None)
+    if triple is None or TRIPLES[triple] != (platform.system(), platform.machine()):
         raise ValueError("package on the matching native runner")
+    mac = triple == "aarch64-apple-darwin"
     prefix = Path(command("llvm-config", "--prefix")).resolve()
     llvm_dir = Path(command("llvm-config", "--libdir")).resolve()
     name = f"zrust-v{version}-{triple}"
@@ -117,7 +124,7 @@ def workspace_dir(name):
 def main(argv):
     if len(argv) != 5:
         raise SystemExit("usage: package-release.py VERSION TRIPLE BUILT OUT")
-    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", argv[1]):
+    if not VERSION.fullmatch(argv[1]):
         raise SystemExit("invalid stable version")
     try:
         built, out = workspace_dir(argv[3]), workspace_dir(argv[4])

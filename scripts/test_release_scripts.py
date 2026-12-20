@@ -65,5 +65,14 @@ class PackageArguments(unittest.TestCase):
         package.assert_called_once_with("1.2.3", "aarch64-apple-darwin", root / "zig-out", root / "dist")
 
 
+class PackageInputs(unittest.TestCase):
+    def test_refused_before_any_work(self):
+        for version, triple in (("1.2.3/../x", "aarch64-apple-darwin"), ("1.2.3", "../aarch64-apple-darwin"),
+                                ("1.2.3", "x86_64-apple-darwin")):
+            with self.subTest(version=version, triple=triple), \
+                    patch.object(packaging, "command", side_effect=AssertionError("ran llvm-config")):
+                with self.assertRaises(ValueError):
+                    packaging.package(version, triple, Path("zig-out"), Path("dist"))
+
 if __name__ == "__main__":
     unittest.main()
