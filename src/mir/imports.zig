@@ -22,6 +22,7 @@ const Source = struct { path: []const u8, hash: [32]u8 };
 pub const Bindings = struct {
     symbols: [3]?u32 = @splat(null),
     source: ?Source = null,
+    replacement: ?@import("dependency.zig").Binding = null,
     messages: []const u8,
     rustc: []const []const u8,
     cache: ?native.Cache,
@@ -88,7 +89,13 @@ pub const Bindings = struct {
     // artifact and the path rustc actually used. Never search target by name.
     fn parserArtifact(b: *const Bindings, arena: std.mem.Allocator, io: std.Io, source: Source, symbol: []const u8) !native.Artifact {
         const cwd = std.Io.Dir.cwd();
-        const path = try cwd.realPathFileAlloc(io, source.path, arena);
+        // A private build must be the exact metadata selected by rustc.
+        // Its logical name still identifies a unique Cargo artifact.
+        const logical = if (b.replacement) |dep| blk: {
+            if (!eql(u8, source.path, dep.emitted)) return error.StaleNativeArtifact;
+            break :blk dep.logical;
+        } else source.path;
+        const path = try cwd.realPathFileAlloc(io, logical, arena);
         const metadata = std.mem.endsWith(u8, path, ".rmeta");
         if (!metadata and !std.mem.endsWith(u8, path, ".rlib")) return error.InvalidNativeArtifact;
         var selected: ?native.Artifact = null;
@@ -143,6 +150,7 @@ pub const Bindings = struct {
         var artifact = selected orelse return error.MissingNativeArtifact;
         artifact.dirs = dirs.keys();
         artifact.inputs = inputs.items;
+        artifact.replacement = b.replacement;
         return artifact;
     }
 };
