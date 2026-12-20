@@ -1,0 +1,50 @@
+{
+  "base": "zig-out of main at caa205c",
+  "candidate": "zig-out of t59-grow-prototype at be98faa",
+  "rounds": 5,
+  "steps": [
+    "cold",
+    "noop",
+    "body",
+    "api"
+  ],
+  "variants": [
+    {
+      "name": "main",
+      "install": "base",
+      "jobs": 16,
+      "env": {}
+    },
+    {
+      "name": "grow",
+      "install": "candidate",
+      "jobs": 16,
+      "env": {
+        "ZRUST_CODEGEN_GROW": "1"
+      }
+    },
+    {
+      "name": "off",
+      "install": "candidate",
+      "jobs": 16,
+      "env": {}
+    },
+    {
+      "name": "cg16",
+      "install": "base",
+      "jobs": 16,
+      "env": {
+        "ZRUST_CODEGEN_THREADS": "16"
+      }
+    },
+    {
+      "name": "cg4",
+      "install": "base",
+      "jobs": 16,
+      "env": {
+        "ZRUST_CODEGEN_THREADS": "4"
+      }
+    }
+  ],
+  "processors": 16
+}
