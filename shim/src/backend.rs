@@ -15,7 +15,7 @@ use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_data_structures::jobserver::{self, Acquired};
-use rustc_data_structures::sync::par_map;
+use rustc_data_structures::sync::{IntoDynSyncSend, par_map};
 use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
@@ -284,8 +284,8 @@ impl CodegenBackend for ZrustBackend {
         // Every unit is named, and every unchanged one reused, before any is encoded, so that `zrust-codegen` can
         // compile the first unit to encode while the shim encodes the next.
         let mut units: Vec<Unit> = Vec::with_capacity(codegen_units.len() + 1);
-        // The units to encode, by their index in `codegen_units`, in the order they are encoded.
-        let mut fresh_units: Vec<(usize, Tracking)> = Vec::with_capacity(codegen_units.len());
+        // The units to encode: `(cgu_index, unit_index, tracking)`, in the order they are encoded and streamed.
+        let mut fresh_units: Vec<(usize, usize, Tracking)> = Vec::with_capacity(codegen_units.len());
         for (index, (cgu, reuse)) in codegen_units.iter().zip(&reuse).enumerate() {
             let name = cgu.name().to_string();
             let tracking = match reuse {
@@ -302,14 +302,19 @@ impl CodegenBackend for ZrustBackend {
                 // is compiled again; it is marked unchanged already, so outside of any task.
                 CguReuse::PreLto => Some(Tracking::Ignored),
             };
+            let unit_index = units.len();
             if let Some(tracking) = tracking {
-                fresh_units.push((index, tracking));
+                fresh_units.push((index, unit_index, tracking));
             }
             units.push(unit(name, ModuleKind::Regular, tracking.is_some()));
         }
-        if let Some((name, _)) = &allocator {
+        let allocator_unit = if let Some((name, _)) = &allocator {
+            let unit_index = units.len();
             units.push(unit(name.clone(), ModuleKind::Allocator, true));
-        }
+            Some(unit_index)
+        } else {
+            None
+        };
         let reused = codegen_units.len() - fresh_units.len();
         report_cache(&format!(
             "zrust: {}: reused {reused} of {} codegen units from the incremental cache",
@@ -322,8 +327,19 @@ impl CodegenBackend for ZrustBackend {
             tcx.dcx().fatal(format!("zrust: {CODEGEN_ENV} is not set; run rustc through the `zrust` driver"))
         };
 
+        // Largest CGUs first on builds so `zrust-codegen` never leaves a huge unit straggling at the end.
+        if !keep {
+            fresh_units.sort_by_key(|&(cgu_index, _, _)| (std::cmp::Reverse(codegen_units[cgu_index].size_estimate()), cgu_index));
+        }
+
         // The units taken from the incremental cache have their object already.
-        let fresh: Vec<&Unit> = units.iter().filter(|unit| unit.zrmir.is_some()).collect();
+        let mut fresh: Vec<&Unit> = Vec::with_capacity(fresh_units.len() + usize::from(allocator_unit.is_some()));
+        for &(_, unit_index, _) in &fresh_units {
+            fresh.push(&units[unit_index]);
+        }
+        if let Some(unit_index) = allocator_unit {
+            fresh.push(&units[unit_index]);
+        }
         let zrmirs = fresh.iter().filter_map(|unit| unit.zrmir.as_ref());
         let objects = fresh.iter().map(|unit| &unit.object);
         // The helpers the atomics of what zjit compiles call, if any unit has one: one more object of the crate.
@@ -333,17 +349,24 @@ impl CodegenBackend for ZrustBackend {
         // The units taken from the incremental cache may call helpers that no unit compiled now needs: those of the
         // previous session are kept, in `zrust-codegen` or, with nothing to compile, as they are.
         let previous_helpers = if reused > 0 { previous_helpers(tcx) } else { None };
-        // One `run` for the whole crate: rustc_public's handles are only valid inside it.
+        // One `run` per worker thread: rustc_public's handles are only valid inside it.
         // A dump keeps the names of the types for its readers; a build prints only those a report needs.
         let naming = if keep { encode::TypeNaming::Printed } else { encode::TypeNaming::Deferred };
-        let encode_range = |range: std::ops::Range<usize>, with_allocator: bool, each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
+        let encode_positions = |positions: &[usize], each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| {
             // Without visible paths: they come from `visible_parent_map`, which walks the modules of every crate, so
             // a unit that printed one would depend on the public items of all of them, and a new `pub fn` anywhere
             // upstream would recompile every unit. rustc's own code generators name items by their definition paths too.
             let encoded = rustc_public::rustc_internal::run(tcx, || with_no_visible_paths!({
                 let mut shared = encode::CrateCache::new(naming);
-                for position in range.clone() {
-                    let (index, tracking) = fresh_units[position];
+                for &position in positions {
+                    if position == fresh_units.len() {
+                        if let Some((name, kind)) = &allocator {
+                            let methods = allocator_shim_contents(tcx, *kind);
+                            each(position, encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
+                        }
+                        continue;
+                    }
+                    let (index, _, tracking) = fresh_units[position];
                     let cgu = &codegen_units[index];
                     let mut own = encode::CrateCache::new(naming);
                     let cache = if tracked { &mut own } else { &mut shared };
@@ -364,32 +387,12 @@ impl CodegenBackend for ZrustBackend {
                     };
                     each(position, module);
                 }
-                if with_allocator && let Some((name, kind)) = &allocator {
-                    let methods = allocator_shim_contents(tcx, *kind);
-                    each(fresh_units.len(), encode::encode_allocator(tcx, name.clone(), cpu.clone(), &methods, &mut shared));
-                }
             }));
             encoded.unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust: {error}")))
         };
-        let encode_all = |each: &mut dyn FnMut(usize, encode::Encoded<'tcx>)| encode_range(0..fresh_units.len(), true, each);
-        let encode_one = |range: std::ops::Range<usize>, with_allocator: bool| {
-            let mut unit = None;
-            encode_range(range, with_allocator, &mut |_, encoded| unit = Some(to_bytes(tcx, encoded)));
-            unit.expect("one unit")
-        };
-        // With `--jobs-frontend` the units are encoded on rustc's threads, before `zrust-codegen` asks the same
-        // jobserver for tokens: one that held them would stop the encoding it waits for.
-        let encoded: Vec<(Vec<u8>, deferred_names::Deferred<'tcx>)> = if tcx.sess.opts.jobs.frontend.is_parallel() && !keep {
-            par_map((0..fresh.len()).collect::<Vec<_>>(), |position| {
-                let allocator = position == fresh_units.len();
-                encode_one(if allocator { position..position } else { position..position + 1 }, allocator)
-            })
-        } else {
-            Vec::new()
-        };
-        // One process for the whole crate: it compiles the modules in parallel and reports on each of them, on as
-        // many threads as the jobserver has tokens for. The tokens go back when `threads` is dropped, after it exits.
-        let threads = codegen_threads(tcx.sess, fresh.len()).unwrap_or_else(|error| tcx.dcx().fatal(error));
+        let parallel_stream = tcx.sess.opts.jobs.frontend.is_parallel() && !keep && !fresh.is_empty();
+        // One process for the whole crate: it compiles the modules in parallel and reports on each of them.
+        let threads = codegen_threads(tcx.sess, fresh.len(), parallel_stream).unwrap_or_else(|error| tcx.dcx().fatal(error));
         let count = threads.count.to_string();
         let backend_env = |command: &mut Command| {
             if let Some(backend) = backend {
@@ -413,7 +416,8 @@ impl CodegenBackend for ZrustBackend {
             None
         } else if keep {
             // A dump: a JSON file per unit, for people and `zrust-codegen --check` to read.
-            encode_all(&mut |position, encoded| {
+            let all_positions: Vec<usize> = (0..fresh.len()).collect();
+            encode_positions(&all_positions, &mut |position, encoded| {
                 let zrmir = fresh[position].zrmir.as_ref().expect("a unit to compile has a ZRMIR path");
                 if let Err(error) = write_module(zrmir, &encoded.module) {
                     tcx.dcx().fatal(format!("zrust: cannot write {}: {error}", zrmir.display()));
@@ -438,20 +442,41 @@ impl CodegenBackend for ZrustBackend {
         } else {
             // A build: the binary form over a pipe, each unit as soon as it is encoded. Nothing but the objects goes
             // to disk; the `--in` names only label the units in what `zrust-codegen` reports.
-            let mut names: Vec<deferred_names::Deferred<'tcx>> = Vec::with_capacity(fresh.len());
-            let streamed = stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
-                let mut take = |position: usize, (bytes, types): (Vec<u8>, deferred_names::Deferred<'tcx>)| {
-                    send(&bytes);
-                    assert_eq!(names.len(), position, "units are sent in the order of `fresh`");
-                    names.push(types);
-                };
-                if encoded.is_empty() {
-                    encode_all(&mut |position, encoded| take(position, to_bytes(tcx, encoded)));
+            let mut names: Vec<Option<deferred_names::Deferred<'tcx>>> = (0..fresh.len()).map(|_| None).collect();
+            let streamed = if parallel_stream {
+                let stripes = tcx.sess.opts.jobs.frontend.limit().get().min(fresh.len());
+                let mut collected = Vec::new();
+                let res = stream_codegen_indexed(&codegen, &count, helper_args, zrmirs, objects, stripes * 2, |tx| {
+                    let tasks: Vec<(usize, IntoDynSyncSend<std::sync::mpsc::SyncSender<(usize, Vec<u8>)>>)> =
+                        (0..stripes).map(|stripe| (stripe, IntoDynSyncSend(tx.clone()))).collect();
+                    let per_stripe: Vec<Vec<(usize, deferred_names::Deferred<'tcx>)>> = par_map(tasks, |(stripe, sender)| {
+                        let positions: Vec<usize> = (stripe..fresh.len()).step_by(stripes).collect();
+                        let mut local = Vec::with_capacity(positions.len());
+                        encode_positions(&positions, &mut |position, encoded| {
+                            let (bytes, types) = to_bytes(tcx, encoded);
+                            local.push((position, types));
+                            let _ = sender.0.send((position, bytes));
+                        });
+                        local
+                    });
+                    collected = per_stripe;
+                });
+                for chunk in collected {
+                    for (position, types) in chunk {
+                        names[position] = Some(types);
+                    }
                 }
-                for (position, unit) in encoded.into_iter().enumerate() {
-                    take(position, unit);
-                }
-            });
+                res
+            } else {
+                let all_positions: Vec<usize> = (0..fresh.len()).collect();
+                stream_codegen(&codegen, &count, helper_args, zrmirs, objects, |send| {
+                    encode_positions(&all_positions, &mut |position, encoded| {
+                        let (bytes, types) = to_bytes(tcx, encoded);
+                        send(&bytes);
+                        names[position] = Some(types);
+                    });
+                })
+            };
             // The units by the `--in` they are reported under, and the names their placeholders stand for.
             let labels: Vec<String> = fresh
                 .iter()
@@ -459,7 +484,7 @@ impl CodegenBackend for ZrustBackend {
                 .collect();
             let resolve = |report: &str| {
                 deferred_names::resolve(report, &labels, |unit, id| {
-                    names.get(unit)?.get(id).map(deferred_names::print)
+                    names.get(unit)?.as_ref()?.get(id).map(deferred_names::print)
                 })
             };
             match streamed {
@@ -768,15 +793,34 @@ fn save_work_products(
         sess.dcx().warn(format!("zrust: cannot record the code generator in the incremental directory: {error}"));
         return work_products;
     }
-    for module in compiled.modules.iter().filter(|module| module.kind == ModuleKind::Regular) {
-        let Some(object) = &module.object else { continue };
-        let (id, product) = rustc_incremental::copy_cgu_workproduct_to_incr_comp_cache_dir(
-            sess,
-            session,
-            &module.name,
-            &[(OBJECT_WORK_PRODUCT, object.as_path())],
-        );
-        work_products.insert(id, product);
+    let regular: Vec<(&str, &Path)> = compiled
+        .modules
+        .iter()
+        .filter(|module| module.kind == ModuleKind::Regular)
+        .filter_map(|module| Some((module.name.as_str(), module.object.as_deref()?)))
+        .collect();
+    if sess.opts.jobs.frontend.is_parallel() && regular.len() > 4 {
+        let saved: Vec<_> = par_map(regular, |(name, object)| {
+            rustc_incremental::copy_cgu_workproduct_to_incr_comp_cache_dir(
+                sess,
+                session,
+                name,
+                &[(OBJECT_WORK_PRODUCT, object)],
+            )
+        });
+        for (id, product) in saved {
+            work_products.insert(id, product);
+        }
+    } else {
+        for (name, object) in regular {
+            let (id, product) = rustc_incremental::copy_cgu_workproduct_to_incr_comp_cache_dir(
+                sess,
+                session,
+                name,
+                &[(OBJECT_WORK_PRODUCT, object)],
+            );
+            work_products.insert(id, product);
+        }
     }
     work_products
 }
@@ -792,11 +836,11 @@ struct Threads {
 }
 
 /// How many threads `zrust-codegen` gets: one for the token this rustc holds anyway, and one for each token the
-/// jobserver has free right now, up to the number of units and to `--jobs` (all the cores by default). Under Cargo the
-/// jobserver is Cargo's, so the crates built at the same time share the cores instead of each taking all of them; a
-/// rustc run on its own owns a jobserver with a token per core. Tokens freed while the crate compiles are not picked
-/// up: the count is fixed when `zrust-codegen` starts.
-fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
+/// jobserver has free right now, up to the number of units and to `--jobs` (all the cores by default). When
+/// `parallel_stream` is true (`--jobs-frontend > 1` on cold units), `zrust-codegen` overlaps with rustc's Rayon
+/// encoding pool without acquiring extra jobserver tokens (avoiding deadlock with Rayon and avoiding single-thread
+/// starvation while downstream crates sleep on `.zrgenerics` locks), capped by both frontend and backend limits.
+fn codegen_threads(sess: &Session, units: usize, parallel_stream: bool) -> Result<Threads, String> {
     if let Some(value) = std::env::var_os(THREADS_ENV).filter(|value| !value.is_empty()) {
         let count = value.to_str().and_then(|text| text.parse::<usize>().ok()).filter(|&count| count > 0);
         let Some(count) = count else {
@@ -808,6 +852,16 @@ fn codegen_threads(sess: &Session, units: usize) -> Result<Threads, String> {
     let backend = sess.opts.jobs.backend;
     if !backend.is_parallel() {
         return Ok(Threads { count: 1, _tokens: Vec::new() });
+    }
+    if parallel_stream {
+        // Sample free jobserver slots without holding tokens (avoiding deadlock with Rayon's own
+        // jobserver acquisition) and apply a floor of 4 workers on large crates (>= 64 CGUs) so
+        // heavy tail crates never starve single-threaded while dependents wait on `.zrgenerics`
+        // locks, without oversubscribing small crates when Cargo already saturates the cores.
+        let free = jobserver::client().available().unwrap_or(0);
+        let floor = if units >= 64 { 4 } else { 1 };
+        let count = (1 + free).max(floor).min(units).min(backend.limit().get()).max(1);
+        return Ok(Threads { count, _tokens: Vec::new() });
     }
     let wanted = units.min(backend.limit().get()).saturating_sub(1);
     let client = jobserver::client();
@@ -913,6 +967,82 @@ fn write_module(path: &Path, module: &zrmir::Module) -> std::io::Result<()> {
     file.flush()
 }
 
+/// A running `zrust-codegen` reading its modules from standard input, with its standard error drained all along: a
+/// process that fills that pipe would otherwise stop, and with it the reading of its input.
+struct StreamingCodegen {
+    child: std::process::Child,
+    reports: std::thread::JoinHandle<Vec<u8>>,
+    // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write
+    // error here, and its exit status and standard error the diagnostic.
+    _pipe: IgnoreSigpipe,
+}
+
+impl StreamingCodegen {
+    /// Starts `codegen` with `input` (`--stdin` or `--stdin-indexed`); when it cannot be run, what to say, as
+    /// `run_codegen` does.
+    fn spawn<'a>(
+        codegen: &OsStr,
+        threads: &str,
+        input: &str,
+        helper_args: impl FnOnce(&mut Command),
+        zrmirs: impl Iterator<Item = &'a PathBuf>,
+        objects: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<(Self, std::process::ChildStdin), String> {
+        let mut command = Command::new(codegen);
+        command.arg("--threads").arg(threads).arg(input).arg("--in").args(zrmirs).arg("--out").args(objects);
+        helper_args(&mut command);
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
+        let _pipe = IgnoreSigpipe::new();
+        let mut stderr = child.stderr.take().expect("a piped standard error");
+        let reports = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text
+        });
+        let stdin = child.stdin.take().expect("a piped standard input");
+        Ok((Self { child, reports, _pipe }, stdin))
+    }
+
+    /// How it exited and its standard error, once its standard input is closed.
+    fn finish(mut self) -> Result<(ExitStatus, String), String> {
+        let status = self.child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
+        let reports = self.reports.join().unwrap_or_default();
+        Ok((status, String::from_utf8_lossy(&reports).into_owned()))
+    }
+}
+
+/// Runs `zrust-codegen --stdin-indexed` while parallel encoder threads stream `(index, bytes)` over a bounded channel.
+/// Each module is written to the pipe as `(index: u32, len: u64, bytes)` and dropped immediately so peak memory stays
+/// bounded while encoding and code generation overlap.
+fn stream_codegen_indexed<'a>(
+    codegen: &OsStr,
+    threads: &str,
+    helper_args: impl FnOnce(&mut Command),
+    zrmirs: impl Iterator<Item = &'a PathBuf>,
+    objects: impl Iterator<Item = &'a PathBuf>,
+    channel_bound: usize,
+    produce: impl FnOnce(&std::sync::mpsc::SyncSender<(usize, Vec<u8>)>),
+) -> Result<(ExitStatus, String), String> {
+    let (process, stdin_pipe) = StreamingCodegen::spawn(codegen, threads, "--stdin-indexed", helper_args, zrmirs, objects)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(channel_bound.max(1));
+    let writer = std::thread::spawn(move || {
+        let mut stdin = BufWriter::with_capacity(256 * 1024, stdin_pipe);
+        for (index, module) in rx {
+            let idx = (index as u32).to_le_bytes();
+            let len = (module.len() as u64).to_le_bytes();
+            if stdin.write_all(&idx).and_then(|()| stdin.write_all(&len)).and_then(|()| stdin.write_all(&module)).is_err() {
+                break;
+            }
+        }
+        let _ = stdin.flush();
+    });
+    produce(&tx);
+    drop(tx);
+    let _ = writer.join();
+    process.finish()
+}
+
 /// Runs `zrust-codegen --stdin` and hands it each module `encode` sends, as soon as it is sent: its length (8 bytes,
 /// little-endian), then the module. Returns how it exited and its standard error, for the caller to name the types
 /// in; when it cannot be run, what to say, as `run_codegen` does. A process that stops reading (it crashed) breaks
@@ -925,23 +1055,9 @@ fn stream_codegen<'a>(
     objects: impl Iterator<Item = &'a PathBuf>,
     encode: impl FnOnce(&mut dyn FnMut(&[u8])),
 ) -> Result<(ExitStatus, String), String> {
-    let mut command = Command::new(codegen);
-    command.arg("--threads").arg(threads).arg("--stdin").arg("--in").args(zrmirs).arg("--out").args(objects);
-    helper_args(&mut command);
-    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| format!(": it cannot be run: {error}"))?;
-    // rustc dies of SIGPIPE (`-Z on-broken-pipe=kill`); a code generator that exits early must instead be a write
-    // error here, and its exit status and standard error the diagnostic.
-    let _pipe = IgnoreSigpipe::new();
-    let mut stderr = child.stderr.take().expect("a piped standard error");
-    // Drained all along: a process that fills the pipe would otherwise stop, and with it the reading of its input.
-    let reports = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text);
-        text
-    });
+    let (process, stdin_pipe) = StreamingCodegen::spawn(codegen, threads, "--stdin", helper_args, zrmirs, objects)?;
     {
-        let mut stdin = BufWriter::new(child.stdin.take().expect("a piped standard input"));
+        let mut stdin = BufWriter::new(stdin_pipe);
         let mut broken = false;
         encode(&mut |module: &[u8]| {
             if broken {
@@ -953,9 +1069,7 @@ fn stream_codegen<'a>(
         // A failure here is the process gone, which its status says.
         let _ = stdin.flush();
     }
-    let status = child.wait().map_err(|error| format!(": it cannot be waited for: {error}"))?;
-    let reports = reports.join().unwrap_or_default();
-    Ok((status, String::from_utf8_lossy(&reports).into_owned()))
+    process.finish()
 }
 
 /// SIGPIPE ignored for as long as it lives, then what it was before.
