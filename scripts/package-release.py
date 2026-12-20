@@ -105,7 +105,25 @@ def package(version, triple, built, out):
         return archive
 
 
-if __name__ == "__main__":
-    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", sys.argv[1]):
+def workspace_dir(name):
+    """A directory inside the checkout, named relative to it: the build output read from, or the archive folder."""
+    path = Path(name)
+    if not name or path.anchor or ".." in path.parts:
+        raise ValueError(f"expected a directory inside the checkout: {name!r}")
+    return path
+
+
+def main(argv):
+    if len(argv) != 5:
+        raise SystemExit("usage: package-release.py VERSION TRIPLE BUILT OUT")
+    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", argv[1]):
         raise SystemExit("invalid stable version")
-    package(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    try:
+        built, out = workspace_dir(argv[3]), workspace_dir(argv[4])
+    except ValueError as error:
+        raise SystemExit(str(error))
+    package(argv[1], argv[2], built, out)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
