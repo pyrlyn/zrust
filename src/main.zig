@@ -130,6 +130,10 @@ fn cargoProfile(dir: []const u8) ?[]const u8 {
     return null;
 }
 
+test {
+    _ = @import("cargo_reuse.zig");
+}
+
 test "build script probes inherit the profile of their Cargo unit" {
     try std.testing.expectEqualStrings("debug", cargoProfile("target/debug/build/pkg/abc/out/probe").?);
     try std.testing.expectEqualStrings("release", cargoProfile("target/release/build/pkg/abc/out/nested/deps").?);

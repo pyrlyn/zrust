@@ -123,6 +123,21 @@ pub fn answer() -> u64 {
     env["RUSTFLAGS"] = "--cfg t55_flags"
     low.write_text(low.read_text().replace("18", "19"))
     build("flags", 114, all_units)
+    # A search path a build script prints can hold a native library the archive takes in, and the inputs say nothing
+    # of its contents: such a crate is compiled.
+    (root / "c1/build.rs").write_text("""fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/native.txt"), std::fs::read("native.txt").unwrap()).unwrap();
+    println!("cargo:rerun-if-changed=native.txt");
+    println!("cargo:rustc-link-search={out}");
+}
+""")
+    (root / "c1/native.txt").write_text("1")
+    build("search path", 114, "build_script_build c1 app", "zrust-reuse c1 Unsupported")
+    (root / "c1/native.txt").write_text("2")
+    # Cargo passes the path on to the program too, which takes the library in as well.
+    build("native input", 114, "c1 app", "zrust-reuse c1 Unsupported")
+
 
 
 if __name__ == "__main__":

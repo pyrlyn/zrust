@@ -30,6 +30,29 @@ fn report(env: *const Env, name: []const u8, reason: []const u8) void {
         std.debug.print("zrust-reuse {s} {s}\n", .{ name, reason });
 }
 
+// A path to search that Cargo did not add for the crates below can hold a native library the archive takes in,
+// and nothing among the inputs tells its contents.
+fn foreignSearchPath(args: []const []const u8, i: usize) bool {
+    const value = if (eql(u8, args[i], "-L"))
+        (if (i + 1 < args.len) args[i + 1] else "")
+    else if (starts(u8, args[i], "-L"))
+        args[i][2..]
+    else
+        return false;
+    return !starts(u8, value, "dependency=");
+}
+
+test "only Cargo's search paths for the crates below keep a unit reusable" {
+    try std.testing.expect(foreignSearchPath(&.{ "-L", "/out" }, 0));
+    try std.testing.expect(foreignSearchPath(&.{"-L/out"}, 0));
+    try std.testing.expect(foreignSearchPath(&.{"-Lall=/out"}, 0));
+    try std.testing.expect(foreignSearchPath(&.{ "-L", "native=/out" }, 0));
+    try std.testing.expect(foreignSearchPath(&.{"-L"}, 0));
+    try std.testing.expect(!foreignSearchPath(&.{ "-L", "dependency=/deps" }, 0));
+    try std.testing.expect(!foreignSearchPath(&.{"-Ldependency=/deps"}, 0));
+    try std.testing.expect(!foreignSearchPath(&.{ "--crate-name", "c0" }, 0));
+}
+
 // Cargo's jobserver descriptors and the benchmark log directory vary per invocation. If read by the program
 // itself, refuse the entry in checkSources. All other values, including the tools' namespace, count.
 fn transient(name: []const u8) bool {
@@ -64,7 +87,7 @@ const Unit = struct {
             flags.flag(arg);
             if (cli.isResponseFile(arg) or starts(u8, arg, "--sysroot") or starts(u8, arg, "--extern=") or
                 starts(u8, arg, "-l") or eql(u8, arg, "--test") or eql(u8, arg, "-o") or
-                starts(u8, arg, "native=") or starts(u8, arg, "-Lnative")) return error.Unsupported;
+                foreignSearchPath(args, i)) return error.Unsupported;
             const opt = cli.optionAt(args, i) orelse continue;
             switch (opt.name) {
                 .out_dir => dir = opt.value,
