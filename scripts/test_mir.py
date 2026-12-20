@@ -367,6 +367,25 @@ class Mir(unittest.TestCase):
         self.assertFalse(bad.stdout or events(bad.stderr.decode()))
         self.assertEqual(log.read_bytes(), before)
 
+    def test_adapter_cache_finds_a_proc_macro_dependency(self):
+        # Cargo reports a proc-macro as a dylib only. The adapter still needs it to compile against the parser.
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == leaf::letter!() }",
+                     leaf="""
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn letter(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "'a'".parse().unwrap() }
+        """)
+        manifest = self.root / "parser/leaf/Cargo.toml"
+        manifest.write_text(manifest.read_text() + "proc-macro = true\n")
+        for hit in (False, True):
+            with self.subTest(hit=hit):
+                run = self.predicate("check", "--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+                bound = dict(events(run.stderr.decode()))["native_bound"]
+                self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
+
     def test_adapter_cache_refuses_untracked_native_archive(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }", parser="""
             #[link(name = "untracked_t64", kind = "static", modifiers = "-bundle")]
