@@ -1,0 +1,10 @@
+measure,base,candidate,rounds,base_median,base_min,base_max,candidate_median,candidate_min,candidate_max,paired,faster
+build,base,same,12,2.158,2.097,3.042,2.154,2.06,2.253,-0.037,9
+lib_total,base,same,12,1.365,1.345,2.027,1.359,1.311,1.43,-0.037,8
+lib_codegen_crate,base,same,12,0.434,0.418,0.483,0.433,0.415,0.507,0.002,5
+lib_link,base,same,12,0.101,0.083,0.431,0.089,0.076,0.119,-0.018,9
+lib_finish_ongoing_codegen,base,same,12,0.094,0.088,0.111,0.091,0.082,0.095,-0.003,7
+lib_incr_comp_finalize_session_directory,base,same,12,0.05,0.032,0.065,0.039,0.027,0.057,-0.011,9
+bin_total,base,same,12,0.395,0.352,0.422,0.398,0.375,0.418,0.0,6
+bin_codegen_crate,base,same,12,0.133,0.122,0.14,0.134,0.125,0.139,-0.001,6
+bin_link,base,same,12,0.102,0.092,0.11,0.103,0.094,0.109,-0.002,7

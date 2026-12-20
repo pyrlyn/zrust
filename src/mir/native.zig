@@ -109,8 +109,11 @@ pub const Library = struct {
         if (store) |s| {
             if (!stats.hit) {
                 const start = Timestamp.now(io, .awake);
-                try s.publish(arena, io, key, object, image);
-                lib.stats.stored = true;
+                // The adapter is built and loaded; a cache that cannot take it costs the next launch a rebuild, not
+                // this one its result.
+                if (s.publish(arena, io, key, object, image)) |_| {
+                    lib.stats.stored = true;
+                } else |err| std.debug.print("zrust-run-mir: adapter cache not updated: {s}\n", .{@errorName(err)});
                 lib.stats.store_ns = start.durationTo(.now(io, .awake)).toNanoseconds();
             }
         }

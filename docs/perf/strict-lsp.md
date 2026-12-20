@@ -55,3 +55,6 @@ an ide-ssr function. The feature row toggles `force-always-assert` with
 no source changes. Both results are observable in the version. Revert
 restores both original files and the original features. Each mode has
 its own copy so no-op and revert checks observe its own history.
+
+[T59: processor slots in a cold build](t59/results.md) measures Cargo's jobs and the code generator's threads on the
+cold build of this benchmark, and the time from it to the first answer.
