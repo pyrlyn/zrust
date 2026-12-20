@@ -44,7 +44,7 @@ const Vm = struct {
     // A library root can itself be a leaf. Skip wrappers so they cannot
     // consume the only attempt before a hot callee qualifies.
     fn candidate(vm: *const Vm, id: usize, depth: usize) bool {
-        if (!vm.predicate) return depth != 0;
+        if (!vm.predicate) return depth != 0 and promote.eligible(vm.module, id);
         return promote.predicateAbi(vm.module, id) and promote.leaf(vm.functions[id].item);
     }
 

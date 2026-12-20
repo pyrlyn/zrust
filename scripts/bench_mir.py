@@ -15,6 +15,7 @@ import tempfile
 import time
 
 import backend_audit
+from bench_cargo import create_output
 from bench_cold import order, passes
 from mir_common import BIN, FIXTURES, PROFILE, ROOT, RUNNER, RUSTC, environment, events
 
@@ -197,14 +198,16 @@ def summarize(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", required=True, help="a new directory under an existing parent only you can write to")
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--continue-from", type=Path, help="import complete groups from a previous output directory")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or args.rounds < 1:
         parser.error("requires Apple Silicon and positive rounds")
-    out = args.out
-    out.mkdir(parents=True)
+    try:
+        out = create_output(args.out)
+    except (OSError, argparse.ArgumentTypeError) as error:
+        parser.error(str(error))
 
     def read(*cmd):
         return subprocess.check_output(cmd, text=True, cwd=ROOT).strip()

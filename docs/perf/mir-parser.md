@@ -62,4 +62,7 @@ mise run test-mir-parser -- --source "$RA"
 mise run bench-mir-parser -- --source "$RA" --rounds 9 --idle-wait 3 --out target/parser-measurement
 ```
 
+`--out` names a new directory under an existing parent only you can write to; `..`, an existing directory and a
+parent others can write to are refused, as in `bench-cargo`.
+
 `test-mir-parser` runs a single cold differential. The longer command rotates the three modes and records a cold triple followed by its prepared triple in each round. All Cargo builds are locked and offline.
