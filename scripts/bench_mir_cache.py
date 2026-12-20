@@ -23,8 +23,10 @@ def sample(root, target, mode, scenario, index, package):
     extra = [f"--mir-cache={cache}"] if mode in parser.MIR_MODES else []
     if mode in parser.WARM_MODES:
         extra.append("--warm")
-    if mode == "recheck":
+    if mode in parser.RECHECK_MODES:
         extra.append("--recheck")
+    if mode == "deps":
+        extra.append("--recheck-deps")
     run = parser.sample if package == "parser" else adapter.sample
     row, answers = run(root, target, mode, scenario, index, package, extra=extra)
     if package == "parser" and mode == "stock":
@@ -36,13 +38,22 @@ def sample(root, target, mode, scenario, index, package):
         if (row["mir_hit"] != hit or row["mir_stored"] != (not hit) or row["root_analyses"] != int(not hit) or
                 (row["export_ns"] == 0) != hit or (hit and row["mir_store_ns"])):
             raise RuntimeError(f"wrong MIR path for {package} {scenario}: {row}")
-        expected = {1, 2} if scenario in ("edit", "edit_hit") else {1}
+        edited = scenario in ("edit", "edit_hit")
+        expected = {1, 2} if edited else {1}
+        if mode == "deps":
+            # Only the edit produces a private archive and metadata pair.
+            row["dep_entries"], row["dep_bytes"] = adapter.entry_stats(cache, "zmd", {int(edited)})
+            if edited:
+                expected = {2}
         row["mir_entries"], row["mir_bytes"] = adapter.entry_stats(cache, "zmc", expected)
         if mode in parser.WARM_MODES:
-            direct = mode == "recheck" and scenario == "edit" and package != native.PROBE
-            elapsed = row.get("recheck_ns", 0)
-            if row.get("rechecked", 0) != direct or (elapsed <= 0 if direct else elapsed != 0):
-                raise RuntimeError(f"wrong recheck path for {package} {scenario}: {row}")
+            dependency = mode == "deps" and scenario == "edit"
+            direct = dependency or (mode == "recheck" and scenario == "edit" and package != native.PROBE)
+            for count, duration, required in (("rechecked", "recheck_ns", direct),
+                                              ("dep_analyses", "dep_recheck_ns", dependency)):
+                elapsed = row.get(duration, 0)
+                if row.get(count, 0) != required or (elapsed <= 0 if required else elapsed != 0):
+                    raise RuntimeError(f"wrong {count} for {package} {scenario}: {row}")
             if (row["warm_hit"] != hit or row["warm_stored"] != (not hit) or
                     row["cargo_runs"] != int(not (hit or direct)) or (hit and row["warm_store_ns"])):
                 raise RuntimeError(f"wrong warm path for {package} {scenario}: {row}")
@@ -50,7 +61,7 @@ def sample(root, target, mode, scenario, index, package):
     return row, answers
 
 
-def benchmark(description, modes, parser_modes):
+def benchmark(description, modes, parser_modes=(), *, native_packages=tuple(native.CALLS)):
     def triple(root, scratch, scenario, index, idle_wait, package):
         if package == "parser":
             return parser.group(root, scratch, scenario, index, idle_wait, package, parser_modes, sample)
@@ -59,11 +70,16 @@ def benchmark(description, modes, parser_modes):
     edits = {"stdx": "add U+00A0 to char_has_case", native.PROBE: "add U+00A0 to parser whitespace"}
     if "recheck" in parser_modes:
         edits["parser"] = "add U+00A0 to the local is_whitespace leaf"
-    parser.benchmark(description, 9, [*native.CALLS, "parser"], triple,
+    calls = {p: native.CALLS[p] for p in native_packages}
+    packages = list(calls)
+    if parser_modes:
+        packages.append("parser")
+    tiered = dict(parser_modes=parser_modes, threshold=parser.THRESHOLD) if parser_modes else {}
+    parser.benchmark(description, 9, packages, triple,
                      prepare=native.prepare, fixtures=(native.KEEP, ROOT / "shim/src/mir_adapter.rs"),
                      scenarios=partial(scenarios, edit_parser="parser" in edits),
-                     native=native.CALLS, modes=modes, parser_modes=parser_modes, threshold=parser.THRESHOLD,
-                     cached_cargo_fingerprint="content", edit=edits)
+                     native=calls, modes=modes, **tiered, cached_cargo_fingerprint="content",
+                     edit={p: edits[p] for p in packages if p in edits})
 
 
 if __name__ == "__main__":

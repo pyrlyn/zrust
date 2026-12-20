@@ -19,7 +19,8 @@ CARGO = Path(RUSTC).with_name("cargo")
 ORACLE = FIXTURES / "whitespace.rs"
 FLAGS = [arg for arg in PROFILE if arg.startswith("-C")] + ["-Zinline-mir=no"]
 MODES = ["stock", "interp", "tiered"]
-WARM_MODES = ("warm", "recheck")
+RECHECK_MODES = ("recheck", "deps")
+WARM_MODES = ("warm", *RECHECK_MODES)
 MIR_MODES = ("mir", *WARM_MODES)
 NBSP = 0x00A0
 INPUTS = 0x110000 - 0x800  # Unicode scalar values exclude UTF-16 surrogates.
@@ -141,8 +142,10 @@ def measure(root, target, mode, scenario, index, package, flags):
                         ("warm_hit", "warm_stored", "warm_lookup_ns", "warm_store_ns", "cargo_runs", "rustc_rss")})
             if not row["warm_hit"] and not row["warm_stored"]:
                 raise RuntimeError(f"warm entry was not published for {package}: {log}")
-            if mode == "recheck":
+            if mode in RECHECK_MODES:
                 row.update(rechecked=done["rechecked"], recheck_ns=done["recheck_ns"])
+            if mode == "deps":
+                row.update(dep_analyses=done["dep_analyses"], dep_recheck_ns=done["dep_recheck_ns"])
             if not row["cargo_runs"]:
                 if timing.exists():
                     raise RuntimeError(f"unexpected Cargo timing report for {package}: {log}")

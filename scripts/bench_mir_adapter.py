@@ -61,8 +61,9 @@ def sample(root, target, mode, scenario, index, package, *, extra=()):
     else:
         # Changing the root alone preserves the adapter's import contract.
         hit = cached and scenario != "cold" and not (package == native.PROBE and scenario == "edit")
+        elapsed = row["adapter_build_ns"]
         if (row["cache_hit"] != hit or row["cache_stored"] != (cached and not hit) or
-                (row["adapter_build_ns"] == 0) != hit):
+                (elapsed != 0 if hit else elapsed <= 0)):
             raise RuntimeError(f"wrong adapter path for {mode} {scenario}: {row}")
         if cached:
             row["cache_entries"], row["cache_bytes"] = entry_stats(cache, "zma", {1 + int(dependency_edit)})
