@@ -100,3 +100,6 @@ toggle of the edit; median of 5, seconds. Passes under 0.03 s are left out.
 `codegen_crate` holds the collection and partitioning of the crate's items as well as the shim's encoding, and
 `finish_ongoing_codegen` is the wait for `zrust-codegen`. What is left after the fix is mostly not code generation:
 stock rustc needs 0.94 s for the same crate.
+
+[T60: work inside the recompiled crate after a body edit](t60/results.md) looks inside the same kind of rebuild on
+rust-analyzer's library.

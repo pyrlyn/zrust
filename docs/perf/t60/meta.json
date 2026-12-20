@@ -1,0 +1,12 @@
+{
+  "machine": "Apple M3 Max, 16 cores, 64 GB, macOS 27.0.1, endpoint security system extension active",
+  "rustc": "nightly-2026-11-24 (1.102.0-nightly 20fe935d5)",
+  "zig": "0.17.1",
+  "workload": "bench_lsp.py rust-analyzer ab4c80c, strict debug (zjit-debug), body edit of crates/rust-analyzer/src/version.rs",
+  "base": {"install": "zig build of main at caa205c", "shim_sha1": "a3d0cf0334f07024e11b825bdc9efc2b20068ccf"},
+  "candidate": {"install": "base with the scratch same-file shim of results.md", "shim_sha1": "01f23952d33f461d1897c43120ccfb9304ee5c4f"},
+  "profile": {"passes": "four body edits after one cold build, -Ztime-passes for rust_analyzer", "samples": "five body edits, sample <rustc pid> 60 1"},
+  "comparison": {"script": "scripts/bench_rebuild.py", "rounds": 12, "order": "alternating every round"},
+  "reuse_loop": {"rounds": 6, "how": "two scratch shims (base and candidate) printing the time of codegen_crate's reuse loop"},
+  "gate": "every run waited for the other agent's builds to stay away 45 s and for most processors to be idle"
+}
