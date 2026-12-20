@@ -21,7 +21,7 @@ const Record = struct {
     graph: Fingerprint,
     evidence: checked.Evidence,
     parser: ?dependency.Record = null,
-    leaf: ?dependency.Record = null,
+    upstream: []dependency.Record = &.{},
 
     mir: Fingerprint,
     adapter: ?Fingerprint,
@@ -29,7 +29,7 @@ const Record = struct {
     fn chain(self: *const Record) project.Chain {
         return .{
             .parser = if (self.parser) |*p| p else null,
-            .leaf = if (self.leaf) |*l| l else null,
+            .upstream = self.upstream,
         };
     }
 };
@@ -47,16 +47,24 @@ const Edit = struct {
     env: std.process.Environ.Map,
     expected: Bytes,
     dep_env: ?std.process.Environ.Map = null,
-    leaf_env: ?std.process.Environ.Map = null,
+    upstream_envs: []std.process.Environ.Map = &.{},
     record: Record,
 };
+
+// All intermediate consumers depend only on the first (edited) library
+// within this set. Parser receives the entire generation.
+fn parents(bindings: []const dependency.Binding, index: usize) []const dependency.Binding {
+    return bindings[0..@min(index, 1)];
+}
 
 pub const Attempt = struct {
     recheck: bool = false,
     rechecked: bool = false,
     recheck_deps: bool = false,
     transitive: ?Bytes = null,
-    dep_analyses: u8 = 0,
+    shared: bool = false,
+    dep_analyses: usize = 0,
+    consumer_recheck_ns: i96 = 0,
     transitive_recheck_ns: i96 = 0,
     dep_recheck_ns: i96 = 0,
     recheck_ns: i96 = 0,
@@ -74,12 +82,12 @@ pub const Attempt = struct {
     mir_hit: bool = false,
     mir_stored: bool = false,
 
-    pub fn begin(init: std.process.Init, config: keying.Cache, rustc: []const Bytes, manifest: Bytes, package: Bytes, root: Bytes, native: ?Bytes, adapter: ?Bytes, recheck: bool, recheck_deps: bool, transitive: ?Bytes) !Attempt {
+    pub fn begin(init: std.process.Init, config: keying.Cache, rustc: []const Bytes, manifest: Bytes, package: Bytes, root: Bytes, native: ?Bytes, adapter: ?Bytes, recheck: bool, recheck_deps: bool, transitive: ?Bytes, shared: bool) !Attempt {
         const started = Timestamp.now(init.io, .real).nanoseconds;
         const arena = init.arena.allocator();
         const file = try Dir.cwd().realPathFileAlloc(init.io, manifest, arena);
         var hash = cache.Hasher.init();
-        hash.codegen(if (recheck_deps) "zrust-recheck-deps-1" else if (recheck) "zrust-recheck-1" else "zrust-warm-1");
+        hash.codegen(if (shared) "zrust-recheck-shared-1" else if (recheck_deps) "zrust-recheck-deps-1" else if (recheck) "zrust-recheck-1" else "zrust-warm-1");
         if (transitive) |name| hash.env("transitive", name);
         hash.flag(try std.process.currentPathAlloc(init.io, arena));
         hash.flag(file);
@@ -94,7 +102,7 @@ pub const Attempt = struct {
         const names = try arena.dupe(Bytes, init.environ_map.keys());
         std.mem.sort(Bytes, names, {}, keying.lessThan);
         for (names) |name| hash.env(name, init.environ_map.get(name));
-        return .{ .transitive = transitive, .recheck_deps = recheck_deps, .recheck = recheck, .init = init, .config = config, .rustc = rustc, .root = std.fs.path.dirname(file) orelse return error.UntrackedInput, .key = hash.final(), .started = started };
+        return .{ .shared = shared, .transitive = transitive, .recheck_deps = recheck_deps, .recheck = recheck, .init = init, .config = config, .rustc = rustc, .root = std.fs.path.dirname(file) orelse return error.UntrackedInput, .key = hash.final(), .started = started };
     }
 
     fn source(self: Attempt, store: Store, evidence: checked.Evidence) !@import("adapter_store.zig").Pair {
@@ -126,9 +134,14 @@ pub const Attempt = struct {
         var check = installation;
         if (!eql(u8, &record.installation, &check.final())) return error.ChangedTools;
         if (record.parser) |p| try p.verify(init, self.root, self.rustc[0], started);
-        if (record.leaf) |l| {
-            if (record.parser == null or !eql(u8, l.name, self.transitive orelse return error.ChangedCommand)) return error.ChangedCommand;
-            try l.verify(init, self.root, self.rustc[0], started);
+        if (record.upstream.len != 0) {
+            const leaf = record.upstream[0];
+            if (record.parser == null or (!self.shared and record.upstream.len != 1) or
+                !eql(u8, leaf.name, self.transitive orelse return error.ChangedCommand)) return error.ChangedCommand;
+            for (record.upstream) |dep| {
+                if ((dep.generation == null) != (leaf.generation == null)) return error.ChangedInputs;
+                try dep.verify(init, self.root, self.rustc[0], started);
+            }
         }
         const graph = try project.fingerprint(init, self.root, messages, record.evidence.command, started, record.chain());
         if (!eql(u8, &record.graph, &graph)) return error.ChangedProject;
@@ -152,29 +165,35 @@ pub const Attempt = struct {
         var hit: Hit = .{ .installation = installation, .payload = entry.bytes[entry.split..], .messages = messages, .adapter = record.adapter };
         const root_changed = !eql(u8, expected, manifest);
         var dep_env: ?std.process.Environ.Map = null;
-        var leaf_env: ?std.process.Environ.Map = null;
+        var upstream_envs: []std.process.Environ.Map = &.{};
         if (record.parser) |*parser| {
             if (!self.recheck_deps) return null;
             // Load the old chain before accepting any edits. A missing or
             // mixed generation cannot authorize a partial rebuild.
-            var previous: ?*dependency.Binding = null;
-            if (record.leaf) |*leaf| {
-                if (try leaf.load(init, store, null)) |pair_bytes| {
-                    previous = try arena.create(dependency.Binding);
-                    previous.?.* = pair_bytes;
+            var previous: []dependency.Binding = &.{};
+            if (record.upstream.len != 0) {
+                const leaf = &record.upstream[0];
+                if (leaf.generation != null) {
+                    previous = try arena.alloc(dependency.Binding, record.upstream.len);
+                    for (record.upstream, 0..) |item, i| {
+                        previous[i] = try item.load(init, store, parents(previous, i)) orelse return error.ChangedInputs;
+                    }
                 }
                 const current = try inputs.observe(init, leaf.manifest, null, self.root, !root_changed) orelse return null;
                 if (!eql(u8, current, leaf.manifest)) {
-                    leaf_env = try leaf.recipe.directEnv(init, env, record.queries.compiler);
+                    upstream_envs = try arena.alloc(std.process.Environ.Map, record.upstream.len);
+                    for (record.upstream, 0..) |item, i| {
+                        upstream_envs[i] = try item.recipe.directEnv(init, env, record.queries.compiler);
+                    }
                     leaf.manifest = current;
                 }
             }
             hit.replacement = try parser.load(init, store, previous);
             if (hit.replacement) |dep| {
                 if (!eql(u8, &dep.key, &record.evidence.key)) return error.ChangedInputs;
-            } else if (previous != null) return error.ChangedInputs;
-            const current = try inputs.observe(init, parser.manifest, null, self.root, !root_changed and leaf_env == null) orelse return null;
-            if (leaf_env != null or !eql(u8, current, parser.manifest)) {
+            } else if (previous.len != 0) return error.ChangedInputs;
+            const current = try inputs.observe(init, parser.manifest, null, self.root, !root_changed and upstream_envs.len == 0) orelse return null;
+            if (upstream_envs.len != 0 or !eql(u8, current, parser.manifest)) {
                 dep_env = try parser.recipe.directEnv(init, env, record.queries.compiler);
                 parser.manifest = current;
             }
@@ -189,7 +208,7 @@ pub const Attempt = struct {
                 defer adapters.close(init.io);
                 _ = try adapters.read(arena, init.io, .adapter, record.adapter.?) orelse return null;
             }
-            hit.edit = .{ .leaf_env = leaf_env, .dep_env = dep_env, .env = try recipe.directEnv(init, env, record.queries.compiler), .expected = expected, .record = record };
+            hit.edit = .{ .upstream_envs = upstream_envs, .dep_env = dep_env, .env = try recipe.directEnv(init, env, record.queries.compiler), .expected = expected, .record = record };
         }
         return hit;
     }
@@ -201,15 +220,18 @@ pub const Attempt = struct {
         self.rechecked = true;
         if (edit.dep_env) |*env| {
             const start = Timestamp.now(self.init.io, .awake);
-            var leaf = if (hit.replacement) |dep| dep.leaf else null;
-            if (edit.leaf_env) |*leaf_env| {
-                const fresh = try self.init.arena.allocator().create(dependency.Binding);
-                fresh.* = try edit.record.leaf.?.compile(self.init, leaf_env, self.rustc[0], null);
-                leaf = fresh;
-                self.dep_analyses += 1;
-                self.transitive_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
+            var upstream: []const dependency.Binding = if (hit.replacement) |dep| dep.upstream else &.{};
+            if (edit.upstream_envs.len != 0) {
+                const fresh = try self.init.arena.allocator().alloc(dependency.Binding, edit.record.upstream.len);
+                for (edit.record.upstream, edit.upstream_envs, 0..) |*item, *dep_env, i| {
+                    fresh[i] = try item.compile(self.init, dep_env, self.rustc[0], parents(fresh, i));
+                    self.dep_analyses += 1;
+                    if (i == 0) self.transitive_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
+                }
+                if (fresh.len > 1) self.consumer_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds() - self.transitive_recheck_ns;
+                upstream = fresh;
             }
-            hit.replacement = try edit.record.parser.?.compile(self.init, env, self.rustc[0], leaf);
+            hit.replacement = try edit.record.parser.?.compile(self.init, env, self.rustc[0], upstream);
             self.dep_analyses += 1;
             self.dep_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
             // Only a freshly checked dependency authorizes another adapter.
@@ -242,7 +264,9 @@ pub const Attempt = struct {
             const lib = library orelse return error.MissingNativeArtifact;
             record.adapter = lib.stats.key orelse return error.MissingNativeArtifact;
             try lib.publishPending(init.io);
-            if (edit.leaf_env != null) try hit.replacement.?.leaf.?.publish(init.io, store);
+            if (edit.upstream_envs.len != 0) {
+                for (hit.replacement.?.upstream) |dep| try dep.publish(init.io, store);
+            }
             try hit.replacement.?.publish(init.io, store);
         }
         record.mir = cache.contentsHash(try std.mem.concat(arena, u8, &.{ edit.expected, payload }));
@@ -266,19 +290,21 @@ pub const Attempt = struct {
         defer self.store_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
         const kept = try project.artifacts(init, messages);
         var parser: ?dependency.Record = null;
-        var leaf: ?dependency.Record = null;
+        var upstream: []dependency.Record = &.{};
         if (self.recheck_deps and session.parser != null and evidence.recipe != null and evidence.command.files.len == 1) {
             parser = dependency.Record.capture(init, self.root, self.rustc[0], session.parser.?, "parser", evidence.recipe.?, evidence.key) catch null;
             if (parser != null and session.leaf != null and self.transitive != null) {
-                leaf = dependency.Record.capture(init, self.root, self.rustc[0], session.leaf.?, self.transitive.?, session.parser.?, evidence.key) catch null;
+                if (dependency.Record.capture(init, self.root, self.rustc[0], session.leaf.?, self.transitive.?, null, evidence.key) catch null) |leaf| {
+                    upstream = project.captureUpstream(init, self.root, self.rustc[0], &parser.?, leaf, session.edges.items, self.shared) catch &.{};
+                }
             }
         }
-        var chain: project.Chain = .{ .parser = if (parser) |*p| p else null, .leaf = if (leaf) |*l| l else null, .seed_edges = session.edges.items };
+        var chain: project.Chain = .{ .parser = if (parser) |*p| p else null, .upstream = upstream, .seed_edges = session.edges.items };
         const graph = project.fingerprint(init, self.root, kept, evidence.command, self.started, chain) catch |err| blk: {
             if (err != error.UnprovenChain) return err;
             // Keep ordinary warm hits and parser-only rechecks available.
-            chain.leaf = null;
-            leaf = null;
+            chain.upstream = &.{};
+            upstream = &.{};
             break :blk try project.fingerprint(init, self.root, kept, evidence.command, self.started, chain);
         };
         // A concurrent writer can replace a .zmc at the same invocation key.
@@ -290,7 +316,7 @@ pub const Attempt = struct {
         var installation = session.installation;
         const record: Record = .{
             .parser = parser,
-            .leaf = leaf,
+            .upstream = upstream,
             .queries = self.queries,
             .installation = installation.final(),
             .tools = try keying.tools(arena, init.io, init.environ_map, self.queries),

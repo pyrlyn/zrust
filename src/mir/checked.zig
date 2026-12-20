@@ -17,12 +17,19 @@ const dep_prefix = "zrust-dependency ";
 const edge_prefix = "zrust-externs ";
 
 fn transitive(env: *const std.process.Environ.Map) ?Bytes {
-    return @import("../rustc_args.zig").namedValue(env.get(recheck.flag) orelse "", "deps");
+    const value = env.get(recheck.flag) orelse return null;
+    const named = @import("../rustc_args.zig").namedValue;
+    return named(value, "deps") orelse named(value, "shared");
 }
 
-// Cargo's artifact messages lack reverse edges. Only the two editable
-// workspace libraries need full commands. Discard all other flags.
-pub const Edge = struct { dep_info: Bytes, files: []const Bytes };
+// Cargo's artifact messages lack reverse edges. Only eligible local
+// consumers may need full commands. Never retain registry arguments.
+pub const Edge = struct {
+    dep_info: Bytes,
+    files: []const Bytes,
+    name: Bytes,
+    recipe: ?recheck.Recipe = null,
+};
 const directory = "ZRUST_MIR_STORE";
 const identity = "ZRUST_MIR_IDENTITY";
 
@@ -209,7 +216,13 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
             }
         } else if (leaf != null) {
             if (inputs.Command.parse(arena, argv) catch null) |cmd| {
-                try dependencyReceipt(init, edge_prefix, Edge{ .dep_info = cmd.dep_info, .files = cmd.files });
+                const shared = std.mem.startsWith(u8, env.get(recheck.flag).?, "shared=");
+                try dependencyReceipt(init, edge_prefix, Edge{
+                    .dep_info = cmd.dep_info,
+                    .files = cmd.files,
+                    .name = name,
+                    .recipe = if (shared and !std.fs.path.isAbsolute(cmd.root)) try recheck.Recipe.capture(init, argv) else null,
+                });
             }
         }
         return std.process.replace(io, .{ .argv = argv });
