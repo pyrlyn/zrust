@@ -103,3 +103,4 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [Live target size for native Tokio tests](perf/t54/results.md)
 - [T55: what makes a cold start grow with the project](perf/t55/analysis.md)
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
+- [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)
