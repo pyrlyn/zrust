@@ -6,12 +6,17 @@ from mir_common import ROOT
 MODES = ["stock", "native", "cached"]
 
 
-def edit(source, before, after):
+def replace_once(source, before, after):
     original = source.read_text()
     if original.count(before) != 1:
         raise RuntimeError(f"expected a unique pattern in {source}")
+    source.write_text(original.replace(before, after))
+    return original
+
+
+def edit(source, before, after):
+    original = replace_once(source, before, after)
     try:
-        source.write_text(original.replace(before, after))
         yield "edit"
         yield "edit_hit"
     finally:
@@ -31,15 +36,16 @@ def scenarios(root, package, *, edit_parser=False):
         yield from edit(source, arm, rf"| '\u{{{NBSP:04X}}}' {arm}")
 
 
-def check_edit(target, package, scenario, answers):
+def check_edit(target, package, scenario, answers, *, unchanged=False):
     # Require exactly the intended bit to change, independently of both runners.
     baseline = target / "original.bin"
     if scenario == "cold":
         baseline.write_bytes(answers)
     expected = bytearray(baseline.read_bytes())
-    expected[NBSP] = int((package == native.PROBE) != (scenario in ("edit", "edit_hit")))
+    if not unchanged:
+        expected[NBSP] = int((package == native.PROBE) != (scenario in ("edit", "edit_hit")))
     if answers != expected:
-        raise RuntimeError(f"stock {package} edit must only change U+00A0")
+        raise RuntimeError(f"unexpected stock {package} table for {scenario}")
 
 
 def entry_stats(cache, extension, expected):
@@ -49,15 +55,18 @@ def entry_stats(cache, extension, expected):
     return len(entries), sum(p.stat().st_size for p in entries)
 
 
-def sample(root, target, mode, scenario, index, package, *, extra=()):
+def sample(root, target, mode, scenario, index, package, *, extra=(), transitive=None):
     edited = scenario in ("edit", "edit_hit")
     dependency_edit = package == native.PROBE and edited
     cached = mode == "cached" or mode in MIR_MODES
     cache = target.parent / f"{mode}-adapter-cache"
     flags = [f"--adapter-cache={cache}"] if cached else []
-    row, answers = native.sample(root, target, mode, scenario, index, package, extra=[*flags, *extra], edited=edited)
+    # An unchanged result still requires fresh dependency artifacts.
+    unchanged = transitive == native.UPSTREAM
+    row, answers = native.sample(root, target, mode, scenario, index, package, extra=[*flags, *extra],
+                                 edited=edited and not unchanged, transitive=transitive)
     if mode == "stock":
-        check_edit(target, package, scenario, answers)
+        check_edit(target, package, scenario, answers, unchanged=unchanged)
     else:
         # Changing the root alone preserves the adapter's import contract.
         hit = cached and scenario != "cold" and not (package == native.PROBE and scenario == "edit")

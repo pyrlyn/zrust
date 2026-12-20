@@ -20,7 +20,8 @@ CARGO = Path(RUSTC).with_name("cargo")
 ORACLE = FIXTURES / "whitespace.rs"
 FLAGS = [arg for arg in PROFILE if arg.startswith("-C")] + ["-Zinline-mir=no"]
 MODES = ["stock", "interp", "tiered"]
-RECHECK_MODES = ("recheck", "deps")
+DEP_MODES = ("deps", "transitive")
+RECHECK_MODES = ("recheck", *DEP_MODES)
 WARM_MODES = ("warm", *RECHECK_MODES)
 MIR_MODES = ("mir", *WARM_MODES)
 NBSP = 0x00A0
@@ -88,7 +89,7 @@ def cargo_env():
     return env
 
 
-def measure(root, target, mode, scenario, index, package, flags):
+def measure(root, target, mode, scenario, index, package, flags, *, transitive=False):
     env = dict(cargo_env(), CARGO_TARGET_DIR=str(target))
     row = dict(case=package, mode=mode, scenario=scenario, round=index)
     stock = mode == "stock"
@@ -145,8 +146,10 @@ def measure(root, target, mode, scenario, index, package, flags):
                 raise RuntimeError(f"warm entry was not published for {package}: {log}")
             if mode in RECHECK_MODES:
                 row.update(rechecked=done["rechecked"], recheck_ns=done["recheck_ns"])
-            if mode == "deps":
+            if mode in DEP_MODES:
                 row.update(dep_analyses=done["dep_analyses"], dep_recheck_ns=done["dep_recheck_ns"])
+            if mode == "transitive":
+                row["transitive_recheck_ns"] = done["transitive_recheck_ns"]
             if not row["cargo_runs"]:
                 if timing.exists():
                     raise RuntimeError(f"unexpected Cargo timing report for {package}: {log}")
@@ -162,8 +165,12 @@ def measure(root, target, mode, scenario, index, package, flags):
     unit, = [u for u in data if u["name"] == package]
     dependencies = [u for u in data if u is not unit]
     if scenario == "edit" and package not in ("stdx", "parser"):
-        if [u["name"] for u in dependencies] != ["parser"]:
-            raise RuntimeError(f"expected only parser to rebuild before {package}: {data}")
+        expected = ["parser", "stdx"] if transitive else ["parser"]
+        if sorted(u["name"] for u in dependencies) != expected:
+            raise RuntimeError(f"expected {expected} to rebuild before {package}: {data}")
+        if transitive:
+            for dep in dependencies:
+                row[dep["name"] + "_unit_ns"] = round(dep["duration"] * 1e9)
     elif (scenario == "cold") != bool(dependencies):
         raise RuntimeError(f"unexpected Cargo units for {scenario}: {data}")
     # Bracket dependency work independently of Cargo's setup and any overlap
@@ -225,14 +232,14 @@ def group(root, scratch, scenario, index, idle_wait, package, modes=MODES, run=s
     return [dict(row, pre_idle=pre, idle=during, accepted=1) for row in batch]
 
 
-def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), scenarios=None, **settings):
+def benchmark(description, rounds, packages, run, *, argv=None, prepare=None, fixtures=(), scenarios=None, **settings):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--source", required=True, type=Path, help="clean pinned rust-analyzer checkout")
     parser.add_argument("--rounds", type=int, default=rounds,
                         help=f"measurement rounds (default {rounds}, 0 for a correctness pass)")
     parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}%% CPU idle per group")
     parser.add_argument("--out", help="new directory for raw data, summary and host details, under an existing parent only you can write to")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if platform.system() != "Darwin" or platform.machine() != "arm64" or min(args.rounds, args.idle_wait) < 0:
         parser.error("requires Apple Silicon and nonnegative rounds and wait")
     if args.out:
