@@ -11,13 +11,14 @@ const limit = 64 * 1024 * 1024;
 const Header = [12 + cache.fingerprint_len]u8;
 const Name = [2 * cache.fingerprint_len + 4]u8;
 
-pub const Kind = enum { adapter, mir };
+pub const Kind = enum { adapter, mir, warm };
 pub const Pair = struct { bytes: []const u8, split: usize };
 
 fn name(kind: Kind, key: Fingerprint) Name {
     const suffix = switch (kind) {
         .adapter => ".zma".*,
         .mir => ".zmc".*,
+        .warm => ".zmw".*,
     };
     return std.fmt.bytesToHex(key, .lower) ++ suffix;
 }
@@ -29,6 +30,7 @@ fn header(kind: Kind, key: Fingerprint, object: []const u8, image: []const u8) H
     bytes[0..4].* = switch (kind) {
         .adapter => "ZMA1".*,
         .mir => "ZMC1".*,
+        .warm => "ZMW1".*,
     };
     std.mem.writeInt(u32, bytes[4..8], @intCast(object.len), .little);
     std.mem.writeInt(u32, bytes[8..12], @intCast(image.len), .little);

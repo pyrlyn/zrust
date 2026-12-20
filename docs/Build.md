@@ -38,7 +38,15 @@ mise run build     # zig build
 - `bin/zrust`, `bin/zrust-rustc`, `bin/zrust-codegen`, `bin/zrust-jit`, `bin/zrust-jit-ld`
 - `lib/libzrust_codegen_llvm` and `lib/libzrust_shim` (`.dylib` or `.so`)
 
-The separate [experimental MIR runner](MIR_RUN.md) uses `mise run build-mir` and `mise run test-mir` on Apple Silicon. The [parser differential](perf/mir-parser.md) and [native dependency differential](perf/mir-native.md) also need a clean, pinned rust-analyzer checkout and Cargo downloads. With `RA` set to its absolute path, run `mise run test-mir-parser -- --source "$RA"` and `mise run test-mir-native -- --source "$RA"`. Run `mise run test-mir-adapter -- --source "$RA"` for the [adapter and dependency edit differential](perf/mir-adapter.md). Run `mise run test-mir-cache -- --source "$RA"` for [checked MIR reuse, edits and promotion](perf/mir-cache.md).
+On Apple Silicon, build the separate [experimental MIR runner](MIR_RUN.md) with `mise run build-mir` and run its local suite with `mise run test-mir`. For the rust-analyzer checks, [prepare the pinned checkout and Cargo downloads](MIR_RUN.md#cargo-library-mode) and set `RA` to its absolute path.
+
+| Check | Command |
+| --- | --- |
+| [Direct parser calls](perf/mir-parser.md) | `mise run test-mir-parser -- --source "$RA"` |
+| [Native dependencies](perf/mir-native.md) | `mise run test-mir-native -- --source "$RA"` |
+| [Adapter reuse after dependency edits](perf/mir-adapter.md) | `mise run test-mir-adapter -- --source "$RA"` |
+| [Checked MIR reuse, edits and promotion](perf/mir-cache.md) | `mise run test-mir-cache -- --source "$RA"` |
+| [Repeat launches without Cargo or rustc](perf/mir-warm.md) | `mise run test-mir-warm -- --source "$RA"` |
 
 Options of `build.zig`:
 

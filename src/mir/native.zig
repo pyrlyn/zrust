@@ -27,6 +27,7 @@ pub const Artifact = struct {
 };
 
 const Stats = struct {
+    key: ?Fingerprint = null,
     hit: bool = false,
     stored: bool = false,
     lookup_ns: i96 = 0,
@@ -71,7 +72,12 @@ pub const Library = struct {
             const start = Timestamp.now(io, .awake);
             store = try Store.open(io, config.path);
             key = try cacheKey(arena, io, config, rustc, &snapshot, artifact, dir);
+            stats.key = key;
+            if (config.required_key) |expected| {
+                if (!std.mem.eql(u8, &expected, &key)) return error.ChangedAdapter;
+            }
             stats.hit = try store.?.fetch(arena, io, key, object, image);
+            if (!stats.hit and config.required_key != null) return error.ChangedAdapter;
             stats.lookup_ns = start.durationTo(.now(io, .awake)).toNanoseconds();
         }
         if (!stats.hit) {

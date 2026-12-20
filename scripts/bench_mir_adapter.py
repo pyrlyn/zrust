@@ -42,7 +42,7 @@ def entry_stats(cache, extension, expected):
 def sample(root, target, mode, scenario, index, package, *, extra=()):
     edited = scenario in ("edit", "edit_hit")
     dependency_edit = package == native.PROBE and edited
-    cached = mode in ("cached", "mir")
+    cached = mode in ("cached", "mir", "warm")
     cache = target.parent / f"{mode}-adapter-cache"
     flags = [f"--adapter-cache={cache}"] if cached else []
     row, answers = native.sample(root, target, mode, scenario, index, package, extra=[*flags, *extra], edited=edited)

@@ -17,31 +17,41 @@ def scenarios(root, package):
 
 
 def sample(root, target, mode, scenario, index, package):
-    cache = target.parent / "mir-cache"
-    extra = [f"--mir-cache={cache}"] if mode == "mir" else []
+    cache = target.parent / f"{mode}-cache"
+    extra = [f"--mir-cache={cache}"] if mode in ("mir", "warm") else []
+    if mode == "warm":
+        extra.append("--warm")
     run = parser.sample if package == "parser" else adapter.sample
     row, answers = run(root, target, mode, scenario, index, package, extra=extra)
     if mode in ("cached", "tiered") and (row["export_ns"] == 0 or row.get("mir_hit") or row.get("mir_stored")):
         raise RuntimeError(f"baseline runner must export fresh MIR: {row}")
-    if mode == "mir":
+    if mode in ("mir", "warm"):
         hit = scenario in ("prepared", "edit_hit")
         if (row["mir_hit"] != hit or row["mir_stored"] != (not hit) or row["root_analyses"] != int(not hit) or
                 (row["export_ns"] == 0) != hit or (hit and row["mir_store_ns"])):
             raise RuntimeError(f"wrong MIR path for {package} {scenario}: {row}")
         expected = {1, 2} if scenario in ("edit", "edit_hit") else {1}
         row["mir_entries"], row["mir_bytes"] = adapter.entry_stats(cache, "zmc", expected)
+        if mode == "warm":
+            if (row["warm_hit"] != hit or row["warm_stored"] != (not hit) or row["cargo_runs"] != int(not hit) or
+                    (hit and row["warm_store_ns"])):
+                raise RuntimeError(f"wrong warm path for {package} {scenario}: {row}")
+            row["warm_entries"], row["warm_bytes"] = adapter.entry_stats(cache, "zmw", {1})
     return row, answers
 
 
-def triple(root, scratch, scenario, index, idle_wait, package):
-    if package == "parser":
-        return parser.group(root, scratch, scenario, index, idle_wait, package, TIERED, sample)
-    return adapter.triple(root, scratch, scenario, index, idle_wait, package, modes=MODES, run=sample)
+def benchmark(description, modes, parser_modes):
+    def triple(root, scratch, scenario, index, idle_wait, package):
+        if package == "parser":
+            return parser.group(root, scratch, scenario, index, idle_wait, package, parser_modes, sample)
+        return adapter.triple(root, scratch, scenario, index, idle_wait, package, modes=modes, run=sample)
+
+    parser.benchmark(description, 9, [*native.CALLS, "parser"], triple,
+                     prepare=native.prepare, fixtures=(native.KEEP, ROOT / "shim/src/mir_adapter.rs"), scenarios=scenarios,
+                     native=native.CALLS, modes=modes, parser_modes=parser_modes, threshold=parser.THRESHOLD,
+                     cached_cargo_fingerprint="content",
+                     edit={"stdx": "add U+00A0 to char_has_case", native.PROBE: "add U+00A0 to parser whitespace"})
 
 
 if __name__ == "__main__":
-    parser.benchmark(__doc__, 9, [*native.CALLS, "parser"], triple,
-                     prepare=native.prepare, fixtures=(native.KEEP, ROOT / "shim/src/mir_adapter.rs"), scenarios=scenarios,
-                     native=native.CALLS, modes=MODES, parser_modes=TIERED, threshold=parser.THRESHOLD,
-                     cached_cargo_fingerprint="content",
-                     edit={"stdx": "add U+00A0 to char_has_case", native.PROBE: "add U+00A0 to parser whitespace"})
+    benchmark(__doc__, MODES, TIERED)

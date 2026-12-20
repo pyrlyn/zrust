@@ -1,0 +1,10 @@
+zrust-run-mir: warm bypass: ChangedInputs
+mir frontend_done ns=131147160375 export_ns=1348875 rustc_rss=243187712 mir_hit=0 mir_stored=1 root_analyses=1 mir_lookup_ns=2682737042 mir_store_ns=5229625 warm_hit=0 warm_stored=0 warm_lookup_ns=2626583 warm_store_ns=4802028375 cargo_runs=1
+mir prepared ns=131152559292 functions=2 root=0
+mir first_step ns=135955034333
+mir first_result ns=135955055917 arg=0 value=0
+mir jit_attempt ns=135955136958 id=1 entries=32
+mir jit_done ns=135955552333 ready=1
+mir steady ns=135955620833 id=1
+mir native_return ns=135955633500 entry=33 arg=32 value=1
+mir result ns=136140036333 status=0 native_calls=1112032 inputs=1112064 runner_rss=5865472 children_rss=243187712

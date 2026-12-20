@@ -92,7 +92,7 @@ pub const Command = struct {
 
     // Cargo may partition the search path by package or use one deps
     // directory. Include changes to the transitive search set in either layout.
-    pub fn dependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
+    fn searchSet(self: Command, arena: std.mem.Allocator, io: std.Io) ![]Bytes {
         var files: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (self.files) |file| try files.put(arena, file, {});
         for (self.dirs) |path| {
@@ -109,8 +109,40 @@ pub const Command = struct {
                 try files.put(arena, file, {});
             }
         }
+        return files.keys();
+    }
+
+    // Cargo pipelines the root behind metadata, before some archives in -L
+    // have arrived. Give those producers one shared, bounded head start.
+    // Timing is only a hint. Always rescan and compare the full content
+    // fingerprints, including on timeout or if an archive is replaced.
+    pub fn initialDependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
+        const paths = try self.searchSet(arena, io);
+        const begin = std.Io.Timestamp.now(io, .awake);
+        const now = std.Io.Timestamp.now(io, .real).nanoseconds;
+        var waited = false;
+        for (paths) |path| {
+            if (!ends(u8, path, ".rmeta")) continue;
+            const meta = Stamp.of(io, path) orelse return error.UntrackedInput;
+            if (meta.settled(now)) continue;
+            const archive = try std.mem.concat(arena, u8, &.{ path[0 .. path.len - ".rmeta".len], ".rlib" });
+            while (begin.durationTo(.now(io, .awake)).toNanoseconds() < std.time.ns_per_s) {
+                if (Stamp.of(io, archive)) |lib| {
+                    if (lib.ctime_ns >= meta.ctime_ns and lib.size != 0) break;
+                }
+                waited = true;
+                try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+            }
+        }
+        return if (waited) self.dependencies(arena, io) else fingerprint(paths, io);
+    }
+
+    pub fn dependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
+        return fingerprint(try self.searchSet(arena, io), io);
+    }
+
+    fn fingerprint(paths: []Bytes, io: std.Io) !Fingerprint {
         var hash = cache.Hasher.init();
-        const paths = try arena.dupe(Bytes, files.keys());
         std.mem.sort(Bytes, paths, {}, lessThan);
         for (paths) |file| {
             _ = Stamp.of(io, file) orelse return error.UntrackedInput;
@@ -122,40 +154,44 @@ pub const Command = struct {
     // Require complete coverage, including include! and include_bytes!.
     // Never persist raw env! values in a reusable entry.
     pub fn manifest(self: Command, init: std.process.Init) !Bytes {
-        const arena = init.arena.allocator();
-        _ = Stamp.of(init.io, self.dep_info) orelse return error.UntrackedInput;
-        const info = try Dir.cwd().readFileAlloc(init.io, self.dep_info, arena, .limited(1024 * 1024));
-        var targets: std.StringHashMapUnmanaged(void) = .empty;
-        var result: std.ArrayList(u8) = .empty;
-        var lines = std.mem.tokenizeScalar(u8, info, '\n');
-        var has_root = false;
-        while (lines.next()) |line| {
-            const env_prefix = "# env-dep:";
-            const sum_prefix = "# checksum:blake3=";
-            if (starts(u8, line, env_prefix)) {
-                const pair = line[env_prefix.len..];
-                if (std.mem.indexOfScalar(u8, pair, '\\') != null) return error.UntrackedInput;
-                const split = std.mem.indexOfScalar(u8, pair, '=');
-                const name = pair[0 .. split orelse pair.len];
-                const value = if (split) |at| pair[at + 1 ..] else null;
-                try result.print(arena, "e{x} {s}\n", .{ envHash(name, value), name });
-            } else if (starts(u8, line, sum_prefix)) {
-                var fields = std.mem.splitScalar(u8, line[sum_prefix.len..], ' ');
-                const digest = fields.first();
-                const len = fields.next() orelse return error.UntrackedInput;
-                const path = fields.rest();
-                if (digest.len != 64 or !starts(u8, len, "file_len:") or !targets.remove(path)) return error.UntrackedInput;
-                try result.print(arena, "s{s} {s}\n", .{ digest, path });
-                if (eql(u8, path, self.root)) has_root = true;
-            } else if (ends(u8, line, ":")) {
-                if (std.mem.indexOfScalar(u8, line, '\\') != null) return error.UntrackedInput;
-                try targets.put(arena, line[0 .. line.len - 1], {});
-            } else if (std.mem.indexOf(u8, line, ": ") == null) return error.UntrackedInput;
-        }
-        if (!has_root or targets.count() != 0) return error.UntrackedInput;
-        return result.items;
+        return readManifest(init, self.dep_info, self.root);
     }
 };
+
+pub fn readManifest(init: std.process.Init, dep_info: Bytes, root: Bytes) !Bytes {
+    const arena = init.arena.allocator();
+    _ = Stamp.of(init.io, dep_info) orelse return error.UntrackedInput;
+    const info = try Dir.cwd().readFileAlloc(init.io, dep_info, arena, .limited(1024 * 1024));
+    var targets: std.StringHashMapUnmanaged(void) = .empty;
+    var result: std.ArrayList(u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, info, '\n');
+    var has_root = false;
+    while (lines.next()) |line| {
+        const env_prefix = "# env-dep:";
+        const sum_prefix = "# checksum:blake3=";
+        if (starts(u8, line, env_prefix)) {
+            const pair = line[env_prefix.len..];
+            if (std.mem.indexOfScalar(u8, pair, '\\') != null) return error.UntrackedInput;
+            const split = std.mem.indexOfScalar(u8, pair, '=');
+            const name = pair[0 .. split orelse pair.len];
+            const value = if (split) |at| pair[at + 1 ..] else null;
+            try result.print(arena, "e{x} {s}\n", .{ envHash(name, value), name });
+        } else if (starts(u8, line, sum_prefix)) {
+            var fields = std.mem.splitScalar(u8, line[sum_prefix.len..], ' ');
+            const digest = fields.first();
+            const len = fields.next() orelse return error.UntrackedInput;
+            const path = fields.rest();
+            if (digest.len != 64 or !starts(u8, len, "file_len:") or !targets.remove(path)) return error.UntrackedInput;
+            try result.print(arena, "s{s} {s}\n", .{ digest, path });
+            if (eql(u8, path, root)) has_root = true;
+        } else if (ends(u8, line, ":")) {
+            if (std.mem.indexOfScalar(u8, line, '\\') != null) return error.UntrackedInput;
+            try targets.put(arena, line[0 .. line.len - 1], {});
+        } else if (std.mem.indexOf(u8, line, ": ") == null) return error.UntrackedInput;
+    }
+    if (!has_root or targets.count() != 0) return error.UntrackedInput;
+    return result.items;
+}
 
 fn envHash(name: Bytes, value: ?Bytes) Fingerprint {
     var hash = cache.Hasher.init();
@@ -181,6 +217,10 @@ fn exists(io: std.Io, other: Bytes) !bool {
 }
 
 pub fn current(init: std.process.Init, manifest: Bytes, started: ?i96) !bool {
+    return currentAt(init, manifest, started, "");
+}
+
+pub fn currentAt(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: Bytes) !bool {
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     var sources: usize = 0;
     while (lines.next()) |line| {
@@ -189,13 +229,14 @@ pub fn current(init: std.process.Init, manifest: Bytes, started: ?i96) !bool {
         const digest = switch (line[0]) {
             'e' => envHash(name, init.environ_map.get(name)),
             's' => blk: {
-                if (try ambiguous(init.arena.allocator(), init.io, name)) return false;
+                const file = if (cwd.len == 0 or Path.isAbsolute(name)) name else try Path.join(init.arena.allocator(), &.{ cwd, name });
+                if (try ambiguous(init.arena.allocator(), init.io, file)) return false;
                 // rustc can reread an include_bytes! input to produce its
                 // checksum after expansion. Never publish across such an edit.
-                const stamp = Stamp.of(init.io, name) orelse return false;
+                const stamp = Stamp.of(init.io, file) orelse return false;
                 if (started) |ns| if (stamp.ctime_ns >= ns) return false;
                 sources += 1;
-                break :blk try hashFile(init.io, Dir.cwd(), name);
+                break :blk try hashFile(init.io, Dir.cwd(), file);
             },
             else => return false,
         };
