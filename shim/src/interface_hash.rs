@@ -162,7 +162,7 @@ fn find_stub(directory: &Path, hash: &[u8; HASH_LEN]) -> Option<File> {
 }
 
 /// The hash of `metadata` with its own hash and the `checksums` taken out. `None` when the bytes are not what this
-/// was written for: no header, or a checksum that stands in more than one place.
+/// was written for: no header, or a checksum that stands in more places than there are files with it.
 fn interface_hash(metadata: &mut [u8], checksums: &[Vec<u8>], flags: u64) -> Option<[u8; HASH_LEN]> {
     if !metadata.starts_with(METADATA_HEADER) || metadata.len() < HASH_OFFSET + HASH_LEN {
         return None;
@@ -172,15 +172,17 @@ fn interface_hash(metadata: &mut [u8], checksums: &[Vec<u8>], flags: u64) -> Opt
     for checksum in checksums {
         starts[usize::from(u16::from_le_bytes([checksum[0], checksum[1]]))] = true;
     }
-    let mut seen = vec![false; checksums.len()];
+    // Files with the same contents have the same checksum, and the first of them is the one that matches.
+    let mut left: Vec<usize> = checksums.iter().map(|one| checksums.iter().filter(|other| *other == one).count()).collect();
     let mut at = HASH_OFFSET + HASH_LEN;
     while at + 1 < metadata.len() {
         if starts[usize::from(u16::from_le_bytes([metadata[at], metadata[at + 1]]))]
             && let Some(which) = checksums.iter().position(|checksum| metadata[at..].starts_with(checksum))
         {
-            if std::mem::replace(&mut seen[which], true) {
+            if left[which] == 0 {
                 return None;
             }
+            left[which] -= 1;
             let len = checksums[which].len();
             metadata[at..at + len].fill(0);
             at += len;
@@ -217,6 +219,16 @@ mod tests {
             interface_hash(&mut metadata(1, &[0xaa; 16], b""), &[], 0),
             interface_hash(&mut metadata(1, &[0xbb; 16], b""), &[], 0)
         );
+    }
+
+    #[test]
+    fn files_with_the_same_contents_are_left_out_each_time() {
+        let of = |checksum: &[u8]| {
+            let mut metadata = [&metadata(1, checksum, b"between")[..], checksum].concat();
+            interface_hash(&mut metadata, &[checksum.to_vec(), checksum.to_vec()], 0)
+        };
+        assert!(of(&[0xaa; 16]).is_some());
+        assert_eq!(of(&[0xaa; 16]), of(&[0xbb; 16]));
     }
 
     #[test]
