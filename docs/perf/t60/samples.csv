@@ -1,0 +1,12 @@
+area,code,ms_per_rebuild,share_of_compiler_thread
+reuse_object: link of each unchanged object,shim backend.rs reuse_object,74.4,4.7%
+work products: link of each object into the new session,"rustc, from shim backend.rs save_work_products",79.6,5.1%
+rlib archive: open and write every object,"rustc, from shim backend.rs link",121.0,7.7%
+upstream generic lists: open and decode,shim early_metadata.rs upstream_list,73.2,4.7%
+local generic list: write,shim early_metadata.rs write_list,33.4,2.1%
+encoding of the compiled units,shim encode.rs,36.0,2.3%
+item collection and partitioning,rustc,358.8,22.8%
+macro expansion,rustc and the proc macros,187.4,11.9%
+crate metadata,rustc,75.2,4.8%
+dependency graph and query cache,rustc,156.0,9.9%
+compiler thread in all,,1571.2,100%

@@ -108,8 +108,8 @@ const Archive = struct {
     members: []const Member = &.{},
 };
 
-/// An archive member parsed ahead, and the names of its globals.
-const Member = struct { offset: u64, object: Object, names: []const Name };
+/// An archive member parsed ahead, and its external symbols.
+const Member = struct { offset: u64, object: Object, ext_syms: []const ExtSym };
 
 fn parsedMember(members: []const Member, offset: u64) ?Member {
     var low: usize = 0;
@@ -126,6 +126,9 @@ fn parsedMember(members: []const Member, offset: u64) ?Member {
 /// part of the link looks it up.
 const Name = struct { name: [:0]const u8 = "", hash: u64 = 0 };
 
+/// An external non-empty symbol of an object, packed so `addParsed` skips local and debug symbols.
+const ExtSym = struct { index: u32, name: [:0]const u8, hash: u64 };
+
 /// Looks a key up by the hash it carries, the one the table's own context gives its name.
 const Prehashed = struct {
     pub fn hash(_: Prehashed, key: anytype) u64 {
@@ -136,20 +139,35 @@ const Prehashed = struct {
     }
 };
 
-/// The names `Linker.addParsed` gives the globals of an object: an external symbol's own, "" for any other.
-fn globalNames(allocator: std.mem.Allocator, object: Object) Error![]Name {
-    const names = try allocator.alloc(Name, object.symbols.len);
-    for (object.symbols, names) |symbol, *name| {
-        name.* = .{};
+/// The external non-empty symbols `Linker.addParsed` registers for an object.
+fn externalSymbols(allocator: std.mem.Allocator, object: Object) Error![]ExtSym {
+    var count: usize = 0;
+    for (object.symbols) |symbol| {
+        const bits = symbol.n_type.bits;
+        if (bits.is_stab == 0 and bits.ext) count += 1;
+    }
+    const out = try allocator.alloc(ExtSym, count);
+    var len: usize = 0;
+    for (object.symbols, 0..) |symbol, i| {
         const bits = symbol.n_type.bits;
         if (bits.is_stab != 0 or !bits.ext) continue;
         const of = object.symbolName(symbol);
         if (of.len == 0) continue;
         // The string table ends each name with a 0: the slice's end is one.
         const terminated = of.ptr[0..of.len :0];
-        name.* = .{ .name = terminated, .hash = std.hash_map.hashString(terminated) };
+        out[len] = .{ .index = @intCast(i), .name = terminated, .hash = std.hash_map.hashString(terminated) };
+        len += 1;
     }
-    return names;
+    return out[0..len];
+}
+
+fn formatMemberName(allocator: std.mem.Allocator, archive_path: []const u8, member_name: []const u8) Error![]const u8 {
+    const buf = try allocator.alloc(u8, archive_path.len + 1 + member_name.len + 1);
+    @memcpy(buf[0..archive_path.len], archive_path);
+    buf[archive_path.len] = '(';
+    @memcpy(buf[archive_path.len + 1 ..][0..member_name.len], member_name);
+    buf[buf.len - 1] = ')';
+    return buf;
 }
 
 fn hashNames(allocator: std.mem.Allocator, table: []const reader.Definition) Error![]u64 {
@@ -180,7 +198,7 @@ fn scanMembers(allocator: std.mem.Allocator, archive: reader.Archive) Error![]re
 const Prepared = struct {
     bytes: ?[]const u8 = null,
     object: ?Object = null,
-    names: []const Name = &.{},
+    ext_syms: []const ExtSym = &.{},
     archive: ?Archive = null,
 };
 
@@ -191,7 +209,7 @@ fn prepare(input: Input, out: *Prepared) void {
     switch (input.kind) {
         .object => {
             const object = Object.parse(input.path, bytes) catch return;
-            out.names = globalNames(allocator, object) catch return;
+            out.ext_syms = externalSymbols(allocator, object) catch return;
             out.object = object;
         },
         .archive => {
@@ -205,9 +223,10 @@ fn prepare(input: Input, out: *Prepared) void {
             while (at) |offset| : (at = archive.next(offset) catch null) {
                 const member = archive.memberAt(offset) catch break;
                 if (!reader.isMachO64(member.bytes)) continue;
-                const object = Object.parse(member.name, member.bytes) catch continue;
-                const names = globalNames(allocator, object) catch return;
-                members.append(allocator, .{ .offset = offset, .object = object, .names = names }) catch return;
+                const member_name = formatMemberName(allocator, input.path, member.name) catch return;
+                const object = Object.parse(member_name, member.bytes) catch continue;
+                const ext_syms = externalSymbols(allocator, object) catch return;
+                members.append(allocator, .{ .offset = offset, .object = object, .ext_syms = ext_syms }) catch return;
             }
             out.archive = .{ .path = input.path, .archive = archive, .table = table, .hashes = hashes, .members = members.items };
         },
@@ -303,9 +322,9 @@ pub const Linker = struct {
 
     pub fn addObject(l: *Linker, name: []const u8, bytes: []const u8) Error!void {
         const object = Object.parse(name, bytes) catch return l.fail("{s}: not a Mach-O arm64 object, or a damaged one", .{name});
-        const names = try globalNames(l.gpa, object);
-        defer l.gpa.free(names);
-        try l.addParsed(object, names);
+        const ext_syms = try externalSymbols(l.gpa, object);
+        defer l.gpa.free(ext_syms);
+        try l.addParsed(object, ext_syms);
     }
 
     /// Adds the program's inputs in their order. Each file is mapped, parsed and the names it defines are hashed on
@@ -323,24 +342,25 @@ pub const Linker = struct {
         for (inputs, prepared) |input, ready| {
             const bytes = ready.bytes orelse return l.fail("cannot read `{s}`", .{input.path});
             switch (input.kind) {
-                .object => if (ready.object) |object| try l.addParsed(object, ready.names) else try l.addObject(input.path, bytes),
+                .object => if (ready.object) |object| try l.addParsed(object, ready.ext_syms) else try l.addObject(input.path, bytes),
                 .archive => if (ready.archive) |archive| try l.archives.append(l.gpa, archive) else try l.addArchive(input.path, bytes),
             }
         }
     }
 
-    fn addParsed(l: *Linker, object: Object, names: []const Name) Error!void {
+    fn addParsed(l: *Linker, object: Object, ext_syms: []const ExtSym) Error!void {
         const name = object.name;
         const index: u32 = @intCast(l.objects.items.len);
         const globals = try l.gpa.alloc(u32, object.symbols.len);
+        @memset(globals, none);
         const addresses = try l.gpa.alloc(u64, object.sections.len);
         @memset(addresses, 0);
-        for (object.symbols, 0..) |symbol, i| {
-            globals[i] = none;
+        for (ext_syms) |ext| {
+            const i = ext.index;
+            const symbol = object.symbols[i];
             const bits = symbol.n_type.bits;
-            const name_of = names[i].name;
-            if (name_of.len == 0) continue;
-            const g = try l.global(names[i]);
+            const name_of = ext.name;
+            const g = try l.global(.{ .name = name_of, .hash = ext.hash });
             globals[i] = g;
             const entry = &l.globals.items[g];
             const weak = symbol.n_desc.weak_def_or_ref_to_weak;
@@ -349,10 +369,10 @@ pub const Linker = struct {
                     if (bits.type == .sect and (symbol.n_sect == 0 or symbol.n_sect > object.sections.len))
                         return l.fail("{s}: symbol `{s}` in no section", .{ name, name_of });
                     switch (entry.definition) {
-                        .undefined, .common => entry.definition = .{ .object = .{ .object = index, .symbol = @intCast(i) } },
+                        .undefined, .common => entry.definition = .{ .object = .{ .object = index, .symbol = i } },
                         .object => |other| {
                             if (entry.weak and !weak) {
-                                entry.definition = .{ .object = .{ .object = index, .symbol = @intCast(i) } };
+                                entry.definition = .{ .object = .{ .object = index, .symbol = i } };
                             } else if (!entry.weak and !weak) {
                                 return l.fail("duplicate symbol `{s}` in {s} and {s}", .{ name_of, l.objects.items[other.object].object.name, name });
                             }
@@ -427,12 +447,12 @@ pub const Linker = struct {
             const member = archive.archive.memberAt(found.member) catch
                 return l.fail("{s}: a damaged member at offset {d}", .{ archive.path, found.member });
             if (!reader.isMachO64(member.bytes)) continue;
-            const name = try std.fmt.allocPrint(arena, "{s}({s})", .{ archive.path, member.name });
             if (parsedMember(archive.members, found.member)) |parsed| {
-                var object = parsed.object;
-                object.name = name;
-                try l.addParsed(object, parsed.names);
-            } else try l.addObject(name, member.bytes);
+                try l.addParsed(parsed.object, parsed.ext_syms);
+            } else {
+                const name = try formatMemberName(arena, archive.path, member.name);
+                try l.addObject(name, member.bytes);
+            }
         }
     }
 
@@ -476,7 +496,7 @@ pub const Linker = struct {
     /// Lays the loaded objects out in a fresh image, relocates them, sets up their thread-locals and registers their
     /// unwind info. The process runs the result: one program per process.
     pub fn finish(l: *Linker, arena: std.mem.Allocator) Error!Program {
-        const counts = try l.countIndirections();
+        const counts = try l.countIndirections(arena);
 
         // Where each loaded section goes, by group, in the order of the objects.
         var placements: std.ArrayList(Placement) = .empty;
@@ -614,23 +634,50 @@ pub const Linker = struct {
     /// Copies every loaded section into the image and relocates it. Each section is its own work, which reads only
     /// the linker's finished tables: a program of thousands of objects is placed on several threads.
     fn placeAll(l: *Linker, image: pjit.JitImage.Image, placements: []const Placement, layout: Layout) Error!void {
-        const Context = struct { linker: *const Linker, image: pjit.JitImage.Image, placements: []const Placement, layout: Layout };
-        const failed = parallel(l.threadCount(), placements.len, 64, Context{ .linker = l, .image = image, .placements = placements, .layout = layout }, struct {
-            fn work(context: Context, n: usize) bool {
-                // A `MAP_JIT` image is writable only in a thread's own write window.
-                context.image.beginWrite() catch return false;
-                // Its messages are dropped: the first failure is placed again below, where it says why.
-                var quiet = context.linker.*;
+        const none_failed = std.math.maxInt(usize);
+        const Shared = struct {
+            linker: *const Linker,
+            image: pjit.JitImage.Image,
+            placements: []const Placement,
+            layout: Layout,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(usize) = .init(none_failed),
+
+            fn run(shared: *@This()) void {
+                // A `MAP_JIT` image is writable only in a thread's own write window; entering it once per worker avoids
+                // an APRR/ISB pipeline flush on every section.
+                shared.image.beginWrite() catch {
+                    _ = shared.failed.fetchMin(0, .monotonic);
+                    return;
+                };
+                var quiet = shared.linker.*;
                 quiet.gpa = .failing;
                 quiet.messages = .empty;
-                quiet.place(context.placements[n], context.layout) catch return false;
-                return true;
+                while (true) {
+                    const start = shared.next.fetchAdd(64, .monotonic);
+                    if (start >= shared.placements.len) return;
+                    for (start..@min(start + 64, shared.placements.len)) |n| {
+                        quiet.place(shared.placements[n], shared.layout) catch {
+                            _ = shared.failed.fetchMin(n, .monotonic);
+                        };
+                    }
+                }
             }
-        }.work);
-        if (failed) |n| {
+        };
+        var shared: Shared = .{ .linker = l, .image = image, .placements = placements, .layout = layout };
+        var threads: [max_threads - 1]std.Thread = undefined;
+        const wanted = @min(l.threadCount(), max_threads, std.math.divCeil(usize, placements.len, 64) catch 1);
+        var started: usize = 0;
+        while (started + 1 < wanted) : (started += 1) {
+            threads[started] = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch break;
+        }
+        shared.run();
+        for (threads[0..started]) |thread| thread.join();
+        const failed = shared.failed.load(.monotonic);
+        if (failed != none_failed) {
             image.beginWrite() catch return l.fail("cannot write the program's code", .{});
-            try l.place(placements[n], layout);
-            return l.fail("cannot place section {d} of {s}", .{ placements[n].section, l.objects.items[placements[n].object].object.name });
+            try l.place(placements[failed], layout);
+            return l.fail("cannot place section {d} of {s}", .{ placements[failed].section, l.objects.items[placements[failed].object].object.name });
         }
     }
 
@@ -694,11 +741,62 @@ pub const Linker = struct {
     }
 
     /// Gives the globals that need them a GOT entry (an address loaded from memory) or a stub (a call that leaves the
-    /// image, through a GOT entry).
-    fn countIndirections(l: *Linker) Error!struct { got: u32, stubs: u32 } {
-        var got: u32 = 0;
-        var stubs: u32 = 0;
-        for (l.objects.items) |*loaded| {
+    /// image, through a GOT entry). Scans each object's relocations in parallel, then assigns indices in deterministic
+    /// order so the linked image does not depend on thread count.
+    fn countIndirections(l: *Linker, arena: std.mem.Allocator) Error!struct { got: u32, stubs: u32 } {
+        const flag_got: u8 = 1;
+        const flag_stub: u8 = 2;
+        const global_flags = try arena.alloc(std.atomic.Value(u8), l.globals.items.len);
+        for (global_flags) |*f| f.* = .init(0);
+        const local_refs = try arena.alloc([]const u32, l.objects.items.len);
+        @memset(local_refs, &.{});
+
+        const Context = struct {
+            objects: []const Loaded,
+            globals: []const Global,
+            global_flags: []std.atomic.Value(u8),
+            local_refs: [][]const u32,
+        };
+        const failed = parallel(l.threadCount(), l.objects.items.len, 32, Context{
+            .objects = l.objects.items,
+            .globals = l.globals.items,
+            .global_flags = global_flags,
+            .local_refs = local_refs,
+        }, struct {
+            fn work(ctx: Context, o: usize) bool {
+                const loaded = ctx.objects[o];
+                var locals: std.ArrayList(u32) = .empty;
+                for (loaded.object.sections, 0..) |section, s| {
+                    const compact = isCompactUnwind(section);
+                    if (!loads(section) and !compact) continue;
+                    for (loaded.object.relocs(s)) |r| {
+                        if (r.r_extern == 0 or r.r_type > max_reloc_type) continue;
+                        if (r.r_symbolnum >= loaded.globals.len) return false;
+                        const g = loaded.globals[r.r_symbolnum];
+                        const kind: Arm64 = @fromBackingInt(@intCast(r.r_type));
+                        const stub = g != none and kind == .ARM64_RELOC_BRANCH26 and ctx.globals[g].definition == .absolute;
+                        const indirect = stub or switch (kind) {
+                            .ARM64_RELOC_GOT_LOAD_PAGE21, .ARM64_RELOC_GOT_LOAD_PAGEOFF12, .ARM64_RELOC_POINTER_TO_GOT, .ARM64_RELOC_TLVP_LOAD_PAGE21, .ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => true,
+                            // A personality routine, which `__unwind_info` names through a pointer.
+                            .ARM64_RELOC_UNSIGNED => compact and @mod(r.r_address, compact_entry_len) == personality_at,
+                            else => false,
+                        };
+                        if (!indirect) continue;
+                        if (g == none) {
+                            locals.append(std.heap.smp_allocator, r.r_symbolnum) catch return false;
+                        } else {
+                            const bits = flag_got | (if (stub) flag_stub else 0);
+                            const prev = ctx.global_flags[g].load(.monotonic);
+                            if ((prev & bits) != bits) _ = ctx.global_flags[g].fetchOr(bits, .monotonic);
+                        }
+                    }
+                }
+                if (locals.items.len > 0) ctx.local_refs[o] = locals.items;
+                return true;
+            }
+        }.work);
+        if (failed) |o| {
+            const loaded = l.objects.items[o];
             for (loaded.object.sections, 0..) |section, s| {
                 const compact = isCompactUnwind(section);
                 if (!loads(section) and !compact) continue;
@@ -706,33 +804,30 @@ pub const Linker = struct {
                     if (r.r_extern == 0 or r.r_type > max_reloc_type) continue;
                     if (r.r_symbolnum >= loaded.globals.len)
                         return l.fail("{s}: a relocation names symbol {d}, which does not exist", .{ loaded.object.name, r.r_symbolnum });
-                    const g = loaded.globals[r.r_symbolnum];
-                    const kind: Arm64 = @fromBackingInt(@intCast(r.r_type));
-                    const stub = g != none and kind == .ARM64_RELOC_BRANCH26 and l.globals.items[g].definition == .absolute;
-                    const indirect = stub or switch (kind) {
-                        .ARM64_RELOC_GOT_LOAD_PAGE21, .ARM64_RELOC_GOT_LOAD_PAGEOFF12, .ARM64_RELOC_POINTER_TO_GOT, .ARM64_RELOC_TLVP_LOAD_PAGE21, .ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => true,
-                        // A personality routine, which `__unwind_info` names through a pointer.
-                        .ARM64_RELOC_UNSIGNED => compact and @mod(r.r_address, compact_entry_len) == personality_at,
-                        else => false,
-                    };
-                    if (!indirect) continue;
-                    if (g == none) {
-                        const local = try loaded.local_got.getOrPut(l.gpa, r.r_symbolnum);
-                        if (!local.found_existing) {
-                            local.value_ptr.* = got;
-                            got += 1;
-                        }
-                        continue;
-                    }
-                    const entry = &l.globals.items[g];
-                    if (entry.got == none) {
-                        entry.got = got;
-                        got += 1;
-                    }
-                    if (stub and entry.stub == none) {
-                        entry.stub = stubs;
-                        stubs += 1;
-                    }
+                }
+            }
+            return error.OutOfMemory;
+        }
+
+        var got: u32 = 0;
+        var stubs: u32 = 0;
+        for (l.globals.items, global_flags) |*entry, *flag| {
+            const bits = flag.load(.monotonic);
+            if (bits == 0) continue;
+            entry.got = got;
+            got += 1;
+            if (bits & flag_stub != 0) {
+                entry.stub = stubs;
+                stubs += 1;
+            }
+        }
+        for (l.objects.items, local_refs) |*loaded, refs| {
+            if (refs.len == 0) continue;
+            for (refs) |sym| {
+                const local = try loaded.local_got.getOrPut(l.gpa, sym);
+                if (!local.found_existing) {
+                    local.value_ptr.* = got;
+                    got += 1;
                 }
             }
         }
@@ -898,31 +993,86 @@ pub const Linker = struct {
         }
     }
 
+    /// Extracts `__compact_unwind` records of one loaded object into `allocator`.
+    fn extractCompactUnwind(
+        l: *Linker,
+        allocator: std.mem.Allocator,
+        loaded: Loaded,
+        layout: Layout,
+        code_base: u64,
+        code_len: u64,
+        out: *std.ArrayList(unwind.Entry),
+    ) Error!void {
+        for (loaded.object.sections, 0..) |section, s| {
+            if (!isCompactUnwind(section)) continue;
+            if (section.size % compact_entry_len != 0) return l.fail("{s}: a `__compact_unwind` of {d} bytes", .{ loaded.object.name, section.size });
+            // Relocated in a copy: it is not part of the image.
+            const copy = try allocator.dupe(u8, loaded.object.contents(s));
+            defer allocator.free(copy);
+            try l.relocate(loaded, s, copy, 0, layout);
+            const count = copy.len / compact_entry_len;
+            const personalities = try allocator.alloc(u64, count);
+            defer allocator.free(personalities);
+            @memset(personalities, 0);
+            for (loaded.object.relocs(s)) |r| {
+                if (r.r_extern == 0 or r.r_type != @backingInt(Arm64.ARM64_RELOC_UNSIGNED) or r.r_address < 0 or
+                    @as(usize, @intCast(r.r_address)) >= copy.len or @mod(r.r_address, compact_entry_len) != personality_at) continue;
+                personalities[@intCast(@divTrunc(r.r_address, compact_entry_len))] = try l.gotEntry(loaded, r, layout);
+            }
+            try out.ensureUnusedCapacity(allocator, count);
+            for (0..count) |e| {
+                const record = std.mem.bytesToValue(macho.compact_unwind_entry, copy[e * compact_entry_len ..][0..compact_entry_len]);
+                // A function in a section that is not loaded.
+                if (record.rangeStart < code_base or record.rangeStart >= code_base + code_len) continue;
+                out.appendAssumeCapacity(.{ .start = record.rangeStart, .length = record.rangeLength, .encoding = record.compactUnwindEncoding, .personality_slot = personalities[e], .lsda = record.lsda });
+            }
+        }
+    }
+
     /// Builds the image's `__unwind_info` from every object's `__compact_unwind` and `__eh_frame` and hands it to
     /// libunwind.
     fn registerUnwind(l: *Linker, arena: std.mem.Allocator, placements: []const Placement, layout: Layout, code_base: u64, code_len: u64) Error!void {
-        var entries: std.ArrayList(unwind.Entry) = .empty;
-        for (l.objects.items) |loaded| {
-            for (loaded.object.sections, 0..) |section, s| {
-                if (!isCompactUnwind(section)) continue;
-                if (section.size % compact_entry_len != 0) return l.fail("{s}: a `__compact_unwind` of {d} bytes", .{ loaded.object.name, section.size });
-                // Relocated in a copy: it is not part of the image.
-                const copy = try arena.dupe(u8, loaded.object.contents(s));
-                try l.relocate(loaded, s, copy, 0, layout);
-                var personalities = try arena.alloc(u64, copy.len / compact_entry_len);
-                @memset(personalities, 0);
-                for (loaded.object.relocs(s)) |r| {
-                    if (r.r_extern == 0 or r.r_type != @backingInt(Arm64.ARM64_RELOC_UNSIGNED) or r.r_address < 0 or
-                        @as(usize, @intCast(r.r_address)) >= copy.len or @mod(r.r_address, compact_entry_len) != personality_at) continue;
-                    personalities[@intCast(@divTrunc(r.r_address, compact_entry_len))] = try l.gotEntry(loaded, r, layout);
-                }
-                for (0..copy.len / compact_entry_len) |e| {
-                    const record = std.mem.bytesToValue(macho.compact_unwind_entry, copy[e * compact_entry_len ..][0..compact_entry_len]);
-                    // A function in a section that is not loaded.
-                    if (record.rangeStart < code_base or record.rangeStart >= code_base + code_len) continue;
-                    try entries.append(arena, .{ .start = record.rangeStart, .length = record.rangeLength, .encoding = record.compactUnwindEncoding, .personality_slot = personalities[e], .lsda = record.lsda });
-                }
+        const per_object = try arena.alloc([]const unwind.Entry, l.objects.items.len);
+        @memset(per_object, &.{});
+        const Context = struct {
+            linker: *const Linker,
+            layout: Layout,
+            code_base: u64,
+            code_len: u64,
+            per_object: [][]const unwind.Entry,
+        };
+        const failed = parallel(l.threadCount(), l.objects.items.len, 32, Context{
+            .linker = l,
+            .layout = layout,
+            .code_base = code_base,
+            .code_len = code_len,
+            .per_object = per_object,
+        }, struct {
+            fn work(ctx: Context, o: usize) bool {
+                var quiet = ctx.linker.*;
+                quiet.gpa = .failing;
+                quiet.messages = .empty;
+                var list: std.ArrayList(unwind.Entry) = .empty;
+                quiet.extractCompactUnwind(std.heap.smp_allocator, ctx.linker.objects.items[o], ctx.layout, ctx.code_base, ctx.code_len, &list) catch {
+                    list.deinit(std.heap.smp_allocator);
+                    return false;
+                };
+                if (list.items.len > 0) ctx.per_object[o] = list.items;
+                return true;
             }
+        }.work);
+        if (failed) |o| {
+            var scratch: std.ArrayList(unwind.Entry) = .empty;
+            try l.extractCompactUnwind(arena, l.objects.items[o], layout, code_base, code_len, &scratch);
+            return error.OutOfMemory;
+        }
+
+        var total: usize = 0;
+        for (per_object) |slice| total += slice.len;
+        var entries: std.ArrayList(unwind.Entry) = try .initCapacity(arena, total);
+        for (per_object) |slice| {
+            if (slice.len == 0) continue;
+            entries.appendSliceAssumeCapacity(slice);
         }
         // The image's `__eh_frame` is every object's, back to back; DWARF-mode encodings take an FDE's offset in it.
         var eh_start: u64 = 0;
@@ -942,17 +1092,24 @@ pub const Linker = struct {
                 try fdes.put(arena, fde.pc, .{ .pc = fde.pc, .length = fde.length, .offset = offset });
             }
         }
-        for (entries.items) |*entry| {
-            const fde = fdes.fetchRemove(entry.start);
-            if (entry.encoding & macho.UNWIND_ARM64_MODE_MASK != unwind.dwarf_mode) continue;
-            const found = fde orelse return l.fail("a function at {x} whose unwind info is DWARF has no FDE", .{entry.start});
-            entry.encoding = (entry.encoding & ~unwind.dwarf_offset_mask) | found.value.offset;
-        }
-        // A function with an FDE and no compact record, as ld64 does it: a DWARF-mode record.
-        var rest = fdes.valueIterator();
-        while (rest.next()) |fde| {
-            if (fde.pc < code_base or fde.pc >= code_base + code_len) continue;
-            try entries.append(arena, .{ .start = fde.pc, .length = std.math.cast(u32, fde.length) orelse continue, .encoding = unwind.dwarf_mode | fde.offset });
+        if (fdes.count() > 0 or eh_start != 0) {
+            for (entries.items) |*entry| {
+                const fde = fdes.fetchRemove(entry.start);
+                if (entry.encoding & macho.UNWIND_ARM64_MODE_MASK != unwind.dwarf_mode) continue;
+                const found = fde orelse return l.fail("a function at {x} whose unwind info is DWARF has no FDE", .{entry.start});
+                entry.encoding = (entry.encoding & ~unwind.dwarf_offset_mask) | found.value.offset;
+            }
+            // A function with an FDE and no compact record, as ld64 does it: a DWARF-mode record.
+            var rest = fdes.valueIterator();
+            while (rest.next()) |fde| {
+                if (fde.pc < code_base or fde.pc >= code_base + code_len) continue;
+                try entries.append(arena, .{ .start = fde.pc, .length = std.math.cast(u32, fde.length) orelse continue, .encoding = unwind.dwarf_mode | fde.offset });
+            }
+        } else {
+            for (entries.items) |entry| {
+                if (entry.encoding & macho.UNWIND_ARM64_MODE_MASK == unwind.dwarf_mode)
+                    return l.fail("a function at {x} whose unwind info is DWARF has no FDE", .{entry.start});
+            }
         }
         const table = unwind.build(l.gpa, code_base, entries.items) catch |err| return l.fail("cannot build the program's unwind info: {s}", .{@errorName(err)});
         const eh_frame: []const u8 = if (eh_start == 0) &.{} else @as([*]const u8, @ptrFromInt(eh_start))[0 .. eh_end - eh_start];

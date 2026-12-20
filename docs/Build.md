@@ -38,6 +38,8 @@ mise run build     # zig build
 - `bin/zrust`, `bin/zrust-rustc`, `bin/zrust-codegen`, `bin/zrust-jit`, `bin/zrust-jit-ld`
 - `lib/libzrust_codegen_llvm` and `lib/libzrust_shim` (`.dylib` or `.so`)
 
+The separate [experimental MIR runner](MIR_RUN.md) uses `mise run build-mir` and `mise run test-mir` on Apple Silicon.
+
 Options of `build.zig`:
 
 - `-Doptimize=<mode>`: the default is `safe` (optimized, safety checks on). `-Doptimize=debug` builds for a debugger

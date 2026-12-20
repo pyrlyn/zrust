@@ -366,7 +366,7 @@ fn chooseIncremental(
 /// The command that starts the pinned nightly's rustc: `ZRUST_RUSTC` if set, else the rustc `zig build` found for the
 /// channel (`rustup which`), else, if that file is gone (the toolchain was removed or reinstalled elsewhere),
 /// `rustup run <channel> rustc`, which costs a rustup process on every compilation but finds it wherever it is.
-fn pinnedRustc(init: std.process.Init, arena: std.mem.Allocator) ![]const []const u8 {
+pub fn pinnedRustc(init: std.process.Init, arena: std.mem.Allocator) ![]const []const u8 {
     if (init.environ_map.get(rustc_env)) |path| {
         if (path.len != 0) return try arena.dupe([]const u8, &.{path});
     }
