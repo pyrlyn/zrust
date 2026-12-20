@@ -54,13 +54,14 @@ pub fn answer() -> u64 {
 """)
     (root / "app/src/main.rs").write_text('fn main() { println!("{}", c1::answer()); }\n')
 
-    def build(scenario, expected, runs, reason="", prepare=False):
+    def build(scenario, expected, runs, reason="", prepare=False, absent=None):
         log.write_text("")
         cmd = [DRIVER, "cargo", "prepare" if prepare else "build", "-p", "app"]
         result = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=90)
         errors = result.stderr
         assert result.returncode == 0, errors
         assert reason in errors, errors
+        assert absent is None or absent not in errors, errors
         assert "unused_warning" in errors, errors
         actual = log.read_text().splitlines()
         assert actual == runs.split(), (actual, errors)
@@ -75,6 +76,9 @@ pub fn answer() -> u64 {
     build("prepare", 100, all_units, prepare=True)
     low.write_text(low.read_text().replace("10", "11"))
     build("body", 101, "c0", "zrust-reuse app hit")
+    # Restored files keep the times of the build that made them. `zrust cargo` has Cargo compare contents, so nothing
+    # runs again; Cargo only shows the messages it kept.
+    build("no-op", 101, "")
     shutil.rmtree(root / "target")
     low.write_text(low.read_text().replace("11", "12"))
     build("prepared body", 102, "c0 app", "zrust-reuse c1 hit")
@@ -93,7 +97,7 @@ pub fn answer() -> u64 {
     build("environment", 108, all_units, "EnvironmentChanged")
     # A valid T52 table with the same interface but a different monomorphization.
     low.write_text(low.read_text() + "pub fn instance() -> u32 { generic::<u8>() }\n")
-    build("instantiate", 108, all_units)
+    build("instantiate", 108, all_units, "DependencyChanged")
     meta, = (root / "target").rglob("libc0-*.rmeta")
     before = meta.read_bytes()[24:40]
     generics = meta.with_suffix(".zrgenerics").read_bytes()
@@ -122,7 +126,8 @@ pub fn answer() -> u64 {
     build("moved lines", 113, all_units, "DependencyChanged")
     env["RUSTFLAGS"] = "--cfg t55_flags"
     low.write_text(low.read_text().replace("18", "19"))
-    build("flags", 114, all_units)
+    # New flags give each unit a new directory of Cargo's, where nothing was kept.
+    build("flags", 114, all_units, "zrust-reuse c1 NoRecord")
     # A search path a build script prints can hold a native library the archive takes in, and the inputs say nothing
     # of its contents: such a crate is compiled.
     (root / "c1/build.rs").write_text("""fn main() {
@@ -137,7 +142,6 @@ pub fn answer() -> u64 {
     (root / "c1/native.txt").write_text("2")
     # Cargo passes the path on to the program too, which takes the library in as well.
     build("native input", 114, "c1 app", "zrust-reuse c1 Unsupported")
-
 
 
 if __name__ == "__main__":
