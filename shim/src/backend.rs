@@ -159,16 +159,85 @@ impl CodegenBackend for ZrustBackend {
                 tcx.dcx()
                     .fatal("zrust-run-mir needs exactly one codegen unit");
             };
-            let (module, exit) = rustc_public::rustc_internal::run(tcx, || {
-                encode::for_runner(tcx, unit, self.target_cpu(tcx.sess))
+            // The runner knows which symbol its private stream carries: process::exit for
+            // a binary, or the requested function for a library without a main entry.
+            let root = std::env::var_os("ZRUST_MIR_ROOT");
+            let native = std::env::var_os("ZRUST_MIR_NATIVE");
+            let (module, symbol, imports) = rustc_public::rustc_internal::run(tcx, || {
+                let cpu = self.target_cpu(tcx.sess);
+                if let Some(root) = &root {
+                    if tcx.crate_types() != [CrateType::Rlib] {
+                        tcx.dcx()
+                            .fatal("zrust-run-mir: a library root requires --crate-type=lib");
+                    }
+                    let root = root
+                        .to_str()
+                        .unwrap_or_else(|| tcx.dcx().fatal("zrust-run-mir: invalid library root"));
+                    let native = native.as_ref().map(|name| {
+                        name.to_str().unwrap_or_else(|| {
+                            tcx.dcx().fatal("zrust-run-mir: invalid native import")
+                        })
+                    });
+                    encode::for_library_runner(tcx, unit, cpu, root, native)
+                } else {
+                    if native.is_some() {
+                        tcx.dcx()
+                            .fatal("zrust-run-mir: native imports require a library root");
+                    }
+                    let (module, symbol) = encode::for_runner(tcx, unit, cpu);
+                    (module, symbol, Vec::new())
+                }
             })
             .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
             let (bytes, _) = to_bytes(tcx, module);
+            let elapsed = start.elapsed().as_nanos().to_le_bytes();
+            let symbol = symbol.unwrap_or(u32::MAX).to_le_bytes();
             let mut out = std::io::stdout().lock();
-            out.write_all(&start.elapsed().as_nanos().to_le_bytes())
-                .and_then(|_| out.write_all(&exit.unwrap_or(u32::MAX).to_le_bytes()))
-                .and_then(|_| out.write_all(&bytes))
-                .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+            if root.is_some() {
+                // Cargo relays rustc stdout as UTF-8 lines. Keep the private binary envelope
+                // intact across that boundary, including embedded NULs.
+                let mut out = BufWriter::new(out);
+                for import in imports {
+                    let path = match import.artifact {
+                        Some(path) => {
+                            // Cargo may replace a dependency between the root compile and binding.
+                            let hash = std::fs::File::open(&path)
+                                .and_then(|file| {
+                                    rustc_span::SourceFileHash::new(
+                                        rustc_span::SourceFileHashAlgorithm::Blake3,
+                                        file,
+                                    )
+                                })
+                                .unwrap_or_else(|error| {
+                                    tcx.dcx().fatal(format!(
+                                        "zrust-run-mir: {}: {error}",
+                                        path.display()
+                                    ))
+                                });
+                            let name = encode::hex(path.as_os_str().as_encoded_bytes());
+                            let native_link = has_untracked_native_link(tcx);
+                            let digest = encode::hex(hash.hash_bytes());
+                            format!("{name} {digest} {}", u8::from(native_link))
+                        }
+                        None => "-".to_owned(),
+                    };
+                    writeln!(out, "zrust-import {} {} {path}", import.slot, import.symbol)
+                        .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
+                }
+                writeln!(
+                    out,
+                    "zrust-mir {}{}{}",
+                    encode::hex(&elapsed),
+                    encode::hex(&symbol),
+                    encode::hex(&bytes)
+                )
+                .and_then(|_| out.flush())
+            } else {
+                out.write_all(&elapsed)
+                    .and_then(|_| out.write_all(&symbol))
+                    .and_then(|_| out.write_all(&bytes))
+            }
+            .unwrap_or_else(|error| tcx.dcx().fatal(format!("zrust-run-mir: {error}")));
             return dump_only();
         }
         let backend = codegen_backend(tcx.sess);
@@ -560,6 +629,27 @@ fn remove_stale_objects(sess: &Session, outputs: &OutputFilenames, crate_name: &
             sess.dcx().warn(format!("zrust: cannot look for object files of earlier compilations in {}: {error}", directory.display()));
         }
     }
+}
+
+// A #[link] declaration can bypass Cargo's build-script messages. Only the
+// sysroot and the Darwin SDK libraries named by libc are covered separately.
+fn has_untracked_native_link(tcx: TyCtxt<'_>) -> bool {
+    tcx.crates(()).iter().any(|&cnum| {
+        let libs = tcx.native_libraries(cnum);
+        if libs.is_empty()
+            || tcx
+                .used_crate_source(cnum)
+                .paths()
+                .all(|path| path.starts_with(tcx.sess.opts.sysroot.path()))
+        {
+            return false;
+        }
+        libs.iter().any(|lib| {
+            lib.kind != rustc_structures::NativeLibKind::Unspecified
+                || lib.verbatim.is_some()
+                || !matches!(lib.name.as_str(), "c" | "m" | "iconv" | "System")
+        })
+    })
 }
 
 fn dump_only() -> Box<dyn Any> {

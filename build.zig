@@ -138,6 +138,7 @@ pub fn build(b: *std.Build) void {
     });
     mir.root_module.addOptions("build_options", options);
     mir.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    mir.root_module.addAnonymousImport("mir_adapter.rs", .{ .root_source_file = b.path("shim/src/mir_adapter.rs") });
     const mir_step = b.step("mir-runner", "Build the experimental MIR runner and its shim");
     mir_step.dependOn(&b.addInstallArtifact(mir, .{}).step);
     mir_step.dependOn(shim.install);
@@ -148,6 +149,10 @@ pub fn build(b: *std.Build) void {
 
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = zrust.root_module }));
     test_step.dependOn(&driver_tests.step);
+
+    const mir_tests = b.addRunArtifact(b.addTest(.{ .root_module = mir.root_module }));
+    test_step.dependOn(&mir_tests.step);
+    b.step("test-mir-unit", "Run the MIR runner's unit tests").dependOn(&mir_tests.step);
     b.step("test-driver", "Run driver argument tests").dependOn(&driver_tests.step);
 
     const zrmir_tests = b.addTest(.{

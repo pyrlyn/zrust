@@ -274,7 +274,7 @@ fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
     return out.items;
 }
 
-fn hashFile(io: std.Io, dir: Dir, path: []const u8) !cache.Fingerprint {
+pub fn hashFile(io: std.Io, dir: Dir, path: []const u8) !cache.Fingerprint {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     var hasher = std.crypto.hash.Blake3.init(.{});
@@ -458,7 +458,7 @@ fn cloneTree(arena: Allocator, io: std.Io, from: Dir, path: []const u8, to: []co
 // ---- Preparing a set --------------------------------------------------------------------------------------------
 
 /// What Cargo says about the units of a build (`--message-format=json`).
-const Message = struct {
+pub const Message = struct {
     reason: []const u8,
     package_id: []const u8 = "",
     target: struct { kind: []const []const u8 = &.{}, name: []const u8 = "" } = .{},

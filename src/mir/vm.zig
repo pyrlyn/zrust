@@ -2,7 +2,11 @@
 const std = @import("std");
 const zrmir = @import("../zrmir.zig");
 const program = @import("program.zig");
+const imports = @import("imports.zig");
+const dependency = @import("native.zig");
 const promote = @import("promote.zig");
+
+pub const Entry = program.Entry;
 
 pub const Options = struct {
     io: std.Io,
@@ -13,7 +17,11 @@ pub const Options = struct {
 
     pub fn event(o: Options, comptime name: []const u8, comptime fmt: []const u8, args: anytype) void {
         if (!o.trace) return;
-        const ns = o.start.durationTo(.now(o.io, .awake)).toNanoseconds();
+        o.eventAt(.now(o.io, .awake), name, fmt, args);
+    }
+
+    pub fn eventAt(o: Options, stamp: std.Io.Timestamp, comptime name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        const ns = o.start.durationTo(stamp).toNanoseconds();
         std.debug.print("mir " ++ name ++ " ns={d}" ++ fmt ++ "\n", .{ns} ++ args);
     }
 };
@@ -22,16 +30,26 @@ const Vm = struct {
     options: Options,
     module: *const zrmir.schema.Module,
     functions: []program.Function,
+    predicate: bool,
     native: ?promote.Native = null,
     selected: bool = false,
     started: bool = false,
     native_calls: u64 = 0,
+    library: ?dependency.Library = null,
+    calls: [3]u64 = @splat(0),
     status: u8 = 0,
 
     fn firstStep(vm: *Vm) void {
         if (vm.started) return;
         vm.started = true;
         vm.options.event("first_step", "", .{});
+    }
+
+    // A library root can itself be a leaf. Skip wrappers so they cannot
+    // consume the only attempt before a hot callee qualifies.
+    fn candidate(vm: *const Vm, id: usize, depth: usize) bool {
+        if (!vm.predicate) return depth != 0 and promote.eligible(vm.module, id);
+        return promote.predicateAbi(vm.module, id) and promote.leaf(vm.functions[id].item);
     }
 
     fn select(vm: *Vm, id: usize) void {
@@ -42,7 +60,7 @@ const Vm = struct {
             defer scratch.deinit();
             var diag: zrmir.Diagnostic = .{};
             o.event("jit_attempt", " id={d} entries={d}", .{ id, vm.functions[id].entries });
-            vm.native = promote.compile(scratch.allocator(), vm.module, id, &diag) catch |err| refused: {
+            vm.native = promote.compile(scratch.allocator(), vm.module, id, &diag, vm.predicate) catch |err| refused: {
                 std.debug.print("zrust-run-mir: JIT refused {s}: {s} {s} (continuing in interpreter)\n", .{
                     vm.module.symbols[vm.functions[id].item.symbol.index()].name, @errorName(err), diag.message,
                 });
@@ -54,7 +72,7 @@ const Vm = struct {
     }
 
     const max_depth = 64;
-    const Error = error{ CallDepthExceeded, Exited };
+    const Error = error{ CallDepthExceeded, Exited, InvalidChar, InvalidBool, UnboundNative };
 
     fn invoke(vm: *Vm, id: usize, args: []const i32, depth: usize) Error!i32 {
         if (depth >= max_depth) return error.CallDepthExceeded;
@@ -62,7 +80,7 @@ const Vm = struct {
         f.entries +|= 1;
         if (vm.native) |native| {
             if (native.id == id) {
-                const result = native.call(args[0]);
+                const result = try native.call(args[0]);
                 vm.native_calls +|= 1;
                 if (vm.native_calls == 1) vm.options.event("native_return", " entry={d} arg={d} value={d}", .{ f.entries, args[0], result });
                 return result;
@@ -94,6 +112,17 @@ const Vm = struct {
                     frame[call.dest] = try vm.invoke(call.id, argv[0..call.args.len], depth + 1);
                     pc = call.next;
                 },
+                .dependency => |call| {
+                    vm.firstStep();
+                    const arg = call.arg.read(frame);
+                    const lib = if (vm.library) |*lib| lib else return error.UnboundNative;
+                    const result = try lib.call(call.slot, arg);
+                    const i = @backingInt(call.slot);
+                    vm.calls[i] +|= 1;
+                    if (vm.calls[i] == 1) vm.options.event("dependency_return", " slot={d} arg={d} value={d}", .{ i, arg, result });
+                    frame[call.dest] = result;
+                    pc = call.next;
+                },
                 .exit => |v| {
                     vm.status = @truncate(@as(u32, @bitCast(v.read(frame))));
                     vm.firstStep();
@@ -101,7 +130,7 @@ const Vm = struct {
                 },
                 .ret => {
                     vm.firstStep();
-                    if (depth != 0 and !vm.selected and f.entries == vm.options.threshold and promote.eligible(vm.module, id))
+                    if (!vm.selected and f.entries == vm.options.threshold and vm.candidate(id, depth))
                         vm.select(id);
                     return frame[0];
                 },
@@ -111,12 +140,57 @@ const Vm = struct {
     }
 };
 
-pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, exit: u32, options: Options, diag: *zrmir.Diagnostic) !u8 {
-    const p = try program.prepare(arena, module, exit, diag);
-    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions };
+pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, entry: Entry, p: program.Program, options: Options, diag: *zrmir.Diagnostic, bindings: ?*const imports.Bindings) !u8 {
+    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions, .predicate = entry == .predicate };
+    defer if (vm.library) |*lib| lib.close();
     defer if (vm.native) |native| native.code.release();
+    if (vm.predicate) {
+        options.event("prepared", " functions={d} root={d}", .{ p.functions.len, p.root });
+        // Load code only after the complete reachable graph has passed validation.
+        if (bindings) |b| {
+            const start = std.Io.Timestamp.now(options.io, .awake);
+            vm.library = try b.open(arena, options.io, module, diag);
+            const stats = vm.library.?.stats;
+            options.event("native_bound", " imports={d} bind_ns={d} cache_hit={d} cache_stored={d}" ++
+                " cache_lookup_ns={d} cache_store_ns={d} build_ns={d}", .{
+                b.count(),
+                start.durationTo(.now(options.io, .awake)).toNanoseconds(),
+                @intFromBool(stats.hit),
+                @intFromBool(stats.stored),
+                stats.lookup_ns,
+                stats.store_ns,
+                stats.build_ns,
+            });
+        }
+        // Publish a complete table only after every scalar returned a valid bool.
+        const results = try arena.alloc(u8, 0x110000 - 0x800);
+        for (results, 0..) |*result, index| {
+            const c: i32 = @intCast(if (index < 0xd800) index else index + 0x800);
+            const value = try vm.invoke(p.root, &.{c}, 0);
+            if (value != 0 and value != 1) return error.InvalidBool;
+            result.* = @intCast(value);
+            if (index == 0) options.event("first_result", " arg={d} value={d}", .{ c, value });
+        }
+        try std.Io.File.stdout().writeStreamingAll(options.io, results);
+        if (!options.trace) return 0;
+        if (bindings != null) {
+            const parser, const lower, const upper = vm.calls;
+            options.event("result", " status=0 native_calls={d} inputs={d} dependency_calls={d}" ++
+                " parser_calls={d} lower_calls={d} upper_calls={d} runner_rss={d} children_rss={d}", .{
+                vm.native_calls,
+                results.len,
+                parser +| lower +| upper,
+                parser,
+                lower,
+                upper,
+                peakRss(std.c.rusage.SELF),
+                peakRss(std.c.rusage.CHILDREN),
+            });
+        } else options.event("result", " status=0 native_calls={d} inputs={d}", .{ vm.native_calls, results.len });
+        return 0;
+    }
     options.event("prepared", " functions={d}", .{p.functions.len});
-    _ = vm.invoke(p.main, &.{}, 0) catch |err| switch (err) {
+    _ = vm.invoke(p.root, &.{}, 0) catch |err| switch (err) {
         error.Exited => 0,
         else => return err,
     };

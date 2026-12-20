@@ -1,8 +1,10 @@
 """Exercise the installed runner with the stock compiler as the exit-status oracle."""
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import backend_audit
@@ -145,6 +147,505 @@ class Mir(unittest.TestCase):
         self.assertEqual(dict(events(run.stderr))["result"]["native_calls"], 0)
         self.assertFalse(backend_audit.read(run.stderr.splitlines()))
         self.assertEqual(list(self.root.iterdir()), [spy])
+
+    def library(self, src, parser=None, leaf=None):
+        def package(folder, name, source, dep=None):
+            folder.mkdir(exist_ok=True)
+            manifest = f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n[lib]\npath="lib.rs"\n'
+            if dep:
+                manifest += f'[dependencies]\n{dep} = {{ path = "{dep}" }}\n'
+            (folder / "Cargo.toml").write_text(manifest)
+            (folder / "lib.rs").write_text(source)
+
+        package(self.root, "probe", src, "parser" if parser is not None else None)
+        if parser is not None:
+            package(self.root / "parser", "parser", parser, "leaf" if leaf is not None else None)
+        if leaf is not None:
+            package(self.root / "parser/leaf", "leaf", leaf)
+        self.env["RUSTC"] = RUSTC
+        lock = self.invoke(Path(RUSTC).with_name("cargo"), "generate-lockfile", "--offline")
+        self.assertEqual(lock.returncode, 0, lock.stderr)
+        return self.root / "lib.rs"
+
+    def predicate(self, root, *args):
+        return subprocess.run([RUNNER, "--trace", "--manifest-path=Cargo.toml", "--package=probe",
+                               f"--root=probe::{root}", *args], cwd=self.root, env=self.env,
+                              capture_output=True, timeout=30)
+
+    def test_library_root_repeat_and_edit(self):
+        lib = self.library(r"""
+            pub static UNUSED: i32 = 5;
+            pub fn unrelated(p: *const bool) -> bool { unsafe { *p } }
+            pub fn test(c: char) -> bool {
+                matches!(c, '\0' | '\u{d7ff}' | '\u{e000}' | '\u{10ffff}')
+            }
+        """)
+        expected = bytearray(0x110000 - 0x800)
+        for i in (0, 0xd7ff, 0xd800, -1):
+            expected[i] = 1
+        for extra in ([], ["--no-jit"], ["--threshold=1112065"]):
+            run = self.predicate("test", *extra)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(run.stdout == expected)
+            trace = dict(events(run.stderr.decode()))
+            self.assertEqual(trace["prepared"]["functions"], 1)
+            self.assertEqual(trace["result"]["native_calls"], 0 if extra else len(expected) - 32)
+            self.assertEqual("jit_attempt" in trace, not extra)
+            if not extra:
+                self.assertEqual(trace["native_return"]["entry"], 33)
+        lib.write_text("pub fn test(c: char) -> bool { c == 'x' }")
+        run = self.predicate("test", "--threshold=1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[120]), (len(expected), 1, 1))
+        self.assertFalse(list(self.root.rglob("libprobe*.rlib")))
+
+    def test_library_guards_before_execution(self):
+        lib = self.library("""
+            pub fn wrong(c: i32) -> bool { c > 0 }
+            pub fn bad(c: char) -> bool { if c == 'z' { nested(c) } else { false } }
+            fn nested(c: char) -> bool { (unsafe { *(&c as *const char) }) == 'x' }
+            pub static VALUE: char = 'x';
+            pub fn uses_static(c: char) -> bool { c == VALUE }
+            pub extern "C" fn foreign(_: u32) -> bool { true }
+            pub fn nonlocal(c: char) -> bool { c.is_whitespace() }
+            pub fn cast(c: char) -> bool { c as u32 == 4 }
+            pub fn unsupported(c: char) -> bool { (c as u32) / 5 == 3 }
+            pub fn generic<T>(_: T) -> bool { false }
+            pub fn otherwise_ok(_: char) -> bool { true }
+        """)
+        for name, reason in [
+            ("wrong", "ExpectedCharPredicate"), ("nested", "no public library function"),
+            ("missing", "no public library function"), ("bad", "unsafe block"),
+            ("nonlocal", "expected a local non-generic function"),
+            ("generic", "expected a local non-generic function"),
+            ("foreign", "expected a safe Rust function"), ("uses_static", "static reference"),
+            ("unsupported", "unsupported library terminator `Assert`"), ("cast", "UnsupportedLocalType"),
+        ]:
+            with self.subTest(name=name):
+                run = self.predicate(name)
+                log = run.stderr.decode()
+                self.assertNotEqual(run.returncode, 0, log)
+                self.assertIn(reason, log)
+                self.assertFalse(run.stdout)
+                self.assertNotIn("prepared", dict(events(log)))
+        # A bad borrow outside the chosen graph still fails rustc's whole-crate checks.
+        lib.write_text(lib.read_text() + "fn broken(){let mut x=0;let a=&x;x=2;let _b=*a;}")
+        run = self.predicate("otherwise_ok")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"E0506", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_native_parser_return_edit_and_jit(self):
+        # The dependency returns to a branch in MIR. Only the local leaf gets promoted.
+        self.library("""
+            pub fn check(c: char) -> bool {
+                if parser::is_rust_whitespace(c) { true } else { local(c) }
+            }
+            fn local(c: char) -> bool { c == 'x' }
+        """, parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
+        flag = "--native=parser::is_rust_whitespace"
+        for expected, extra in [(97, []), (98, ["--no-jit"])]:
+            if extra:
+                (self.root / "parser/lib.rs").write_text(
+                    "pub fn is_rust_whitespace(c: char) -> bool { c == 'b' }")
+            run = self.predicate("check", flag, *extra)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            count = 0x110000 - 0x800
+            self.assertEqual((len(run.stdout), sum(run.stdout)), (count, 2))
+            self.assertEqual((run.stdout[expected], run.stdout[120]), (1, 1))
+            trace = events(run.stderr.decode())
+            data = dict(trace)
+            self.assertEqual([name for name, _ in trace[:6]], [
+                "frontend_done", "prepared", "native_bound", "first_step", "dependency_return", "first_result"])
+            self.assertEqual(data["result"]["dependency_calls"], count)
+            self.assertEqual(data["result"]["native_calls"], 0 if extra else count - 1 - 32)
+            self.assertEqual("native_return" in data, not extra)
+            self.assertFalse(list(self.root.rglob("libprobe*.rlib")))
+
+    def test_native_request_is_explicit_and_typed(self):
+        self.library("""
+            pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }
+            pub fn extra(c: char) -> bool { parser::other(c) }
+            pub fn local(_: char) -> bool { true }
+            pub fn lower(c: char) -> bool { c.is_lowercase() }
+        """, parser="""
+            pub fn is_rust_whitespace(_: char) -> bool { true }
+            pub fn other(_: char) -> bool { true }
+        """)
+        self.env["ZRUST_MIR_NATIVE"] = "parser::is_rust_whitespace"
+        flag = "--native=parser::is_rust_whitespace"
+        for name, args, reason in [
+            ("check", [], "expected a local non-generic function"),
+            ("check", [flag, flag], "usage:"),
+            ("check", ["--mir-cache="], "usage:"),
+            ("check", ["--mir-cache=mir", "--mir-cache=other"], "usage:"),
+            ("check", ["--adapter-cache=cache"], "usage:"),
+            ("check", [flag, "--adapter-cache=cache", "--adapter-cache=other"], "usage:"),
+            ("check", ["--native=parser::other"], "UnknownNativeImport"),
+            ("check", ["--native=core-char"], "unsupported native import"),
+            ("extra", [flag], "unsupported native import"),
+            ("local", [flag], "not reachable"),
+            ("lower", ["--native=core-char"], "not reachable"),
+        ]:
+            with self.subTest(name=name, args=args):
+                run = self.predicate(name, *args)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(reason, run.stderr.decode())
+                self.assertFalse(run.stdout or events(run.stderr.decode()))
+        (self.root / "lib.rs").write_text(
+            "pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }")
+        for src in ["pub extern \"C\" fn is_rust_whitespace(_: char) -> bool { true }",
+                    "pub fn is_rust_whitespace<T>(_: T) -> bool { true }",
+                    "#[track_caller] pub fn is_rust_whitespace(_: char) -> bool { true }"]:
+            with self.subTest(src=src):
+                (self.root / "parser/lib.rs").write_text(src)
+                run = self.predicate("check", flag)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(b"safe non-generic Rust fn(char) -> bool", run.stderr)
+                self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def observe_compiler(self, pattern):
+        # Count actual compilations independently of the runner's trace. Cargo and
+        # toolchain probes also invoke rustc but do not carry the selected flag.
+        log = self.root / "compiles"
+        log.touch()
+        spy = self.root / "observe"
+        spy.write_text('#!/bin/sh\nset -eu\nfor arg do case "$arg" in\n'
+                       f'  {pattern}) echo build >> "{log}"; break;;\n'
+                       f'esac; done\nexec "{RUSTC}" "$@"\n')
+        spy.chmod(0o700)
+        self.env["ZRUST_RUSTC"] = str(spy)
+        return spy, log
+
+    def edit_preserving_mtime(self, path, old, new):
+        # A timestamp-only cache would see the same size and modification time.
+        original = path.stat()
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new))
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, original.st_size)
+
+    def test_adapter_cache_tracks_dependencies_across_processes(self):
+        parser = "pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) || c == 'a' }"
+        caller = "pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }"
+        lib = self.library(caller, parser, "pub fn accept(c: char) -> bool { c == 'b' }")
+        spy, log = self.observe_compiler("--crate-name=zrust_mir_adapter")
+        cache = self.root / "cache"
+        flags = ["--no-jit", "--native=parser::is_rust_whitespace", f"--adapter-cache={cache}"]
+
+        def sweep(letters, hit):
+            before = log.read_bytes()
+            run = self.predicate("check", *flags)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual((len(run.stdout), sum(run.stdout)), (0x110000 - 0x800, len(letters)))
+            self.assertTrue(all(run.stdout[ord(c)] == 1 for c in letters))
+            bound = dict(events(run.stderr.decode()))["native_bound"]
+            self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
+            self.assertEqual(bound["build_ns"] == 0, hit)
+            self.assertGreaterEqual(bound["cache_lookup_ns"], 0)
+            self.assertGreaterEqual(bound["cache_store_ns"], 0)
+            self.assertEqual(log.read_bytes(), before if hit else before + b"build\n")
+
+        sweep("ab", False)
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        first, = cache.glob("*.zma")
+        self.assertTrue(first.is_file() and not first.is_symlink())
+        sweep("ab", True)
+        lib.write_text("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) || c == 'x' }")
+        sweep("abx", True)
+        dep = self.root / "parser/lib.rs"
+        self.edit_preserving_mtime(dep, "'a'", "'d'")
+        sweep("bdx", False)
+        previous = set(cache.glob("*.zma"))
+        (self.root / "parser/leaf/lib.rs").write_text("pub fn accept(c: char) -> bool { c == 'e' }")
+        sweep("dex", False)
+        current, = set(cache.glob("*.zma")) - previous
+        valid = current.read_bytes()
+        for damage in (first.read_bytes(), valid[:8], valid[:-1] + bytes([valid[-1] ^ 1])):
+            current.write_bytes(damage)
+            sweep("dex", False)
+            sweep("dex", True)
+
+        # The compiler executable can change in place without changing its version output.
+        spy.write_text(spy.read_text() + "# replacement wrapper\n")
+        sweep("dex", False)
+        sweep("dex", True)
+
+        # A warm entry must never bypass a fresh check of the import's signature.
+        before = log.read_bytes()
+        dep.write_text("#[track_caller]\n" + dep.read_text())
+        bad = self.predicate("check", *flags)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b"safe non-generic Rust fn(char) -> bool", bad.stderr)
+        self.assertFalse(bad.stdout or events(bad.stderr.decode()))
+        self.assertEqual(log.read_bytes(), before)
+
+    def test_adapter_cache_finds_a_proc_macro_dependency(self):
+        # Cargo reports a proc-macro as a dylib only. The adapter still needs it to compile against the parser.
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == leaf::letter!() }",
+                     leaf="""
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn letter(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "'a'".parse().unwrap() }
+        """)
+        manifest = self.root / "parser/leaf/Cargo.toml"
+        manifest.write_text(manifest.read_text() + "proc-macro = true\n")
+        for hit in (False, True):
+            with self.subTest(hit=hit):
+                run = self.predicate("check", "--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+                bound = dict(events(run.stderr.decode()))["native_bound"]
+                self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
+
+    def test_adapter_cache_publish_failure_keeps_the_result(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
+        flags = ["--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache"]
+        self.assertEqual(self.predicate("check", *flags).returncode, 0)
+        # A non-empty directory where the entry goes: the lookup misses and the atomic replace cannot land.
+        entry, = (self.root / "cache").glob("*.zma")
+        entry.unlink()
+        (entry / "blocker").mkdir(parents=True)
+        run = self.predicate("check", *flags)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+        self.assertIn(b"adapter cache not updated", run.stderr)
+        bound = dict(events(run.stderr.decode()))["native_bound"]
+        self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (0, 0))
+
+    def test_adapter_cache_refuses_untracked_native_archive(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }", parser="""
+            #[link(name = "untracked_t64", kind = "static", modifiers = "-bundle")]
+            unsafe extern "C" {}
+            pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }
+        """)
+        run = self.predicate("check", "--native=parser::is_rust_whitespace", "--adapter-cache=cache")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"UntrackedNativeLink", run.stderr)
+        self.assertFalse(run.stdout or list(self.root.glob("cache/*.zma")))
+
+    def check_private_store(self, flag, refusal, pattern, event, prefix, *extra):
+        cache = self.root / "cache"
+        real = self.root / "private"
+        real.mkdir(mode=0o700)
+        cache.symlink_to(real, target_is_directory=True)
+        for path in (cache, real):
+            if path == real:
+                real.chmod(0o755)
+            run = self.predicate("check", *extra, f"{flag}={path}")
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(refusal, run.stderr)
+            self.assertFalse(run.stdout)
+            self.assertNotIn(event, dict(events(run.stderr.decode())))
+        self.assertFalse(list(real.iterdir()))
+        cache.unlink()
+        uncached = self.predicate("check", *extra)
+        self.assertEqual(uncached.returncode, 0, uncached.stderr)
+        self.assertFalse(cache.exists())
+
+        def launch():
+            run = self.predicate("check", *extra, f"{flag}={cache}")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(run.stdout == uncached.stdout)
+            return dict(events(run.stderr.decode()))[event]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writers = [pool.submit(launch) for _ in range(2)]
+            self.assertGreaterEqual(sum(w.result()[prefix + "_stored"] for w in writers), 1)
+        entry, = cache.glob(pattern)
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(entry.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(launch()[prefix + "_hit"], 1)
+
+        # Even an intact entry outside the store must not be followed or overwritten.
+        backup = entry.rename(self.root / "outside")
+        original = backup.read_bytes()
+        entry.symlink_to(backup)
+        self.assertEqual(launch()[prefix + "_stored"], 1)
+        self.assertFalse(entry.is_symlink())
+        self.assertTrue(backup.read_bytes() == original)
+
+    def test_adapter_cache_private_directory_and_concurrent_publish(self):
+        self.library("pub fn check(c: char) -> bool { c.is_lowercase() || c.is_uppercase() }")
+        self.check_private_store("--adapter-cache", b"UnsafeAdapterCache", "*.zma",
+                                 "native_bound", "cache", "--native=core-char")
+
+    def test_mir_cache_private_directory_and_concurrent_publish(self):
+        run = self.invoke(RUNNER, "--mir-cache=mir", FIXTURES / "short.rs")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("usage:", run.stderr)
+        self.library("pub fn check(c: char) -> bool { c == 'q' }")
+        self.check_private_store("--mir-cache", b"UnsafeMirCache", "*.zmc", "frontend_done", "mir")
+
+    def checked_mir(self, letters, hit, *flags, root="check", cacheable=True):
+        run = self.predicate(root, "--mir-cache=mir", *flags)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout)), (0x110000 - 0x800, len(letters)))
+        self.assertTrue(all(run.stdout[ord(c)] == 1 for c in letters))
+        trace = dict(events(run.stderr.decode()))
+        front = trace["frontend_done"]
+        self.assertEqual((front["mir_hit"], front["mir_stored"], front["root_analyses"]),
+                         (int(hit), int(cacheable and not hit), int(not hit)), run.stderr)
+        self.assertEqual(front["export_ns"] == 0, hit)
+        self.assertGreaterEqual(front["mir_lookup_ns"], 0)
+        self.assertGreaterEqual(front["mir_store_ns"], 0)
+        self.assertFalse(list(self.root.rglob("libprobe*.rlib")))
+        return trace
+
+    def test_mir_cache_tracks_compiler_inputs(self):
+        self.library("""
+            #![allow(unexpected_cfgs)]
+            mod choice;
+            const EXTRA: char = include!("extra.inc");
+            const ENV: char = if option_env!("MIR_TEST_SET").is_some() { 'f' } else { 'e' };
+            const CFG: char = if cfg!(changed) { 'h' } else { 'g' };
+            pub fn check(c: char) -> bool { c == choice::C || c == EXTRA || c == ENV || c == CFG }
+            pub fn other(c: char) -> bool { c == 'o' }
+        """)
+        module = self.root / "choice.rs"
+        extra = self.root / "extra.inc"
+        module.write_text("pub const C: char = 'a';")
+        extra.write_text("'c'")
+        self.env.pop("MIR_TEST_SET", None)
+        spy, log = self.observe_compiler("-Zcodegen-backend=*")
+
+        cold = self.checked_mir("aceg", False, "--no-jit")
+        self.assertEqual(cold["result"]["native_calls"], 0)
+        self.assertEqual(log.read_bytes(), b"build\n")
+        warm = self.checked_mir("aceg", True, "--threshold=1")
+        self.assertEqual(warm["native_return"]["entry"], 2)
+        self.assertEqual(log.read_bytes(), b"build\n")
+        fresh = self.predicate("check")
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(log.read_bytes(), b"build\n" * 2)
+
+        for path, old, new, letters in [(module, "'a'", "'b'", "bceg"), (extra, "'c'", "'d'", "bdeg")]:
+            self.edit_preserving_mtime(path, old, new)
+            self.checked_mir(letters, False)
+        self.env["MIR_TEST_SET"] = ""
+        self.checked_mir("bdfg", False)
+        self.env["RUSTFLAGS"] = "--cfg=changed"
+        self.checked_mir("bdfh", False)
+        self.checked_mir("bdfh", True)
+        spy.write_text(spy.read_text() + "# replacement compiler\n")
+        self.checked_mir("bdfh", False)
+        self.checked_mir("o", False, root="other")
+        self.assertEqual(log.read_bytes(), b"build\n" * 8)
+
+    def test_mir_cache_rejects_stale_and_unchecked_graphs(self):
+        src = "mod choice; pub fn check(c: char) -> bool { c == 'x' }"
+        lib = self.library(src)
+        (self.root / "choice.rs").touch()
+        self.checked_mir("x", False)
+        self.checked_mir("x", True)
+        entry, = (self.root / "mir").glob("*.zmc")
+        valid = entry.read_bytes()
+        for damage in (valid[:8], valid[:-1] + bytes([valid[-1] ^ 1])):
+            entry.write_bytes(damage)
+            self.checked_mir("x", False)
+            self.checked_mir("x", True)
+
+        def reject(reason, *flags):
+            before = {path: path.read_bytes() for path in entry.parent.glob("*.zmc")}
+            run = self.predicate("check", "--mir-cache=mir", *flags)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(reason, run.stderr)
+            self.assertFalse(run.stdout)
+            self.assertNotIn("prepared", dict(events(run.stderr.decode())))
+            self.assertTrue(before == {path: path.read_bytes() for path in entry.parent.glob("*.zmc")})
+
+        reject(b"not reachable", "--native=core-char")
+        # A new, ambiguous module file is absent from the previous dep-info.
+        ambiguous = self.root / "choice/mod.rs"
+        ambiguous.parent.mkdir()
+        ambiguous.touch()
+        reject(b"E0761")
+        ambiguous.unlink()
+        lib.write_text(src + "fn broken(){let mut x=0;let a=&x;x=2;let _b=*a;}")
+        reject(b"E0506")
+        lib.write_text("pub fn check(c: char) -> bool { c as u32 == 4 }")
+        reject(b"UnsupportedLocalType")
+
+    def test_mir_cache_rechecks_transitive_dependencies(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     "pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) }",
+                     "pub fn accept(c: char) -> bool { c == 'x' }")
+        flags = ["--native=parser::is_rust_whitespace", "--adapter-cache=adapters"]
+        for letter in "xy":
+            if letter == "y":
+                self.edit_preserving_mtime(self.root / "parser/leaf/lib.rs", "'x'", "'y'")
+            for hit in (False, True):
+                trace = self.checked_mir(letter, hit, *flags)
+                self.assertEqual(trace["native_bound"]["cache_hit"], int(hit))
+                self.assertEqual(trace["result"]["dependency_calls"], 0x110000 - 0x800)
+        (self.root / "parser/lib.rs").write_text(
+            "#[track_caller] pub fn is_rust_whitespace(_: char) -> bool { true }")
+        run = self.predicate("check", "--mir-cache=mir", *flags)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"safe non-generic Rust fn(char) -> bool", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_mir_cache_binds_the_requested_root(self):
+        self.library("pub fn check(c: char) -> bool { c == 'q' } pub fn other(c: char) -> bool { c == 'x' }")
+        self.checked_mir("q", False)
+        entry, = (self.root / "mir").glob("*.zmc")
+        self.checked_mir("x", False, root="other")
+        other, = set(entry.parent.glob("*.zmc")) - {entry}
+        entry.write_bytes(other.read_bytes())
+        self.checked_mir("q", False)
+        self.checked_mir("q", True)
+
+        # A build script can overwrite the requested function in rustc's environment.
+        (self.root / "build.rs").write_text('fn main() { println!("cargo::rustc-env=ZRUST_MIR_ROOT=probe::other"); }')
+        run = self.predicate("check", "--mir-cache=mir")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"ChangedMirRequest", run.stderr)
+        self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_mir_cache_bypasses_proc_macros(self):
+        # This file read has no dependency record for the runner to recheck.
+        self.library("pub fn check(c: char) -> bool { c == parser::value!() }", parser="""
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/value"))
+                    .unwrap().parse().unwrap()
+            }
+        """)
+        manifest = self.root / "parser/Cargo.toml"
+        manifest.write_text(manifest.read_text() + "proc-macro = true\n")
+        for letter in "ab":
+            (manifest.parent / "value").write_text(repr(letter))
+            self.checked_mir(letter, False, cacheable=False)
+        self.assertFalse(list((self.root / "mir").glob("*.zmc")))
+
+    def test_stale_dependency_stops_before_binding(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(_: char) -> bool { true }")
+        # Change the selected artifact *after* rustc has emitted the checked graph.
+        spy = self.root / "replace"
+        spy.write_text('#!/bin/sh\nset -eu\n"' + RUSTC + '" "$@"\n'
+                       'for arg do case "$arg" in parser=*) printf x >> "${arg#parser=}";; esac; done\n')
+        spy.chmod(0o700)
+        self.env["ZRUST_RUSTC"] = str(spy)
+        run = self.predicate("check", "--native=parser::is_rust_whitespace")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"StaleNativeArtifact", run.stderr)
+        self.assertFalse(run.stdout)
+        self.assertEqual([name for name, _ in events(run.stderr.decode())], ["frontend_done", "prepared"])
+
+    def test_native_requires_a_real_archive_reference(self):
+        self.library("pub fn check(c: char) -> bool { !parser::is_rust_whitespace(c) }",
+                     parser="#[inline(always)] pub fn is_rust_whitespace(_: char) -> bool { true }")
+        for extra in ([], ["--adapter-cache=cache"]):
+            run = self.predicate("check", "--native=parser::is_rust_whitespace", *extra)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"MissingNativeReference", run.stderr)
+            self.assertFalse(run.stdout or list(self.root.glob("cache/*.zma")))
+            self.assertEqual([name for name, _ in events(run.stderr.decode())], ["frontend_done", "prepared"])
 
 
 if __name__ == "__main__":

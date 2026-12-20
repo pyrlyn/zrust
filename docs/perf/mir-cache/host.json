@@ -1,0 +1,56 @@
+{
+  "commit": "79cf1a1c3265963d36669d29a45b12f7b7fc0ca1",
+  "source": "ab4c80c6aaef780c7f046b53bf5ecb54be4715ea",
+  "rustc": "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: aarch64-apple-darwin\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+  "cargo": "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)",
+  "zig": "0.17.1",
+  "host": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434",
+  "cpu": "Apple M3 Max",
+  "cpus": 16,
+  "target": "aarch64-apple-darwin",
+  "flags": [
+    "-Copt-level=0",
+    "-Cdebug-assertions=yes",
+    "-Coverflow-checks=no",
+    "-Cpanic=abort",
+    "-Ccodegen-units=1",
+    "-Zinline-mir=no"
+  ],
+  "rounds": 9,
+  "native": {
+    "stdx": [
+      "stdx::char_has_case",
+      "core-char"
+    ],
+    "t63-probe": [
+      "t63_probe::keep",
+      "parser::is_rust_whitespace"
+    ]
+  },
+  "modes": [
+    "stock",
+    "cached",
+    "mir"
+  ],
+  "parser_modes": [
+    "stock",
+    "tiered",
+    "mir"
+  ],
+  "threshold": 32,
+  "cached_cargo_fingerprint": "content",
+  "edit": {
+    "stdx": "add U+00A0 to char_has_case",
+    "t63-probe": "add U+00A0 to parser whitespace"
+  },
+  "idle_wait": 2,
+  "min_idle": 75,
+  "sha256": {
+    "zig-out/bin/zrust-run-mir": "a7e439d9287c563753c0e778709fe7719818ddfc7f31dbc468a1f8989827f4a6",
+    "zig-out/lib/libzrust_shim.dylib": "9e809a052adde8b5b9ebf3f312e3281aa0145b94f4c584733d2c1ed788b79366",
+    "build.zig.zon": "efeb139877ec88661489dc28488e905420250d24cc438e788e8ce9c3fe9953aa",
+    "tests/mir/whitespace.rs": "792e4af6606192431a31c01903b9149ebf1c44aec97c6f0fe7dca7b45b9beda3",
+    "tests/mir/keep.rs": "ba6ef41e9727da722fa8b21f98e3cae17155099245ff92f5874b797633018ced",
+    "shim/src/mir_adapter.rs": "67e4d9ce3a7c4615723eb3c19e77b8585648454a3b217f693f513c81383abbd8"
+  }
+}
