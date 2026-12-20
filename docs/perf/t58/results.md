@@ -7,6 +7,8 @@ tags:
 
 # Reusing a direct dependent after a leaf body edit
 
+See the [wide and deep layout comparison](scale/results.md) for the cost of editing dependent crates.
+
 See the [follow-up on API misses and storage](recheck/results.md) for the current implementation and paired measurements.
 
 **Initial decision on 2026-12-19.** Keep `ZRUST_BODY_REUSE=1` experimental and off by default. In the supported

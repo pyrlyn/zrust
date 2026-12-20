@@ -1,0 +1,90 @@
+scenario,round,kept,reason
+sources,1,0,other compiler
+sources,3,0,other compiler
+sources,5,0,sustained load
+sources,7,0,sustained load
+sources,9,1,
+sources,10,1,
+sources,11,1,
+sources,12,1,
+sources,13,1,
+sources,14,1,
+noop,1,1,
+noop,2,1,
+noop,3,1,
+noop,4,1,
+noop,5,1,
+noop,6,1,
+large-body,1,1,
+large-body,2,1,
+large-body,3,1,
+large-body,4,1,
+large-body,5,1,
+large-body,6,1,
+large-api,1,1,
+large-api,2,1,
+large-api,3,1,
+large-api,4,1,
+large-api,5,1,
+large-api,6,1,
+middle-body,1,1,
+middle-body,2,1,
+middle-body,3,1,
+middle-body,4,1,
+middle-body,5,1,
+middle-body,6,1,
+middle-api,1,1,
+middle-api,2,1,
+middle-api,3,1,
+middle-api,4,1,
+middle-api,5,1,
+middle-api,6,1,
+leaf-body,1,1,
+leaf-body,2,1,
+leaf-body,3,1,
+leaf-body,4,1,
+leaf-body,5,1,
+leaf-body,6,0,sustained load
+leaf-body,8,1,
+leaf-api,1,1,
+leaf-api,2,1,
+leaf-api,3,0,sustained load
+leaf-api,5,0,sustained load
+leaf-api,7,0,sustained load
+leaf-api,9,0,sustained load
+leaf-api,11,0,monitor gap
+leaf-api,13,0,other compiler
+leaf-api,15,0,sustained load
+leaf-api,17,0,sustained load
+leaf-api,19,0,sustained load
+leaf-api,21,0,sustained load
+leaf-api,23,1,
+leaf-api,24,0,sustained load
+leaf-api,26,0,sustained load
+leaf-api,28,0,sustained load
+leaf-api,30,0,other compiler
+leaf-api,32,0,other compiler
+leaf-api,34,0,other compiler
+leaf-api,36,1,
+leaf-api,37,1,
+leaf-api,38,1,
+stored-large-body,1,1,
+stored-large-body,2,1,
+stored-large-body,3,1,
+stored-large-body,4,1,
+stored-large-body,5,1,
+stored-large-body,6,1,
+stored-leaf-body,1,0,other compiler
+stored-leaf-body,3,0,other compiler
+stored-leaf-body,5,0,sustained load
+stored-leaf-body,7,0,sustained load
+stored-leaf-body,9,0,sustained load
+stored-leaf-body,11,1,
+stored-leaf-body,12,1,
+stored-leaf-body,13,0,other compiler
+stored-leaf-body,15,0,other compiler
+stored-leaf-body,17,0,other compiler
+stored-leaf-body,19,1,
+stored-leaf-body,20,1,
+stored-leaf-body,21,1,
+stored-leaf-body,22,1,
