@@ -104,24 +104,34 @@ fn rewrite(tcx: TyCtxt<'_>, path: &Path) -> Option<()> {
         .flatten()
         .map(|hash| hash.hash_bytes().to_vec())
         .collect();
-    // Into the same file, which has no other name yet and nobody has opened.
-    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
-    let mut metadata = Vec::new();
-    file.read_to_end(&mut metadata).ok()?;
+    let metadata = std::fs::read(path).ok()?;
     let of_rustc: [u8; HASH_LEN] = metadata.get(HASH_OFFSET..HASH_OFFSET + HASH_LEN)?.try_into().ok()?;
     let flags = tcx.sess.opts.dep_tracking_hash(true).as_u64();
-    let hash = interface_hash(&mut metadata, &checksums, flags)?;
+    let hash = interface_hash(&mut metadata.clone(), &checksums, flags)?;
     // The stub first: without it the library would not fit its metadata.
     if !tcx.sess.embed_metadata() {
         let mut stub = find_stub(path.parent()?, &of_rustc)?;
         write_hash(&mut stub, &hash);
-        // Exercise the actual second write and emitter in the installed shim.
-        if std::env::var_os("ZRUST_TEST_FAIL_RMETA").is_some() {
-            file = File::open(path).unwrap_or_else(|err| publication_failed(err));
-        }
     }
-    write_hash(&mut file, &hash);
+    replace(path, metadata, &hash);
     Some(())
+}
+
+/// The metadata gets a new file. rustc may have linked the one it wrote to the copy in the incremental session, when
+/// the metadata did not change, and a prepared set may link it too: neither may change with it.
+fn replace(path: &Path, mut metadata: Vec<u8>, hash: &[u8; HASH_LEN]) {
+    metadata[HASH_OFFSET..HASH_OFFSET + HASH_LEN].copy_from_slice(hash);
+    let mut name = path.as_os_str().to_owned();
+    name.push(".zrust");
+    let mut temporary = std::path::PathBuf::from(name);
+    // Exercise the actual second write and emitter in the installed shim.
+    if std::env::var_os("ZRUST_TEST_FAIL_RMETA").is_some() {
+        temporary = temporary.join("not-a-directory");
+    }
+    if let Err(err) = std::fs::write(&temporary, &metadata).and_then(|()| std::fs::rename(&temporary, path)) {
+        let _ = std::fs::remove_file(&temporary);
+        publication_failed(err);
+    }
 }
 
 fn write_hash(file: &mut File, hash: &[u8; HASH_LEN]) {
