@@ -186,3 +186,7 @@ fn cargoDump(arena: std.mem.Allocator, stdout: []const u8) ![]const u8 {
     const hex = stdout[prefix.len..];
     return try std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex);
 }
+
+test {
+    _ = checked;
+}
