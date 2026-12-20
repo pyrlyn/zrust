@@ -2,6 +2,7 @@
 //! authority to skip one. Retain only names and digests and check them again
 //! in Cargo's actual working directory and environment on every lookup.
 const std = @import("std");
+const Memo = @import("digests.zig").Memo;
 const cache = @import("../frontend_cache.zig");
 const cli = @import("../rustc_args.zig");
 const Stamp = @import("../object_cache.zig").Stamp;
@@ -134,14 +135,14 @@ pub const Command = struct {
                 try std.Io.sleep(io, .fromMilliseconds(5), .awake);
             }
         }
-        return if (waited) self.dependencies(arena, io) else fingerprint(paths, io, null);
+        return if (waited) self.dependencies(arena, io) else fingerprint(paths, io, null, null);
     }
 
     // Freeze only the set we checked. A file can appear and disappear
     // between the initial and final scans of the original search paths.
     pub fn verifiedSearch(self: Command, arena: std.mem.Allocator, io: std.Io, expected: Fingerprint) ![]Bytes {
         const paths = try self.searchSet(arena, io);
-        if (!eql(u8, &try fingerprint(paths, io, null), &expected)) return error.ChangedInputs;
+        if (!eql(u8, &try fingerprint(paths, io, null, null), &expected)) return error.ChangedInputs;
         return paths;
     }
 
@@ -150,16 +151,20 @@ pub const Command = struct {
     }
 
     pub fn dependenciesSince(self: Command, arena: std.mem.Allocator, io: std.Io, started: ?i96) !Fingerprint {
-        return fingerprint(try self.searchSet(arena, io), io, started);
+        return self.dependenciesWithMemo(arena, io, started, null);
     }
 
-    fn fingerprint(paths: []Bytes, io: std.Io, started: ?i96) !Fingerprint {
+    pub fn dependenciesWithMemo(self: Command, arena: std.mem.Allocator, io: std.Io, started: ?i96, memo: ?*Memo) !Fingerprint {
+        return fingerprint(try self.searchSet(arena, io), io, started, memo);
+    }
+
+    fn fingerprint(paths: []Bytes, io: std.Io, started: ?i96, memo: ?*Memo) !Fingerprint {
         var hash = cache.Hasher.init();
         std.mem.sort(Bytes, paths, {}, lessThan);
         for (paths) |file| {
             const stamp = Stamp.of(io, file) orelse return error.UntrackedInput;
             if (started) |ns| if (stamp.ctime_ns >= ns) return error.ChangedInputs;
-            hash.external(file, try hashFile(io, Dir.cwd(), file));
+            hash.external(file, try Memo.digest(memo, io, file, stamp));
         }
         return hash.final();
     }

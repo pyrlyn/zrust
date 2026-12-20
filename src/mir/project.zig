@@ -2,8 +2,8 @@
 //! workspace discovery, config files and build scripts. Accept only a locked
 //! workspace with an inspectable graph, otherwise let Cargo do its job.
 const std = @import("std");
+const Memo = @import("digests.zig").Memo;
 const cache = @import("../frontend_cache.zig");
-const hashFile = @import("../cargo_set.zig").hashFile;
 const Stamp = @import("../object_cache.zig").Stamp;
 const inputs = @import("inputs.zig");
 const lessThan = @import("adapter_key.zig").lessThan;
@@ -101,10 +101,10 @@ fn config(init: std.process.Init, hash: *cache.Hasher, dir: Bytes, started: ?i96
     }
 }
 
-fn regular(init: std.process.Init, hash: *cache.Hasher, path: Bytes, started: ?i96) !void {
+fn regular(init: std.process.Init, hash: *cache.Hasher, path: Bytes, started: ?i96, memo: ?*Memo) !void {
     const stamp = Stamp.of(init.io, path) orelse return error.UntrackedInput;
     if (started) |ns| if (stamp.ctime_ns >= ns) return error.ChangedInputs;
-    hash.source(path, try hashFile(init.io, Dir.cwd(), path));
+    hash.source(path, try Memo.digest(memo, init.io, path, stamp));
 }
 
 fn workspace(init: std.process.Init, hash: *cache.Hasher, root: Bytes, started: ?i96) !void {
@@ -120,11 +120,11 @@ fn workspace(init: std.process.Init, hash: *cache.Hasher, root: Bytes, started: 
             error.FileNotFound => continue,
             else => return err,
         };
-        try regular(init, hash, manifest, started);
+        try regular(init, hash, manifest, started, null);
     }
     const home = init.environ_map.get("CARGO_HOME") orelse try Path.join(arena, &.{ init.environ_map.get("HOME") orelse return error.UntrackedConfig, ".cargo" });
     try config(init, hash, home, started);
-    try regular(init, hash, try Path.join(arena, &.{ root, "Cargo.lock" }), started);
+    try regular(init, hash, try Path.join(arena, &.{ root, "Cargo.lock" }), started, null);
 
     // New workspace members, auto-discovered targets and build.rs can
     // change Cargo's command without changing a previously compiled file.
@@ -149,7 +149,7 @@ fn workspace(init: std.process.Init, hash: *cache.Hasher, root: Bytes, started: 
     std.mem.sort(Bytes, paths.items, {}, lessThan);
     for (paths.items) |path| {
         if (!ends(u8, path, "/") and (std.ascii.eqlIgnoreCase(Path.basename(path), "Cargo.toml") or std.ascii.eqlIgnoreCase(Path.basename(path), "build.rs"))) {
-            try regular(init, hash, try Path.join(arena, &.{ root, path }), started);
+            try regular(init, hash, try Path.join(arena, &.{ root, path }), started, null);
         } else hash.flag(path);
     }
 }
@@ -211,6 +211,7 @@ fn checkConsumer(edges: []const Edge, info: Bytes, upstream: []const Dependency)
 }
 
 pub const Chain = struct {
+    memo: ?*Memo = null,
     parser: ?*const Dependency,
     upstream: []const Dependency,
     seed_edges: ?[]const Edge = null,
@@ -242,7 +243,7 @@ pub fn fingerprint(init: std.process.Init, root: Bytes, messages: Bytes, command
         const kind = msg.target.kind[0];
         const external = starts(u8, msg.package_id, registry);
         if (external) {
-            try regular(init, &hash, msg.manifest_path, started);
+            try regular(init, &hash, msg.manifest_path, started, null);
         } else {
             // Cargo preserves the spelling of an absolute --manifest-path.
             // macOS temporary checkouts commonly have both /var and /private/var names.
@@ -268,7 +269,7 @@ pub fn fingerprint(init: std.process.Init, root: Bytes, messages: Bytes, command
         var dep: ?Bytes = null;
         for (msg.filenames) |file| {
             if (!ends(u8, file, ".rmeta") and !ends(u8, file, ".rlib")) return error.UntrackedInput;
-            try regular(init, &hash, file, stable_since);
+            try regular(init, &hash, file, stable_since, chain.memo);
             if (ends(u8, file, ".rlib")) {
                 const stem = Path.stem(file);
                 if (!starts(u8, stem, "lib")) return error.UntrackedInput;

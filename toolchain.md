@@ -29,7 +29,7 @@
 | `mise run smoke` | version checks of `zrust` and `zrust-codegen`, a listing of `zig-out/lib`, documentation checks, and the differential tests of seed 1 (`scripts/test_difftest.py`, then 12 generated programs) |
 | `mise run ci` | `build`, then `test`, then `smoke` (Linux and macOS CI) |
 | `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
-| `mise run build-mir` | Build the [experimental Apple Silicon MIR runner](docs/MIR_RUN.md) and shim |
+| `mise run build-mir` | Build the [experimental Apple Silicon MIR runner](docs/MIR_RUN.md), shim and private `zrust-mir-rustc` worker |
 | `mise run run-mir -- FILE.rs` | Run the installed experimental runner |
 | `mise run test-mir` | Check the runner, local promotion, native dependencies and refusal paths against the pinned rustc |
 | `mise run test-mir-parser -- --source PATH` | Compare the [rust-analyzer parser](docs/perf/mir-parser.md) in stock, interpreted and tiered modes |
@@ -44,6 +44,7 @@
 | `mise run bench-mir-warm -- --source PATH --out DIR` | Measure [repeat launches](docs/perf/mir-warm.md) against stock Rust and checked MIR with Cargo |
 | `mise run test-mir-recheck -- --source PATH` | Check direct rustc runs, dependency invalidation and repeats after rust-analyzer edits |
 | `mise run bench-mir-recheck -- --source PATH --out DIR` | Measure [library edits](docs/perf/mir-recheck.md) against stock Rust and warm MIR |
+| `mise run bench-mir-resident -- --source PATH --rounds 5` | Check a [resident rustc session](docs/perf/mir-resident.md) and compare edits with incremental stock Rust |
 | `mise run test-mir-deps -- --source PATH` | Check direct parser rebuilds and caller and adapter invalidation on rust-analyzer |
 | `mise run bench-mir-deps -- --source PATH --out DIR` | Measure [dependency edits](docs/perf/mir-deps.md) against stock Rust and checked restarts through Cargo |
 | `mise run test-mir-transitive -- --source PATH` | Check a transitive stdx edit through the native parser on rust-analyzer |

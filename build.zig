@@ -141,6 +141,12 @@ pub fn build(b: *std.Build) void {
     const mir_step = b.step("mir-runner", "Build the experimental MIR runner and its shim");
     mir_step.dependOn(&b.addInstallArtifact(mir, .{}).step);
     mir_step.dependOn(shim.install);
+    const worker = addRustCommand(b, &.{ "cargo", "build", "--release", "--locked", "--bin", "zrust-mir-rustc" });
+    worker.setCwd(b.path("shim"));
+    worker.step.dependOn(shim.build);
+    const install_worker = b.addInstallBinFile(b.path("shim/target/release/zrust-mir-rustc"), "zrust-mir-rustc");
+    install_worker.step.dependOn(&worker.step);
+    mir_step.dependOn(&install_worker.step);
 
     const test_step = b.step("test", "Run the tests");
     const run_pass_step = b.step("test-run-pass", "Build and run the programs in tests/run-pass");
@@ -675,7 +681,7 @@ fn installShim(b: *std.Build) Shim {
     const host = &b.graph.host.result;
     const file_name = b.fmt("{s}zrust_shim{s}", .{ host.libPrefix(), host.dynamicLibSuffix() });
 
-    const cargo = addRustCommand(b, &.{ "cargo", "build", "--release", "--locked" });
+    const cargo = addRustCommand(b, &.{ "cargo", "build", "--release", "--locked", "--lib" });
     cargo.setCwd(b.path("shim"));
 
     const path = b.path(b.fmt("shim/target/release/{s}", .{file_name}));

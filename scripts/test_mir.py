@@ -5,11 +5,13 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import backend_audit
+import mir_resident
 from mir_common import FIXTURES, PROFILE, RUNNER, RUSTC, environment, events
 
 
@@ -296,6 +298,9 @@ class Mir(unittest.TestCase):
             ("check", ["--mir-cache=mir", "--warm", "--warm"], "usage:"),
             ("check", ["--mir-cache=mir", "--warm", flag], "usage:"),
             ("check", ["--mir-cache=mir", "--recheck"], "usage:"),
+            ("check", ["--mir-cache=mir", "--warm", "--resident"], "usage:"),
+            ("check", [*native_recheck, "--resident"], "usage:"),
+            ("check", ["--mir-cache=mir", "--warm", "--recheck", "--resident", "--resident"], "usage:"),
             ("check", ["--warm", "--recheck"], "usage:"),
             ("check", ["--mir-cache=mir", "--warm", "--recheck", "--recheck"], "usage:"),
             ("check", ["--mir-cache=mir", "--warm", "--recheck", flag], "usage:"),
@@ -794,6 +799,101 @@ class Mir(unittest.TestCase):
             self.assertIn(" cargo rustc ", tools)
             self.assertIn("rustc --target=", tools)
         return trace
+
+    def test_resident_reloads_queries_and_rejects_borrow_error(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            pid = None
+            for letter, count, hit in [("a", 1, False), ("b", 2, False), ("b", 2, True), ("a", 3, False)]:
+                if count > 1 and not hit:
+                    self.edit_preserving_mtime(lib, "'a'" if letter == "b" else "'b'", repr(letter))
+                _, table, trace = request()
+                worker, front = trace["resident"], trace["frontend_done"]
+                pid = pid or worker["pid"]
+                self.assertEqual((worker["pid"], worker["analyses"], worker["incremental_loaded"]),
+                                 (pid, count, int(count > 1 and not hit)))
+                self.assertEqual((front["cargo_runs"], front["warm_hit"], front["rechecked"]),
+                                 (int(count == 1), int(hit), int(not hit)))
+                self.assertEqual(worker["graph_overlap_ns"] > 0, count > 1 and not hit)
+                self.assertEqual((table.count(1), table[ord(letter)]), (1, 1))
+            before = mir_resident.snapshot(cache)
+            lib.write_text(lib.read_text() + "fn broken(){let mut x=0;let a=&x;x=2;let _b=*a;}")
+            request(reject="E0506")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
+    def test_resident_rejects_changed_artifact_with_restored_mtime(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }",
+                           "pub fn unused() {}")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            request()
+            archive, = (self.root / "target/zrust-mir").rglob("libparser-*.rlib")
+            original = archive.stat()
+            # Ensure both checks can memoize the original digest.
+            time.sleep(max(0, original.st_ctime + 2.1 - time.time()))
+            request()
+            _, _, trace = request()
+            self.assertGreater(trace["resident"]["digest_hits"], 0)
+            before = mir_resident.snapshot(cache)
+            data = archive.read_bytes()
+            archive.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            os.utime(archive, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.edit_preserving_mtime(lib, "'a'", "'b'")
+            # Depending on Cargo's layout the archive is in the library
+            # search set or covered only by the project artifact check.
+            request(reject=("ChangedInputs", "ChangedProject"))
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
+    def test_resident_requires_the_previous_query_graph(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            _, _, trace = request()
+            # Look only at this runner's compiler. A lost graph must fail the
+            # assertion inside rustc even if a full analysis would succeed.
+            pid = trace["resident"]["pid"]
+            command = self.invoke("/bin/ps", "-ww", "-p", str(pid), "-o", "command=").stdout
+            self.assertTrue(command.startswith(str(RUNNER.with_name("zrust-mir-rustc")) + " "), command)
+            match = re.search(r" -Cincremental=(/private/tmp/zrust-recheck-[a-f0-9]{32}/incremental)$", command)
+            self.assertIsNotNone(match, command)
+            scratch = Path(match[1])
+            graph, = scratch.rglob("dep-graph.bin")
+            graph.rename(graph.with_suffix(".missing"))
+            self.edit_preserving_mtime(lib, "'a'", "'b'")
+            before = mir_resident.snapshot(cache)
+            request(reject="existing incremental cache directory")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+        self.assertFalse(scratch.parent.exists())
+
+    def test_resident_rejects_new_input_after_successful_analysis(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+            request()
+            before = mir_resident.snapshot(cache)
+            lib.write_text(lib.read_text() + 'pub const NEW: Option<&str> = option_env!("MIR_NEW");')
+            request(reject="ChangedInputs")
+            self.assertEqual(mir_resident.snapshot(cache), before)
+
+    def test_resident_stops_on_changed_graph_or_receipt(self):
+        lib = self.library("pub fn check(c: char) -> bool { c == 'a' }")
+        cache = self.root / "mir"
+        for damage in ("manifest", "receipt"):
+            with mir_resident.session(self.root, self.env, cache, "probe", "check") as request:
+                request()
+                if damage == "manifest":
+                    with (self.root / "Cargo.toml").open("a") as manifest:
+                        manifest.write("# changed\n")
+                    self.edit_preserving_mtime(lib, "'a'", "'b'")
+                    reason = "ChangedProject"
+                else:
+                    index, = cache.glob("*.zmw")
+                    index.write_bytes(index.read_bytes()[:-1])
+                    reason = "MissingResidentEvidence"
+                before = mir_resident.snapshot(cache)
+                request(reject=reason)
+                self.assertEqual(mir_resident.snapshot(cache), before)
 
     def test_warm_rechecks_project_configuration_and_toolchain(self):
         lib = self.library("""

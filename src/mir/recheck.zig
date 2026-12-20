@@ -129,8 +129,27 @@ pub const Recipe = struct {
     }
 
     pub fn runIn(self: Recipe, init: std.process.Init, env: *const Env, rustc: Bytes, expected: Bytes, dir: Bytes) !Bytes {
+        const call = try self.invocation(init, rustc, dir);
+        const result = try std.process.run(init.arena.allocator(), init.io, .{ .argv = call.args, .environ_map = env, .cwd = .{ .path = self.cwd } });
+        if (result.stderr.len != 0) std.debug.print("{s}", .{result.stderr});
+        if (result.term != .exited) return error.FrontendTerminated;
+        if (result.term.exited != 0) return error.RecheckFailed;
+        try call.verify(init, expected);
+        return result.stdout;
+    }
+
+    const Invocation = struct {
+        args: []const Bytes,
+        command: inputs.Command,
+
+        pub fn verify(self: Invocation, init: std.process.Init, expected: Bytes) !void {
+            const actual = try self.command.manifest(init);
+            if (!try inputs.sameInputs(init.arena.allocator(), expected, actual)) return error.ChangedInputs;
+        }
+    };
+
+    pub fn invocation(self: Recipe, init: std.process.Init, rustc: Bytes, dir: Bytes) !Invocation {
         const arena = init.arena.allocator();
-        const io = init.io;
         var args: std.ArrayList(Bytes) = .empty;
         try args.append(arena, rustc);
         for (self.argv[1..], 1..) |arg, i| {
@@ -140,13 +159,7 @@ pub const Recipe = struct {
         }
         const command = try inputs.Command.parse(arena, args.items);
         if (!eql(u8, std.fs.path.dirname(command.dep_info) orelse return error.ChangedCommand, dir)) return error.ChangedCommand;
-        const result = try std.process.run(arena, io, .{ .argv = args.items, .environ_map = env, .cwd = .{ .path = self.cwd } });
-        if (result.stderr.len != 0) std.debug.print("{s}", .{result.stderr});
-        if (result.term != .exited) return error.FrontendTerminated;
-        if (result.term.exited != 0) return error.RecheckFailed;
-        const actual = try command.manifest(init);
-        if (!try inputs.sameInputs(arena, expected, actual)) return error.ChangedInputs;
-        return result.stdout;
+        return .{ .args = args.items, .command = command };
     }
 };
 

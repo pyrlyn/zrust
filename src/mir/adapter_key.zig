@@ -1,6 +1,7 @@
 //! Project inputs use content hashes of private snapshots. For the installed
 //! toolchain use the same file identity and coarse-clock guard as object memos.
 const std = @import("std");
+const Memo = @import("digests.zig").Memo;
 const cache = @import("../frontend_cache.zig");
 const hashFile = @import("../cargo_set.zig").hashFile;
 const objects = @import("../object_cache.zig");
@@ -38,6 +39,8 @@ pub const Cache = struct {
     env: *const Env,
     shim: []const u8,
 
+    memo: ?*Memo = null,
+    worker: ?Bytes = null,
     installation: ?cache.Hasher = null,
     required_key: ?cache.Fingerprint = null,
     record: ?*Queries = null,
@@ -53,10 +56,11 @@ pub const Cache = struct {
         // Include overrides even if a replacement wrapper reports the same version.
         if (rustc.len == 1) {
             try Dir.cwd().access(io, rustc[0], .{ .execute = true });
-            try content(&hash, io, rustc[0]);
+            try content(&hash, self.memo, io, rustc[0]);
         }
         for ([_][]const u8{ try std.process.executablePathAlloc(io, arena), self.shim }) |path|
-            try content(&hash, io, path);
+            try content(&hash, self.memo, io, path);
+        if (self.worker) |worker| try content(&hash, self.memo, io, worker);
         for ([_][]const u8{
             "PATH",         "SDKROOT",           "DEVELOPER_DIR",              "MACOSX_DEPLOYMENT_TARGET",
             "LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "RUSTUP_TOOLCHAIN",
@@ -91,9 +95,9 @@ pub const Cache = struct {
     }
 };
 
-fn content(hash: *cache.Hasher, io: std.Io, path: Bytes) !void {
-    _ = objects.Stamp.of(io, path) orelse return error.InvalidAdapterToolchain;
-    hash.external(path, try hashFile(io, Dir.cwd(), path));
+fn content(hash: *cache.Hasher, memo: ?*Memo, io: std.Io, path: Bytes) !void {
+    const stamp = objects.Stamp.of(io, path) orelse return error.InvalidAdapterToolchain;
+    hash.external(path, try Memo.digest(memo, io, path, stamp));
 }
 
 fn installationFiles(hash: *cache.Hasher, io: std.Io, domain: Bytes, paths: []const Bytes) !void {
@@ -128,7 +132,7 @@ pub fn rustupHome(arena: Allocator, env: *const Env) !Bytes {
 
 // The ordinary adapter path has already queried the active developer tools
 // and started Cargo. Only the warm receipt needs evidence for skipping both.
-pub fn tools(arena: Allocator, io: std.Io, env: *const Env, queries: Queries) !cache.Fingerprint {
+pub fn tools(arena: Allocator, io: std.Io, env: *const Env, queries: Queries, memo: ?*Memo) !cache.Fingerprint {
     var hash = cache.Hasher.init();
     for ([_]Bytes{ "PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS" }) |key|
         hash.env(key, env.get(key));
@@ -144,7 +148,7 @@ pub fn tools(arena: Allocator, io: std.Io, env: *const Env, queries: Queries) !c
     const binaries = [_]Bytes{ cargo, "/usr/bin/xcrun", "/usr/bin/cc", "/usr/bin/ld" };
     try installationFiles(&hash, io, "mir-warm-tools", &binaries);
     // A PATH entry can be a mutable wrapper just like ZRUST_RUSTC.
-    for ([_]Bytes{ rustup, settings }) |file| try content(&hash, io, file);
+    for ([_]Bytes{ rustup, settings }) |file| try content(&hash, memo, io, file);
 
     for ([_]Bytes{ queries.cc, queries.ld, queries.sdk }) |path|
         if (!Path.isAbsolute(path)) return error.InvalidAdapterToolchain;

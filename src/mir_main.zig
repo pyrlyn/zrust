@@ -1,10 +1,11 @@
 //! The application never shares a process with rustc. Wait for successful frontend
-//! exit before trusting even a complete dump (late diagnostics are possible).
+//! completion before trusting even a complete dump (late diagnostics are possible).
 const std = @import("std");
 const builtin = @import("builtin");
 const driver = @import("main.zig");
 const zrmir = @import("zrmir.zig");
 const recheck_flag = @import("mir/recheck.zig").flag;
+const Worker = @import("mir/resident.zig").Worker;
 const warm = @import("mir/warm.zig");
 const program = @import("mir/program.zig");
 const dependency = @import("mir/native.zig");
@@ -20,6 +21,7 @@ const usage =
     "usage: zrust-run-mir [--trace] [--no-jit] [--threshold=N] FILE.rs\n" ++
     "       zrust-run-mir [options] --manifest-path=PATH --package=PKG --root=CRATE::FUNCTION [--mir-cache=PRIVATE_DIR [--warm [--recheck [--recheck-deps [--recheck-transitive=CRATE [--recheck-shared]]]]]]\n" ++
     "       [--native=parser::is_rust_whitespace|core-char [--adapter-cache=PRIVATE_DIR]]\n" ++
+    "       [--resident] with --warm --recheck and no native imports reads one newline per request.\n" ++
     "       Library mode writes a byte per Unicode scalar in ascending order.\n";
 
 pub fn main(init: std.process.Init) !u8 {
@@ -28,7 +30,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     var diag: zrmir.Diagnostic = .{};
-    return run(init, &diag) catch |err| {
+    return run(init, &diag, null, .now(init.io, .awake)) catch |err| {
         if (err == error.Usage) std.debug.print("{s}", .{usage}) else {
             std.debug.print("zrust-run-mir: {s}: {s}\n", .{ @errorName(err), diag.message });
         }
@@ -36,9 +38,36 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
-fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
+fn serve(init: std.process.Init, diag: *zrmir.Diagnostic, bin: Bytes) !u8 {
+    const exe = try std.fs.path.join(init.arena.allocator(), &.{ bin, "zrust-mir-rustc" });
+    var worker: Worker = .{ .memo = .{ .arena = init.arena.allocator() }, .dir = try @import("mir/recheck.zig").scratch(init), .exe = exe };
+    defer worker.close(init.io);
+    var input: [1]u8 = undefined;
+    while (true) {
+        const n = std.Io.File.stdin().readStreaming(init.io, &.{&input}) catch |err| switch (err) {
+            error.EndOfStream => return 0,
+            else => return err,
+        };
+        if (n != 1 or input[0] != '\n') return error.InvalidRequest;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var request = init;
+        request.arena = &arena;
+        diag.* = .{};
+        worker.memo.hits = 0;
+        const code = run(request, diag, &worker, .now(init.io, .awake)) catch |err| {
+            diag.message = init.arena.allocator().dupe(u8, diag.message) catch "";
+            return err;
+        };
+        if (code != 0) return code;
+        worker.seeded = false;
+        worker.seed_analyses = 0;
+    }
+}
+
+fn run(init: std.process.Init, diag: *zrmir.Diagnostic, worker: ?*Worker, started: Timestamp) anyerror!u8 {
     const arena = init.arena.allocator();
-    var options: vm.Options = .{ .io = init.io, .start = .now(init.io, .awake) };
+    var options: vm.Options = .{ .io = init.io, .start = started };
     const args = try init.minimal.args.toSlice(arena);
     const exe = try std.process.executablePathAlloc(init.io, arena);
     const bin = std.fs.path.dirname(exe) orelse return error.MissingBin;
@@ -48,6 +77,7 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         (std.mem.eql(u8, init.environ_map.get("RUSTC_WORKSPACE_WRAPPER") orelse "", exe) or
             std.mem.eql(u8, init.environ_map.get("RUSTC_WRAPPER") orelse "", exe)))
         return checked.wrapper(init, args[1..], backend);
+    var resident = false;
     var reuse = false;
     var recheck = false;
     var recheck_deps = false;
@@ -87,6 +117,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         } else if (std.mem.eql(u8, arg, "--recheck-deps")) {
             if (recheck_deps) return error.Usage;
             recheck_deps = true;
+        } else if (std.mem.eql(u8, arg, "--resident")) {
+            if (resident) return error.Usage;
+            resident = true;
         } else if (std.mem.eql(u8, arg, "--recheck")) {
             if (recheck) return error.Usage;
             recheck = true;
@@ -143,6 +176,11 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         const path = try std.Io.Dir.cwd().realPathFileAlloc(init.io, rustc[0], arena);
         rustc = try arena.dupe([]const u8, &.{path});
     }
+    if (resident) {
+        if (!recheck or native != null or manifest == null or package == null or root == null) return error.Usage;
+        if (rustc.len != 1 or !std.mem.eql(u8, rustc[0], @import("build_options").rustc_path)) return error.UntrackedCompiler;
+        if (worker == null) return serve(init, diag, bin);
+    }
     const argv = if (file) |source| blk: {
         if (manifest != null or package != null or root != null or native != null) return error.Usage;
         break :blk try std.mem.concat(arena, []const u8, &.{
@@ -167,12 +205,17 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         else if (recheck_deps) "deps" else "1");
         if (mir_cache) |path| {
             var config: dependency.Cache = .{ .path = path, .env = init.environ_map, .shim = shim };
+            if (worker) |w| {
+                config.worker = w.exe;
+                config.memo = &w.memo;
+            }
             if (reuse) {
                 const start = Timestamp.now(init.io, .awake);
                 attempt = try warm.Attempt.begin(init, config, rustc, cli.namedValue(path_arg, "--manifest-path").?, package orelse return error.Usage, root.?, native, adapter_cache, recheck, recheck_deps, transitive, shared);
                 var a = &attempt.?;
+                a.worker = worker;
                 const ready = preflight(a, mode, adapter_cache, &env, start, diag) catch |err| failed: {
-                    if (a.rechecked) return err;
+                    if (a.rechecked or (worker != null and worker.?.pinned())) return err;
                     if (options.trace) std.debug.print("zrust-run-mir: warm miss: {s}\n", .{@errorName(err)});
                     diag.* = .{};
                     break :failed null;
@@ -181,6 +224,9 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
                     if (!a.rechecked) a.lookup_ns = start.durationTo(hit.frontend_done).toNanoseconds();
                     hit.traceWarm(options, a, !a.rechecked, 0, a.mir_store_ns);
                     return hit.execute(arena, options);
+                }
+                if (worker) |w| {
+                    if (w.pinned()) return error.MissingResidentEvidence;
                 }
                 a.lookup_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
                 config.record = &a.queries;
@@ -217,6 +263,14 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
             a.publish(c, messages, ready.library) catch |err| {
                 if (options.trace) std.debug.print("zrust-run-mir: warm bypass: {s}\n", .{@errorName(err)});
             };
+            if (worker) |w| {
+                if (!a.stored) return error.MissingResidentEvidence;
+                // Cargo established the command. Prime its private query graph
+                // before returning the first answer, including on a cold start.
+                w.seeded = true;
+                w.seed_analyses = @intFromBool(!c.hit);
+                return run(init, diag, worker, started);
+            }
             ready.traceWarm(options, a, false, c.lookup_ns, store_ns);
         } else if (options.trace) {
             options.eventAt(ready.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}", .{
@@ -269,11 +323,17 @@ const Prepared = struct {
 
     fn traceWarm(self: Prepared, options: vm.Options, a: *const warm.Attempt, hit: bool, lookup_ns: i96, store_ns: i96) void {
         if (!options.trace) return;
+        if (a.worker) |w| options.eventAt(self.frontend_done, "resident", " pid={d} analyses={d} incremental_loaded={d} digest_hits={d} graph_overlap_ns={d}", .{
+            w.child.?.id.?, w.analyses, @intFromBool(a.rechecked and w.analyses > 1), w.memo.hits, a.graph_overlap_ns,
+        });
+        const seed = if (a.worker) |w| w.seeded else false;
+        const seed_analyses = if (a.worker) |w| w.seed_analyses else 0;
+        const analyses = seed_analyses + @as(usize, @intFromBool(!hit and !a.mir_hit));
         options.eventAt(self.frontend_done, "frontend_done", " export_ns={d} rustc_rss={d} mir_hit={d} mir_stored={d} root_analyses={d} mir_lookup_ns={d} mir_store_ns={d}" ++
             " warm_hit={d} warm_stored={d} warm_lookup_ns={d} warm_store_ns={d} cargo_runs={d} rechecked={d} recheck_ns={d} dep_analyses={d} dep_recheck_ns={d} transitive_recheck_ns={d} consumer_recheck_ns={d}", .{
             if (hit or a.mir_hit) 0 else self.export_ns, vm.peakRss(std.c.rusage.CHILDREN), @intFromBool(hit or a.mir_hit), @intFromBool(a.mir_stored),
-            @intFromBool(!hit and !a.mir_hit),           lookup_ns,                         store_ns,                       @intFromBool(hit),
-            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(!hit and !a.rechecked),
+            analyses,                                    lookup_ns,                         store_ns,                       @intFromBool(hit),
+            @intFromBool(a.stored),                      a.lookup_ns,                       a.store_ns,                     @intFromBool(seed or (!hit and !a.rechecked)),
             @intFromBool(a.rechecked),                   a.recheck_ns,                      a.dep_analyses,                 a.dep_recheck_ns,
             a.transitive_recheck_ns,                     a.consumer_recheck_ns,
         });

@@ -59,6 +59,7 @@ fn parents(bindings: []const dependency.Binding, index: usize) []const dependenc
 }
 
 pub const Attempt = struct {
+    worker: ?*@import("resident.zig").Worker = null,
     recheck: bool = false,
     rechecked: bool = false,
     recheck_deps: bool = false,
@@ -69,6 +70,7 @@ pub const Attempt = struct {
     transitive_recheck_ns: i96 = 0,
     dep_recheck_ns: i96 = 0,
     recheck_ns: i96 = 0,
+    graph_overlap_ns: i96 = 0,
     mir_store_ns: i96 = 0,
     init: std.process.Init,
     config: keying.Cache,
@@ -89,6 +91,7 @@ pub const Attempt = struct {
         const file = try Dir.cwd().realPathFileAlloc(init.io, manifest, arena);
         var hash = cache.Hasher.init();
         hash.codegen(if (shared) "zrust-recheck-shared-1" else if (recheck_deps) "zrust-recheck-deps-1" else if (recheck) "zrust-recheck-1" else "zrust-warm-1");
+        if (config.worker) |exe| hash.env("resident", exe);
         if (transitive) |name| hash.env("transitive", name);
         hash.flag(try std.process.currentPathAlloc(init.io, arena));
         hash.flag(file);
@@ -120,14 +123,14 @@ pub const Attempt = struct {
     }
 
     fn checkDependencies(self: Attempt, evidence: checked.Evidence, started: ?i96) !void {
-        const deps = try evidence.command.dependenciesSince(self.init.arena.allocator(), self.init.io, started);
+        const deps = try evidence.command.dependenciesWithMemo(self.init.arena.allocator(), self.init.io, started, self.config.memo);
         if (!eql(u8, &deps, &evidence.deps)) return error.ChangedInputs;
     }
 
-    fn verify(self: Attempt, record: Record, messages: Bytes, started: ?i96) !cache.Hasher {
+    fn verify(self: Attempt, record: Record, messages: Bytes, started: ?i96, overlap: bool) !cache.Hasher {
         const init = self.init;
         const arena = init.arena.allocator();
-        const tools = try keying.tools(arena, init.io, init.environ_map, record.queries);
+        const tools = try keying.tools(arena, init.io, init.environ_map, record.queries, self.config.memo);
         if (!eql(u8, &tools, &record.tools)) return error.ChangedTools;
         var config = self.config;
         config.replay = record.queries;
@@ -144,9 +147,15 @@ pub const Attempt = struct {
                 try dep.verify(init, self.root, self.rustc[0], started);
             }
         }
-        const graph = try project.fingerprint(init, self.root, messages, record.evidence.command, started, record.chain());
-        if (!eql(u8, &record.graph, &graph)) return error.ChangedProject;
+        if (!overlap) try self.checkGraph(record, messages, started);
         return installation;
+    }
+
+    fn checkGraph(self: Attempt, record: Record, messages: Bytes, started: ?i96) !void {
+        var chain = record.chain();
+        chain.memo = self.config.memo;
+        const graph = try project.fingerprint(self.init, self.root, messages, record.evidence.command, started, chain);
+        if (!eql(u8, &record.graph, &graph)) return error.ChangedProject;
     }
 
     pub fn lookup(self: *Attempt, env: *const std.process.Environ.Map, adapter: ?Bytes) !?Hit {
@@ -155,6 +164,7 @@ pub const Attempt = struct {
         const store = try Store.open(init.io, self.config.path);
         defer store.close(init.io);
         const pair = try store.read(arena, init.io, .warm, self.key) orelse return null;
+        if (self.worker) |w| try w.check(pair.bytes);
         var record = try std.json.parseFromSliceLeaky(Record, arena, pair.bytes[0..pair.split], .{});
         if ((adapter != null) != (record.adapter != null)) return null;
         const messages = pair.bytes[pair.split..];
@@ -162,9 +172,10 @@ pub const Attempt = struct {
         if (!eql(u8, &record.mir, &cache.contentsHash(entry.bytes))) return null;
         const manifest = entry.bytes[0..entry.split];
         const expected = try inputs.observe(init, manifest, null, self.root, self.recheck) orelse return null;
-        const installation = try self.verify(record, messages, null);
-        var hit: Hit = .{ .installation = installation, .payload = entry.bytes[entry.split..], .messages = messages, .adapter = record.adapter };
         const root_changed = !eql(u8, expected, manifest);
+        const overlap = root_changed and self.worker != null and self.worker.?.child != null;
+        const installation = try self.verify(record, messages, null, overlap);
+        var hit: Hit = .{ .installation = installation, .payload = entry.bytes[entry.split..], .messages = messages, .adapter = record.adapter };
         var dep_env: ?std.process.Environ.Map = null;
         var upstream_envs: []std.process.Environ.Map = &.{};
         if (record.parser) |*parser| {
@@ -199,7 +210,8 @@ pub const Attempt = struct {
                 parser.manifest = current;
             }
         }
-        if (root_changed or dep_env != null) {
+        const prime = if (self.worker) |w| w.child == null else false;
+        if (prime or root_changed or dep_env != null) {
             const recipe = record.evidence.recipe orelse return null;
             try recipe.validate(init, self.rustc[0], self.root, .{ .caller = self.config.shim }, record.evidence.command);
             // A corrupt or missing adapter belongs on the ordinary Cargo path.
@@ -245,6 +257,23 @@ pub const Attempt = struct {
             edit.record.evidence.key = dep.key;
             return edit.record.parser.?.recheckCaller(self.init, &edit.env, self.rustc[0], recipe, edit.record.evidence.deps, edit.expected, dep);
         }
+        if (self.worker) |w| {
+            const call = try recipe.invocation(self.init, self.rustc[0], w.dir);
+            const repeat = w.child != null;
+            if (repeat) try Dir.cwd().deleteFile(self.init.io, call.command.dep_info);
+            try w.start(self.init, &edit.env, call.args, recipe.cwd);
+            if (repeat) {
+                // Only a pinned command with verified tools, search set and
+                // binary dependencies can get here. Reject a changed project
+                // before accepting even one byte of compiler output.
+                const graph_start = Timestamp.now(self.init.io, .awake);
+                try self.checkGraph(edit.record, hit.messages, null);
+                self.graph_overlap_ns = graph_start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
+            }
+            const payload = try w.finish(self.init);
+            try call.verify(self.init, edit.expected);
+            return payload;
+        }
         return recipe.run(self.init, &edit.env, self.rustc[0], edit.expected);
     }
 
@@ -256,7 +285,7 @@ pub const Attempt = struct {
         var record = edit.record;
         // Verify the unchanged Cargo baseline as well as the newly
         // checked inputs after all compiler invocations and binding.
-        _ = try self.verify(record, hit.messages, self.started);
+        _ = try self.verify(record, hit.messages, self.started, false);
         try self.checkDependencies(record.evidence, self.started);
         if (!try inputs.currentAt(init, edit.expected, self.started, self.root)) return error.ChangedInputs;
         const store = try Store.open(init.io, self.config.path);
@@ -277,6 +306,7 @@ pub const Attempt = struct {
         self.mir_store_ns = before.durationTo(.now(init.io, .awake)).toNanoseconds();
         self.mir_stored = true;
         try store.write(init.io, .warm, self.key, data, hit.messages);
+        if (self.worker) |w| w.generation = cache.contentsHash(try std.mem.concat(arena, u8, &.{ data, hit.messages }));
         self.store_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds() - self.mir_store_ns;
         self.stored = true;
     }
@@ -326,7 +356,7 @@ pub const Attempt = struct {
             .upstream = upstream,
             .queries = self.queries,
             .installation = installation.final(),
-            .tools = try keying.tools(arena, init.io, init.environ_map, self.queries),
+            .tools = try keying.tools(arena, init.io, init.environ_map, self.queries, self.config.memo),
             .graph = graph,
             .evidence = evidence,
             .mir = cache.contentsHash(entry.bytes),

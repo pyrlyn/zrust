@@ -289,3 +289,8 @@ run = "zig build test-debug-backend test-cargo-jit test-jit-link"
 [tasks.run-mir]
 description = "Run a checked source file or Cargo predicate with the experimental MIR runner"
 run = "zig-out/bin/zrust-run-mir"
+
+[tasks.bench-mir-resident]
+description = "Check incremental rustc sessions and compare parser edit latency with stock Rust"
+depends = ["build-mir"]
+run = "python3 -B -u scripts/bench_mir_resident.py"

@@ -139,6 +139,26 @@ After editing the local leaf, repeat only the `mise run run-mir` command with th
 
 On a direct run, `warm_lookup_ns` measures the initial checks. `recheck_ns` includes isolated output setup, rustc, dep-info validation and cleanup. `export_ns` is inside that interval. `warm_store_ns` includes the final checks and index update, excluding the MIR write reported as `mir_store_ns`. See the [edit measurements](perf/mir-recheck.md) for a comparison with Cargo and with ordinary warm launches.
 
+## Resident incremental analysis
+
+Use `--resident` to keep the compiler alive while editing the selected library. This opt-in mode requires `--warm --recheck`, the pinned compiler executable and a predicate without native imports. Keep dependencies, configuration and the workspace layout fixed. Start a new session for other changes.
+
+```sh
+MIR=$(mktemp -d)
+TARGET=$(mktemp -d)
+CARGO_TARGET_DIR="$TARGET" zig-out/bin/zrust-run-mir --trace --resident \
+  --mir-cache="$MIR" --warm --recheck --manifest-path="$RA/Cargo.toml" \
+  --package=parser --root=parser::is_rust_whitespace > answers.bin
+```
+
+Press Return once for the initial table. Wait for `mir result`, edit a function body, then press Return again. Send EOF to stop. Each single LF byte on stdin requests one complete 1,112,064-byte table on stdout. Diagnostics and trace events go to stderr. A client using pipes should drain both streams. The [example client](../scripts/mir_resident.py) uses a temporary file for stdout.
+
+- With empty caches, the first request runs Cargo to establish the command, then runs the [worker](../shim/src/bin/zrust-mir-rustc.rs) once to prime its private graph. This costs two root analyses. Even with a valid warm receipt, a new session primes its own graph. Ordinary one-shot caches use a different identity.
+- Each edit invokes the pinned rustc driver in that same process with a fresh compiler context, `-Zthreads=1` and the session's private `-Cincremental` directory. After priming, `-Zassert-incr-state=loaded` requires successful graph loading. An unchanged request can use the verified MIR without a compiler invocation. ZJIT starts fresh for each table.
+- The [session](../src/mir/resident.zig) pins the exact warm receipt. It rechecks tools, dependency search paths and artifacts before asking an existing worker to analyze. On an edit the runner checks the project graph while rustc works. It requires successful compiler completion, fresh matching dep-info, valid MIR and a second input check before publishing or executing the new result. The [digest memo](../src/mir/digests.zig) reuses hashes of tools and Cargo artifacts only for matching inode, size, modification and change times outside the two-second clock guard. Source and manifest bytes are read again.
+- A lost graph, compiler error, changed project, invalid receipt or failed response ends the active session. No prior table is substituted. The runner terminates the worker and removes its private outputs on EOF or error. The [trust requirements](#storage-and-trust) still apply.
+- With `--trace`, `mir resident` reports the compiler PID, cumulative successful analyses, whether this request loaded a graph, digest hits and the duration of graph verification inside `recheck_ns`. `mir first_result` is the first computed scalar. The complete table follows only after the sweep. See the [rust-analyzer measurements](perf/mir-resident.md).
+
 ## Rechecking a dependency without Cargo
 
 Use `--recheck-deps` with `--warm --recheck`, both private caches and `--native=parser::is_rust_whitespace`. This experiment covers a caller with a single direct extern, the local workspace library `parser`. Other libraries may be dependencies of `parser`. The [test](../scripts/bench_mir_deps.py) creates the [caller](../tests/mir/keep.rs) in a private copy of the [pinned checkout](#cargo-library-mode) and edits the actual parser leaf.
