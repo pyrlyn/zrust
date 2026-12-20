@@ -1,0 +1,133 @@
+//! Single-threaded frames. Promotion cannot change the frame that reached the threshold.
+const std = @import("std");
+const zrmir = @import("../zrmir.zig");
+const program = @import("program.zig");
+const promote = @import("promote.zig");
+
+pub const Options = struct {
+    io: std.Io,
+    start: std.Io.Timestamp,
+    jit: bool = true,
+    trace: bool = false,
+    threshold: u64 = 32,
+
+    pub fn event(o: Options, comptime name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (!o.trace) return;
+        const ns = o.start.durationTo(.now(o.io, .awake)).toNanoseconds();
+        std.debug.print("mir " ++ name ++ " ns={d}" ++ fmt ++ "\n", .{ns} ++ args);
+    }
+};
+
+const Vm = struct {
+    options: Options,
+    module: *const zrmir.schema.Module,
+    functions: []program.Function,
+    native: ?promote.Native = null,
+    selected: bool = false,
+    started: bool = false,
+    native_calls: u64 = 0,
+    status: u8 = 0,
+
+    fn firstStep(vm: *Vm) void {
+        if (vm.started) return;
+        vm.started = true;
+        vm.options.event("first_step", "", .{});
+    }
+
+    fn select(vm: *Vm, id: usize) void {
+        vm.selected = true;
+        const o = vm.options;
+        if (o.jit) {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            var diag: zrmir.Diagnostic = .{};
+            o.event("jit_attempt", " id={d} entries={d}", .{ id, vm.functions[id].entries });
+            vm.native = promote.compile(scratch.allocator(), vm.module, id, &diag) catch |err| refused: {
+                std.debug.print("zrust-run-mir: JIT refused {s}: {s} {s} (continuing in interpreter)\n", .{
+                    vm.module.symbols[vm.functions[id].item.symbol.index()].name, @errorName(err), diag.message,
+                });
+                break :refused null;
+            };
+            o.event("jit_done", " ready={d}", .{@intFromBool(vm.native != null)});
+        }
+        o.event("steady", " id={d}", .{id});
+    }
+
+    const max_depth = 64;
+    const Error = error{ CallDepthExceeded, Exited };
+
+    fn invoke(vm: *Vm, id: usize, args: []const i32, depth: usize) Error!i32 {
+        if (depth >= max_depth) return error.CallDepthExceeded;
+        const f = &vm.functions[id];
+        f.entries +|= 1;
+        if (vm.native) |native| {
+            if (native.id == id) {
+                const result = native.call(args[0]);
+                vm.native_calls +|= 1;
+                if (vm.native_calls == 1) vm.options.event("native_return", " entry={d} arg={d} value={d}", .{ f.entries, args[0], result });
+                return result;
+            }
+        }
+        var storage: [program.max_locals]i32 = undefined;
+        const frame = storage[0..f.item.body.locals.len];
+        @memset(frame, 0);
+        @memcpy(frame[1..][0..args.len], args);
+        var pc: u32 = 0;
+        while (true) {
+            const block = &f.blocks[pc];
+            for (block.assignments) |a| {
+                a.eval(frame);
+                vm.firstStep();
+            }
+            switch (block.end) {
+                .jump => |next| pc = next,
+                .branch => |br| {
+                    const bits: u32 = @bitCast(br.discr.read(frame));
+                    pc = for (br.arms) |arm| {
+                        if (arm.value == bits) break arm.target.index();
+                    } else br.other;
+                },
+                .call => |call| {
+                    var argv: [program.max_args]i32 = undefined;
+                    for (call.args, 0..) |v, i| argv[i] = v.read(frame);
+                    vm.firstStep();
+                    frame[call.dest] = try vm.invoke(call.id, argv[0..call.args.len], depth + 1);
+                    pc = call.next;
+                },
+                .exit => |v| {
+                    vm.status = @truncate(@as(u32, @bitCast(v.read(frame))));
+                    vm.firstStep();
+                    return error.Exited;
+                },
+                .ret => {
+                    vm.firstStep();
+                    if (depth != 0 and !vm.selected and f.entries == vm.options.threshold and promote.eligible(vm.module, id))
+                        vm.select(id);
+                    return frame[0];
+                },
+            }
+            vm.firstStep();
+        }
+    }
+};
+
+pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, exit: u32, options: Options, diag: *zrmir.Diagnostic) !u8 {
+    const p = try program.prepare(arena, module, exit, diag);
+    var vm: Vm = .{ .options = options, .module = module, .functions = p.functions };
+    defer if (vm.native) |native| native.code.release();
+    options.event("prepared", " functions={d}", .{p.functions.len});
+    _ = vm.invoke(p.main, &.{}, 0) catch |err| switch (err) {
+        error.Exited => 0,
+        else => return err,
+    };
+    if (options.trace) {
+        options.event("result", " status={d} native_calls={d}", .{ vm.status, vm.native_calls });
+        std.debug.print("mir_memory runner_rss={d}\n", .{peakRss(std.c.rusage.SELF)});
+    }
+    return vm.status;
+}
+
+pub fn peakRss(who: c_int) isize {
+    var usage: std.c.rusage = undefined;
+    return if (std.c.getrusage(who, &usage) == 0) usage.maxrss else 0;
+}

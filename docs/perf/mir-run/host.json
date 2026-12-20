@@ -1,0 +1,34 @@
+{
+  "commit": "e2589e73319e630a43f5ba2987a00d0e6cdc41ed",
+  "rustc": "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: aarch64-apple-darwin\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+  "cargo": "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)",
+  "zig": "0.17.1",
+  "host": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434",
+  "cpu": "Apple M3 Max",
+  "cpus": 16,
+  "min_idle": 75,
+  "during_idle": 70,
+  "profile": [
+    "--edition=2024",
+    "--target=aarch64-apple-darwin",
+    "--crate-type=bin",
+    "-Funsafe-code",
+    "-Copt-level=0",
+    "-Cdebug-assertions=yes",
+    "-Coverflow-checks=no",
+    "-Cpanic=abort",
+    "-Ccodegen-units=1"
+  ],
+  "threshold": 32,
+  "sha256": {
+    "zig-out/bin/zrust-run-mir": "bb28f2a689da590c813db5bbb9909b53494c668e9ac61e9e17101ae787cf6ac4",
+    "zig-out/bin/zrust": "2ba821a2a56e92d8cc3f5df2228b9c5752fb5078d35021cb5f14479e2219f372",
+    "zig-out/bin/zrust-codegen": "06923b1639ae94b02f7bf6ddd9851bdb0e823f1180326c6adddbc64ca4ea1251",
+    "zig-out/bin/zrust-jit": "c8f065f2d8245095d823cd4544ed19d75bccb554b28c077f57db08d5a6319149",
+    "zig-out/lib/libzrust_shim.dylib": "6634e12b9cf6dfb84c3423125626b8c626f1e9ceac70405ec51c690c4b2bb895",
+    "build.zig.zon": "efeb139877ec88661489dc28488e905420250d24cc438e788e8ce9c3fe9953aa",
+    "tests/mir/short.rs": "a5020411e648b6ab5ee78d20cf581c8870f3b673ddc0835aa50910e3a90cccac",
+    "tests/mir/compute.rs": "ea477994b5b7284ddb6db49c4409b02a96e88706cdab6ac4f244e89e9a8d47a9"
+  },
+  "continued_from": "3b3351b8790a42554a1e0c3a99899201a0dce7ea"
+}

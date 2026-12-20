@@ -443,24 +443,20 @@ fn targetOf(source: *const schema.Module, diagnostic: *zrmir.Diagnostic, arena: 
     return .{ .format = format, .arch = arch };
 }
 
-/// Compiles `source` into the object file at `path` with zjit, or refuses with a diagnostic. With `refusals`, a
-/// refusal does not stop the lowering: every one is appended there, and the diagnostic names the first.
-pub fn compile(
+/// A single hot body and the object writer need the same layout and symbol tables.
+pub fn initUnit(
     arena: std.mem.Allocator,
-    io: std.Io,
     source: *const schema.Module,
-    path: []const u8,
     diagnostic: *zrmir.Diagnostic,
+    module: *object.Module,
     refusals: ?*std.ArrayList(Refusal),
-) codegen.Error!void {
-    const target = try targetOf(source, diagnostic, arena);
-    var module: object.Module = .init(arena, target);
+) codegen.Error!Unit {
     var unit: Unit = .{
         .arena = arena,
         .keep = arena,
         .source = source,
         .diagnostic = diagnostic,
-        .module = &module,
+        .module = module,
         .allocs = try arena.alloc(?u32, source.allocs.len),
         .internal = try arena.alloc(bool, source.symbols.len),
         .bodies = try arena.alloc(?*const schema.Function, source.symbols.len),
@@ -474,6 +470,22 @@ pub fn compile(
         unit.bodies[item.symbol.index()] = item;
     }
     for (source.statics) |*item| unit.internal[item.symbol.index()] = item.linkage == .internal;
+    return unit;
+}
+
+/// Compiles `source` into the object file at `path` with zjit, or refuses with a diagnostic. With `refusals`, a
+/// refusal does not stop the lowering: every one is appended there, and the diagnostic names the first.
+pub fn compile(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    source: *const schema.Module,
+    path: []const u8,
+    diagnostic: *zrmir.Diagnostic,
+    refusals: ?*std.ArrayList(Refusal),
+) codegen.Error!void {
+    const target = try targetOf(source, diagnostic, arena);
+    var module: object.Module = .init(arena, target);
+    var unit = try initUnit(arena, source, diagnostic, &module, refusals);
 
     if (source.debug) |*described| {
         const before = unit.recorded();

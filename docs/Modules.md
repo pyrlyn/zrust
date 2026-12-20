@@ -27,6 +27,12 @@ which behaves as `zrust rustc` when started under that name).
 Depends on: the Zig standard library and the build options `build.zig` passes in (version, pinned toolchain, path
 of its rustc). It does not link LLVM or zjit.
 
+## Experimental MIR runner
+
+The [Apple Silicon runner](MIR_RUN.md) is built only by `mise run build-mir`. Its entry point is
+`src/mir_main.zig`. The shim exports one local unit, `src/mir/program.zig` prepares it,
+`src/mir/vm.zig` executes it and `src/mir/promote.zig` compiles one leaf in memory.
+
 ## Shim: `libzrust_shim`
 
 Root: `shim/src/lib.rs`, crate `zrust_shim` (`shim/Cargo.toml`, a `dylib` with no `[dependencies]`). Built by
