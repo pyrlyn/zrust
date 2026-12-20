@@ -25,10 +25,11 @@ pub fn build(b: *std.Build) void {
     ) orelse "llvm-config";
 
     const options = b.addOptions();
-    options.addOption([]const u8, "version", version);
+    const release_version = b.option([]const u8, "release-version", "Version embedded in a distribution build");
+    options.addOption([]const u8, "version", release_version orelse version);
     const rust_toolchain = rustToolchain(b);
     options.addOption([]const u8, "rust_toolchain", rust_toolchain);
-    options.addOption([]const u8, "rustc_path", pinnedRustc(b, rust_toolchain));
+    options.addOption([]const u8, "rustc_path", if (release_version != null) "" else pinnedRustc(b, rust_toolchain));
 
     const zrust = b.addExecutable(.{
         .name = "zrust",
@@ -137,6 +138,7 @@ pub fn build(b: *std.Build) void {
     });
     mir.root_module.addOptions("build_options", options);
     mir.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
+    mir.root_module.addAnonymousImport("mir_adapter.rs", .{ .root_source_file = b.path("shim/src/mir_adapter.rs") });
     const mir_step = b.step("mir-runner", "Build the experimental MIR runner and its shim");
     mir_step.dependOn(&b.addInstallArtifact(mir, .{}).step);
     mir_step.dependOn(shim.install);
@@ -147,6 +149,10 @@ pub fn build(b: *std.Build) void {
 
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = zrust.root_module }));
     test_step.dependOn(&driver_tests.step);
+
+    const mir_tests = b.addRunArtifact(b.addTest(.{ .root_module = mir.root_module }));
+    test_step.dependOn(&mir_tests.step);
+    b.step("test-mir-unit", "Run the MIR runner's unit tests").dependOn(&mir_tests.step);
     b.step("test-driver", "Run driver argument tests").dependOn(&driver_tests.step);
 
     const zrmir_tests = b.addTest(.{
@@ -281,10 +287,19 @@ pub fn build(b: *std.Build) void {
         .rustc_args = &.{ "-Zunstable-options", "-j1" },
         .expect = "--threads 1 --stdin --in ",
     }));
+    // The pinned nightly's frontend is parallel unless told otherwise, so each test names the frontend it means:
+    // a sequential one sends units in order, a parallel one sends them as they are encoded, each with its index.
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "pass ZRUST_CODEGEN_THREADS to the code generator",
+        .rustc_args = &.{ "-Zunstable-options", "--jobs-frontend", "1" },
         .threads = "3",
         .expect = "--threads 3 --stdin --in ",
+    }));
+    test_step.dependOn(addCodegenThreadsTest(b, shim, .{
+        .name = "stream indexed units to the code generator from a parallel frontend",
+        .rustc_args = &.{ "-Zunstable-options", "--jobs-frontend", "2" },
+        .threads = "3",
+        .expect = "--threads 3 --stdin-indexed --in ",
     }));
     test_step.dependOn(addCodegenThreadsTest(b, shim, .{
         .name = "refuse a ZRUST_CODEGEN_THREADS that is not a count",
@@ -294,6 +309,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addNamelessStreamTest(b, shim));
     test_step.dependOn(addThreadCountTest(b, codegen));
     test_step.dependOn(addEveryFailureTest(b, codegen));
+    test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed module past the last --in", "\x05\x00\x00\x00", "zrust-codegen: invalid or duplicate module index 5 (of 2)"));
+    test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed module sent twice", "\x00\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x00", "zrust-codegen: invalid or duplicate module index 0 (of 2)"));
+    test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed stream cut inside an index", "\x01\x00", "zrust-codegen: the standard input ends before module 1 of 2"));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
@@ -310,6 +328,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
     if (target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) {
+        test_step.dependOn(addJitDylibFailureTest(b, false));
+        test_step.dependOn(addJitDylibFailureTest(b, true));
         test_step.dependOn(addJitModeTest(b, "jit_mode.rs", &.{"-Ztls-model=emulated"},
             \\args ["one", "two"]
             \\tls 42 1
@@ -1414,6 +1434,31 @@ fn addZjitObjectCacheTest(b: *std.Build) *std.Build.Step {
     return &run.step;
 }
 
+/// A library the runner cannot load is named with `dlopen`'s own reason. It is loaded on a thread of its own, whose copy
+/// of that reason goes when the thread ends; the runner keeps the text. The library comes first even when an object
+/// cannot be linked either.
+fn addJitDylibFailureTest(b: *std.Build, with_missing_object: bool) *std.Build.Step {
+    const run = std.Build.Step.Run.create(b, if (with_missing_object)
+        "zrust-jit names a library it cannot load before an object it cannot read"
+    else
+        "zrust-jit names a library it cannot load with dlopen's reason");
+    run.addArgs(&.{
+        "sh", "-ec",
+        \\d=$(mktemp -d)
+        \\trap 'rm -r "$d"' EXIT
+        \\{ [ "$2" = no ] || echo "object $d/missing.o"; echo "dylib $d/libzrust-missing.dylib"; } > "$d/manifest"
+        \\"$1" "$d/manifest" 2>&1 | sed "s|$d|DIR|g"
+        ,
+        "sh",
+    });
+    run.addFileArg(b.graph.path(.install_bin, "zrust-jit"));
+    run.addArg(if (with_missing_object) "yes" else "no");
+    run.step.dependOn(b.getInstallStep());
+    run.expectStdOutMatch("zrust-jit: cannot load `DIR/libzrust-missing.dylib`: dlopen(DIR/libzrust-missing.dylib");
+    run.expectExitCode(0);
+    return &run.step;
+}
+
 /// A program of `tests/jit/` built in JIT mode, into several codegen units, and run through the launcher
 /// `zrust-jit-ld` wrote with the arguments `one two`.
 fn addJitModeTest(b: *std.Build, comptime name: []const u8, extra: []const []const u8, stdout: []const u8) *std.Build.Step {
@@ -2024,6 +2069,18 @@ fn addEveryFailureTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Bui
     run.addArgs(&.{ "--in", "missing-1.zrmir", "missing-2.zrmir", "--out", "1.o", "2.o" });
     run.expectStdErrMatch("zrust-codegen: cannot read missing-1.zrmir: FileNotFound");
     run.expectStdErrMatch("zrust-codegen: cannot read missing-2.zrmir: FileNotFound");
+    run.expectExitCode(1);
+    return &run.step;
+}
+
+/// Under `--stdin-indexed` each module names its place in `--in`; one that names no place, or one already sent, or a
+/// stream that ends inside an index, is refused rather than compiled into the wrong output.
+fn addIndexedStreamTest(b: *std.Build, codegen: *std.Build.Step.Compile, name: []const u8, stdin: []const u8, expect: []const u8) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName(name);
+    run.addArgs(&.{ "--stdin-indexed", "--in", "1.zrmir", "2.zrmir", "--out", "1.o", "2.o" });
+    run.setStdIn(.{ .bytes = stdin });
+    run.expectStdErrMatch(expect);
     run.expectExitCode(1);
     return &run.step;
 }

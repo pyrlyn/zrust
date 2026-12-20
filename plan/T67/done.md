@@ -1,0 +1,11 @@
+# T67. Recheck edited library sources without Cargo
+
+[Implementation](https://github.com/pyrlyn/zrust/commit/2548c7c0bb81b79f2fac6f20440839330d2ef182) and [differential](https://github.com/pyrlyn/zrust/commit/7e157bdbcada17d4fd70458e13cc50c64d17d987) on the T66 branch at `d9f8b1ad11f73deca200549c711ee5245b3523aa`.
+
+The optional [direct recheck](../../docs/MIR_RUN.md#rechecking-edits-without-cargo) verifies the previous Cargo command and its inputs before running rustc with a private output directory. The compiler must report the expected file and environment checksums. The runner validates the new graph and imports, checks the project again and publishes the new MIR and index before dispatch. Compiler and validation errors stop execution. A changed dependency goes through Cargo. A subsequent unchanged launch uses the refreshed entries.
+
+No shared package provides the project's checked Cargo invocation or ZRMIR contract. The implementation reuses the argument parser, dependency evidence, private store, ABI loader and existing warm lookup. The tests reuse the executable observers and stock Unicode differential. No new dependencies were added.
+
+All 39 runner tests passed, including restored mtimes, repeated edits, type and borrow errors, input changes during analysis, a mismatched toolchain, missing dependency evidence and corrupt records. The T62 through T67 rust-analyzer checks passed. The full suite passed 1,071 steps and 236 tests. The backend gate passed 32 steps. ZRMIR, ZJIT coverage, backend audit, build, smoke including 12 differential programs, Zig formatting and whitespace checks passed.
+
+The [nine-round report](../../docs/perf/mir-recheck.md) covers 324 launches on three cases. Each table matched stock Rust across all 1,112,064 Unicode scalars. All 18 selected-library edits ran rustc without Cargo. The nine dependency edits went through Cargo. All 54 unchanged T67 repeats spawned no children. Median time to the first answer after a local edit went from 805.7 to 498.9 ms for stdx and from 752.4 to 391.5 ms for the direct parser. The series used one Cargo job per mode. No triple met both CPU idle thresholds. The results cover selected functions on this busy Apple Silicon host.

@@ -30,6 +30,7 @@ Markdown links.
 
 ## Guides
 
+- [Release workflow and binary installation](release.md)
 - [Run checked MIR and promote a hot leaf](MIR_RUN.md)
 - [Prepared Cargo sets](CARGO_SETS.md): `zrust cargo prepare`.
 - [A smaller target directory](SMALL_TARGET.md): Cargo and rustc settings and what each saves.
@@ -60,6 +61,13 @@ Root files, plain Markdown outside the vault's conventions:
 Reports in `docs/perf/`, each with the data it was taken from beside it:
 
 - [Time to checked exit with the MIR runner](perf/mir-run.md)
+- [Run the rust-analyzer whitespace predicate with Cargo, MIR and ZJIT](perf/mir-parser.md)
+- [Call native rust-analyzer dependencies from MIR](perf/mir-native.md)
+- [Reuse a checked native adapter across MIR launches](perf/mir-adapter.md)
+- [Reuse checked MIR without repeating root analysis](perf/mir-cache.md)
+- [Repeat a checked MIR launch without Cargo or rustc](perf/mir-warm.md)
+- [Recheck a library edit with rustc, skipping Cargo](perf/mir-recheck.md)
+- [Rebuild a native dependency and recheck its caller without Cargo](perf/mir-deps.md)
 - [Executables without exported symbols](perf/2026-12-executable-exports.md)
 - [Which crates are compiled incrementally](perf/2026-12-incremental-choice.md)
 - [Rebuilds after an edit: units reused under `-C incremental`](perf/2026-12-incremental-rebuilds.md)
@@ -100,3 +108,4 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T55: what makes a cold start grow with the project](perf/t55/analysis.md)
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
 - [T55.2. Adaptive codegen for small dependents](perf/t55/layout/results.md)
+- [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)

@@ -28,6 +28,7 @@ zig-out/bin/zrust-codegen --version
 ls -l zig-out/lib
 python3 tests/support/docs.py
 python3 scripts/test_difftest.py
+python3 -B -m unittest discover -s scripts -p "test_release_*.py"
 python3 scripts/difftest.py --seed 1 --count 12 --jobs 4
 """
 
@@ -164,6 +165,8 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_layout.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_mir_parser.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_mir_native.py",
 ]
 
 [tasks.bench-lsp]
@@ -203,10 +206,80 @@ run = "python3 scripts/test_mir.py"
 description = "Measure checked exit status in stock, strict and MIR modes"
 run = "python3 scripts/bench_mir.py"
 
+[tasks.test-mir-parser]
+description = "Differentially test every Unicode scalar against rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_parser.py --rounds 0"
+
+[tasks.bench-mir-parser]
+description = "Compare the pinned rust-analyzer predicate in stock Rust, MIR and ZJIT"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_parser.py"
+
+[tasks.test-mir-native]
+description = "Check native calls from MIR against pinned rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_native.py --rounds 0"
+
+[tasks.bench-mir-native]
+description = "Measure native dependency preparation and calls from checked MIR"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_native.py"
+
+[tasks.test-mir-adapter]
+description = "Check reuse and invalidation of native adapters on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_adapter.py --rounds 0"
+
+[tasks.bench-mir-adapter]
+description = "Measure native MIR calls with fresh and cached adapters across dependency edits"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_adapter.py"
+
+[tasks.test-mir-cache]
+description = "Check MIR hits across root and dependency edits on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_cache.py --rounds 0"
+
+[tasks.bench-mir-cache]
+description = "Compare stock Rust, adapter reuse and checked MIR reuse on rust-analyzer"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_cache.py"
+
+[tasks.test-mir-warm]
+description = "Check repeat launches without Cargo on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_warm.py --rounds 0"
+
+[tasks.bench-mir-warm]
+description = "Compare stock Rust, checked MIR reuse and launches without Cargo on rust-analyzer"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_warm.py"
+
+[tasks.test-mir-recheck]
+description = "Check rustc reanalysis without Cargo after rust-analyzer edits (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_recheck.py --rounds 0"
+
+[tasks.bench-mir-recheck]
+description = "Compare stock Rust, warm MIR and direct rustc rechecks on rust-analyzer"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_recheck.py"
+
+[tasks.test-mir-deps]
+description = "Check dependency edits without Cargo on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_deps.py --rounds 0"
+
+[tasks.bench-mir-deps]
+description = "Compare stock Rust and MIR restarts with and without Cargo after editing the parser dependency"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_deps.py"
+
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"
 run = "zig build test-debug-backend test-cargo-jit test-jit-link"
 
 [tasks.run-mir]
-description = "Run a single checked source file with the experimental MIR runner"
+description = "Run a checked source file or Cargo predicate with the experimental MIR runner"
 run = "zig-out/bin/zrust-run-mir"

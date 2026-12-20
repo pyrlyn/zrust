@@ -1,0 +1,9 @@
+# T63. Checked native calls from MIR
+
+[Implementation and refusal tests](https://github.com/pyrlyn/zrust/commit/7840a5f), [differential and benchmark](https://github.com/pyrlyn/zrust/commit/bb3bf1dd67f477d106c641a1f0b3be0d4a2ce110), [runner guide](../../docs/MIR_RUN.md#native-dependencies) and [measurements](../../docs/perf/mir-native.md). This task builds on [T62](https://github.com/pyrlyn/zrust/pull/134) at `c1dd3cd`.
+
+The shared packages had no Rust ABI adapter or Cargo MIR executor. The runner reuses the shim's checked graph, ZRMIR validation, predicate layouts, Cargo messages and file hashing, the object cache's file cloning helper, the JIT linker's Mach-O reader and Darwin's dynamic loader. The differential shares the T62 workspace archive, stock oracle, Cargo timings, CPU sampling and CSV reporting. No dependency or cache policy changed.
+
+The unchanged rust-analyzer `stdx::char_has_case` made 2,221,388 native calls per sweep. A small test caller resumed in MIR after 1,112,064 calls to the real Cargo-built `parser::is_rust_whitespace`. Every table matched stock Rust byte for byte. Binding includes a fresh adapter build and link. The experiment is limited to trusted scalar predicates on Apple Silicon.
+
+`mise run test-mir` passed 17 tests, including stale artifact and incompatible ABI refusals, dependency edits and simultaneous ZJIT promotion. Both real-workspace differentials passed. The benchmark captured eight rounds with 64 launches. The full suite passed 1,071 steps and 236 tests, the separate backend gate passed 32 steps, and smoke, ZRMIR, ZJIT coverage and audit checks passed. Shim nextest passed 18 tests with one skipped. Clippy reported 12 existing warnings. The pinned rustfmt reports baseline differences only in the changed files. The new adapter, Zig formatting and Git whitespace checks passed.
