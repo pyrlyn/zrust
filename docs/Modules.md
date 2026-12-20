@@ -40,6 +40,9 @@ tools and `src/mir/adapter_store.zig` reads and atomically publishes the verifie
 [Checked MIR reuse](MIR_RUN.md#reusing-checked-mir) uses the same store with a separate format.
 `src/mir/checked.zig` handles the Cargo workspace wrapper and publication.
 `src/mir/inputs.zig` checks command arguments, dependency artifacts, rustc checksums and environment inputs.
+For [repeat launches without Cargo](MIR_RUN.md#repeating-a-launch-without-cargo), `src/mir/warm.zig` checks a private
+index against those inputs and both caches. `src/mir/project.zig` verifies workspace discovery, Cargo configuration,
+dependency sources and the supported build scripts.
 
 ## Shim: `libzrust_shim`
 

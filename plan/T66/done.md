@@ -1,0 +1,11 @@
+# T66. Repeat checked MIR execution without Cargo or rustc
+
+[Runner and tests](https://github.com/pyrlyn/zrust/commit/ec4b4b462723ca53adf6520c19bc97556d7bd4ba), [pipelined inputs](https://github.com/pyrlyn/zrust/commit/0b002f6a6dadd59c75e0fdc9167c3559a9b945ae), [harness](https://github.com/pyrlyn/zrust/commit/61b8ef6b2ca8021aedee094819a32bf00382bace) and [measured revision](https://github.com/pyrlyn/zrust/commit/5f43be14c775ae2acdbae789e852cec019449580). This builds on [T65](https://github.com/pyrlyn/zrust/pull/139) at `77e761d58447551b0d4f446140b5a515025026ce`.
+
+The [opt-in runner](../../docs/MIR_RUN.md#repeating-a-launch-without-cargo) checks a private index before starting tools. It requires current installation, configuration, environment, project, dependency and MIR evidence. Native calls require an independent adapter hit and fresh symbol checks. Changed or uncertain inputs return to the Cargo path before dispatch. Omit `--warm` to disable the fast path.
+
+No shared package tracked both private entries and Cargo inputs. The implementation reuses the existing store, command parser, dep-info, file stamps, hashes, graph validation, native loader and Unicode differential. No new dependencies, public formats or shim changes were needed.
+
+All 32 local runner tests passed, including independent executable observers, invalidation, unsafe directories, concurrent writers, late archives and corruption. The T62–T66 rust-analyzer differentials passed. The full suite passed 1,071 steps and 236 tests. The backend gate passed 32 steps. ZRMIR, ZJIT coverage, backend audit, build, smoke, Zig formatting and whitespace checks passed.
+
+All 270 launches matched stock Rust across 1,112,064 Unicode scalars. All 45 repeats skipped Cargo and rustc, including 36 with ABI rebinding. On the prepared runs median time to first answer went from 436.9 to 158.2 ms for stdx, 497.9 to 219.8 ms for the caller of the native parser and 366.5 to 99.1 ms for the direct parser with ZJIT. T66 took longer on 17 of 18 edits. No triple met both idle thresholds. The [report](../../docs/perf/mir-warm.md) gives reproduction commands, raw timings, the one-job limit, CPU load and the earlier interrupted parallel series. These results apply to the tested predicates on Apple Silicon.

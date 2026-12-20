@@ -42,13 +42,13 @@ mise run test-mir-parser -- --source "$RA"
 
 The binary stdout table has 1,112,064 bytes. Each byte is 0 or 1. The first input is U+0000, the last U+10FFFF. The byte at offset 0xD800 corresponds to U+E000 because Rust excludes surrogates. The VM buffers the entire table until all calls return. The `first_result` trace on stderr reports the first completed call before that write. Pass `--no-jit` to keep all local calls interpreted. The [differential test and benchmark](perf/mir-parser.md) use the same [pinned checkout](../scripts/cargo_external.py) and check every byte against a separately linked stock Rust oracle.
 
-[The driver](../src/mir_main.zig) runs the pinned `cargo rustc --lib --offline --locked` on the native target with incremental compilation off. The workspace supplies the edition, dependencies, build script outputs and features. Cargo can execute trusted build scripts and proc macros. It builds dependencies normally in a separate `zrust-mir` directory under `CARGO_TARGET_DIR` (default `target`). Only the selected library gets the dump-only backend, one CGU, `-Zinline-mir=no` and the single-file optimization, assertion, overflow and panic settings. Debug info follows the workspace profile. With `--trace`, Cargo also writes a timing report.
+By default [the driver](../src/mir_main.zig) runs the pinned `cargo rustc --lib --offline --locked` on the native target with incremental compilation off. The workspace supplies the edition, dependencies, build script outputs and features. Cargo can execute trusted build scripts and proc macros. It builds dependencies normally in a separate `zrust-mir` directory under `CARGO_TARGET_DIR` (default `target`). Only the selected library gets the dump-only backend, one CGU, `-Zinline-mir=no` and the single-file optimization, assertion, overflow and panic settings. Debug info follows the workspace profile. With `--trace`, Cargo also writes a timing report.
 
 Rust checks the entire crate. Only the selected graph must meet the VM restrictions. By default the shim looks up the directly public free function by definition path, walks every emitted block including untaken branches and checks each direct callee against local monomorphic instances. It rejects unsafe functions, unsafe blocks in the selected bodies, inlined MIR, indirect and external calls, generics, statics and unsupported terminators. Unrelated items can contain statics and unsafe code. The VM validates every exported function before execution. An invalid signature or unsupported operation produces a diagnostic and no table. The limited [native dependency option](#native-dependencies) permits two explicit sets of callees. LSP execution remains out of scope.
 
 ## Reusing checked MIR
 
-Use `--mir-cache=DIR` for a Cargo library. It works independently of `--adapter-cache`. With a new private directory the first process checks the crate and publishes the selected MIR. The next process can skip **root rustc analysis and export**. Cargo dependency checks, compiler identity queries, MIR decoding, validation, execution and any requested JIT promotion still run. Omit the flag to force a fresh root analysis. Single-file mode always runs rustc.
+Use `--mir-cache=DIR` for a Cargo library. It works independently of `--adapter-cache`. With a new private directory the first process checks the crate and publishes the selected MIR. The next process can skip **root rustc analysis and export**. Cargo dependency checks and compiler identity queries still run unless [a warm launch](#repeating-a-launch-without-cargo) succeeds. MIR decoding, validation, execution and any requested JIT promotion always run. Omit the flag to force a fresh root analysis. Single-file mode always runs rustc.
 
 ```sh
 CACHE=$(mktemp -d)
@@ -68,12 +68,45 @@ On the first run expect `mir_hit=0 mir_stored=1 root_analyses=1` in `frontend_do
 1. The [runner](../src/mir_main.zig) uses the [content-based Cargo settings](#invalidation) and sets itself as the workspace compiler wrapper. It requires control of the wrapper slots. The [wrapper](../src/mir/checked.zig) forwards probes and other workspace crates. Only the library invocation carrying the runner backend can supply the requested graph.
 2. The key covers the [installation identity](../src/mir/adapter_key.zig), requested definition and import mode, actual compiler arguments, working directory, compiler environment and contents of explicit Rust inputs and dependency search paths. The wrapper also checks that the request survived Cargo's environment overrides. JIT threshold and tracing are execution choices.
 3. A miss runs the real compiler. The [input checks](../src/mir/inputs.zig) require a BLAKE3 checksum for every file in the pinned compiler's dep-info, including the crate root. Before publication the wrapper checks the bytes against rustc's observations, rejects files changed during compilation and checks the dependency set again. It retains digests for environment variables read by the crate, distinguishing an unset variable from an empty one. Every lookup repeats the content and environment checks and looks for conflicting module paths such as a newly added `foo/mod.rs` beside `foo.rs`.
-4. On success the parent waits for Cargo, decodes the private stream and validates the target, profile, signatures and reachable bodies. It then atomically stores the input record and shim stream in one `.zmc` file under the same [storage and trust rules](#storage-and-trust) as the adapter. An edit can replace the entry for that invocation. No Cargo messages, answers, VM state, JIT code or process addresses are saved.
-5. A hit goes through the same decoder, graph checks and VM. Native imports still require [fresh Cargo artifact matching and binding](#native-dependencies). A MIR hit cannot authorize a cached library by itself.
+4. On success the parent waits for Cargo, decodes the private stream and validates the target, profile, signatures and reachable bodies. It then atomically stores the input record and shim stream in one `.zmc` file under the same [storage and trust rules](#storage-and-trust) as the adapter. An edit can replace the entry for that invocation. A `.zmc` contains no Cargo messages, answers, VM state, JIT code or process addresses.
+5. A hit goes through the same decoder, graph checks and VM. Native imports still require [artifact matching and binding](#native-dependencies). A MIR hit cannot authorize a cached library by itself.
+
+Cargo can launch the root when metadata is available and some dependency archives are still being written. Before taking the initial fingerprint, the wrapper allows up to one second in total for archives paired with recent metadata to appear. Timing only influences when hashing starts. A change to the search set during analysis still prevents publication, even if the compiler succeeded. The [warm path](#repeating-a-launch-without-cargo) never waits for missing archives on a hit.
 
 A damaged or stale entry triggers a fresh analysis. Unsupported command shapes, response files, procedural macro inputs, unsupported search paths and incomplete dep-info disable reuse. A successful uncached run reports `mir_hit=0 mir_stored=0`. Invalid Rust, failed Cargo commands, a changed request or unsupported MIR stop before execution. Use a trusted local project, compiler and private cache. Keep inputs stable during a launch. Cargo still controls build-script reruns and dependency freshness. The cache cannot repair missing build-script declarations or track arbitrary external state accessed by a custom compiler.
 
 `mir_lookup_ns` includes installation identification, the wrapper's key and the lookup. Both caches share the installation work when enabled together. `mir_store_ns` covers atomic publication after graph validation. The [rust-analyzer measurements](perf/mir-cache.md) separate total startup from the portion spent in the root command.
+
+## Repeating a launch without Cargo
+
+Use `--warm` with `--mir-cache=DIR` in library mode. If the graph imports native functions, also supply `--adapter-cache=DIR`. Start with the [pinned checkout](#cargo-library-mode) and a built runner. These two invocations use the same private directories and separate processes.
+
+```sh
+MIR=$(mktemp -d)
+ABI=$(mktemp -d)
+for i in 1 2; do
+  mise run run-mir -- --warm --trace --no-jit \
+    --manifest-path="$RA/Cargo.toml" --package=stdx --root=stdx::char_has_case \
+    --native=core-char --mir-cache="$MIR" --adapter-cache="$ABI" > "warm-$i.bin"
+done
+cmp warm-1.bin warm-2.bin
+mise run test-mir-warm -- --source "$RA"
+```
+
+The first launch uses Cargo and reports `cargo_runs=1 warm_hit=0`. A successful publication adds `warm_stored=1`. On an unchanged, supported repeat, expect `warm_hit=1 cargo_runs=0 mir_hit=1 root_analyses=0` and, for imports, `cache_hit=1 build_ns=0` at `native_bound`. The runner spawns no compiler, linker or discovery process. It still executes the complete table. Omit `--warm` to let Cargo check the project on every launch while retaining the other caches.
+
+### What the runner checks before dispatch
+
+- After a successful Cargo run, graph validation and any required binding, the [runner](../src/mir_main.zig) can publish a private [index](../src/mir/warm.zig) in the MIR directory. A `.zmw` entry binds the full `.zmc` contents to the wrapper's input record, a filtered Cargo artifact list and the expected adapter key. The three entry types share [storage and trust rules](#storage-and-trust). No answers, loaded addresses or JIT mappings cross the process boundary.
+- Before calling Cargo or querying rustc, the runner checks the request, working directory, manifest, package, root, import, cache paths and a digest of the entire inherited environment. Even unrelated environment changes may cause a miss. It rechecks the [installation](../src/mir/adapter_key.zig) using the recorded probe replies, current files, rustup resolution and settings, pinned Cargo, compiler, sysroot libraries, developer tools and SDK selection.
+- The [project check](../src/mir/project.zig) covers workspace discovery, manifests, the lockfile, Cargo configuration, root and dependency source checksums, environment inputs and Rust artifacts. Keep the target directory and dependency dep-info available. The check can reject an unrelated change, including a new directory or Rust file. An mtime-only touch of an unchanged source between runs is fine.
+- A hit still decodes and validates the graph. For imports, the loader must match the recorded Cargo artifact, reconstruct the expected key from current snapshots, read the checked adapter and repeat its symbol and loader checks. A missing, damaged or stale entry returns control to the ordinary Cargo path **before execution**. That path can reuse an independently verified MIR or adapter. No retry occurs after dispatch starts.
+
+### Limits and trace fields
+
+The fast path accepts a locked workspace rooted at the supplied manifest with local members under that root and inspectable crates.io libraries. The only supported build scripts are the [pinned sources](../src/mir/project.zig) of `libc 0.2.191` and `crossbeam-utils 0.8.21` used here. Other scripts, procedural macros, unsupported Cargo config such as includes or source overrides, and incomplete input evidence prevent publication. Look for `warm_stored=0` on a miss. An unsafe cache directory or invalid program still fails. Use trusted, stable project inputs, installations, compiler wrappers and private storage. Arbitrary external state read by a wrapper is outside the contract.
+
+For `--warm`, `frontend_done` records time through receipt of the MIR envelope. The runner defers reporting the event until it knows whether validation and binding succeeded. On a hit, `warm_lookup_ns` runs through that envelope and `mir_lookup_ns` is zero. On a miss they measure the attempted lookup and ordinary checked path separately. `warm_store_ns` measures index preparation and publication after binding. See [repeat launches on rust-analyzer](perf/mir-warm.md) for separate costs of binding, dispatch and promotion.
 
 ## Native dependencies
 
@@ -146,7 +179,7 @@ Directly walking decoded ZRMIR would avoid a second representation. It would sti
 
 For a library leaf the bridge checks the Rust calling convention, direct scalar layouts, validity ranges and local types of `char` and `bool`. It lowers the same body with a private C entry and verifies ZJIT produced exactly one full-width integer argument and one full-width integer result, without hidden arguments. The VM calls that generated entry as `i64 -> i64`. It validates the Unicode scalar before each native call and the complete returned register before narrowing to 0 or 1. No native Rust function pointer is cast to C.
 
-Trace timestamps are monotonic nanoseconds from inside the runner. `frontend_done` includes any compiler process and, in library mode, Cargo. It reports the nested export duration. `prepared` follows validation and lowering. `first_step` records the first executed assignment or terminator dispatch. `jit_attempt` and `jit_done` bound the synchronous attempt. `steady` follows scratch disposal and marks the same threshold in interpreter-only runs. `native_return` records the first returned native value and input. `result` counts completed calls. Single-file runs report host peak memory in `mir_memory`. Native library runs report runner and child peaks in `result`.
+Trace timestamps are monotonic nanoseconds from inside the runner. `frontend_done` includes any compiler process and any Cargo work. It reports the nested export duration. `prepared` follows validation and lowering. `first_step` records the first executed assignment or terminator dispatch. `jit_attempt` and `jit_done` bound the synchronous attempt. `steady` follows scratch disposal and marks the same threshold in interpreter-only runs. `native_return` records the first returned native value and input. `result` counts completed calls. Single-file runs report host peak memory in `mir_memory`. Library runs report runner and child peaks in `result`.
 
 ## Verification
 

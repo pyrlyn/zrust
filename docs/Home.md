@@ -64,6 +64,7 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [Call native rust-analyzer dependencies from MIR](perf/mir-native.md)
 - [Reuse a checked native adapter across MIR launches](perf/mir-adapter.md)
 - [Reuse checked MIR without repeating root analysis](perf/mir-cache.md)
+- [Repeat a checked MIR launch without Cargo or rustc](perf/mir-warm.md)
 - [Executables without exported symbols](perf/2026-12-executable-exports.md)
 - [Which crates are compiled incrementally](perf/2026-12-incremental-choice.md)
 - [Rebuilds after an edit: units reused under `-C incremental`](perf/2026-12-incremental-rebuilds.md)
