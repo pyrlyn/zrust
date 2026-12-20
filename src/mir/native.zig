@@ -140,9 +140,12 @@ pub const Library = struct {
                 // A failed check must leave even the adapter cache untouched.
                 if (artifact != null and artifact.?.replacement != null) {
                     lib.pending = pending;
-                } else {
-                    try s.write(io, .adapter, key, pending.object, pending.image);
+                } else if (s.write(io, .adapter, key, pending.object, pending.image)) |_| {
                     lib.stats.stored = true;
+                } else |err| {
+                    // The adapter is built and loaded; a cache that cannot take it costs the next launch a rebuild,
+                    // not this one its result.
+                    std.debug.print("zrust-run-mir: adapter cache not updated: {s}\n", .{@errorName(err)});
                 }
                 lib.stats.store_ns = start.durationTo(.now(io, .awake)).toNanoseconds();
             }

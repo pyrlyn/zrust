@@ -27,7 +27,7 @@ class Mir(unittest.TestCase):
         src.write_text(text)
         return src
 
-    def compare(self, src, expected, threshold=1, native=0, refused=False):
+    def compare(self, src, expected, threshold=1, native=0):
         build = self.invoke(RUSTC, *PROFILE, src, "-o", "oracle")
         self.assertEqual(build.returncode, 0, build.stderr)
         stock = self.invoke("./oracle")
@@ -48,10 +48,6 @@ class Mir(unittest.TestCase):
             if extra:
                 self.assertNotIn("jit_attempt", names)
                 self.assertNotIn("native_return", names)
-            elif refused:
-                self.assertEqual(names[3:-1], ["jit_attempt", "jit_done", "steady"])
-                self.assertEqual(data["jit_done"]["ready"], 0)
-                self.assertIn("ExpectedUnaryCInt32", run.stderr)
             elif native:
                 self.assertEqual(names[3:-1], ["jit_attempt", "jit_done", "steady", "native_return"])
                 self.assertEqual(data["jit_attempt"]["entries"], threshold)
@@ -69,8 +65,15 @@ class Mir(unittest.TestCase):
         self.assertEqual(data["native_return"]["arg"], 2**31 - 1)
         self.assertEqual(data["native_return"]["value"], -(2**31))
 
-    def test_one_refusal_keeps_interpreting(self):
-        self.compare(FIXTURES / "refused.rs", 46, refused=True)
+    def test_ineligible_function_is_never_attempted(self):
+        # A Rust-ABI, two-argument function reaches the threshold, but no compilation is tried for it.
+        data = self.compare(FIXTURES / "refused.rs", 46)
+        self.assertNotIn("jit_attempt", data)
+
+    def test_attempt_skips_a_hot_rust_function_for_the_c_leaf(self):
+        run = self.invoke(RUNNER, "--trace", "--threshold=32", FIXTURES / "rust_first.rs")
+        self.assertNotIn("JIT refused", run.stderr)
+        self.compare(FIXTURES / "rust_first.rs", 190, 32, native=18)
 
     def test_runtime_rejects_executable_memory(self):
         # A private copy with hardened runtime and no JIT entitlement exercises
@@ -391,6 +394,41 @@ class Mir(unittest.TestCase):
         self.assertIn(b"safe non-generic Rust fn(char) -> bool", bad.stderr)
         self.assertFalse(bad.stdout or events(bad.stderr.decode()))
         self.assertEqual(log.read_bytes(), before)
+
+    def test_adapter_cache_finds_a_proc_macro_dependency(self):
+        # Cargo reports a proc-macro as a dylib only. The adapter still needs it to compile against the parser.
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == leaf::letter!() }",
+                     leaf="""
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn letter(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "'a'".parse().unwrap() }
+        """)
+        manifest = self.root / "parser/leaf/Cargo.toml"
+        manifest.write_text(manifest.read_text() + "proc-macro = true\n")
+        for hit in (False, True):
+            with self.subTest(hit=hit):
+                run = self.predicate("check", "--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+                bound = dict(events(run.stderr.decode()))["native_bound"]
+                self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
+
+    def test_adapter_cache_publish_failure_keeps_the_result(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
+        flags = ["--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache"]
+        self.assertEqual(self.predicate("check", *flags).returncode, 0)
+        # A non-empty directory where the entry goes: the lookup misses and the atomic replace cannot land.
+        entry, = (self.root / "cache").glob("*.zma")
+        entry.unlink()
+        (entry / "blocker").mkdir(parents=True)
+        run = self.predicate("check", *flags)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+        self.assertIn(b"adapter cache not updated", run.stderr)
+        bound = dict(events(run.stderr.decode()))["native_bound"]
+        self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (0, 0))
 
     def test_adapter_cache_refuses_untracked_native_archive(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }", parser="""

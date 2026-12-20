@@ -21,7 +21,7 @@ const identity = "ZRUST_MIR_IDENTITY";
 // selected compiler process. Do not let one redirect the parent's request.
 fn request(env: *const std.process.Environ.Map) Fingerprint {
     var hash = cache.Hasher.init();
-    for ([_]Bytes{ identity, directory, recheck.flag, "ZRUST_MIR_ROOT", "ZRUST_MIR_NATIVE", "ZRUST_RUN_MIR", "ZRUST_ZRMIR_ONLY", "ZRUST_CODEGEN" }) |name| hash.env(name, env.get(name));
+    for ([_]Bytes{ identity, directory, recheck.flag, "ZRUST_MIR_ROOT", "ZRUST_MIR_NATIVE", "ZRUST_RUN_MIR", "ZRUST_ZRMIR_ONLY", "ZRUST_CODEGEN", "RUSTC" }) |name| hash.env(name, env.get(name));
     return hash.final();
 }
 
@@ -143,6 +143,28 @@ fn runFresh(init: std.process.Init, argv: []const Bytes, ns: i96) !u8 {
     return std.process.replace(init.io, .{ .argv = argv });
 }
 
+// The key covers the bytes of the compiler the parent identified, which it hands Cargo as RUSTC. Without RUSTC (the
+// rustup fallback) Cargo runs a project's `build.rustc` instead, a program whose bytes no key covers.
+fn identifiedCompiler(env: *const std.process.Environ.Map, argv: []const Bytes) bool {
+    const rustc = env.get("RUSTC") orelse return false;
+    return argv.len != 0 and rustc.len != 0 and eql(u8, argv[0], rustc);
+}
+
+test "only the identified compiler may use the checked MIR cache" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    // As the wrapper gets it: the compiler Cargo runs, then its arguments.
+    const argv = [_]Bytes{ "/toolchain/bin/rustc", "--crate-name", "parser" };
+    try std.testing.expect(!identifiedCompiler(&env, &argv));
+    try env.put("RUSTC", "");
+    try std.testing.expect(!identifiedCompiler(&env, &argv));
+    try env.put("RUSTC", "/project/tools/rustc-script");
+    try std.testing.expect(!identifiedCompiler(&env, &argv));
+    try std.testing.expect(!identifiedCompiler(&env, argv[0..0]));
+    try env.put("RUSTC", "/toolchain/bin/rustc");
+    try std.testing.expect(identifiedCompiler(&env, &argv));
+}
+
 fn commandKey(init: std.process.Init, argv: []const Bytes, deps: Fingerprint) !Fingerprint {
     const env = init.environ_map;
     var hash = cache.Hasher.init();
@@ -177,6 +199,7 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
         }
         return std.process.replace(io, .{ .argv = argv });
     }
+    if (!identifiedCompiler(init.environ_map, argv)) return runFresh(init, argv, elapsed(io, start));
     const command = inputs.Command.parse(arena, argv) catch return runFresh(init, argv, elapsed(io, start));
     const deps = command.initialDependencies(arena, io) catch return runFresh(init, argv, elapsed(io, start));
     const key = try commandKey(init, argv, deps);
