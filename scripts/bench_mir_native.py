@@ -6,8 +6,6 @@ import backend_audit
 from bench_mir_parser import CARGO, INPUTS, benchmark, cargo_env, group, measure
 from mir_common import FIXTURES, TARGET, events
 
-UPSTREAM = "unmodified parser"
-OBSERVABLE = "parser extended to call stdx::char_has_case"
 PROBE = "t63-probe"
 KEEP = FIXTURES / "keep.rs"
 CALLS = {
@@ -16,20 +14,28 @@ CALLS = {
 }
 
 
-def prepare(root):
-    # Cargo discovers the probe through the existing crates/* glob in the private git archive.
-    member = root / "crates" / PROBE
+def add_member(root, name, dependency, source):
+    # Cargo discovers test crates through the existing crates/* glob in the private git archive.
+    member = root / "crates" / name
     (member / "src").mkdir(parents=True)
-    (member / "src/lib.rs").write_bytes(KEEP.read_bytes())
+    (member / "src/lib.rs").write_bytes(source)
     (member / "Cargo.toml").write_text(
-        f'[package]\nname = "{PROBE}"\nversion = "0.0.0"\nedition.workspace = true\n'
-        '[dependencies]\nparser = { path = "../parser" }\n')
+        f'[package]\nname = "{name}"\nversion = "0.0.0"\nedition.workspace = true\n'
+        f'[dependencies]\n{dependency} = {{ path = "../{dependency}" }}\n')
+
+
+def prepare(root, *, shared=False):
+    add_member(root, PROBE, "parser", KEEP.read_bytes())
     lock = root / "Cargo.lock"
     before = tomllib.loads(lock.read_text())
     subprocess.run([CARGO, "tree", "--offline", "--target=" + TARGET, "-p", PROBE], cwd=root,
                    env=cargo_env(), check=True, stdout=subprocess.DEVNULL)
     after = tomllib.loads(lock.read_text())
     after["package"].remove(dict(name=PROBE, version="0.0.0", dependencies=["parser"]))
+    if shared:
+        after["package"].remove(dict(name="bridge", version="0.0.0", dependencies=["stdx"]))
+        parser, = [p for p in after["package"] if p["name"] == "parser"]
+        parser["dependencies"].remove("bridge")
     if after != before:
         raise RuntimeError("adding the test caller changed the pinned dependency graph")
 
@@ -67,7 +73,7 @@ def sample(root, target, mode, scenario, index, package, *, extra=(), edited=Fal
     flags = ["--no-jit", f"--root={path}", f"--native={native}", *extra]
     row, answers, log = measure(root, target, mode, scenario, index, package, flags, transitive=transitive)
     # The pinned stdx predicate excludes another 4,766 cased scalars in this fixture.
-    extra_cased = 4_766 if transitive == OBSERVABLE else 0
+    extra_cased = 4_766 if transitive and not transitive.upstream else 0
     if package == PROBE and row["positives"] != INPUTS - 11 - extra_cased - int(edited):
         raise RuntimeError("unexpected number of scalars accepted by the probe")
     if mode != "stock":
