@@ -49,42 +49,49 @@ def metrics(package, log):
             result["inputs"] != INPUTS or result["status"] or result["native_calls"]):
         raise RuntimeError(f"unexpected native calls\n{log}")
     counts = {k: result[k] for k in ("dependency_calls", "parser_calls", "lower_calls", "upper_calls", "native_calls")}
-    return dict(frontend_done_ns=e["frontend_done"]["ns"], export_ns=e["frontend_done"]["export_ns"],
-                decode_ns=e["prepared"]["ns"] - e["frontend_done"]["ns"], bind_ns=bound["bind_ns"],
-                first_step_ns=e["first_step"]["ns"], vm_first_result_ns=first["ns"],
-                remaining_ns=result["ns"] - first["ns"], runner_rss=result["runner_rss"],
-                children_rss=result["children_rss"], **counts)
+    row = dict(frontend_done_ns=e["frontend_done"]["ns"], export_ns=e["frontend_done"]["export_ns"],
+               decode_ns=e["prepared"]["ns"] - e["frontend_done"]["ns"], bind_ns=bound["bind_ns"],
+               first_step_ns=e["first_step"]["ns"], vm_first_result_ns=first["ns"],
+               remaining_ns=result["ns"] - first["ns"], runner_rss=result["runner_rss"],
+               children_rss=result["children_rss"], **counts)
+    if "cache_hit" in bound:
+        row.update(adapter_build_ns=bound["build_ns"], cache_hit=bound["cache_hit"], cache_stored=bound["cache_stored"],
+                   cache_lookup_ns=bound["cache_lookup_ns"], cache_store_ns=bound["cache_store_ns"])
+    return row
 
 
-def sample(root, target, mode, scenario, index, package):
+def sample(root, target, mode, scenario, index, package, *, extra=(), edited=False):
     path, native = CALLS[package]
-    flags = ["--no-jit", f"--root={path}", f"--native={native}"]
+    flags = ["--no-jit", f"--root={path}", f"--native={native}", *extra]
     row, answers, log = measure(root, target, mode, scenario, index, package, flags)
-    if package == PROBE and row["positives"] != INPUTS - 11:
+    if package == PROBE and row["positives"] != INPUTS - 11 - int(edited):
         raise RuntimeError("unexpected number of non-whitespace scalars")
-    if mode == "native":
+    if mode != "stock":
         row.update(metrics(package, log))
     return row, answers
 
 
-def pair(root, scratch, scenario, index, idle_wait, package):
-    rows = group(root, scratch, scenario, index, idle_wait, package, ["stock", "native"], sample)
-    native, = [r for r in rows if r["mode"] == "native"]
+def compare(root, scratch, scenario, index, idle_wait, package, modes=("stock", "native"), run=sample):
+    rows = group(root, scratch, scenario, index, idle_wait, package, modes, run)
     if package == PROBE:
         expected = (INPUTS, 0, 0)
     else:
         # Independently count when || must skip the second call, outside both measured commands.
         lower = int(subprocess.check_output([scratch / "stock/oracle", "--lower-count"]))
-        native["stock_lowercase"] = lower
         expected = (0, INPUTS, INPUTS - lower)
-    got = tuple(native[key] for key in ("parser_calls", "lower_calls", "upper_calls"))
-    if got != expected or native["dependency_calls"] != sum(expected):
-        raise RuntimeError(f"expected native counts {expected}, got {native}")
+    for row in rows:
+        if row["mode"] == "stock":
+            continue
+        if package != PROBE:
+            row["stock_lowercase"] = lower
+        got = tuple(row[key] for key in ("parser_calls", "lower_calls", "upper_calls"))
+        if got != expected or row["dependency_calls"] != sum(expected):
+            raise RuntimeError(f"expected native counts {expected}, got {row}")
     return rows
 
 
 def main():
-    benchmark(__doc__, 8, list(CALLS), pair, prepare=prepare, fixtures=(KEEP,), native=CALLS)
+    benchmark(__doc__, 8, list(CALLS), compare, prepare=prepare, fixtures=(KEEP,), native=CALLS)
 
 
 if __name__ == "__main__":

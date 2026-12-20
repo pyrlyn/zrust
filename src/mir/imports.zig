@@ -24,6 +24,7 @@ pub const Bindings = struct {
     source: ?Source = null,
     messages: []const u8,
     rustc: []const []const u8,
+    cache: ?native.Cache,
 
     pub fn slot(b: *const Bindings, symbol: usize) ?native.Slot {
         for (b.symbols, 0..) |id, i| if (id != null and id.? == symbol) return @fromBackingInt(@intCast(i));
@@ -56,6 +57,10 @@ pub const Bindings = struct {
                 if (mode != .parser or hex.len == 0) return error.InvalidNativeImport;
                 const hash = fields.next() orelse return error.InvalidNativeImport;
                 if (hash.len != 64) return error.InvalidNativeImport;
+                const native_link = fields.next() orelse return error.InvalidNativeImport;
+                if (eql(u8, native_link, "1")) {
+                    if (b.cache != null) return error.UntrackedNativeLink;
+                } else if (!eql(u8, native_link, "0")) return error.InvalidNativeImport;
                 var source: Source = .{ .path = try std.fmt.hexToBytes(try arena.alloc(u8, hex.len / 2), hex), .hash = undefined };
                 _ = try std.fmt.hexToBytes(&source.hash, hash);
                 b.source = source;
@@ -75,7 +80,7 @@ pub const Bindings = struct {
             try b.parserArtifact(arena, io, source, m.symbols[b.symbols[0].?].name)
         else
             null;
-        return native.Library.open(arena, io, b.rustc, artifact, diag);
+        return native.Library.open(arena, io, b.rustc, artifact, b.cache, diag);
     }
 
     // With pipelining rustc can see only metadata while the upstream rlib
@@ -88,10 +93,19 @@ pub const Bindings = struct {
         if (!metadata and !std.mem.endsWith(u8, path, ".rlib")) return error.InvalidNativeArtifact;
         var selected: ?native.Artifact = null;
         var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var inputs: std.ArrayList([]const u8) = .empty;
         var lines = std.mem.tokenizeScalar(u8, b.messages, '\n');
         while (lines.next()) |line| {
             if (line[0] != '{') continue;
             const msg = try std.json.parseFromSliceLeaky(Message, arena, line, .{ .ignore_unknown_fields = true });
+            if (b.cache != null and eql(u8, msg.reason, "build-script-executed")) {
+                // Cargo does not report the bytes behind arbitrary native link directives.
+                const link = try std.json.parseFromSliceLeaky(struct {
+                    linked_libs: []const []const u8,
+                    linked_paths: []const []const u8,
+                }, arena, line, .{ .ignore_unknown_fields = true });
+                if (link.linked_libs.len != 0 or link.linked_paths.len != 0) return error.UntrackedNativeLink;
+            }
             if (!eql(u8, msg.reason, "compiler-artifact")) continue;
             var rlib: ?[]const u8 = null;
             var rmeta: ?[]const u8 = null;
@@ -105,11 +119,22 @@ pub const Bindings = struct {
                     rmeta = file;
                 }
             }
+            if (rlib == null and b.cache != null and isProcMacro(msg.target.kind)) {
+                // Cargo reports a proc-macro as a dylib alone. The adapter compiles against a snapshot of the inputs,
+                // so a parser that expands one must find it there.
+                for (msg.filenames) |file| {
+                    if (std.mem.endsWith(u8, file, ".dylib") or std.mem.endsWith(u8, file, ".so")) try inputs.append(arena, file);
+                }
+            }
+            const archive = rlib orelse continue;
+            if (b.cache != null) {
+                try inputs.append(arena, archive);
+                if (rmeta) |meta| try inputs.append(arena, meta);
+            }
             if (!eql(u8, msg.target.name, "parser") or msg.package_id.len == 0 or msg.executable != null) continue;
             for (msg.target.kind) |kind| {
                 if (eql(u8, kind, "lib") or eql(u8, kind, "rlib")) break;
             } else continue;
-            const archive = rlib orelse continue;
             const seen = if (metadata) rmeta orelse continue else archive;
             if (!eql(u8, path, try cwd.realPathFileAlloc(io, seen, arena))) continue;
             if (selected != null) return error.AmbiguousNativeArtifact;
@@ -117,6 +142,14 @@ pub const Bindings = struct {
         }
         var artifact = selected orelse return error.MissingNativeArtifact;
         artifact.dirs = dirs.keys();
+        artifact.inputs = inputs.items;
         return artifact;
     }
 };
+
+fn isProcMacro(kinds: []const []const u8) bool {
+    for (kinds) |kind| {
+        if (std.mem.eql(u8, kind, "proc-macro")) return true;
+    }
+    return false;
+}

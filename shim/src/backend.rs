@@ -215,7 +215,9 @@ impl CodegenBackend for ZrustBackend {
                                     ))
                                 });
                             let name = encode::hex(path.as_os_str().as_encoded_bytes());
-                            format!("{name} {}", encode::hex(hash.hash_bytes()))
+                            let native_link = has_untracked_native_link(tcx);
+                            let digest = encode::hex(hash.hash_bytes());
+                            format!("{name} {digest} {}", u8::from(native_link))
                         }
                         None => "-".to_owned(),
                     };
@@ -627,6 +629,27 @@ fn remove_stale_objects(sess: &Session, outputs: &OutputFilenames, crate_name: &
             sess.dcx().warn(format!("zrust: cannot look for object files of earlier compilations in {}: {error}", directory.display()));
         }
     }
+}
+
+// A #[link] declaration can bypass Cargo's build-script messages. Only the
+// sysroot and the Darwin SDK libraries named by libc are covered separately.
+fn has_untracked_native_link(tcx: TyCtxt<'_>) -> bool {
+    tcx.crates(()).iter().any(|&cnum| {
+        let libs = tcx.native_libraries(cnum);
+        if libs.is_empty()
+            || tcx
+                .used_crate_source(cnum)
+                .paths()
+                .all(|path| path.starts_with(tcx.sess.opts.sysroot.path()))
+        {
+            return false;
+        }
+        libs.iter().any(|lib| {
+            lib.kind != rustc_structures::NativeLibKind::Unspecified
+                || lib.verbatim.is_some()
+                || !matches!(lib.name.as_str(), "c" | "m" | "iconv" | "System")
+        })
+    })
 }
 
 fn dump_only() -> Box<dyn Any> {

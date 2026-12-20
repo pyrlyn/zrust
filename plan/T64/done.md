@@ -1,0 +1,9 @@
+# T64. Verified adapter reuse across MIR launches
+
+[Implementation and tests](https://github.com/pyrlyn/zrust/commit/653facc), [rust-analyzer sweep](https://github.com/pyrlyn/zrust/commit/ba1c4e7a3bbcb50d04bb55ccd28790800934852c), [runner guide](../../docs/MIR_RUN.md#reusing-a-native-adapter) and [timings](../../docs/perf/mir-adapter.md). This task builds on [T63](https://github.com/pyrlyn/zrust/pull/135) at `4e21b4f`.
+
+No shared package handled verified Rust adapter images. This change reuses the project's framed frontend keys, object cache stamps and clone helper, Cargo file hashing and messages, Mach-O parsers, T63 validation, stock oracle, pinned archive and timing harness. Zig's atomic file replacement publishes both payloads as a unit. The object cache alone does not retain a linked image with its reference evidence. No new dependencies or changes to the normal cache policies were needed.
+
+`--adapter-cache` preserves fresh frontend analysis and ABI validation. A separate compiler observer confirms that hits skip adapter compilation. Tests exercise parallel publication, corruption, a preserved-mtime dependency edit, a transitive edit, an unchanged dependency after a caller edit, compiler replacement and refusal of untracked native links. All 162 measured launches agreed with the stock oracle, including the single-scalar change in the real parser. Nine rounds produced 27 verified hits and 27 publications.
+
+The 20 MIR tests and all three real-workspace differentials passed. The full suite passed 1,071 steps and 236 tests. Smoke, the 32-step backend gate, ZRMIR, ZJIT coverage and backend audit passed. Shim nextest passed 18 tests with one skipped. Clippy reported 12 existing warnings. The pinned rustfmt suggests the same edits to the changed shim file as on the base. Zig formatting and Git whitespace checks passed.

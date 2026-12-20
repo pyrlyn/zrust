@@ -125,11 +125,14 @@ def measure(root, target, mode, scenario, index, package, flags):
     # Cargo can start the root as soon as its dependencies' metadata is available.
     data = units((target / "cargo-timings/cargo-timing.html").read_text())
     unit, = [u for u in data if u["name"] == package]
-    if (scenario == "cold") != (len(data) > 1):
+    dependencies = [u for u in data if u is not unit]
+    if scenario == "edit":
+        if [u["name"] for u in dependencies] != ["parser"]:
+            raise RuntimeError(f"expected only parser to rebuild before {package}: {data}")
+    elif (scenario == "cold") != bool(dependencies):
         raise RuntimeError(f"unexpected Cargo units for {scenario}: {data}")
     # Bracket dependency work independently of Cargo's setup and any overlap
     # with the root unit. Parallel units share the same wall clock.
-    dependencies = [u for u in data if u is not unit]
     if dependencies:
         first = min(unit["start"] for unit in dependencies)
         last = max(unit["start"] + unit["duration"] for unit in dependencies)
@@ -160,7 +163,7 @@ def sample(root, target, mode, scenario, index, package):
 
 def group(root, scratch, scenario, index, idle_wait, package, modes=MODES, run=sample):
     # Force another frontend run in the private git archive without changing any source bytes.
-    if scenario == "prepared":
+    if scenario != "cold":
         (root / f"crates/{package}/src/lib.rs").touch()
     # Wait only before a complete group. Keep every measured group, including busy ones.
     pre = None
@@ -183,10 +186,11 @@ def group(root, scratch, scenario, index, idle_wait, package, modes=MODES, run=s
     return [dict(row, pre_idle=pre, idle=during, accepted=1) for row in batch]
 
 
-def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), **settings):
+def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), scenarios=None, **settings):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--source", required=True, type=Path, help="clean pinned rust-analyzer checkout")
-    parser.add_argument("--rounds", type=int, default=rounds, help=f"cold and prepared groups (default {rounds} each)")
+    parser.add_argument("--rounds", type=int, default=rounds,
+                        help=f"measurement rounds (default {rounds}, 0 for a correctness pass)")
     parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}%% CPU idle per group")
     parser.add_argument("--out", help="new directory for raw data, summary and host details, under an existing parent only you can write to")
     args = parser.parse_args()
@@ -210,6 +214,7 @@ def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), 
                             (RUNNER, BIN.parent / "lib/libzrust_shim.dylib", ROOT / "build.zig.zon", ORACLE, *fixtures)})
         (args.out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
     rows = []
+    default_cases = ("cold", "prepared") if args.rounds else ("cold",)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "rust-analyzer"
         cargo_external.create(root, args.source)
@@ -218,7 +223,7 @@ def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), 
         for index in range(max(1, args.rounds)):
             with tempfile.TemporaryDirectory(dir=tmp) as scratch:
                 for package in order(packages, index):
-                    cases = ("cold", "prepared") if args.rounds else ("cold",)
+                    cases = scenarios(root, package) if scenarios else default_cases
                     for case in cases:
                         rows.extend(run(root, Path(scratch) / package, case, index, args.idle_wait, package))
                 if args.out:

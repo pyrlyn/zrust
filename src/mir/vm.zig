@@ -147,8 +147,16 @@ pub fn execute(arena: std.mem.Allocator, module: *const zrmir.schema.Module, ent
         if (bindings) |b| {
             const start = std.Io.Timestamp.now(options.io, .awake);
             vm.library = try b.open(arena, options.io, module, diag);
-            options.event("native_bound", " imports={d} bind_ns={d}", .{
-                b.count(), start.durationTo(.now(options.io, .awake)).toNanoseconds(),
+            const stats = vm.library.?.stats;
+            options.event("native_bound", " imports={d} bind_ns={d} cache_hit={d} cache_stored={d}" ++
+                " cache_lookup_ns={d} cache_store_ns={d} build_ns={d}", .{
+                b.count(),
+                start.durationTo(.now(options.io, .awake)).toNanoseconds(),
+                @intFromBool(stats.hit),
+                @intFromBool(stats.stored),
+                stats.lookup_ns,
+                stats.store_ns,
+                stats.build_ns,
             });
         }
         // Publish a complete table only after every scalar returned a valid bool.
