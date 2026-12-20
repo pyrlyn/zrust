@@ -221,26 +221,58 @@ pub fn current(init: std.process.Init, manifest: Bytes, started: ?i96) !bool {
 }
 
 pub fn currentAt(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: Bytes) !bool {
+    return try observe(init, manifest, started, cwd, false) != null;
+}
+
+// Only a previously observed Rust source inside this workspace can take
+// the edit path. All other entries must match, including absent env vars.
+// Return the exact input set that the new compiler must report.
+pub fn observe(init: std.process.Init, manifest: Bytes, started: ?i96, cwd: Bytes, allow_edit: bool) !?Bytes {
+    const arena = init.arena.allocator();
+    var edited: ?[]u8 = null;
     var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
     var sources: usize = 0;
     while (lines.next()) |line| {
-        if (line.len < 67 or line[65] != ' ') return false;
+        if (line.len < 67 or line[65] != ' ') return null;
         const name = line[66..];
+        var source: ?Bytes = null;
         const digest = switch (line[0]) {
             'e' => envHash(name, init.environ_map.get(name)),
             's' => blk: {
                 const file = if (cwd.len == 0 or Path.isAbsolute(name)) name else try Path.join(init.arena.allocator(), &.{ cwd, name });
-                if (try ambiguous(init.arena.allocator(), init.io, file)) return false;
+                if (try ambiguous(init.arena.allocator(), init.io, file)) return null;
                 // rustc can reread an include_bytes! input to produce its
                 // checksum after expansion. Never publish across such an edit.
-                const stamp = Stamp.of(init.io, file) orelse return false;
-                if (started) |ns| if (stamp.ctime_ns >= ns) return false;
+                const stamp = Stamp.of(init.io, file) orelse return null;
+                if (started) |ns| if (stamp.ctime_ns >= ns) return null;
+                source = file;
                 sources += 1;
                 break :blk try hashFile(init.io, Dir.cwd(), file);
             },
-            else => return false,
+            else => return null,
         };
-        if (!eql(u8, line[1..65], &std.fmt.bytesToHex(digest, .lower))) return false;
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        if (eql(u8, line[1..65], &hex)) continue;
+        if (!allow_edit or !ends(u8, name, ".rs")) return null;
+        const path = try Dir.cwd().realPathFileAlloc(init.io, source orelse return null, arena);
+        if (!starts(u8, path, cwd) or path.len <= cwd.len or path[cwd.len] != '/') return null;
+        if (edited == null) edited = try arena.dupe(u8, manifest);
+        const offset = @intFromPtr(line.ptr) - @intFromPtr(manifest.ptr) + 1;
+        edited.?[offset..][0..64].* = hex;
     }
-    return sources != 0;
+    if (sources == 0) return null;
+    return edited orelse manifest;
+}
+
+// The order of checksum lines is not part of rustc's contract.
+pub fn sameInputs(arena: std.mem.Allocator, expected: Bytes, actual: Bytes) !bool {
+    if (expected.len != actual.len) return false;
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    var before = std.mem.tokenizeScalar(u8, expected, '\n');
+    while (before.next()) |line| {
+        if ((try set.getOrPut(arena, line)).found_existing) return false;
+    }
+    var after = std.mem.tokenizeScalar(u8, actual, '\n');
+    while (after.next()) |line| if (!set.remove(line)) return false;
+    return set.count() == 0;
 }
