@@ -25,10 +25,11 @@ pub fn build(b: *std.Build) void {
     ) orelse "llvm-config";
 
     const options = b.addOptions();
-    options.addOption([]const u8, "version", version);
+    const release_version = b.option([]const u8, "release-version", "Version embedded in a distribution build");
+    options.addOption([]const u8, "version", release_version orelse version);
     const rust_toolchain = rustToolchain(b);
     options.addOption([]const u8, "rust_toolchain", rust_toolchain);
-    options.addOption([]const u8, "rustc_path", pinnedRustc(b, rust_toolchain));
+    options.addOption([]const u8, "rustc_path", if (release_version != null) "" else pinnedRustc(b, rust_toolchain));
 
     const zrust = b.addExecutable(.{
         .name = "zrust",

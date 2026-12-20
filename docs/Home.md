@@ -30,6 +30,7 @@ Markdown links.
 
 ## Guides
 
+- [Release workflow and binary installation](release.md)
 - [Run checked MIR and promote a hot leaf](MIR_RUN.md)
 - [Prepared Cargo sets](CARGO_SETS.md): `zrust cargo prepare`.
 - [A smaller target directory](SMALL_TARGET.md): Cargo and rustc settings and what each saves.
