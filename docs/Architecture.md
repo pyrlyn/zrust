@@ -48,7 +48,8 @@ flowchart TD
    the split into codegen units.
 3. **Shim.** `codegen_crate` in `shim/src/backend.rs` encodes each codegen unit (`shim/src/encode.rs`) as a ZRMIR
    module. In a build the modules go to one `zrust-codegen` process per crate as a binary stream on its standard
-   input (`--stdin`), with `--threads` taken from rustc's jobserver. Units that rustc's incremental data shows as
+   input (`--stdin`, or `--stdin-indexed` with each unit's position when a parallel frontend encodes them out of order),
+   with `--threads` taken from rustc's jobserver. Units that rustc's incremental data shows as
    unchanged are neither encoded nor compiled again.
 4. **Code generator.** `zrust-codegen` reads each module (`src/zrmir/`), looks it up in the object cache if
    `ZRUST_OBJECT_CACHE` is set (`src/object_cache.zig`), and otherwise compiles it. `src/codegen/compile.zig` picks
