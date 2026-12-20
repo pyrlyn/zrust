@@ -404,15 +404,20 @@ class Mir(unittest.TestCase):
                 bound = dict(events(run.stderr.decode()))["native_bound"]
                 self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
 
+    @staticmethod
+    def block_adapter_store(directory):
+        # A non-empty directory forces both a cache miss and a failed atomic replace.
+        entry, = directory.glob("*.zma")
+        entry.unlink()
+        (entry / "blocker").mkdir(parents=True)
+        return entry
+
     def test_adapter_cache_publish_failure_keeps_the_result(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
         flags = ["--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache"]
         self.assertEqual(self.predicate("check", *flags).returncode, 0)
-        # A non-empty directory where the entry goes: the lookup misses and the atomic replace cannot land.
-        entry, = (self.root / "cache").glob("*.zma")
-        entry.unlink()
-        (entry / "blocker").mkdir(parents=True)
+        self.block_adapter_store(self.root / "cache")
         run = self.predicate("check", *flags)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
@@ -577,11 +582,11 @@ class Mir(unittest.TestCase):
         lib.write_text("pub fn check(c: char) -> bool { c as u32 == 4 }")
         reject(b"UnsupportedLocalType")
 
-    def transitive_library(self):
+    def transitive_library(self, adapters="adapters"):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      "pub fn is_rust_whitespace(c: char) -> bool { leaf::accept(c) }",
                      "pub fn accept(c: char) -> bool { c == 'x' }")
-        return ["--native=parser::is_rust_whitespace", "--adapter-cache=adapters"]
+        return ["--native=parser::is_rust_whitespace", f"--adapter-cache={adapters}"]
 
     def test_mir_cache_rechecks_transitive_dependencies(self):
         flags = self.transitive_library()
@@ -670,10 +675,10 @@ class Mir(unittest.TestCase):
                 self.assertEqual(trace["native_bound"]["cache_hit"], 1)
                 self.assertEqual(trace["native_bound"]["build_ns"], 0)
 
-    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check"):
+    def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check", warm_cacheable=True):
         log.write_text("")
         trace = self.checked_mir(letters, hit or mir_hit, "--warm", *flags, root=root)
-        self.check_warm_path(trace, hit)
+        self.check_warm_path(trace, hit, cacheable=warm_cacheable)
         tools = log.read_text()
         if hit:
             self.assertEqual(tools, "")
@@ -716,6 +721,32 @@ class Mir(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn(b"E0506", run.stderr)
         self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_warm_skips_index_when_adapter_publication_fails(self):
+        log = self.observe_tools()
+        # Keep the blocker outside the project so workspace discovery cannot cause the miss.
+        adapters = log.parent / "adapters"
+        flags = self.transitive_library(adapters)
+        self.warm_launch(log, "x", False, *flags)
+        index, = (self.root / "mir").glob("*.zmw")
+        original = index.stat()
+        blocked = self.block_adapter_store(adapters)
+
+        for existing in (True, False):
+            trace = self.warm_launch(log, "x", False, *flags, mir_hit=True, warm_cacheable=False)
+            bound = trace["native_bound"]
+            self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (0, 0))
+            self.assertGreater(bound["build_ns"], 0)
+            if existing:
+                self.assertTrue(os.path.samestat(original, index.stat()))
+                index.unlink()
+            else:
+                self.assertFalse(list(index.parent.glob("*.zmw")))
+
+        shutil.rmtree(blocked)
+        recovered = self.warm_launch(log, "x", False, *flags, mir_hit=True)
+        self.assertEqual(recovered["native_bound"]["cache_stored"], 1)
+        self.warm_launch(log, "x", True, *flags)
 
     def test_warm_rechecks_native_inputs_and_all_three_entries(self):
         flags = self.transitive_library()

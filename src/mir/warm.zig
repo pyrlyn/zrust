@@ -7,6 +7,7 @@ const inputs = @import("inputs.zig");
 const project = @import("project.zig");
 const keying = @import("adapter_key.zig");
 const Store = @import("adapter_store.zig").Store;
+const Library = @import("native.zig").Library;
 const Fingerprint = cache.Fingerprint;
 const Bytes = []const u8;
 const Dir = std.Io.Dir;
@@ -104,9 +105,15 @@ pub const Attempt = struct {
         return .{ .installation = installation, .payload = payload, .messages = try std.mem.concat(arena, u8, &.{ messages, payload }), .adapter = record.adapter };
     }
 
-    pub fn publish(self: *Attempt, session: *const checked.Session, messages: Bytes, adapter: ?Fingerprint) !void {
+    pub fn publish(self: *Attempt, session: *const checked.Session, messages: Bytes, library: ?Library) !void {
         self.mir_hit = session.hit;
         self.mir_stored = session.manifest.len != 0;
+        // A freshly loaded adapter can run even when its cache write failed.
+        // Only a reusable adapter can back an index for the next process.
+        const adapter = if (library) |lib| blk: {
+            if (!lib.stats.hit and !lib.stats.stored) return;
+            break :blk lib.stats.key orelse return;
+        } else null;
         const evidence = session.evidence orelse return;
         const init = self.init;
         const arena = init.arena.allocator();
