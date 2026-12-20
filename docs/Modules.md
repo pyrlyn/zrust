@@ -43,6 +43,8 @@ tools and `src/mir/adapter_store.zig` reads and atomically publishes the verifie
 For [repeat launches without Cargo](MIR_RUN.md#repeating-a-launch-without-cargo), `src/mir/warm.zig` checks a private
 index against those inputs and both caches. `src/mir/project.zig` verifies workspace discovery, Cargo configuration,
 dependency sources and the supported build scripts.
+For [source edits](MIR_RUN.md#rechecking-edits-without-cargo), `src/mir/recheck.zig` validates the recorded command,
+runs the pinned compiler in private output storage and checks the new dep-info against the expected inputs.
 
 ## Shim: `libzrust_shim`
 

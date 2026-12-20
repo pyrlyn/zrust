@@ -108,6 +108,35 @@ The fast path accepts a locked workspace rooted at the supplied manifest with lo
 
 For `--warm`, `frontend_done` records time through receipt of the MIR envelope. The runner defers reporting the event until it knows whether validation and binding succeeded. On a hit, `warm_lookup_ns` runs through that envelope and `mir_lookup_ns` is zero. On a miss they measure the attempted lookup and ordinary checked path separately. `warm_store_ns` measures index preparation and publication after binding. See [repeat launches on rust-analyzer](perf/mir-warm.md) for separate costs of binding, dispatch and promotion.
 
+## Rechecking edits without Cargo
+
+Add `--recheck` to `--warm` on **both** the initial launch and the restart. This library-only option uses a separate cache key. It can skip Cargo when an existing Rust source of the selected library changes. It always sends the changed crate through rustc, including type and borrow checking. The runner does not try to classify Rust syntax or prove that only the body changed.
+
+```sh
+MIR=$(mktemp -d)
+mise run run-mir -- --warm --recheck --mir-cache="$MIR" --trace \
+  --manifest-path="$RA/Cargo.toml" --package=parser \
+  --root=parser::is_rust_whitespace --threshold=32 > answers.bin
+mise run test-mir-recheck -- --source "$RA"
+```
+
+After editing the local leaf, repeat only the `mise run run-mir` command with the same environment and cache. The test automates the sequence on a private copy of the pinned checkout. For a graph with imports, keep the same `--native` and `--adapter-cache` options on every invocation. Omit `--recheck` to have Cargo handle all edits.
+
+| Launch | `cargo_runs` | `root_analyses` | `rechecked` | `warm_hit` |
+| --- | ---: | ---: | ---: | ---: |
+| First run with empty caches | 1 | 1 | 0 | 0 |
+| Unchanged repeat | 0 | 0 | 0 | 1 |
+| Supported source edit | 0 | 1 | 1 | 0 |
+| Change to a used dependency that requires fresh MIR | 1 | 1 | 0 | 0 |
+
+- The [wrapper](../src/mir/checked.zig) records the eligible library command, its working directory and an environment digest in the private index. Keep this directory private even for pure MIR. Commands include local paths and feature names. Custom cfg values or nonempty rustflags can disable direct rechecks.
+- The [input check](../src/mir/inputs.zig) allows changed checksums only for previously recorded `.rs` files inside the workspace. The [warm checks](#what-the-runner-checks-before-dispatch) still cover dependencies, configuration, the pinned sysroot, workspace layout and private entries. Missing evidence or a mismatch here sends the request to Cargo.
+- The [direct invocation](../src/mir/recheck.zig) uses the current verified compiler and checks the saved flags, backend, disabled linker, externs and search paths. It uses a fresh private output directory, drops Cargo's JSON presentation flags and removes the directory on exit. The compiler environment must match after accounting for Cargo metadata, shell bookkeeping and rustup's pinned toolchain and library paths. The compiler must report **exactly** the expected input names and hashes, including environment reads.
+- Once this rustc invocation starts, errors stop the launch. A type error, a new input such as an additional `env!` read, unsupported MIR, an incompatible import or a concurrent edit cannot fall back to an old answer. On `ChangedInputs`, use a fresh private MIR directory to seed a new index, or omit `--recheck` to have Cargo check the new input set.
+- The runner validates the new reachable graph, binds any imports using only the expected adapter, then rechecks the installation, project and input evidence before execution. The [publisher](../src/mir/warm.zig) atomically replaces each file. A mixed pair of MIR and index generations misses because the index binds the complete MIR entry. An unchanged restart uses the refreshed entry. ZJIT promotion starts over in every process.
+
+On a direct run, `warm_lookup_ns` measures the initial checks. `recheck_ns` includes isolated output setup, rustc, dep-info validation and cleanup. `export_ns` is inside that interval. `warm_store_ns` includes the final checks and index update, excluding the MIR write reported as `mir_store_ns`. See the [edit measurements](perf/mir-recheck.md) for a comparison with Cargo and with ordinary warm launches.
+
 ## Native dependencies
 
 Two opt-in contracts let the interpreter call native code in library mode. The caller stays in MIR. Omit `--native` to refuse external calls. `--no-jit` disables promotion of local leaves and leaves explicitly requested dependencies enabled. Neither option changes regular Cargo or strict ZJIT builds.
