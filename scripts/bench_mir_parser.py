@@ -75,8 +75,10 @@ def stock_link(root, env, target, package):
 
 def cargo_env():
     env = dict(environment(), RUSTC=RUSTC, CARGO_INCREMENTAL="0")
-    if "CARGO_HOME" in os.environ:
-        env["CARGO_HOME"] = os.environ["CARGO_HOME"]
+    # Apply the same job budget to stock Rust and both runner modes.
+    for name in ("CARGO_HOME", "CARGO_BUILD_JOBS"):
+        if name in os.environ:
+            env[name] = os.environ[name]
     env.pop("RUSTFLAGS", None)
     return env
 
@@ -230,7 +232,7 @@ def benchmark(description, rounds, packages, run, *, prepare=None, fixtures=(), 
                     rustc=read(RUSTC, "-vV"), cargo=read(CARGO, "-V"), zig=read("zig", "version"),
                     host=read("sw_vers"), cpu=read("sysctl", "-n", "machdep.cpu.brand_string"),
                     cpus=os.cpu_count(), target=TARGET, flags=FLAGS, rounds=args.rounds, **settings,
-                    idle_wait=args.idle_wait, min_idle=MIN_IDLE,
+                    idle_wait=args.idle_wait, min_idle=MIN_IDLE, cargo_build_jobs=os.environ.get("CARGO_BUILD_JOBS"),
                     sha256={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in
                             (RUNNER, BIN.parent / "lib/libzrust_shim.dylib", ROOT / "build.zig.zon", ORACLE, *fixtures)})
         (args.out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
