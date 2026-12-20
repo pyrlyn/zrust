@@ -68,6 +68,7 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [Recheck a library edit with rustc, skipping Cargo](perf/mir-recheck.md)
 - [Rebuild a native dependency and recheck its caller without Cargo](perf/mir-deps.md)
 - [Recheck a transitive edit through the native parser](perf/mir-transitive.md)
+- [Recheck a shared dependency and its consumers](perf/mir-shared.md)
 - [Executables without exported symbols](perf/2026-12-executable-exports.md)
 - [Which crates are compiled incrementally](perf/2026-12-incremental-choice.md)
 - [Rebuilds after an edit: units reused under `-C incremental`](perf/2026-12-incremental-rebuilds.md)
