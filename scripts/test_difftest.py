@@ -29,11 +29,37 @@ class Generator(unittest.TestCase):
 
     def test_programs_of_seed_1_are_unchanged(self):
         # A seed names the same programs in every report and every issue: a change to the generator that changes
-        # them has to change this digest on purpose, and say so.
+        # them has to change this digest on purpose, and say so. Aggregate joins changed programs 2, 4 and 6.
         digest = hashlib.sha256()
         for index in range(8):
             digest.update(difftest.generate(1, index).text().encode())
         self.assertEqual(digest.hexdigest(), GOLDEN_SEED_1)
+
+    def test_without_aggregate_joins_a_program_is_what_it_was_before_them(self):
+        # The joins draw from a stream of their own: switched off, seed 1 gives the programs of the digest before them.
+        digest = hashlib.sha256()
+        for index in range(8):
+            program = difftest.Generator(difftest.program_seed(1, index), aggregate_joins=False).generate()
+            self.assertFalse(program.features.aggregate_joins)
+            self.assertEqual(program.gen.aggregate_join_count, 0)
+            digest.update(program.text().encode())
+        self.assertEqual(digest.hexdigest(), GOLDEN_SEED_1_BEFORE_JOINS)
+        for index in range(40):
+            program = difftest.generate(1, index)
+            if not program.features.aggregate_joins:
+                self.assertEqual(program.text(), difftest.Generator(difftest.program_seed(1, index), aggregate_joins=False).generate().text())
+
+    def test_aggregate_joins_put_tuples_arrays_and_structs_through_ifs_matches_and_loops(self):
+        on = [difftest.generate(1, index) for index in range(40)]
+        on = [p for p in on if p.features.aggregate_joins]
+        self.assertGreater(len(on), 5)
+        self.assertTrue(all(p.gen.aggregate_join_count > 0 for p in on))
+        text = "\n".join(p.text() for p in on)
+        # The two loop forms: a conditional update in a `for`, and a `break` with the carried value.
+        self.assertRegex(text, r"let mut j\d+: \S.*for k\d+ in 0u32\.\.\d+ \{ j\d+ = if ")
+        self.assertRegex(text, r"break j\d+; \} j\d+ = ")
+        for kind in (r"\(", r"\[", r"S\d+"):
+            self.assertRegex(text, r"let mut j\d+: " + kind, kind)
 
     def test_programs_differ_by_index_and_seed(self):
         texts = {difftest.generate(seed, index).text() for seed in (1, 2) for index in range(6)}
@@ -141,7 +167,8 @@ class Parsing(unittest.TestCase):
             self.assertEqual(refused.exception.code, 2)
 
 
-GOLDEN_SEED_1 = "1cf32bd5774809230fde875ee1e7648a2a9642b11139e755282f0c5e6eb76b76"
+GOLDEN_SEED_1 = "72468687642624aab573cd3f8dbcff647981ede7a76d0a47fd6ae6a421a1de3c"
+GOLDEN_SEED_1_BEFORE_JOINS = "1cf32bd5774809230fde875ee1e7648a2a9642b11139e755282f0c5e6eb76b76"
 
 if __name__ == "__main__":
     unittest.main()
