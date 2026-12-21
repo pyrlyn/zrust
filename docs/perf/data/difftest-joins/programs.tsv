@@ -1,0 +1,241 @@
+program	status	aggregate_joins	features	zjit-O0	zjit-O0-g	zjit-O0-mir2	auto-O0	llvm-O0	llvm-O2	auto_zjit_units	auto_llvm_units
+1:0	ok	0	c_abi structs	match	match	match	match	match	match	3	0
+1:1	ok	0	floats float_intrinsics panics	match	match	match	match	match	match	3	0
+1:2	ok	56	floats simd c_abi slices aggregate_joins	match	match	match	match	match	match	4	0
+1:3	ok	0	bit_intrinsics c_abi slices structs	match	match	match	match	match	match	3	0
+1:4	ok	27	simd c_abi panics aggregate_joins	match	match	match	match	match	match	3	0
+1:5	ok	0	floats c_abi slices structs	match	match	match	match	match	match	2	0
+1:6	ok	11	bit_intrinsics c_abi slices panics aggregate_joins	match	match	match	match	match	match	2	0
+1:7	ok	0	floats i128 c_abi panics structs	match	match	match	match	match	match	3	0
+1:8	ok	0	floats float_intrinsics i128 slices structs	match	match	match	match	match	match	4	0
+1:9	ok	46	bit_intrinsics c_abi structs aggregate_joins	match	match	match	match	match	match	2	0
+1:10	ok	0	floats slices structs	match	match	match	match	match	match	3	0
+1:11	ok	0	floats i128 c_abi structs	match	match	match	match	match	match	3	0
+1:12	ok	0	floats simd slices	match	match	match	match	match	match	3	0
+1:13	ok	48	floats i128 aggregate_joins	match	match	match	match	match	match	4	0
+1:14	ok	0	floats	match	match	match	match	match	match	3	0
+1:15	ok	15	floats bit_intrinsics i128 c_abi structs aggregate_joins	match	match	match	match	match	match	2	0
+1:16	ok	0	floats c_abi slices panics	match	match	match	match	match	match	3	0
+1:17	ok	35	simd slices panics aggregate_joins	match	match	match	match	match	match	4	0
+1:18	ok	0	floats c_abi slices panics	match	match	match	match	match	match	3	0
+1:19	ok	0	floats panics	match	match	match	match	match	match	3	0
+1:20	ok	0	floats i128 panics structs	match	match	match	match	match	match	4	0
+1:21	ok	0	floats float_intrinsics c_abi panics structs	match	match	match	match	match	match	3	0
+1:22	ok	0	floats	match	match	match	match	match	match	3	0
+1:23	ok	0	floats c_abi structs	match	match	match	match	match	match	2	0
+1:24	ok	0	floats bit_intrinsics i128 panics	match	match	match	match	match	match	3	0
+1:25	ok	0	floats c_abi panics structs	match	match	match	match	match	match	3	0
+1:26	ok	0	floats float_intrinsics simd slices panics	match	match	match	match	match	match	3	0
+1:27	ok	46	floats i128 c_abi structs aggregate_joins	match	match	match	match	match	match	4	0
+1:28	ok	53	floats bit_intrinsics slices panics aggregate_joins	match	match	match	match	match	match	4	0
+1:29	ok	0	floats panics structs	match	match	match	match	match	match	3	0
+1:30	ok	28	floats bit_intrinsics panics aggregate_joins	match	match	match	match	match	match	3	0
+1:31	ok	0	floats i128 c_abi slices	match	match	match	match	match	match	3	0
+1:32	ok	0	floats float_intrinsics simd panics	match	match	match	match	match	match	3	0
+1:33	ok	34	floats bit_intrinsics c_abi panics structs aggregate_joins	match	match	match	match	match	match	3	0
+1:34	ok	0	floats panics	match	match	match	match	match	match	4	0
+1:35	ok	0	floats structs	match	match	match	match	match	match	2	0
+1:36	ok	0	float_intrinsics i128 slices structs	match	match	match	match	match	match	4	0
+1:37	ok	48	floats c_abi panics aggregate_joins	match	match	match	match	match	match	4	0
+1:38	ok	38	floats float_intrinsics i128 slices panics aggregate_joins	match	match	match	match	match	match	4	0
+1:39	ok	0	floats float_intrinsics c_abi slices structs	match	match	match	match	match	match	3	0
+1:40	ok	0	panics	match	match	match	match	match	match	3	0
+1:41	ok	0	floats float_intrinsics bit_intrinsics i128 c_abi structs	match	match	match	match	match	match	3	0
+1:42	ok	0	floats i128 panics	match	match	match	match	match	match	2	0
+1:43	ok	0	c_abi panics structs	match	match	match	match	match	match	2	0
+1:44	ok	38	floats bit_intrinsics i128 c_abi slices panics aggregate_joins	match	match	match	match	match	match	4	0
+1:45	ok	0	floats slices panics structs	match	match	match	match	match	match	4	0
+1:46	ok	16	floats bit_intrinsics i128 structs aggregate_joins	match	match	match	match	match	match	2	0
+1:47	ok	40	float_intrinsics i128 simd c_abi structs aggregate_joins	match	match	match	match	match	match	2	0
+1:48	ok	0	floats bit_intrinsics i128 c_abi slices panics	match	match	match	match	match	match	4	0
+1:49	ok	0	floats c_abi slices	match	match	match	match	match	match	4	0
+1:50	ok	29	floats float_intrinsics i128 c_abi structs aggregate_joins	match	match	match	match	match	match	3	0
+1:51	ok	0	bit_intrinsics i128 slices panics structs	match	match	match	match	match	match	4	0
+1:52	ok	0	floats panics structs	match	match	match	match	match	match	4	0
+1:53	ok	0	floats float_intrinsics c_abi slices	match	match	match	match	match	match	4	0
+1:54	ok	0	float_intrinsics i128 panics structs	match	match	match	match	match	match	2	0
+1:55	ok	0	floats slices panics structs	match	match	match	match	match	match	3	0
+1:56	ok	59	float_intrinsics bit_intrinsics c_abi panics structs aggregate_joins	match	match	match	match	match	match	4	0
+1:57	ok	38	floats simd slices aggregate_joins	match	match	match	match	match	match	3	0
+1:58	ok	40	floats i128 slices panics structs aggregate_joins	match	match	match	match	match	match	3	0
+1:59	ok	34	structs aggregate_joins	match	match	match	match	match	match	2	0
+1:60	ok	0	floats float_intrinsics c_abi slices structs	match	match	match	match	match	match	4	0
+1:61	ok	0	floats float_intrinsics slices	match	match	match	match	match	match	4	0
+1:62	ok	0	bit_intrinsics c_abi slices	match	match	match	match	match	match	3	0
+1:63	ok	0	floats float_intrinsics simd c_abi slices	match	match	match	match	match	match	3	0
+1:64	ok	45	i128 structs aggregate_joins	match	match	match	match	match	match	3	0
+1:65	ok	0	floats float_intrinsics bit_intrinsics i128 c_abi slices panics structs	match	match	match	match	match	match	3	0
+1:66	ok	68	floats i128 aggregate_joins	match	match	match	match	match	match	4	0
+1:67	ok	0	floats slices	match	match	match	match	match	match	2	0
+1:68	ok	47	floats bit_intrinsics i128 aggregate_joins	match	match	match	match	match	match	4	0
+1:69	ok	0	floats float_intrinsics simd slices panics structs	match	match	match	match	match	match	4	0
+1:70	ok	20	float_intrinsics bit_intrinsics i128 c_abi aggregate_joins	match	match	match	match	match	match	2	0
+1:71	ok	0	float_intrinsics bit_intrinsics simd	match	match	match	match	match	match	4	0
+1:72	ok	0	c_abi slices structs	match	match	match	match	match	match	2	0
+1:73	ok	30	bit_intrinsics aggregate_joins	match	match	match	match	match	match	4	0
+1:74	ok	22	floats simd slices aggregate_joins	match	match	match	match	match	match	2	0
+1:75	ok	0	floats slices structs	match	match	match	match	match	match	3	0
+1:76	ok	0	floats bit_intrinsics slices	match	match	match	match	match	match	2	0
+1:77	ok	26	floats bit_intrinsics i128 aggregate_joins	match	match	match	match	match	match	2	0
+1:78	ok	0	c_abi panics	match	match	match	match	match	match	2	0
+1:79	ok	0	i128 c_abi	match	match	match	match	match	match	3	0
+2:0	ok	0	floats i128 panics structs	match	match	match	match	match	match	3	0
+2:1	ok	23	floats float_intrinsics simd c_abi slices panics structs aggregate_joins	match	match	match	match	match	match	2	0
+2:2	ok	22	floats bit_intrinsics simd slices panics structs aggregate_joins	match	match	match	match	match	match	3	0
+2:3	ok	17	bit_intrinsics i128 slices aggregate_joins	match	match	match	match	match	match	2	0
+2:4	ok	0	floats bit_intrinsics i128 panics structs	match	match	match	match	match	match	4	0
+2:5	ok	0	floats float_intrinsics i128	match	match	match	match	match	match	4	0
+2:6	ok	0	floats float_intrinsics simd panics structs	match	match	match	match	match	match	4	0
+2:7	ok	0	floats bit_intrinsics panics structs	match	match	match	match	match	match	2	0
+2:8	ok	0	floats bit_intrinsics slices panics structs	match	match	match	match	match	match	3	0
+2:9	ok	0	i128 c_abi slices panics structs	match	match	match	match	match	match	3	0
+2:10	ok	16	floats float_intrinsics bit_intrinsics panics structs aggregate_joins	match	match	match	match	match	match	2	0
+2:11	ok	27	floats float_intrinsics c_abi slices structs aggregate_joins	match	match	match	match	match	match	3	0
+2:12	ok	0	floats bit_intrinsics i128 structs	match	match	match	match	match	match	2	0
+2:13	ok	56	floats i128 panics structs aggregate_joins	match	match	match	match	match	match	3	0
+2:14	ok	0	floats i128 structs	match	match	match	match	match	match	3	0
+2:15	ok	0	slices panics	match	match	match	match	match	match	3	0
+2:16	ok	41	panics aggregate_joins	match	match	match	match	match	match	3	0
+2:17	ok	0	slices panics	match	match	match	match	match	match	3	0
+2:18	ok	0	bit_intrinsics slices panics structs	match	match	match	match	match	match	3	0
+2:19	ok	0	floats bit_intrinsics structs	match	match	match	match	match	match	3	0
+2:20	ok	66	floats float_intrinsics bit_intrinsics i128 panics structs aggregate_joins	match	match	match	match	match	match	4	0
+2:21	ok	0	floats i128 simd panics structs	match	match	match	match	match	match	4	0
+2:22	ok	14	floats c_abi slices aggregate_joins	match	match	match	match	match	match	2	0
+2:23	ok	55	floats i128 slices structs aggregate_joins	match	match	match	match	match	match	4	0
+2:24	ok	0	simd	match	match	match	match	match	match	2	0
+2:25	ok	0	floats float_intrinsics bit_intrinsics slices panics structs	match	match	match	match	match	match	4	0
+2:26	ok	62	floats bit_intrinsics slices aggregate_joins	match	match	match	match	match	match	4	0
+2:27	ok	21	bit_intrinsics slices panics aggregate_joins	match	match	match	match	match	match	2	0
+2:28	ok	0	i128 simd slices	match	match	match	match	match	match	4	0
+2:29	ok	0	floats float_intrinsics bit_intrinsics i128 simd c_abi slices panics	match	match	match	match	match	match	3	0
+2:30	ok	43	panics structs aggregate_joins	match	match	match	match	match	match	4	0
+2:31	ok	0	floats bit_intrinsics c_abi slices panics structs	match	match	match	match	match	match	2	0
+2:32	ok	0	floats slices structs	match	match	match	match	match	match	3	0
+2:33	ok	0	floats float_intrinsics c_abi slices panics structs	match	match	match	match	match	match	2	0
+2:34	ok	33	floats float_intrinsics bit_intrinsics i128 c_abi slices panics aggregate_joins	match	match	match	match	match	match	3	0
+2:35	ok	0	floats simd c_abi panics structs	match	match	match	match	match	match	4	0
+2:36	ok	0	floats bit_intrinsics	match	match	match	match	match	match	4	0
+2:37	ok	0	floats i128 simd slices structs	match	match	match	match	match	match	3	0
+2:38	ok	46	floats slices panics structs aggregate_joins	match	match	match	match	match	match	4	0
+2:39	ok	0	floats i128 panics structs	match	match	match	match	match	match	2	0
+2:40	ok	0	floats panics structs	match	match	match	match	match	match	3	0
+2:41	ok	0	floats float_intrinsics i128 c_abi slices panics structs	match	match	match	match	match	match	3	0
+2:42	ok	0	float_intrinsics slices panics structs	match	match	match	match	match	match	4	0
+2:43	ok	42	floats bit_intrinsics c_abi slices structs aggregate_joins	match	match	match	match	match	match	3	0
+2:44	ok	0	floats c_abi slices panics structs	match	match	match	match	match	match	2	0
+2:45	ok	0	floats i128 slices structs	match	match	match	match	match	match	3	0
+2:46	ok	0	floats i128 c_abi slices structs	match	match	match	match	match	match	3	0
+2:47	ok	0	float_intrinsics bit_intrinsics simd c_abi panics structs	match	match	match	match	match	match	3	0
+2:48	ok	0	floats float_intrinsics bit_intrinsics panics structs	match	match	match	match	match	match	2	0
+2:49	ok	59	floats panics structs aggregate_joins	match	match	match	match	match	match	3	0
+2:50	ok	0	i128 c_abi panics structs	match	match	match	match	match	match	4	0
+2:51	ok	37	floats slices panics aggregate_joins	match	match	match	match	match	match	3	0
+2:52	ok	0	i128 c_abi slices	match	match	match	match	match	match	4	0
+2:53	ok	11	floats bit_intrinsics panics structs aggregate_joins	match	match	match	match	match	match	2	0
+2:54	ok	67	floats bit_intrinsics slices panics structs aggregate_joins	match	match	match	match	match	match	3	0
+2:55	ok	0	float_intrinsics slices panics structs	match	match	match	match	match	match	3	0
+2:56	ok	27	float_intrinsics slices panics structs aggregate_joins	match	match	match	match	match	match	2	0
+2:57	ok	0	bit_intrinsics panics	match	match	match	match	match	match	4	0
+2:58	ok	40	i128 slices structs aggregate_joins	match	match	match	match	match	match	3	0
+2:59	ok	0	floats float_intrinsics bit_intrinsics slices panics structs	match	match	match	match	match	match	3	0
+2:60	ok	0	floats i128 slices panics structs	match	match	match	match	match	match	4	0
+2:61	ok	30	floats c_abi aggregate_joins	match	match	match	match	match	match	3	0
+2:62	ok	0	slices panics structs	match	match	match	match	match	match	3	0
+2:63	ok	0	floats float_intrinsics c_abi slices panics structs	match	match	match	match	match	match	4	0
+2:64	ok	0	float_intrinsics i128 structs	match	match	match	match	match	match	4	0
+2:65	ok	0	floats slices panics	match	match	match	match	match	match	2	0
+2:66	ok	0	simd c_abi panics structs	match	match	match	match	match	match	2	0
+2:67	ok	0	float_intrinsics bit_intrinsics i128 slices	match	match	match	match	match	match	3	0
+2:68	ok	16	floats float_intrinsics bit_intrinsics c_abi slices panics aggregate_joins	match	match	match	match	match	match	2	0
+2:69	ok	0	floats float_intrinsics c_abi panics	match	match	match	match	match	match	3	0
+2:70	ok	0	floats structs	match	match	match	match	match	match	2	0
+2:71	ok	0	floats float_intrinsics	match	match	match	match	match	match	4	0
+2:72	ok	0	floats	match	match	match	match	match	match	2	0
+2:73	ok	0	i128 slices panics structs	match	match	match	match	match	match	3	0
+2:74	ok	0	floats slices structs	match	match	match	match	match	match	2	0
+2:75	ok	0	float_intrinsics bit_intrinsics slices structs	match	match	match	match	match	match	4	0
+2:76	ok	19	floats float_intrinsics c_abi slices aggregate_joins	match	match	match	match	match	match	3	0
+2:77	ok	6	floats float_intrinsics i128 aggregate_joins	match	match	match	match	match	match	2	0
+2:78	ok	54	bit_intrinsics slices structs aggregate_joins	match	match	match	match	match	match	3	0
+2:79	ok	0	floats i128 c_abi	match	match	match	match	match	match	4	0
+3:0	ok	0	slices panics structs	match	match	match	match	match	match	3	0
+3:1	ok	0	floats bit_intrinsics slices panics structs	match	match	match	match	match	match	2	0
+3:2	ok	0	float_intrinsics i128 c_abi structs	match	match	match	match	match	match	4	0
+3:3	ok	57	floats i128 simd slices structs aggregate_joins	match	match	match	match	match	match	4	0
+3:4	ok	0	float_intrinsics bit_intrinsics slices panics	match	match	match	match	match	match	3	0
+3:5	ok	47	floats bit_intrinsics simd slices structs aggregate_joins	match	match	match	match	match	match	4	0
+3:6	ok	0	floats bit_intrinsics slices structs	match	match	match	match	match	match	3	0
+3:7	ok	0	floats bit_intrinsics simd c_abi panics structs	match	match	match	match	match	match	2	0
+3:8	ok	0	bit_intrinsics	match	match	match	match	match	match	3	0
+3:9	ok	0	floats bit_intrinsics i128 c_abi slices panics	match	match	match	match	match	match	3	0
+3:10	ok	0	i128 slices	match	match	match	match	match	match	3	0
+3:11	ok	0	floats float_intrinsics bit_intrinsics i128 slices panics structs	match	match	match	match	match	match	3	0
+3:12	ok	0	slices panics structs	match	match	match	match	match	match	4	0
+3:13	ok	0	floats float_intrinsics bit_intrinsics c_abi structs	match	match	match	match	match	match	3	0
+3:14	ok	20	floats simd aggregate_joins	match	match	match	match	match	match	3	0
+3:15	ok	38	bit_intrinsics simd panics structs aggregate_joins	match	match	match	match	match	match	2	0
+3:16	ok	0	floats bit_intrinsics c_abi slices panics structs	match	match	match	match	match	match	3	0
+3:17	ok	0	floats bit_intrinsics panics	match	match	match	match	match	match	3	0
+3:18	ok	44	i128 c_abi panics structs aggregate_joins	match	match	match	match	match	match	3	0
+3:19	ok	52	floats i128 simd c_abi aggregate_joins	match	match	match	match	match	match	3	0
+3:20	ok	28	floats i128 c_abi slices panics aggregate_joins	match	match	match	match	match	match	3	0
+3:21	ok	0	floats bit_intrinsics i128 panics structs	match	match	match	match	match	match	2	0
+3:22	ok	0	floats float_intrinsics i128	match	match	match	match	match	match	2	0
+3:23	ok	67	floats simd structs aggregate_joins	match	match	match	match	match	match	3	0
+3:24	ok	0	floats float_intrinsics bit_intrinsics panics	match	match	match	match	match	match	2	0
+3:25	ok	33	floats c_abi structs aggregate_joins	match	match	match	match	match	match	3	0
+3:26	ok	45	floats bit_intrinsics i128 c_abi slices structs aggregate_joins	match	match	match	match	match	match	2	0
+3:27	ok	48	i128 simd c_abi structs aggregate_joins	match	match	match	match	match	match	3	0
+3:28	ok	0	floats slices panics	match	match	match	match	match	match	4	0
+3:29	ok	48	slices structs aggregate_joins	match	match	match	match	match	match	3	0
+3:30	ok	0	floats slices panics structs	match	match	match	match	match	match	4	0
+3:31	ok	0	float_intrinsics i128 c_abi slices structs	match	match	match	match	match	match	3	0
+3:32	ok	53	float_intrinsics slices panics structs aggregate_joins	match	match	match	match	match	match	4	0
+3:33	ok	28	floats float_intrinsics c_abi slices structs aggregate_joins	match	match	match	match	match	match	2	0
+3:34	ok	57	i128 simd c_abi panics structs aggregate_joins	match	match	match	match	match	match	4	0
+3:35	ok	0	float_intrinsics c_abi slices aggregate_joins	match	match	match	match	match	match	2	0
+3:36	ok	0	c_abi slices structs	match	match	match	match	match	match	3	0
+3:37	ok	0	floats float_intrinsics slices panics structs	match	match	match	match	match	match	3	0
+3:38	ok	0	i128 c_abi panics structs	match	match	match	match	match	match	2	0
+3:39	ok	58	floats slices aggregate_joins	match	match	match	match	match	match	4	0
+3:40	ok	62	floats float_intrinsics i128 structs aggregate_joins	match	match	match	match	match	match	4	0
+3:41	ok	33	floats simd slices structs aggregate_joins	match	match	match	match	match	match	3	0
+3:42	ok	0	floats float_intrinsics c_abi slices	match	match	match	match	match	match	2	0
+3:43	ok	0	floats simd c_abi slices	match	match	match	match	match	match	3	0
+3:44	ok	0	floats panics	match	match	match	match	match	match	2	0
+3:45	ok	0	float_intrinsics c_abi slices structs	match	match	match	match	match	match	4	0
+3:46	ok	0	floats float_intrinsics slices panics structs	match	match	match	match	match	match	3	0
+3:47	ok	0	floats slices	match	match	match	match	match	match	2	0
+3:48	ok	0	i128 simd c_abi slices panics	match	match	match	match	match	match	4	0
+3:49	ok	0	float_intrinsics structs	match	match	match	match	match	match	2	0
+3:50	ok	42	floats i128 slices panics structs aggregate_joins	match	match	match	match	match	match	4	0
+3:51	ok	0	slices panics structs	match	match	match	match	match	match	4	0
+3:52	ok	0	float_intrinsics bit_intrinsics simd panics	match	match	match	match	match	match	2	0
+3:53	ok	36	floats float_intrinsics i128 slices structs aggregate_joins	match	match	match	match	match	match	4	0
+3:54	ok	18	floats slices structs aggregate_joins	match	match	match	match	match	match	2	0
+3:55	ok	0	floats c_abi slices	match	match	match	match	match	match	3	0
+3:56	ok	55	float_intrinsics simd structs aggregate_joins	match	match	match	match	match	match	4	0
+3:57	ok	0	floats simd structs	match	match	match	match	match	match	4	0
+3:58	ok	0	floats bit_intrinsics i128 simd c_abi structs	match	match	match	match	match	match	4	0
+3:59	ok	36	floats float_intrinsics bit_intrinsics panics structs aggregate_joins	match	match	match	match	match	match	2	0
+3:60	ok	0	floats float_intrinsics i128 c_abi slices	match	match	match	match	match	match	3	0
+3:61	ok	0	simd slices structs	match	match	match	match	match	match	4	0
+3:62	ok	0	floats c_abi structs	match	match	match	match	match	match	2	0
+3:63	ok	0	floats float_intrinsics i128 panics structs	match	match	match	match	match	match	4	0
+3:64	ok	104	c_abi slices structs aggregate_joins	match	match	match	match	match	match	4	0
+3:65	ok	0	floats panics	match	match	match	match	match	match	3	0
+3:66	ok	0	floats i128 c_abi structs	match	match	match	match	match	match	2	0
+3:67	ok	37	floats bit_intrinsics c_abi slices panics aggregate_joins	match	match	match	match	match	match	3	0
+3:68	ok	29	floats bit_intrinsics i128 simd c_abi structs aggregate_joins	match	match	match	match	match	match	3	0
+3:69	ok	45	floats float_intrinsics bit_intrinsics panics structs aggregate_joins	match	match	match	match	match	match	3	0
+3:70	ok	0	floats i128 slices panics	match	match	match	match	match	match	2	0
+3:71	ok	0	floats float_intrinsics slices panics	match	match	match	match	match	match	3	0
+3:72	ok	0	floats float_intrinsics slices structs	match	match	match	match	match	match	4	0
+3:73	ok	0	floats c_abi structs	match	match	match	match	match	match	3	0
+3:74	ok	0	floats i128 simd c_abi panics structs	match	match	match	match	match	match	2	0
+3:75	ok	65	floats panics structs aggregate_joins	match	match	match	match	match	match	3	0
+3:76	ok	0	floats float_intrinsics bit_intrinsics structs	match	match	match	match	match	match	4	0
+3:77	ok	0	floats float_intrinsics bit_intrinsics slices structs	match	match	match	match	match	match	2	0
+3:78	ok	0	floats bit_intrinsics c_abi panics structs	match	match	match	match	match	match	3	0
+3:79	ok	29	floats bit_intrinsics i128 c_abi slices panics structs aggregate_joins	match	match	match	match	match	match	3	0

@@ -138,7 +138,8 @@ comment that names the seed and the configuration.
 | `2:143` | `zjit-O0` (all three zjit configurations); hidden by the fallback in `auto-O0` | zjit's inline `saturating_add`/`saturating_sub` read a 128-bit operand as a scalar and blamed the ZRMIR instead of refusing it | `tests/zjit-refusals/wide_saturating.rs` (since T43.4 `tests/run-pass/wide_ops.rs`) |
 
 Each fix is a pull request of its own. The runs, what keeps units on LLVM and what the harness costs are in
-[`perf/2026-12-t26-difftest.md`](perf/2026-12-t26-difftest.md).
+[`perf/2026-12-t26-difftest.md`](perf/2026-12-t26-difftest.md). The first run with aggregate joins is in
+[`perf/2026-12-difftest-aggregate-joins.md`](perf/2026-12-difftest-aggregate-joins.md).
 
 ## In CI
 
