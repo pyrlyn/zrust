@@ -24,7 +24,7 @@ jobs:
       - name: Install tools (mise.toml)
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
-          version: "2026.11.14"
+          version: "2026.12.7"
 
       # This oracle checks a Mach-O relocation; Linux runs the regular suite without it.
       - name: Stock compiler cross-CGU oracle
@@ -128,7 +128,7 @@ jobs:
       - name: Install tools (mise.toml)
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
-          version: "2026.11.14"
+          version: "2026.12.7"
 
       - name: Windows subset
         run: mise run ci-windows

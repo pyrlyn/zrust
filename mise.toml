@@ -3,7 +3,7 @@
 # only distributed that way. rust-toolchain.toml keeps the same pin so rustup
 # and cargo pick it when walking up from a crate.
 
-min_version = "2026.11.14"
+min_version = "2026.12.7"
 
 [tools]
 zig = "0.17.1"
