@@ -51,6 +51,10 @@ def summarize(rows):
     groups = {}
     for row in rows:
         groups.setdefault((row["scenario"], row["mode"]), []).append(row)
+    # Every scenario and mode runs once in each round. A missing or repeated run is not a result.
+    rounds = {key: sorted(int(r["round"]) for r in group) for key, group in groups.items()}
+    if len({tuple(found) for found in rounds.values()}) > 1 or any(len(found) != len(set(found)) for found in rounds.values()):
+        raise ValueError(f"rounds differ between scenarios and modes, a run is missing or repeated: {rounds}")
     return [dict(scenario=scenario, mode=mode, runs=len(group), rustc=sorted({r["rustc"] for r in group}),
                  **{f"{name}_{label}": round(value, 3) for name in ("build", "total")
                     for label, value in (("median", statistics.median(r[name] for r in group)),

@@ -58,6 +58,8 @@ turns and swap places every round. All times are seconds.
   build scripts, and is not counted by them.
 
 The median averages the two middle values. The p95 is the nearest rank.
+The summary refuses rows where a scenario or mode misses a round or repeats
+one; see [rows that do not count](strict-lsp.md#rows-that-do-not-count).
 
 ## The other files
 
