@@ -96,8 +96,9 @@ pub fn answer() -> u64 {
     shutil.rmtree(root / "target")
     low.write_text(low.read_text().replace("11", "12"))
     build("prepared body", 102, "c0 app", "zrust-reuse c1 hit")
+    # The file grows, which the metadata of c1 says, and nothing that app reads changes.
     mid.write_text(mid.read_text().replace("as u64\n", "as u64 + 1\n"))
-    build("incremental", 103, "c1 app", "SourceChanged")
+    build("incremental", 103, "c1", "zrust-reuse app hit")
     for scenario, old, new, answer in (
         ("API", "-> u32 { hidden() }", "-> u64 { hidden() as u64 + 1 }", 104),
         ("generic", "20", "21", 105),
@@ -168,6 +169,81 @@ pub fn answer() -> u64 {
     build("native input", 115, "c1 app", "zrust-reuse c1 Unsupported")
 
 
+def positions(root, env):
+    """T71: an edit that only moves lines keeps the crate hash, unless something above keeps those lines."""
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    from bench_growth import manifest
+    from bench_reuse import counter
+    root.mkdir()
+    log = root / "live"
+    real = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
+    env.update(ZRUST_REUSE_VERBOSE="1", ZRUST_RUSTC=str(counter(root, real)), CARGO_TARGET_DIR=str(root / "target"))
+    (root / "Cargo.toml").write_text('[workspace]\nmembers=["c0","c1","app"]\nresolver="2"\n')
+    for package, uses in (("c0", []), ("c1", [0]), ("app", [1])):
+        (root / package / "src").mkdir(parents=True)
+        (root / package / "Cargo.toml").write_text(manifest(package, uses))
+    low = root / "c0/src/lib.rs"
+    mid = root / "c1/src/lib.rs"
+    # What crates above copy comes first, a private body last.
+    low.write_text("""pub fn generic<T>() -> u32 { 20 }
+#[inline] pub fn inline() -> u32 { 30 }
+#[macro_export] macro_rules! bonus { () => { 0u32 } }
+pub fn value() -> u32 { below() }
+fn below() -> u32 {
+    10
+}
+""")
+    mid.write_text("pub fn answer() -> u64 { (c0::value() + c0::generic::<u8>() + c0::inline() + c0::bonus!()) as u64 }\n")
+    (root / "app/src/main.rs").write_text('fn main() { println!("{}", c1::answer()); }\n')
+
+    def build(scenario, expected, runs, reason=""):
+        log.write_text("")
+        result = subprocess.run([DRIVER, "cargo", "build", "-p", "app"], cwd=root, env=env, capture_output=True,
+                                text=True, timeout=90)
+        assert result.returncode == 0, result.stderr
+        assert reason in result.stderr, result.stderr
+        actual = log.read_text().splitlines()
+        assert actual == runs.split(), (actual, result.stderr)
+        binary, = (root / "target").glob("zrust-*/aarch64-apple-darwin/debug/app")
+        answer = subprocess.check_output([binary], text=True).strip()
+        assert answer == str(expected), (answer, result.stderr)
+        print(scenario, answer, "rustc", *actual, *reason.split(), flush=True)
+
+    def outputs(crate, target="target"):
+        found = {}
+        for path in (root / target).glob(f"zrust-*/aarch64-apple-darwin/debug/build/{crate}/*/out/lib{crate}*"):
+            if path.suffix in (".rmeta", ".rlib", ".zrgenerics", ".zrleaks"):
+                found[path.suffix] = path.read_bytes()
+        assert set(found) == {".rmeta", ".rlib", ".zrgenerics", ".zrleaks"}, found.keys()
+        return found
+
+    build("lines: first build", 60, "c0 c1 app")
+    assert outputs("c0")[".zrleaks"] == b"" and outputs("c1")[".zrleaks"] == b""
+    low.write_text(low.read_text().replace("    10\n", "\n    10\n"))
+    build("lines: blank line in a private body", 60, "c0", "zrust-reuse c1 hit")
+    low.write_text(low.read_text().replace("\n    10\n", "    let ten = 10;\n    ten + 1\n"))
+    build("lines: added line in a private body", 61, "c0", "zrust-reuse c1 hit")
+    # What was restored is what a compilation against the new crate below makes.
+    restored = outputs("c1")
+    subprocess.run([DRIVER, "cargo", "build", "-p", "app"], cwd=root, env=env | dict(CARGO_TARGET_DIR=str(root / "fresh")),
+                   check=True, capture_output=True, timeout=90)
+    fresh = outputs("c1", "fresh")
+    for suffix in restored:
+        # rustc names each invocation's objects with a random part, so two fresh compiles differ there too.
+        restored[suffix], fresh[suffix] = (re.sub(rb"\.[0-9a-z]{7}\.rcgu\.o", b".rcgu.o", data)
+                                           for data in (restored[suffix], fresh[suffix]))
+        assert restored[suffix] == fresh[suffix], f"restored {suffix} differs from a fresh compile"
+    print("lines: restored outputs are those of a fresh compile", flush=True)
+    low.write_text("\n" + low.read_text())
+    build("lines: line above a generic function", 61, "c0 c1 app", "DependencyChanged")
+    # A glob re-export keeps the names of c0 with their spans: c1 must compare c0's metadata by its bytes.
+    mid.write_text(mid.read_text() + "pub use c0::*;\n")
+    build("lines: glob re-export", 61, "c1 app")
+    assert outputs("c1")[".zrleaks"].strip().endswith(b".rmeta"), outputs("c1")[".zrleaks"]
+    low.write_text(low.read_text().replace("ten + 1", "ten + 2"))
+    build("lines: body edit below a re-exporting crate", 62, "c0 c1", "zrust-reuse c1 PositionsChanged")
+
+
 def layout(root, env):
     import bench_growth
     from bench_layout import metadata
@@ -226,6 +302,7 @@ if __name__ == "__main__":
         if args.adaptive:
             env["ZRUST_REUSE_COMPACT"] = "adaptive"
         workspace(root, env.copy())
+        positions(root / "positions", env.copy())
         if args.adaptive:
             del env["ZRUST_REUSE_COMPACT"]
             layout(root / "boundary", env)
