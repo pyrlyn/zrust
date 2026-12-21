@@ -439,6 +439,15 @@ notifications, omitting backend audit lines. Incremental sessions are left to ru
 for hits and miss reasons. Cargo can repeat old output for fresh units. Use the live compiler count from
 `mise run bench-reuse` for measurements.
 
+A local edit can reject a record by checking its authenticated dep-info before staging the old archive.
+For a launcher with eight or more distinct library paths, the driver can check inputs in parallel.
+Reading the first 40 metadata bytes can reject an interface early. A hit still requires the full checks
+above. The driver checks a matching pair of archive and metadata paths together and folds the results
+in argument order. On a miss it can check the dependencies while rustc runs, holding shared producer
+locks through publication. A failed check prevents recording. Small input sets, dynamic libraries and
+low descriptor limits use serial checks. The [API edit measurements](perf/t55/api/results.md)
+compare both default layouts against main using `mise run bench-layout -- --candidate fixed`.
+
 #### Optional layout for small dependents
 
 Set `ZRUST_REUSE_COMPACT=adaptive` to try four codegen units on a strict native debug miss.
