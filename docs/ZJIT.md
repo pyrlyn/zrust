@@ -445,9 +445,8 @@ Reading the first 40 metadata bytes can reject an interface early. A hit still r
 above. The driver checks a matching pair of archive and metadata paths together and folds the results
 in argument order. On a miss it can check the dependencies while rustc runs, holding shared producer
 locks through publication. A failed check prevents recording. Small input sets, dynamic libraries and
-low descriptor limits use serial checks. See the [three-way comparison](perf/t55/layout/results.md)
-for the graph definitions. Pass `--candidate fixed` to `mise run bench-layout --` to compare two
-default layouts against main.
+low descriptor limits use serial checks. The [API edit measurements](perf/t55/api/results.md)
+compare both default layouts against main using `mise run bench-layout -- --candidate fixed`.
 
 #### Optional layout for small dependents
 

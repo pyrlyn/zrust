@@ -108,4 +108,5 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T55: what makes a cold start grow with the project](perf/t55/analysis.md)
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
 - [T55.2. Adaptive codegen for small dependents](perf/t55/layout/results.md)
+- [T55.2. API edits in wide and deep graphs](perf/t55/api/results.md)
 - [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)
