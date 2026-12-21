@@ -40,6 +40,7 @@ mod collect_ahead;
 mod deferred_names;
 mod early_metadata;
 mod encode;
+mod interface_digest;
 mod interface_hash;
 mod stale_objects;
 mod zrmir;
