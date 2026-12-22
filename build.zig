@@ -399,6 +399,20 @@ pub fn build(b: *std.Build) void {
         debug_unwind.expectExitCode(0);
         b.step("test-jit-debug-unwind", "Check JIT mode with debug info: unwinding across codegen units, LLDB breakpoints").dependOn(&debug_unwind.step);
         test_step.dependOn(&debug_unwind.step);
+        // Starts from the stored image, patched after every kind of edit, against a full link of the same inputs.
+        const jit_image = b.step("test-jit-image", "Check JIT starts from a stored image: every kind of edit, damage, starts at once");
+        for ([_][]const u8{ "edits", "random", "faults", "cargo" }) |part| {
+            const run = b.addSystemCommand(&.{"python3"});
+            run.addFileArg(b.path("tests/support/jit-image.py"));
+            run.addFileArg(b.graph.path(.install_bin, "zrust"));
+            run.addArg(part);
+            run.step.dependOn(b.getInstallStep());
+            run.has_side_effects = true;
+            run.expectStdOutEqual(b.fmt("jit image {s} ok\n", .{part}));
+            run.expectExitCode(0);
+            jit_image.dependOn(&run.step);
+        }
+        test_step.dependOn(jit_image);
     }
     test_step.dependOn(addIncrementalHelpersTest(b));
 

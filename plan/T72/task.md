@@ -2,7 +2,7 @@
 status: in progress
 priority: P2
 complexity: 5
-readiness: 5%
+readiness: 90%
 agent: Claude Code / claude-opus-5-6
 ---
 
@@ -30,18 +30,21 @@ The idea of patching the image of the previous run in place comes from Anthropic
   patching, who defines each global, and where other inputs refer to it. Code reaches data by `adrp` and branches, so
   the bytes do not depend on where the image is mapped.
 - **When it is valid.** The runner's executable is the same file, the machine was not restarted since, and every input
-  has the same device, inode, size, modification and change time. Anything else is an edit or a full link.
+  has the same device, inode, size, modification and change time, or the same contents. Anything else is an edit or a
+  full link.
 - **An edit.** The unit is an input: an object, or an archive with every member loaded from it. The new objects go into
   spare room behind the code and the data, with a GOT, stubs and unwind table of their own; the references of other
   inputs are pointed at the new addresses; the old objects stay, dead. The next edit of the same inputs takes the same
   room again.
-- **What makes patching the same as linking.** A name must have one definition among all inputs. A name defined twice,
-  a definition that disappears while something uses it, a name an unloaded archive member defines, common symbols,
-  initializers, `__eh_frame`, thread-local variables of another size, no spare room: each is a full link.
-- **Writing.** A patched image is a copy-on-write clone of the old file with the changed pages written over it, renamed
+- **What makes patching the same as linking.** Whatever a link resolves by the order of its inputs, or by a file the
+  patch does not read, is a full link with a named reason. The list is in `docs/ZJIT.md`.
+- **Writing.** The image is not written again after an edit: a copy, even a copy-on-write clone, is not in the system's
+  cache and cost the next start about 50 ms. A second file, `patch`, holds what the edits put on top. Both are renamed
   into place, so a run that has the old one open keeps it. One process stores at a time.
-- **Disk.** A program is stored from its second start, so a test that runs once per build costs nothing. Small programs
-  are not stored: they link in about a millisecond.
+- **Cargo.** It empties a unit's `out` before each build, so the files lie beside it; and rustc puts a tag of its run
+  into the names of an incremental build's objects, so the kept objects leave it out.
+- **Disk.** A program is stored from its second start, so a test that runs once per build costs nothing. Programs under
+  32 MiB are not stored: they link in a few milliseconds.
 
 ## Execution plan
 
@@ -49,7 +52,7 @@ The idea of patching the image of the previous run in place comes from Anthropic
    while relocating what a stored image needs. The ordinary link stays as it is.
 2. `src/jit/image.zig`: write, check, load and patch. `src/jit/unwind.zig`: one table per range.
 3. `src/jit_main.zig`: use the image, or say why not (`ZRUST_JIT_IMAGE`).
-4. Unit tests on objects made by zjit; `tests/support/jit-image.sh` on real programs: every kind of edit T55 lists,
+4. Unit tests on objects made by zjit; `tests/support/jit-image.py` on real programs: every kind of edit T55 lists,
    panics, thread-locals, a debugger, damage, a full disk, several starts at once.
 5. Alternating A/B rows on rust-analyzer and a small program: unchanged, after an edit, the start that stores, and the
    size on disk. Results in `docs/perf/t72/`, the behaviour in `docs/ZJIT.md`.

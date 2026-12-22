@@ -105,6 +105,7 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T47: cold starts of rust-analyzer](perf/t47/results.md)
 - [T52: less work before the first answer](perf/t52/results.md)
 - [Live target size for native Tokio tests](perf/t54/results.md)
+- [T72: starting a JIT program from its stored image](perf/t72/results.md)
 - [T55: what makes a cold start grow with the project](perf/t55/analysis.md)
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
 - [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)

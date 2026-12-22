@@ -1567,6 +1567,7 @@ test {
     _ = debug;
     _ = tls;
     _ = unwind;
+    _ = @import("image.zig");
 }
 
 test "objects written by zjit: calls, stubs, GOT and page loads, data pointers, thread-locals" {

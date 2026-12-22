@@ -1,0 +1,161 @@
+round	edited	kind	ms	image
+0	-	image	5.19	loaded
+0	-	off	5.37	-
+0	-	before	6.10	-
+1	-	before	6.08	-
+1	-	off	5.87	-
+1	-	image	5.22	loaded
+2	-	image	5.10	loaded
+2	-	off	5.16	-
+2	-	before	5.62	-
+3	-	before	6.02	-
+3	-	off	6.06	-
+3	-	image	5.62	loaded
+4	-	image	5.04	loaded
+4	-	off	5.53	-
+4	-	before	5.76	-
+5	-	before	5.68	-
+5	-	off	5.60	-
+5	-	image	5.47	loaded
+6	-	image	5.51	loaded
+6	-	off	5.44	-
+6	-	before	5.66	-
+7	-	before	5.53	-
+7	-	off	5.63	-
+7	-	image	5.24	loaded
+8	-	image	5.26	loaded
+8	-	off	5.24	-
+8	-	before	5.51	-
+9	-	before	5.56	-
+9	-	off	5.51	-
+9	-	image	5.38	loaded
+10	-	image	5.14	loaded
+10	-	off	5.40	-
+10	-	before	5.40	-
+11	-	before	5.53	-
+11	-	off	5.40	-
+11	-	image	5.26	loaded
+12	-	image	5.14	loaded
+12	-	off	5.46	-
+12	-	before	5.64	-
+13	-	before	5.55	-
+13	-	off	5.94	-
+13	-	image	5.60	loaded
+14	-	image	5.33	loaded
+14	-	off	5.77	-
+14	-	before	5.87	-
+15	-	before	5.71	-
+15	-	off	5.35	-
+15	-	image	5.36	loaded
+16	-	image	5.37	loaded
+16	-	off	5.25	-
+16	-	before	5.46	-
+17	-	before	5.61	-
+17	-	off	5.46	-
+17	-	image	5.53	loaded
+18	-	image	5.10	loaded
+18	-	off	5.49	-
+18	-	before	5.85	-
+19	-	before	5.47	-
+19	-	off	5.60	-
+19	-	image	5.30	loaded
+20	-	image	5.31	loaded
+20	-	off	5.63	-
+20	-	before	5.61	-
+21	-	before	5.19	-
+21	-	off	5.09	-
+21	-	image	4.80	loaded
+22	-	image	4.72	loaded
+22	-	off	4.84	-
+22	-	before	5.14	-
+23	-	before	5.07	-
+23	-	off	5.00	-
+23	-	image	4.66	loaded
+24	-	image	4.47	loaded
+24	-	off	4.77	-
+24	-	before	5.07	-
+25	-	before	4.95	-
+25	-	off	5.22	-
+25	-	image	4.83	loaded
+26	-	image	4.71	loaded
+26	-	off	4.92	-
+26	-	before	5.04	-
+27	-	before	4.94	-
+27	-	off	5.62	-
+27	-	image	5.21	loaded
+28	-	image	5.13	loaded
+28	-	off	5.47	-
+28	-	before	5.30	-
+29	-	before	5.22	-
+29	-	off	5.45	-
+29	-	image	5.01	loaded
+30	-	image	4.93	loaded
+30	-	off	5.24	-
+30	-	before	5.27	-
+31	-	before	5.28	-
+31	-	off	5.30	-
+31	-	image	4.94	loaded
+32	-	image	5.02	loaded
+32	-	off	5.26	-
+32	-	before	5.26	-
+33	-	before	5.27	-
+33	-	off	5.76	-
+33	-	image	5.19	loaded
+34	-	image	4.60	loaded
+34	-	off	5.48	-
+34	-	before	5.21	-
+35	-	before	5.15	-
+35	-	off	5.43	-
+35	-	image	4.93	loaded
+36	-	image	4.94	loaded
+36	-	off	5.19	-
+36	-	before	5.43	-
+37	-	before	5.05	-
+37	-	off	5.18	-
+37	-	image	5.17	loaded
+38	-	image	4.88	loaded
+38	-	off	5.20	-
+38	-	before	5.21	-
+39	-	before	5.08	-
+39	-	off	5.17	-
+39	-	image	5.00	loaded
+0	-	store	6.30	a stored
+1	-	store	5.96	a stored
+2	-	store	5.85	a stored
+3	-	store	5.90	a stored
+4	-	store	5.77	a stored
+5	-	store	5.93	a stored
+6	-	store	5.77	a stored
+7	-	store	5.41	a stored
+8	-	store	5.58	a stored
+9	-	store	5.90	a stored
+10	-	store	5.80	a stored
+11	-	store	6.54	a stored
+12	-	store	5.89	a stored
+13	-	store	6.15	a stored
+14	-	store	6.12	a stored
+15	-	store	6.13	a stored
+16	-	store	6.07	a stored
+17	-	store	5.98	a stored
+18	-	store	5.96	a stored
+19	-	store	6.24	a stored
+20	-	store	6.12	a stored
+21	-	store	6.01	a stored
+22	-	store	6.03	a stored
+23	-	store	6.36	a stored
+24	-	store	6.47	a stored
+25	-	store	6.64	a stored
+26	-	store	6.40	a stored
+27	-	store	5.99	a stored
+28	-	store	6.34	a stored
+29	-	store	6.63	a stored
+30	-	store	6.17	a stored
+31	-	store	6.20	a stored
+32	-	store	6.45	a stored
+33	-	store	6.27	a stored
+34	-	store	6.50	a stored
+35	-	store	6.23	a stored
+36	-	store	6.52	a stored
+37	-	store	6.36	a stored
+38	-	store	6.13	a stored
+39	-	store	6.20	a stored
