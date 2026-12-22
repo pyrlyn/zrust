@@ -55,3 +55,27 @@ an ide-ssr function. The feature row toggles `force-always-assert` with
 no source changes. Both results are observable in the version. Revert
 restores both original files and the original features. Each mode has
 its own copy so no-op and revert checks observe its own history.
+
+## Rows that do not count
+
+The run stops instead of writing a row when any check fails.
+`scripts/test_bench_lsp.py` runs the real Vim client against a fake server
+and covers each case:
+
+- The server reports another round's version: a stale program, a longer
+  marker such as `-zr30` for `-zr3`, or any marker after a revert.
+- The symbol has the wrong name or kind, or the response has no symbol or
+  more than one.
+- The server does not exit cleanly after the checked response.
+- A ZRust row after a source change has no live backend audit: Cargo
+  compiled nothing, only metadata probes ran, or every unit was reused.
+- An audit is empty, failed, not native, doubled or malformed, or a
+  compilation has no reuse report.
+
+`bench_rebuild.py` reads the version with the same exact check, so round 1
+does not accept the program of round 10. It and `bench_cold.py` refuse to
+summarize rows where a variant, scenario or mode misses a round or repeats
+one.
+
+[T59: processor slots in a cold build](t59/results.md) measures Cargo's jobs and the code generator's threads on the
+cold build of this benchmark, and the time from it to the first answer.

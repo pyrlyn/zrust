@@ -126,6 +126,13 @@ pub const Bindings = struct {
                     rmeta = file;
                 }
             }
+            if (rlib == null and b.cache != null and isProcMacro(msg.target.kind)) {
+                // Cargo reports a proc-macro as a dylib alone. The adapter compiles against a snapshot of the inputs,
+                // so a parser that expands one must find it there.
+                for (msg.filenames) |file| {
+                    if (std.mem.endsWith(u8, file, ".dylib") or std.mem.endsWith(u8, file, ".so")) try inputs.append(arena, file);
+                }
+            }
             const archive = rlib orelse continue;
             if (b.cache != null) {
                 try inputs.append(arena, archive);
@@ -147,3 +154,10 @@ pub const Bindings = struct {
         return artifact;
     }
 };
+
+fn isProcMacro(kinds: []const []const u8) bool {
+    for (kinds) |kind| {
+        if (std.mem.eql(u8, kind, "proc-macro")) return true;
+    }
+    return false;
+}

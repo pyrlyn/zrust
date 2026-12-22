@@ -10,6 +10,7 @@ import tempfile
 import time
 
 import backend_audit
+from bench_cargo import create_output
 import cargo_external
 from bench_cold import breakdown, order, units
 from bench_mir import MIN_IDLE, THRESHOLD, cpu_ticks, idle, summarize, write_csv
@@ -241,14 +242,16 @@ def benchmark(description, rounds, packages, run, *, argv=None, prepare=None, fi
     parser.add_argument("--source", required=True, type=Path, help="clean pinned rust-analyzer checkout")
     parser.add_argument("--rounds", type=int, default=rounds,
                         help=f"measurement rounds (default {rounds}, 0 for a correctness pass)")
-    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}% CPU idle per group")
-    parser.add_argument("--out", type=Path, help="new directory for raw data, summary and host details")
+    parser.add_argument("--idle-wait", type=int, default=0, help=f"seconds to wait for {MIN_IDLE}%% CPU idle per group")
+    parser.add_argument("--out", help="new directory for raw data, summary and host details, under an existing parent only you can write to")
     args = parser.parse_args(argv)
     if platform.system() != "Darwin" or platform.machine() != "arm64" or min(args.rounds, args.idle_wait) < 0:
         parser.error("requires Apple Silicon and nonnegative rounds and wait")
-    if args.out:
-        args.out.mkdir(parents=True)
-
+    try:
+        out = create_output(args.out) if args.out is not None else None
+    except (OSError, argparse.ArgumentTypeError) as error:
+        parser.error(str(error))
+    if out is not None:
         def read(*cmd):
             return subprocess.check_output(cmd, text=True, cwd=ROOT).strip()
 
@@ -259,7 +262,7 @@ def benchmark(description, rounds, packages, run, *, argv=None, prepare=None, fi
                     idle_wait=args.idle_wait, min_idle=MIN_IDLE, cargo_build_jobs=os.environ.get("CARGO_BUILD_JOBS"),
                     sha256={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in
                             (RUNNER, BIN.parent / "lib/libzrust_shim.dylib", ROOT / "build.zig.zon", ORACLE, *fixtures)})
-        (args.out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
+        (out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
     rows = []
     default_cases = ("cold", "prepared") if args.rounds else ("cold",)
     with tempfile.TemporaryDirectory() as tmp:
@@ -273,10 +276,14 @@ def benchmark(description, rounds, packages, run, *, argv=None, prepare=None, fi
                     cases = scenarios(root, package) if scenarios else default_cases
                     for case in cases:
                         rows.extend(run(root, Path(scratch) / package, case, index, args.idle_wait, package))
-                if args.out:
-                    write_csv(args.out / "raw.csv", rows)
-                    write_csv(args.out / "summary.csv", list(summarize(rows)))
+                if out is not None:
+                    write_csv(out / "raw.csv", rows)
+                    write_csv(out / "summary.csv", list(summarize(rows)))
+
+
+def main():
+    benchmark(__doc__, 9, ["parser"], group, threshold=THRESHOLD)
 
 
 if __name__ == "__main__":
-    benchmark(__doc__, 9, ["parser"], group, threshold=THRESHOLD)
+    main()

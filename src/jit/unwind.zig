@@ -30,16 +30,21 @@ pub const dwarf_offset_mask: u32 = 0x00ff_ffff;
 /// Builds `__unwind_info` for `entries` (sorted here), whose offsets are taken from `base`. A function a record
 /// does not cover gets encoding 0 (no unwind info) instead of its neighbour's.
 pub fn build(gpa: std.mem.Allocator, base: u64, entries: []Entry) Error![]u8 {
-    std.sort.pdq(Entry, entries, {}, struct {
-        fn lessThan(_: void, a: Entry, b: Entry) bool {
-            return a.start < b.start;
-        }
-    }.lessThan);
+    const sorted = for (1..entries.len) |i| {
+        if (entries[i].start < entries[i - 1].start) break false;
+    } else true;
+    if (!sorted) {
+        std.sort.pdq(Entry, entries, {}, struct {
+            fn lessThan(_: void, a: Entry, b: Entry) bool {
+                return a.start < b.start;
+            }
+        }.lessThan);
+    }
 
     var personalities: [3]u64 = undefined;
     var personality_count: usize = 0;
     const Row = struct { offset: u32, encoding: u32, lsda: u32 };
-    var rows: std.ArrayList(Row) = .empty;
+    var rows: std.ArrayList(Row) = try .initCapacity(gpa, entries.len + 1);
     defer rows.deinit(gpa);
     var lsda_count: usize = 0;
     var end: u64 = base;
@@ -447,4 +452,19 @@ test "eh_frame: rejects an FDE truncated before its pc and range, and a truncate
         0x04, // encoding = udata8 (8 bytes needed, only 0 remain)
     };
     try t.expectError(error.BadEhFrame, fdes(t.allocator, &bad_cie, 0x5000));
+}
+
+test "unwind info: sorted and unsorted inputs produce identical tables" {
+    const t = std.testing;
+    var sorted = [_]Entry{
+        .{ .start = 0x1000, .length = 16, .encoding = 0x0200_0000 },
+        .{ .start = 0x1020, .length = 24, .encoding = 0x0200_0001, .personality_slot = 0x1080, .lsda = 0x1100 },
+        .{ .start = 0x1040, .length = 12, .encoding = 0x0200_0002 },
+    };
+    var unsorted = [_]Entry{ sorted[2], sorted[0], sorted[1] };
+    const a = try build(t.allocator, 0x1000, &sorted);
+    defer t.allocator.free(a);
+    const b = try build(t.allocator, 0x1000, &unsorted);
+    defer t.allocator.free(b);
+    try t.expectEqualSlices(u8, a, b);
 }

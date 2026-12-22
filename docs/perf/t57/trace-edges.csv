@@ -1,0 +1,26 @@
+producer,dependent,metadata_s,release,milestone_source,producer_start_s,producer_finish_s,producer_milestone_s,dependent_start_s,scheduler_slack_s,release_overlap_s,execution_overlap_s
+proc-macro2 build-script,proc-macro2 build-script (run),,full,unit_end,1.04,1.8599999999999999,1.86,1.86,0.0,0,0
+proc-macro2 build-script (run),proc-macro2,,full,unit_end,1.86,2.17,2.17,2.17,0.0,0,0
+proc-macro2,quote,2.44,rmeta,cargo_frontend_end,2.17,2.6399999999999997,2.44,2.48,0.04,0,0.16
+quote,syn,2.61,rmeta,cargo_frontend_end,2.48,2.69,2.61,2.64,0.03,0,0.05
+syn,serde_derive,4.44,full,unit_end,2.64,5.130000000000001,5.13,5.14,0.01,0,0
+serde_derive,serde,,full,unit_end,5.14,6.72,6.72,6.72,0.0,0,0
+serde,triomphe,7.09,rmeta,cargo_frontend_end,6.72,7.14,7.09,7.09,0.0,0,0.05
+triomphe,salsa,7.23,rmeta,cargo_frontend_end,7.09,7.27,7.23,7.26,0.03,0,0.01
+salsa,stdx,8.23,rmeta,cargo_frontend_end,7.26,8.459999999999999,8.23,8.23,0.0,0,0.23
+stdx,parser,8.43,rmeta,cargo_frontend_end,8.23,8.780000000000001,8.43,8.43,0.0,0,0.35
+parser,syntax,8.71,rmeta,cargo_frontend_end,8.43,9.049999999999999,8.71,8.77,0.06,0,0.28
+syntax,span,9.31,rmeta,cargo_frontend_end,8.77,9.95,9.31,9.31,0.0,0,0.59
+span,tt,9.45,rmeta,cargo_frontend_end,9.31,9.9,9.45,9.46,0.01,0,0.44
+tt,cfg,9.62,rmeta,cargo_frontend_end,9.46,9.940000000000001,9.62,9.62,0.0,0,0.32
+cfg,base-db,9.8,rmeta,cargo_frontend_end,9.62,10.04,9.8,9.8,0.0,0,0.24
+base-db,hir-expand,10.07,rmeta,cargo_frontend_end,9.8,10.65,10.07,10.07,0.0,0,0.58
+hir-expand,hir-def,10.64,rmeta,cargo_frontend_end,10.07,11.73,10.64,10.64,0.0,0,1.09
+hir-def,hir-ty,12.23,rmeta,cargo_frontend_end,10.64,13.9,12.23,12.23,0.0,0,1.67
+hir-ty,hir-ide,14.83,rmeta,cargo_frontend_end,12.23,21.4,14.83,14.83,0.0,0,2.22
+hir-ide,hir,15.19,rmeta,cargo_frontend_end,14.83,17.05,15.19,15.19,0.0,0,1.86
+hir,ide-db,16.04,rmeta,cargo_frontend_end,15.19,18.6,16.04,16.04,0.0,0,2.56
+ide-db,ide-assists,16.8,rmeta,cargo_frontend_end,16.04,19.24,16.8,16.86,0.06,0,2.38
+ide-assists,ide,18.4,rmeta,cargo_frontend_end,16.86,21.28,18.4,18.43,0.03,0,2.85
+ide,rust-analyzer,19.51,rmeta,cargo_frontend_end,18.43,21.62,19.51,19.52,0.01,0,2.1
+rust-analyzer,"rust-analyzer rust-analyzer ""bin""",21.47,full,unit_end,19.52,23.45,23.45,23.45,0.0,0,0

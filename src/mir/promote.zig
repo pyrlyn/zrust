@@ -86,6 +86,20 @@ pub fn leaf(item: *const s.Function) bool {
     return true;
 }
 
+fn plainAttributes(attrs: s.FnAttrs) bool {
+    return attrs.link_section == null and attrs.alignment == null and attrs.target_features.len == 0;
+}
+
+/// Whether `compile` could take this function as a unary C `i32` entry, short of lowering it. The interpreter makes a
+/// single attempt, so it must not spend it on a function the signature already rules out.
+pub fn eligible(m: *const s.Module, id: usize) bool {
+    const item = &m.functions[id];
+    const kind = m.symbols[item.symbol.index()].kind.@"fn";
+    const abi = &m.fn_abis[kind.abi.index()];
+    return abi.conv == .c and item.body.arg_count == 1 and unary(abi) and directI32(m, abi.args[0]) and directI32(m, abi.ret) and
+        plainAttributes(m.fn_attrs[kind.attrs.index()]) and leaf(item);
+}
+
 pub fn compile(arena: std.mem.Allocator, m: *const s.Module, id: usize, diag: *zrmir.Diagnostic, predicate: bool) !Native {
     const item = &m.functions[id];
     const kind = m.symbols[item.symbol.index()].kind.@"fn";
@@ -98,8 +112,7 @@ pub fn compile(arena: std.mem.Allocator, m: *const s.Module, id: usize, diag: *z
         abi.conv = .c;
     } else if (abi.conv != .c or item.body.arg_count != 1 or !unary(&abi) or !directI32(m, abi.args[0]) or !directI32(m, abi.ret))
         return error.ExpectedUnaryCInt32;
-    if (attrs.link_section != null or attrs.alignment != null or attrs.target_features.len != 0)
-        return error.UnsupportedAttributes;
+    if (!plainAttributes(attrs)) return error.UnsupportedAttributes;
     if (!leaf(item)) return error.ExpectedLeaf;
 
     // body.lower uses the object module for target and symbol lookups only.
