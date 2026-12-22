@@ -1042,12 +1042,28 @@ def mismatched_function(record: dict, config: str):
     return int(m[1]) if m else None
 
 
+def failure_signature(record: dict, config: str):
+    """What a failure of `config` is, apart from what a reduction renames or renumbers: a mismatch and the function
+    its first differing line names, or an error and its message without the unit, names and numbers. None for a
+    valid program that matches, is refused or times out, and for a program that is not valid: no failure to keep."""
+    if record.get("status") != "ok" or config not in record["outcomes"]:
+        return None
+    outcome = record["outcomes"][config]
+    if outcome["result"] == "mismatch":
+        return "mismatch", mismatched_function(record, config)
+    if outcome["result"] == "error":
+        message = outcome["detail"].split(".zrmir: ", 1)[-1]
+        return "error", re.sub(r"\d+", "N", re.sub(r"`[^`]*`", "`_`", message))
+    return None
+
+
 def minimize(tools: Tools, program: Program, config: str, record: dict, log=print) -> str:
-    """Leaves out functions, then lines of bodies, as long as `config` still disagrees with stock rustc."""
+    """Leaves out functions, then lines of bodies, as long as `config` fails the same way (`failure_signature`): a
+    mismatch never becomes an error, a refusal or another function's mismatch, nor an error another error."""
+    wanted = failure_signature(record, config)
 
     def still_fails(text: str) -> bool:
-        r = check_program(tools, text, [config])
-        return r["status"] == "ok" and r["outcomes"][config]["result"] in ("mismatch", "error")
+        return wanted is not None and failure_signature(check_program(tools, text, [config]), config) == wanted
 
     root = mismatched_function(record, config)
     keep = program.closure([root]) if root is not None else set(program.funcs)
@@ -1255,7 +1271,12 @@ def main(argv=None) -> int:
                     s, i = (int(x) for x in r["program"].split(":"))
                     text = minimize(tools, generate(s, i), name, r)
                     r["outcomes"][name]["minimized"] = text
-                    if fixtures:
+                    # Only a reduced program that still fails the same way is a regression test.
+                    again = failure_signature(check_program(tools, text, [name]), name)
+                    r["outcomes"][name]["minimized_reproduces"] = again is not None and again == failure_signature(r, name)
+                    if fixtures and not r["outcomes"][name]["minimized_reproduces"]:
+                        print(f"difftest: {r['program']} {name}: the reduced program does not fail the same way, no fixture")
+                    elif fixtures:
                         strict = check_program(tools, text, ["zjit-O0"])["outcomes"].get("zjit-O0", {}).get("result") != "refused"
                         file_name = f"difftest_{s}_{i}_{CONFIGS[name].name.replace('-', '_').lower()}.rs"
                         path = fixtures / file_name

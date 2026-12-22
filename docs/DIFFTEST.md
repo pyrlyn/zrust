@@ -125,10 +125,15 @@ program: a bug of the generator). The exit code is 1 when anything is a `mismatc
 times, RSS and fallback reasons.
 
 **Minimizing.** `--minimize` reduces each failure: it keeps the function the first differing line names and the ones
-it calls, then removes lines while the failure stays and the program stays valid (stock rustc compiles it and both
-stock builds agree). `--save-fixtures <dir>` writes the result with a run-pass header made from stock rustc's
-output. The reduced program is a starting point: the fixture committed for a bug is written by hand from it, with a
-comment that names the seed and the configuration.
+it calls, then removes lines while the program fails **the same way** and stays valid (stock rustc compiles it and both
+stock builds agree). The same way means the same result and, for a mismatch, the same function; for an error, the same
+message once the unit, names in backticks and numbers are left out. A mismatch is therefore never reduced into a
+compile error, a refusal or a mismatch of another function, nor one error into another; a refusal, a match or a timeout
+is no failure to keep. `--save-fixtures <dir>` writes the result with a run-pass header made from stock rustc's
+output, and only when one more check of the reduced program still fails the same way (`minimized_reproduces` in the
+report). The reduced program is a starting point: the fixture committed for a bug is written by hand from it, with a
+comment that names the seed and the configuration. `scripts/test_difftest.py` checks all of this against a stand-in
+compiler whose every outcome is known.
 
 ## Bugs found
 

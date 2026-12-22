@@ -3,7 +3,7 @@
 # only distributed that way. rust-toolchain.toml keeps the same pin so rustup
 # and cargo pick it when walking up from a crate.
 
-min_version = "2026.11.14"
+min_version = "2026.12.7"
 
 [tools]
 zig = "0.17.1"
@@ -162,6 +162,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_rebuild.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir_parser.py",
