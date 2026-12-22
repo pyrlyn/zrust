@@ -104,7 +104,7 @@ class ColdBenchmark(unittest.TestCase):
                     report = root / "target/cargo-timings/cargo-timing-probe.html"
                     report.parent.mkdir(parents=True)
                     report.write_text(f"const UNIT_DATA = {json.dumps(data)};")
-                row = dict(mode=mode, scenario=scenario, rustc=2, build=1, total=2)
+                row = dict(mode=mode, scenario=scenario, round=index, rustc=2, build=1, total=2)
                 return row, root, root / "unused"
 
             argv = ["bench-cold", "--checkout", "/unused", "--out", str(out), "--rounds", "1"]
@@ -192,10 +192,19 @@ class ColdBenchmark(unittest.TestCase):
                 bench_cold.change_dependency(root, Path(tmp), home)
 
     def test_summary_keeps_scenarios_and_modes_apart(self):
-        rows = [dict(scenario=s, mode=m, rustc=2, build=v, total=v + 1) for s, m, v in
-                [("sources", "jit", 1), ("sources", "jit", 3), ("sources", "nightly", 9)]]
+        rows = [dict(scenario=s, mode=m, round=r, rustc=2, build=v, total=v + 1) for s, m, r, v in
+                [("sources", "jit", 1, 1), ("sources", "jit", 2, 3), ("sources", "nightly", 1, 9), ("sources", "nightly", 2, 9)]]
         summary = bench_cold.summarize(rows)
-        self.assertEqual([(s["mode"], s["total_median"], s["total_p95"]) for s in summary], [("jit", 3, 4), ("nightly", 10, 10)])
+        self.assertEqual([(s["mode"], s["runs"], s["total_median"], s["total_p95"]) for s in summary],
+                         [("jit", 2, 3, 4), ("nightly", 2, 10, 10)])
+
+    def test_summary_refuses_a_missing_or_repeated_run(self):
+        rows = [dict(scenario=s, mode=m, round=r, rustc=2, build=1.0, total=2.0)
+                for r in (1, 2) for s, m in (("sources", "nightly"), ("sources", "jit"), ("crates", "jit"))]
+        self.assertEqual(len(bench_cold.summarize(rows)), 3)
+        for broken in (rows[:-1], rows + [rows[0]], [r for r in rows if (r["mode"], r["round"]) != ("nightly", 1)]):
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "missing or repeated"):
+                bench_cold.summarize(broken)
 
 
 if __name__ == "__main__":
