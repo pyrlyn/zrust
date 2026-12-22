@@ -3,8 +3,11 @@
 import contextlib
 import hashlib
 import io
+import json
 import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 
@@ -139,6 +142,105 @@ class Parsing(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     difftest.main(argv)
             self.assertEqual(refused.exception.code, 2)
+
+
+class Minimizer(unittest.TestCase):
+    """`minimize` against a stand-in compiler that decides from marker lines, so that each reduction it accepts is
+    known: it must keep the failure it started from, never turn it into another one."""
+
+    class Program:
+        # Function 1 fails and calls 0; function 2 is unrelated.
+        def __init__(self, body):
+            self.funcs = {0: SimpleNamespace(deps=set()), 1: SimpleNamespace(deps={0}), 2: SimpleNamespace(deps=set())}
+            self.body = body
+
+        def closure(self, roots):
+            keep = set(roots)
+            for i in list(keep):
+                keep |= self.funcs[i].deps
+            return keep
+
+        def text(self, keep=None):
+            keep = set(self.funcs) if keep is None else keep
+            return "\n".join([f"fn f{i}" for i in sorted(keep)] + self.body) + "\n"
+
+    @staticmethod
+    def compiler(tools, text, configs):
+        """VALID: stock rustc accepts it. BUG: f1 prints the wrong value, while GUARD and UNSUP are there; without
+        GUARD zrust fails to compile it, without UNSUP zjit refuses it. SHAPE picks one of two error messages."""
+        lines = text.splitlines()
+        if "VALID" not in lines:
+            return {"status": "generator-error", "outcomes": {}}
+        outcome = {"result": "match", "detail": ""}
+        if "BUG" in lines and "UNSUP" not in lines:
+            outcome = {"result": "refused", "detail": "`f1`: the rvalue `x` is not supported by zjit"}
+        elif "BUG" in lines and "GUARD" not in lines:
+            shape = "a value that is not a scalar" if "SHAPE" in lines else "element 3 of an array of 2"
+            outcome = {"result": "error",
+                       "detail": f"zrust-codegen: p.p.{len(lines)}-cgu.0.rcgu.zrmir: `f1`: bb{len(lines)}[0]: "
+                                 f"the ZRMIR is inconsistent: {shape}"}
+        elif "BUG" in lines:
+            outcome = {"result": "mismatch", "detail": "expected `f1 = 1 `, got `f1 = 2 `"}
+        return {"status": "ok", "outcomes": {configs[0]: outcome}}
+
+    def reduce(self, body):
+        program = self.Program(body)
+        record = self.compiler(None, program.text(), ["zjit-O0"])
+        with patch.object(difftest, "check_program", side_effect=self.compiler):
+            text = difftest.minimize(None, program, "zjit-O0", record, log=lambda _: None)
+        return record, text.splitlines()
+
+    def test_a_mismatch_does_not_become_a_compile_error_or_a_refusal(self):
+        record, lines = self.reduce(["filler", "VALID", "GUARD", "filler", "BUG", "UNSUP", "filler"])
+        self.assertEqual(record["outcomes"]["zjit-O0"]["result"], "mismatch")
+        # Each removal of GUARD or UNSUP would still "fail", as an error or a refusal: both stay.
+        self.assertEqual(sorted(lines), sorted(["VALID", "GUARD", "BUG", "UNSUP"]))
+        again = self.compiler(None, "\n".join(lines), ["zjit-O0"])
+        self.assertEqual(difftest.failure_signature(again, "zjit-O0"), ("mismatch", 1))
+
+    def test_an_error_keeps_its_message_but_not_its_numbers(self):
+        record, lines = self.reduce(["filler", "VALID", "filler", "BUG", "UNSUP", "SHAPE", "filler", "filler"])
+        self.assertEqual(record["outcomes"]["zjit-O0"]["result"], "error")
+        # The unit and block numbers follow the length; the message without SHAPE is another error.
+        self.assertEqual(sorted(lines), sorted(["VALID", "BUG", "UNSUP", "SHAPE"]))
+
+    def test_a_program_stock_rustc_rejects_is_never_accepted(self):
+        _, lines = self.reduce(["VALID", "GUARD", "BUG", "UNSUP"])
+        self.assertIn("VALID", lines)
+
+    def test_nothing_is_reduced_without_a_failure_to_keep(self):
+        for body in (["VALID", "BUG", "filler"], ["VALID", "filler"]):
+            with self.subTest(body=body):
+                record, lines = self.reduce(body)
+                self.assertIsNone(difftest.failure_signature(record, "zjit-O0"))
+                self.assertEqual(lines, self.Program(body).text().splitlines())
+
+    def test_failure_signature_ignores_units_names_and_numbers(self):
+        def error(detail):
+            return {"status": "ok", "outcomes": {"auto-O0": {"result": "error", "detail": detail}}}
+        a = error("zrust-codegen: p.p.abc-cgu.1.rcgu.zrmir: `f3`: bb7[2]: the ZRMIR is inconsistent: element 3 of an array of 2")
+        b = error("zrust-codegen: p.p.def-cgu.0.rcgu.zrmir: `f9`: bb1[0]: the ZRMIR is inconsistent: element 4 of an array of 3")
+        c = error("zrust-codegen: p.p.def-cgu.0.rcgu.zrmir: `f9`: bb1[0]: the ZRMIR is inconsistent: a value that is not a scalar")
+        self.assertEqual(difftest.failure_signature(a, "auto-O0"), difftest.failure_signature(b, "auto-O0"))
+        self.assertNotEqual(difftest.failure_signature(a, "auto-O0"), difftest.failure_signature(c, "auto-O0"))
+        self.assertIsNone(difftest.failure_signature({"status": "invalid", "outcomes": {}}, "auto-O0"))
+
+    def test_only_a_reduced_program_that_fails_the_same_way_becomes_a_fixture(self):
+        mismatch = {"status": "ok", "outcomes": {"zjit-O0": {"result": "mismatch", "detail": "expected `f1 = 1 `, got `f1 = 2 `"}}}
+        for reduced, written in ((mismatch, True), ({"status": "ok", "outcomes": {"zjit-O0": {"result": "match", "detail": ""}}}, False),
+                                 ({"status": "ok", "outcomes": {"zjit-O0": {"result": "error", "detail": "the ZRMIR is inconsistent"}}}, False)):
+            def compiler(tools, text, configs, keep=None):
+                return json.loads(json.dumps(mismatch if text != "reduced\n" else reduced))
+
+            with self.subTest(reduced=reduced), tempfile.TemporaryDirectory() as out, \
+                    patch.object(difftest, "find_tools", return_value=difftest.Tools("rustc", "zrust", 1)), \
+                    patch.object(difftest, "check_program", side_effect=compiler), \
+                    patch.object(difftest, "minimize", return_value="reduced\n"), \
+                    patch.object(difftest, "fixture", return_value="// fixture\n") as fixture, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(difftest.main(["--program", "1:0", "--configs", "zjit-O0", "--minimize", "--save-fixtures", out]), 1)
+                self.assertEqual(fixture.called, written)
+                self.assertEqual(bool(list(Path(out).iterdir())), written)
 
 
 GOLDEN_SEED_1 = "1cf32bd5774809230fde875ee1e7648a2a9642b11139e755282f0c5e6eb76b76"
