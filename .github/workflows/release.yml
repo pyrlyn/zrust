@@ -54,7 +54,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b
         with:
-          version: "2026.11.14"
+          version: "2026.12.9"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y patchelf
       - run: |
