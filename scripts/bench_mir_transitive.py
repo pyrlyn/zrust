@@ -16,10 +16,14 @@ def prepare(root):
     adapter.replace_once(root / "crates/parser/src/lib.rs", expr, expr + " || stdx::char_has_case(c)")
 
 
-if __name__ == "__main__":
+def main():
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     options.add_argument("--upstream-parser", action="store_true")
     args, rest = options.parse_known_args()
     benchmark(__doc__, MODES, native_packages=[native.PROBE], argv=rest,
               transitive=native.UPSTREAM if args.upstream_parser else native.OBSERVABLE,
               prepare=native.prepare if args.upstream_parser else prepare)
+
+
+if __name__ == "__main__":
+    main()
