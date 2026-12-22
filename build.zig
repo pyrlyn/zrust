@@ -840,6 +840,20 @@ fn addLtoRefusalTests(b: *std.Build, step: *std.Build.Step) void {
         refused.expectExitCode(1);
         step.dependOn(&refused.step);
     }
+    // A bare `-C lto` means fat, and a static library or a cdylib links like a program: refused the same way.
+    const Refusal = struct { name: []const u8, args: []const []const u8, output: []const u8, lto: []const u8 };
+    for ([_]Refusal{
+        .{ .name = "refuse a bare -C lto for a program", .args = &.{ "-O", "-C", "lto" }, .output = "hello", .lto = "fat" },
+        .{ .name = "refuse -C lto=thin for a static library", .args = &.{ "-O", "-C", "lto=thin", "--crate-type", "staticlib", "--crate-name", "hello", "-A", "dead_code" }, .output = "libhello.a", .lto = "thin" },
+        .{ .name = "refuse -C lto=fat for a cdylib", .args = &.{ "-O", "-C", "lto=fat", "--crate-type", "cdylib", "--crate-name", "hello", "-A", "dead_code" }, .output = "libhello.so", .lto = "fat" },
+    }) |case| {
+        const refused = addZrustRustc(b, case.name, program, case.args);
+        refused.addArg("-o");
+        _ = refused.addOutputFileArg(case.output);
+        refused.expectStdErrMatch(b.fmt("zrust: `-C lto={s}` is not supported", .{case.lto}));
+        refused.expectExitCode(1);
+        step.dependOn(&refused.step);
+    }
     const library = addZrustRustc(b, "build a library with -C lto=fat", program, &.{ "-O", "-C", "lto=fat", "--crate-type", "rlib", "--crate-name", "hello", "-A", "dead_code" });
     library.addArg("-o");
     _ = library.addOutputFileArg("libhello.rlib");

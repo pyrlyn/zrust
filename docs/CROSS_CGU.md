@@ -65,7 +65,11 @@ which LTO is meant to have brought in, and ZRust runs no LTO; build with `-C lto
 ```
 
 An rlib asked for LTO links nothing and builds as before, so a Cargo profile with `lto` still compiles every
-library, and stops at the first binary. `build.zig` tests both (`addLtoRefusalTests`).
+library, and stops at the first binary. A bare `-C lto` and `-C lto=yes` are fat LTO to rustc and are refused with
+the same message, naming `lto=fat`. A dylib is refused by zrust before stock rustc's own
+`lto cannot be used for dylib crate type without -Zdylib-lto` error could appear. `build.zig` tests a program with
+`fat`, `thin` and a bare `-C lto`, a static library with `thin`, a cdylib with `fat` and an rlib with `fat`
+(`addLtoRefusalTests`).
 
 ## Opting in to optimization across units
 
@@ -92,10 +96,19 @@ Not implemented, and why:
 
 ## Unsupported paths
 
-| Path | Behaviour |
-| --- | --- |
-| `-C lto=fat`, `-C lto=thin` for a crate that links | Refused with the message above |
-| `-C lto=fat`, `-C lto=thin` for an rlib | Built as without LTO |
-| `-C linker-plugin-lto` | Machine code where bitcode is expected; not supported |
-| `-C embed-bitcode=yes` | No bitcode is written; nothing reads it without LTO |
-| Crate-local ThinLTO | Not run; each unit optimized alone |
+Checked against stock rustc on Apple Silicon at `69947b8` (pinned nightly `20fe935d5`, zjit `bb4c7bb`), at
+`-C opt-level=2` and at level 0, with zrust's default code generator and with `ZRUST_BACKEND=llvm` (both behave
+the same). The program printed what stock's printed, and every library zrust built defined its `#[no_mangle]`
+function. A program built without LTO against each rlib ran correctly: no symbol was silently lost.
+
+| Path | Stock rustc | zrust |
+| --- | --- | --- |
+| `-C lto=fat`, `-C lto=thin`, `-C lto`, `-C lto=yes` for a program, a static library or a cdylib | Builds | Refused with the message above |
+| the same for a dylib | Error: needs `-Zdylib-lto` | Refused with the message above |
+| the same for an rlib | Builds, with bitcode | Built as without LTO: machine code only |
+| `-C lto=off`, `-C lto=no` | Builds | Builds |
+| `-C linker-plugin-lto`, alone or with `-C lto=thin`, for a program, cdylib or dylib | The link fails on this host (Apple's linker has no plugin for this LLVM) | The link fails the same way |
+| the same for an rlib or a static library | Builds bitcode; a program linked against the rlib fails as above | Builds machine code **without a diagnostic**; a program linked against the rlib runs |
+| `-C embed-bitcode=yes` | Builds | Builds; no bitcode is written, and nothing reads it without LTO |
+| `-C embed-bitcode=no` with any `-C lto` | Error: incompatible options | The same error (rustc's own) |
+| Crate-local ThinLTO | Runs for optimized builds with more than one CGU | Not run; each unit optimized alone |
