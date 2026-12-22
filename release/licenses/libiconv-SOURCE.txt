@@ -1,0 +1,7 @@
+GNU libiconv 1.18, licensed under the GNU Lesser General Public License, version 2.1
+(libiconv-LGPL-2.1.txt), is bundled as lib/libiconv.2.dylib, unmodified, as built by conda-forge.
+
+Corresponding source: https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz
+Project page: https://www.gnu.org/software/libiconv/
+
+You may replace lib/libiconv.2.dylib with another build of the same interface.

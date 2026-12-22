@@ -46,7 +46,11 @@ def probe(binary, workspace, marker, symbol, log):
         try:
             if not select.select([editor.stdout], [], [], 90)[0]:
                 raise TimeoutError("no result from Vim")
-            row = json.loads(editor.stdout.readline())
+            line = editor.stdout.readline()
+            # Vim prints nothing when it rejects the version, the symbol or its kind.
+            if not line:
+                raise RuntimeError(f"Vim rejected the LSP response or failed, see its stderr and {log}")
+            row = json.loads(line)
             if row["symbol"] != symbol or row["version"].split()[0] != env["PROBE_VERSION"]:
                 raise RuntimeError(f"wrong LSP response: {row}")
             end = time.perf_counter()

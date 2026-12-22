@@ -27,7 +27,7 @@ class Mir(unittest.TestCase):
         src.write_text(text)
         return src
 
-    def compare(self, src, expected, threshold=1, native=0, refused=False):
+    def compare(self, src, expected, threshold=1, native=0):
         build = self.invoke(RUSTC, *PROFILE, src, "-o", "oracle")
         self.assertEqual(build.returncode, 0, build.stderr)
         stock = self.invoke("./oracle")
@@ -48,10 +48,6 @@ class Mir(unittest.TestCase):
             if extra:
                 self.assertNotIn("jit_attempt", names)
                 self.assertNotIn("native_return", names)
-            elif refused:
-                self.assertEqual(names[3:-1], ["jit_attempt", "jit_done", "steady"])
-                self.assertEqual(data["jit_done"]["ready"], 0)
-                self.assertIn("ExpectedUnaryCInt32", run.stderr)
             elif native:
                 self.assertEqual(names[3:-1], ["jit_attempt", "jit_done", "steady", "native_return"])
                 self.assertEqual(data["jit_attempt"]["entries"], threshold)
@@ -69,8 +65,15 @@ class Mir(unittest.TestCase):
         self.assertEqual(data["native_return"]["arg"], 2**31 - 1)
         self.assertEqual(data["native_return"]["value"], -(2**31))
 
-    def test_one_refusal_keeps_interpreting(self):
-        self.compare(FIXTURES / "refused.rs", 46, refused=True)
+    def test_ineligible_function_is_never_attempted(self):
+        # A Rust-ABI, two-argument function reaches the threshold, but no compilation is tried for it.
+        data = self.compare(FIXTURES / "refused.rs", 46)
+        self.assertNotIn("jit_attempt", data)
+
+    def test_attempt_skips_a_hot_rust_function_for_the_c_leaf(self):
+        run = self.invoke(RUNNER, "--trace", "--threshold=32", FIXTURES / "rust_first.rs")
+        self.assertNotIn("JIT refused", run.stderr)
+        self.compare(FIXTURES / "rust_first.rs", 190, 32, native=18)
 
     def test_runtime_rejects_executable_memory(self):
         # A private copy with hardened runtime and no JIT entitlement exercises
@@ -402,6 +405,46 @@ class Mir(unittest.TestCase):
         self.assertFalse(bad.stdout or events(bad.stderr.decode()))
         self.assertEqual(log.read_bytes(), before)
 
+    def test_adapter_cache_finds_a_proc_macro_dependency(self):
+        # Cargo reports a proc-macro as a dylib only. The adapter still needs it to compile against the parser.
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == leaf::letter!() }",
+                     leaf="""
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn letter(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "'a'".parse().unwrap() }
+        """)
+        manifest = self.root / "parser/leaf/Cargo.toml"
+        manifest.write_text(manifest.read_text() + "proc-macro = true\n")
+        for hit in (False, True):
+            with self.subTest(hit=hit):
+                run = self.predicate("check", "--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+                bound = dict(events(run.stderr.decode()))["native_bound"]
+                self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (int(hit), int(not hit)))
+
+    @staticmethod
+    def block_adapter_store(directory):
+        # A non-empty directory forces both a cache miss and a failed atomic replace.
+        entry, = directory.glob("*.zma")
+        entry.unlink()
+        (entry / "blocker").mkdir(parents=True)
+        return entry
+
+    def test_adapter_cache_publish_failure_keeps_the_result(self):
+        self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
+                     parser="pub fn is_rust_whitespace(c: char) -> bool { c == 'a' }")
+        flags = ["--no-jit", "--native=parser::is_rust_whitespace", "--adapter-cache=cache"]
+        self.assertEqual(self.predicate("check", *flags).returncode, 0)
+        self.block_adapter_store(self.root / "cache")
+        run = self.predicate("check", *flags)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((len(run.stdout), sum(run.stdout), run.stdout[ord("a")]), (0x110000 - 0x800, 1, 1))
+        self.assertIn(b"adapter cache not updated", run.stderr)
+        bound = dict(events(run.stderr.decode()))["native_bound"]
+        self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (0, 0))
+
     def test_adapter_cache_refuses_untracked_native_archive(self):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }", parser="""
             #[link(name = "untracked_t64", kind = "static", modifiers = "-bundle")]
@@ -559,11 +602,11 @@ class Mir(unittest.TestCase):
         lib.write_text("pub fn check(c: char) -> bool { c as u32 == 4 }")
         reject(b"UnsupportedLocalType")
 
-    def transitive_library(self, body="leaf::accept(c)", *, bridge=None):
+    def transitive_library(self, body="leaf::accept(c)", *, bridge=None, adapters="adapters"):
         self.library("pub fn check(c: char) -> bool { parser::is_rust_whitespace(c) }",
                      f"pub fn is_rust_whitespace(c: char) -> bool {{ {body} }}",
                      "pub fn accept(c: char) -> bool { c == 'x' }", bridge=bridge)
-        return ["--native=parser::is_rust_whitespace", "--adapter-cache=adapters"]
+        return ["--native=parser::is_rust_whitespace", f"--adapter-cache={adapters}"]
 
     def test_mir_cache_rechecks_transitive_dependencies(self):
         flags = self.transitive_library()
@@ -684,12 +727,12 @@ class Mir(unittest.TestCase):
                 self.assertNotRegex(line, rf"--extern[ =]{dep}=\S*/target/")
 
     def warm_launch(self, log, letters, hit, *flags, mir_hit=False, root="check", rechecked=False,
-                    dependency=False, transitive=False):
+                    dependency=False, transitive=False, warm_cacheable=True):
         log.write_text("")
         trace = self.checked_mir(letters, hit or mir_hit, "--warm", *flags, root=root)
         dependency = dependency or transitive
         rechecked = rechecked or dependency
-        self.check_warm_path(trace, hit, rechecked=rechecked, dependency=dependency)
+        self.check_warm_path(trace, hit, cacheable=warm_cacheable, rechecked=rechecked, dependency=dependency)
         front = trace["frontend_done"]
         if "--recheck-deps" in flags:
             self.assertEqual(front["dep_analyses"], int(dependency) + int(transitive), front)
@@ -756,6 +799,32 @@ class Mir(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn(b"E0506", run.stderr)
         self.assertFalse(run.stdout or events(run.stderr.decode()))
+
+    def test_warm_skips_index_when_adapter_publication_fails(self):
+        log = self.observe_tools()
+        # Keep the blocker outside the project so workspace discovery cannot cause the miss.
+        adapters = log.parent / "adapters"
+        flags = self.transitive_library(adapters=adapters)
+        self.warm_launch(log, "x", False, *flags)
+        index, = (self.root / "mir").glob("*.zmw")
+        original = index.stat()
+        blocked = self.block_adapter_store(adapters)
+
+        for existing in (True, False):
+            trace = self.warm_launch(log, "x", False, *flags, mir_hit=True, warm_cacheable=False)
+            bound = trace["native_bound"]
+            self.assertEqual((bound["cache_hit"], bound["cache_stored"]), (0, 0))
+            self.assertGreater(bound["build_ns"], 0)
+            if existing:
+                self.assertTrue(os.path.samestat(original, index.stat()))
+                index.unlink()
+            else:
+                self.assertFalse(list(index.parent.glob("*.zmw")))
+
+        shutil.rmtree(blocked)
+        recovered = self.warm_launch(log, "x", False, *flags, mir_hit=True)
+        self.assertEqual(recovered["native_bound"]["cache_stored"], 1)
+        self.warm_launch(log, "x", True, *flags)
 
     def damage_entry(self, directory, ext, previous=()):
         entry, = set((self.root / directory).glob(f"*.{ext}")).difference(previous)

@@ -94,5 +94,9 @@ def compare(root, scratch, scenario, index, idle_wait, package, modes=("stock", 
     return rows
 
 
-if __name__ == "__main__":
+def main():
     benchmark(__doc__, 8, list(CALLS), compare, prepare=prepare, fixtures=(KEEP,), native=CALLS)
+
+
+if __name__ == "__main__":
+    main()

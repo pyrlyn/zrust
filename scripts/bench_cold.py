@@ -4,6 +4,7 @@ Every row starts in a fresh checkout with an empty target. See docs/perf/cold-st
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,10 @@ def summarize(rows):
     groups = {}
     for row in rows:
         groups.setdefault((row["scenario"], row["mode"]), []).append(row)
+    # Every scenario and mode runs once in each round. A missing or repeated run is not a result.
+    rounds = {key: sorted(int(r["round"]) for r in group) for key, group in groups.items()}
+    if len({tuple(found) for found in rounds.values()}) > 1 or any(len(found) != len(set(found)) for found in rounds.values()):
+        raise ValueError(f"rounds differ between scenarios and modes, a run is missing or repeated: {rounds}")
     return [dict(scenario=scenario, mode=mode, runs=len(group), rustc=sorted({r["rustc"] for r in group}),
                  **{f"{name}_{label}": round(value, 3) for name in ("build", "total")
                     for label, value in (("median", statistics.median(r[name] for r in group)),
@@ -78,39 +83,114 @@ def checkout(out, mode, keep_target=False):
     return root
 
 
-def units(html):
-    """The units of a `cargo build --timings` report."""
+def units(html, *, with_raw=False):
+    """The units of a Cargo --timings report and, optionally, the embedded JSON text."""
     start = html.index("const UNIT_DATA = ") + len("const UNIT_DATA = ")
-    return json.JSONDecoder().raw_decode(html[start:])[0]
+    data, end = json.JSONDecoder().raw_decode(html, start)
+    if not isinstance(data, list):
+        raise ValueError("Cargo UNIT_DATA must be a list")
+    return (data, html[start:end]) if with_raw else data
+
+
+def timing_data(report, retained=None):
+    if retained is None:
+        return units(report.read_text(encoding="utf-8"))
+    original = report.read_bytes()
+    retained.mkdir(parents=True)
+    (retained / "cargo-timing.html").write_bytes(original)
+    data, raw = units(original.decode("utf-8"), with_raw=True)
+    (retained / "unit-data.json").write_bytes(raw.encode("utf-8"))
+    return data
+
+
+def unblocking_edges(producer):
+    """Yield dependent IDs, release kinds, and Cargo-report offsets from producer start."""
+    duration = producer["duration"]
+    try:
+        frontend = dict(producer.get("sections") or []).get("frontend")
+        end = None if frontend is None else frontend.get("end")
+    except (TypeError, ValueError, AttributeError):
+        end, source = None, "invalid_frontend"
+    else:
+        if end is None:
+            source = "missing_frontend"
+        elif type(end) not in (int, float) or not math.isfinite(end) or not 0 <= end <= duration:
+            end, source = None, "invalid_frontend"
+        else:
+            source = "cargo_frontend_end"
+    for dependent in producer.get("unblocked_units", []):
+        yield dependent, "full", duration, "unit_end"
+    for dependent in producer.get("unblocked_rmeta_units", []):
+        yield dependent, "rmeta", end, source
+
+
+def path_offset(producer, offset):
+    # This is Cargo's fallback for ranking when frontend timing is not recorded.
+    return producer["duration"] if offset is None else offset
 
 
 def critical_path(data):
     """The chain of units that ends last, each waiting for the one before it (its metadata or all of it)."""
+    if not data:
+        raise ValueError("Cargo UNIT_DATA contains no timed units")
     by_index = {unit["i"]: unit for unit in data}
     waits = {}
     for unit in data:
-        sections = dict(unit.get("sections") or [])
-        rmeta = sections.get("frontend", {}).get("end", unit["duration"])
-        for field, ready in (("unblocked_units", unit["duration"]), ("unblocked_rmeta_units", rmeta)):
-            for index in unit.get(field, []):
-                waits.setdefault(index, []).append((unit["start"] + ready, unit["i"]))
+        for dependent, _, offset, _ in unblocking_edges(unit):
+            ready = unit["start"] + path_offset(unit, offset)
+            waits.setdefault(dependent, []).append((ready, unit["i"]))
     unit = max(data, key=lambda unit: unit["start"] + unit["duration"])
     chain = [unit]
+    seen = {unit["i"]}
     while unit["i"] in waits:
-        unit = by_index[max(waits[unit["i"]])[1]]
+        index = max(waits[unit["i"]])[1]
+        if index in seen:
+            raise ValueError("cyclic Cargo timing unblocking edges")
+        seen.add(index)
+        unit = by_index[index]
         chain.append(unit)
     return chain[::-1]
 
 
+def critical_edges(chain):
+    """Report the observed release-to-start gap and distinguish it from concurrent execution."""
+    def identity(unit):
+        return {key: unit[key] for key in ("i", "name", "version", "mode", "target")}
+
+    result = []
+    for producer, dependent in zip(chain, chain[1:]):
+        choices = [edge for edge in unblocking_edges(producer) if edge[0] == dependent["i"]]
+        _, release, offset, source = max(choices, key=lambda edge: path_offset(producer, edge[2]))
+        start = producer["start"]
+        finish = start + producer["duration"]
+        dep_start = dependent["start"]
+        dep_finish = dep_start + dependent["duration"]
+        milestone = None if offset is None else round(start + offset, 9)
+        gap = None if milestone is None else round(dep_start - milestone, 9)
+        result.append(dict(
+            producer=identity(producer), dependent=identity(dependent), release=release,
+            milestone_source=source, producer_start_s=start, producer_finish_s=finish,
+            producer_milestone_s=milestone, dependent_start_s=dep_start,
+            scheduler_slack_s=gap if gap is not None and gap >= 0 else None,
+            release_overlap_s=None if gap is None else max(0, -gap),
+            execution_overlap_s=round(max(0, min(finish, dep_finish) - max(start, dep_start)), 9),
+        ))
+    return result
+
+
 def breakdown(mode, data):
-    rows = []
-    for unit in data:
-        sections = dict(unit.get("sections") or [])
-        rows.append(dict(mode=mode, package=unit["name"], version=unit["version"],
-                         kind=(unit["mode"] + unit["target"]).strip(), start=unit["start"], duration=unit["duration"],
-                         **{name: round(s["end"] - s["start"], 3) if (s := sections.get(name)) else ""
-                            for name in ("frontend", "codegen")}))
-    return rows
+    def elapsed(unit, name):
+        try:
+            section = dict(unit.get("sections") or [])[name]
+            duration = section["end"] - section["start"]
+        except (KeyError, TypeError, ValueError):
+            return ""
+        return round(duration, 3) if math.isfinite(duration) and duration >= 0 else ""
+
+    return [dict(mode=mode, package=unit["name"], version=unit["version"],
+                 kind=(unit["mode"] + unit["target"]).strip(), start=unit["start"], duration=unit["duration"],
+                 **{name: elapsed(unit, name) for name in ("frontend", "codegen")})
+            for unit in data]
 
 
 def prepare_sets(out, mode, config, sets=SETS):
@@ -330,10 +410,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--scenarios", default="sources", type=lambda text: text.split(","),
                         help=f"of sources, {', '.join([*SETS, *EDITS])} and {CONTROL}, separated by commas; {CONTROL} follows crates")
+    parser.add_argument("--keep-timings", action="store_true",
+                        help="retain the untimed sources build's Cargo HTML, raw UNIT_DATA and critical edges")
     parser.add_argument("--bound", type=int, default=0, metavar="ROUNDS", help="also time the frontend alone")
     parser.add_argument("--workspace", type=int, default=0, metavar="ROUNDS",
                         help="also time a definition in the real workspace (minutes for each)")
     args = parser.parse_args()
+    if args.keep_timings and "sources" not in args.scenarios:
+        parser.error("--keep-timings requires the sources scenario")
     out = args.out.resolve()
     out.mkdir()
     bench_lsp.prepare(out, args.checkout, args.prefix, args.base or args.prefix)
@@ -367,11 +451,17 @@ def main():
             print(f"{mode}: processor time of zrust-codegen: {cpu}", flush=True)
     for mode in modes if "sources" in args.scenarios else ():
         _, root, binary = sample(out, mode, "sources", 0, configs[mode], timings=True)
-        report = max(root.glob("target/**/cargo-timings/cargo-timing-*.html"))
-        data = units(report.read_text())
+        report = max(root.glob("target/**/cargo-timings/cargo-timing-*.html"), default=None)
+        if report is None:
+            raise FileNotFoundError(f"missing Cargo timing report for {mode} sources")
+        retained = out / "timings" / mode if args.keep_timings else None
+        data = timing_data(report, retained)
         details += breakdown(mode, data)
         write(out / "units.csv", details, BREAKDOWN_FIELDS)
-        print(f"{mode}: critical path", " > ".join(f"{u['name']} {u['duration']:.2f}" for u in critical_path(data)))
+        chain = critical_path(data)
+        if retained is not None:
+            (retained / "critical-edges.json").write_text(json.dumps(critical_edges(chain), indent=2) + "\n")
+        print(f"{mode}: critical path", " > ".join(f"{u['name']} {u['duration']:.2f}" for u in chain))
         servers[mode] = root, binary
     definitions = []
     for index in range(1, args.workspace + 1):
