@@ -171,6 +171,9 @@ class Features:
     slices: bool
     panics: bool
     structs: bool
+    # Tuples, arrays and structs through control-flow joins: `if` and `match` values, and loop-carried state that a
+    # `for` updates under a condition or a `loop` breaks with. Drawn from a stream of its own (see `Generator`).
+    aggregate_joins: bool = False
 
     def describe(self) -> str:
         return " ".join(name for name, on in dataclasses.asdict(self).items() if on)
@@ -180,8 +183,11 @@ class Generator:
     """A random well-typed program; see the module comment for what it may and may not contain."""
 
     MAX_COST = 4000
+    # The stream of the aggregate joins. Kept apart from the program's, so that a program without them is the same
+    # text it was before they existed, and the seeds of earlier reports still name the same programs.
+    JOIN_STREAM = 0xA66E_6A7E_D701_5EED
 
-    def __init__(self, seed: int, functions: int | None = None) -> None:
+    def __init__(self, seed: int, functions: int | None = None, aggregate_joins: bool | None = None) -> None:
         self.seed = seed
         self.rng = rng = Rng(seed)
         self.features = Features(
@@ -195,6 +201,10 @@ class Generator:
             panics=rng.chance(1, 2),
             structs=rng.chance(2, 3),
         )
+        self.joins = Rng(seed ^ self.JOIN_STREAM)
+        drawn = self.joins.chance(1, 3)
+        self.features.aggregate_joins = drawn if aggregate_joins is None else aggregate_joins
+        self.aggregate_join_count = 0
         self.n_functions = functions if functions is not None else rng.range(4, 12)
         self.structs: list[list] = []
         self.funcs: list[Func] = []
@@ -365,6 +375,8 @@ class Generator:
 
     def aggregate_expr(self, ty, d: int) -> str:
         k = kind_of(ty)
+        if self.features.aggregate_joins and d > 0 and self.joins.chance(1, 2):
+            return self.aggregate_join(ty, d)
         call = self.call(ty, d)
         if call and self.rng.chance(1, 3):
             return call
@@ -378,6 +390,38 @@ class Generator:
             fields = self.structs[ty[1]][1]
             return f"S{ty[1]} {{ " + ", ".join(f"f{i}: {self.expr(f, d - 1)}" for i, f in enumerate(fields)) + " }"
         return self.leaf(ty)
+
+    def aggregate_join(self, ty, d: int) -> str:
+        """A tuple, array or struct value that comes out of a control-flow join: two arms of an `if`, the arms of a
+        `match`, or state carried around a loop and changed on some iterations only. The choice of form comes from
+        the stream of the joins, everything inside from the program's."""
+        self.aggregate_join_count += 1
+        form = self.joins.below(4)
+        if form == 0:
+            return f"(if {self.bool_expr(d - 1)} {{ {self.expr(ty, d - 1)} }} else {{ {self.expr(ty, d - 1)} }})"
+        if form == 1:
+            return self.match_expr(ty, d)
+        trip = self.rng.range(1, 5)
+        acc = self.fresh("j")
+        start = self.expr(ty, d - 1)
+        self.mult *= trip
+        if form == 2:
+            # The loop header joins the start and the value of the last iteration; the `if` joins a new value and
+            # the old one.
+            k = self.fresh("k")
+            self.env.append([Var(acc, ty, False), Var(k, "u32", False)])
+            update = f"if {self.bool_expr(d - 1)} {{ {self.expr(ty, d - 1)} }} else {{ {acc} }}"
+            text = f"({{ let mut {acc}: {rs(ty)} = {start}; for {k} in 0u32..{trip} {{ {acc} = {update}; }} {acc} }})"
+        else:
+            # The value leaves the loop by a `break` on a condition or after the last trip.
+            counter = self.fresh("l")
+            self.env.append([Var(acc, ty, False)])
+            stop = self.bool_expr(d - 1)
+            text = (f"({{ let mut {acc}: {rs(ty)} = {start}; let mut {counter} = 0u8; loop {{ {counter} += 1; "
+                    f"if {counter} > {trip} || {stop} {{ break {acc}; }} {acc} = {self.expr(ty, d - 1)}; }} }})")
+        self.env.pop()
+        self.mult //= trip
+        return text
 
     def int_of_any(self, d: int) -> str:
         return self.expr(self.rng.pick(self.int_types()), d)
@@ -1202,6 +1246,7 @@ def main(argv=None) -> int:
         record = check_program(tools, program.text(), configs, keep)
         record["program"] = f"{seed}:{i}"
         record["features"] = program.features.describe()
+        record["aggregate_joins"] = program.gen.aggregate_join_count
         record["functions"] = len(program.funcs)
         record["seconds"] = round(time.perf_counter() - start, 3)
         return record

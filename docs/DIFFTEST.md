@@ -69,6 +69,13 @@ What a program may contain, by features drawn per program (the report lists them
   folds), structs with array fields.
 - **SIMD** in a fifth of the programs: `std::simd` vectors (`u32x4`, `i16x8`, `u8x16`, `i64x2`, `f32x4`) built,
   combined, rotated and reduced, passed and returned by value.
+- **Aggregate joins** in a third of the programs (`aggregate_joins` in the report, with the number made in each):
+  tuples, arrays and structs that come out of a control-flow join. That is an `if` or `match` whose arms build the value,
+  a `for` loop that carries the value and replaces it only when a condition holds, or a `loop` that carries it and
+  `break`s with it. They draw from a random stream of their own, so a program without them is the same text it was
+  before they existed. Earlier reports still name the same programs; with them on, programs 2, 4 and 6 of seed 1
+  changed. MIR has no phi nodes: such a join is one local assigned on several paths, and whether a code generator turns
+  it into an SSA join depends on the layout.
 
 What a program never contains: undefined behaviour (no `unsafe`), loops that might not end, calls to a function
 defined later (no recursion), and results that differ by the specification rather than by a bug: float `min`/`max`
@@ -136,7 +143,8 @@ compiler whose every outcome is known.
 | `2:143` | `zjit-O0` (all three zjit configurations); hidden by the fallback in `auto-O0` | zjit's inline `saturating_add`/`saturating_sub` read a 128-bit operand as a scalar and blamed the ZRMIR instead of refusing it | `tests/zjit-refusals/wide_saturating.rs` (since T43.4 `tests/run-pass/wide_ops.rs`) |
 
 Each fix is a pull request of its own. The runs, what keeps units on LLVM and what the harness costs are in
-[`perf/2026-12-t26-difftest.md`](perf/2026-12-t26-difftest.md).
+[`perf/2026-12-t26-difftest.md`](perf/2026-12-t26-difftest.md). The first run with aggregate joins is in
+[`perf/2026-12-difftest-aggregate-joins.md`](perf/2026-12-difftest-aggregate-joins.md).
 
 ## In CI
 

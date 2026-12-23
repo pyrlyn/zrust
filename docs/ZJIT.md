@@ -469,7 +469,38 @@ How it works:
 
 What is on disk and what is in memory: the objects and rlibs are written by rustc as always. The JIT mode keeps the
 objects of each test program (hard links, no extra space) and a manifest, and drops the linked executable. The machine
-code of a run is relocated and mapped only in the runner's memory: no executable file of it ever exists.
+code of a run is relocated and mapped only in the runner's memory: no executable file of it ever exists. A large
+program's image is also kept on disk (below).
+
+### The stored image
+
+A program of 32 MiB or more is linked once, and later runs start from the result (`src/jit/image.zig`). For
+rust-analyzer that is 32 ms a start against 117 ([T72](perf/t72/results.md)).
+
+- **The files.** `image` is the first link: code, data, and tables of what they refer to. It stays as it is until the
+  next full link. `patch` holds what the edits since then put on top, and each edit writes it anew. They are in
+  `<exe>.jit/`; under Cargo, which empties a unit's `out` directory before each build, in a directory of that name
+  beside `out`. `cargo clean` removes them. For rust-analyzer they take 111 MiB, and up to 22 MiB more after an edit.
+- **When it is stored.** The first run that links in full leaves only a marker, and the next one that has no use for
+  what is there stores the image: a test that runs once per build costs nothing. Storing takes about as long as the
+  link, once.
+- **When it is used.** The runner is the same file, the machine was not restarted since, and the manifest is the same.
+  Inputs are compared by device, inode, size and times, and by their contents if those differ.
+- **After an edit** the unit is an input: an object, or an archive with every member loaded from it. The changed
+  inputs are linked into the room behind the code and the data, and the references of the others are pointed at them.
+  The old code stays, dead. An edit of a very large crate can take longer than a full link: `hir_ty` takes 132 ms
+  against 115.
+- **What is refused.** A patched program has to be what a full link of the same inputs gives, so whatever depends on
+  the order of the inputs or on a file the patch does not read is a full link: a codegen unit that appears or goes, a
+  name with two definitions (weak copies in every crate aside), one that moved between crates or is gone while
+  something uses it, a part of an archive that was not loaded before, a common symbol, a crate's first static
+  constructor, thread-locals that do not fit where the old ones were, no room.
+- **When something is wrong** with the files (damaged, cut short, written by another runner, not writable) the program
+  is linked in full. What is read is hashed first; one process writes at a time, into a new file that is renamed.
+- **Debuggers.** With one attached, or with `ZRUST_JIT_DEBUG`, the image is neither used nor written.
+
+`ZRUST_JIT_IMAGE` takes words separated by commas: `off` turns it off, `explain` says on stderr what became of the
+image and why, `always` stores at the first run and whatever the size.
 
 What the debug path costs a run (T41; the 190 tokio test executables run with `--list`, so each pays the JIT link
 and startup and runs no test; median of 3 rounds, Apple Silicon):
@@ -489,7 +520,9 @@ cost each build (22 ms per executable), so one build and one run come out even.
 `zig build test` checks it on Apple Silicon: `tests/jit/jit_mode.rs` (arguments, thread-locals, drops, re-running
 itself) and `tests/support/jit-debug-unwind.sh`, which builds `tests/jit/unwind_dep.rs` as an rlib of 16 codegen
 units with `debuginfo=2`, checks that a panic crossing them runs a `Drop` and is caught, and has `xcrun lldb -b` stop
-at a source line of the rlib and print a symbolicated backtrace.
+at a source line of the rlib and print a symbolicated backtrace. `tests/support/jit-image.py` compares starts from the
+stored image with full links, after 25 kinds of edits, after random ones, with damaged files, with several starts at
+once or killed, and through Cargo (`zig build test-jit-image`).
 
 Limitations:
 
@@ -518,7 +551,7 @@ Limitations:
   with a message.
 - **`cargo test` integration**: Cargo runs the launchers like executables (`cargo test`, `--no-run` printing their
   paths, filters, `--exact`, `--test-threads`). Every run pays the JIT link (tens to hundreds of ms per test
-  executable) instead of the build paying the linker once. Moving `target/` breaks the launchers, because the
+  executable) instead of the build paying the linker once, unless it starts from a stored image. Moving `target/` breaks the launchers, because the
   manifest holds absolute paths.
 
 ## Tests
