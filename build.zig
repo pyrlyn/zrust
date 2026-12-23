@@ -199,6 +199,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_jit_link_tests.step);
     b.step("test-jit-link", "Run the unit tests of the JIT mode's linker").dependOn(&run_jit_link_tests.step);
 
+    // The linker that writes launchers: its arguments, its files and the names it gives.
+    const run_jit_tests = b.addRunArtifact(b.addTest(.{ .root_module = jit.root_module }));
+    test_step.dependOn(&run_jit_tests.step);
+    b.step("test-jit", "Run the unit tests of the JIT mode's runner").dependOn(&run_jit_tests.step);
+
     // The driver's choice of the crates rustc compiles incrementally.
     const incremental_tests = b.addTest(.{
         .root_module = b.createModule(.{
