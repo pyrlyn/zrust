@@ -22,11 +22,14 @@ use rustc_middle::dep_graph::{WorkProductId, WorkProductMap};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
-use rustc_session::config::{Lto, OptLevel, OutputFilenames};
+use rustc_session::config::{
+    CFGuard, CFProtection, FunctionReturn, InstrumentMcount, Lto, OptLevel, OutputFilenames, PatchableFunctionEntry,
+};
 use rustc_session::output::OutputType;
 use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
+use rustc_target::spec::StackProtector;
 use smallvec::{SmallVec, smallvec};
 
 use crate::{binary, collect_ahead, deferred_names, early_metadata, encode, stale_objects, zrmir};
@@ -126,6 +129,16 @@ impl CodegenBackend for ZrustBackend {
         // LLVM, so code compiled as if they were on would run without them.
         if !tcx.sess.opts.cg.target_feature.is_empty() {
             tcx.dcx().fatal("zrust: `-C target-feature` is not supported yet");
+        }
+        // rustc's LLVM backend looks up the processor it runs on. To LLVM itself `native` is no processor: it says so
+        // and compiles for the plainest one.
+        if tcx.sess.opts.cg.target_cpu.as_deref() == Some("native") {
+            tcx.dcx().fatal("zrust: `-C target-cpu=native` is not supported yet: name the processor instead");
+        }
+        if let Some(option) = dropped_option(tcx.sess) {
+            tcx.dcx().fatal(format!(
+                "zrust: `{option}` is not supported yet: the code would be compiled without what it asks for"
+            ));
         }
         if let Some(lto) = upstream_lto(tcx.sess, tcx.crate_types()) {
             tcx.dcx().fatal(format!(
@@ -492,7 +505,7 @@ impl CodegenBackend for ZrustBackend {
             match streamed {
                 Ok((status, reports)) if status.success() => {
                     if !reports.is_empty() {
-                        eprint!("{}", resolve(&reports));
+                        forward_reports(&resolve(&reports));
                     }
                     None
                 }
@@ -583,6 +596,37 @@ impl CodegenBackend for ZrustBackend {
         link_binary(sess, &ArArchiveBuilderBuilder, compiled_modules, crate_info, metadata, outputs, self.name());
         remove_stale_objects(sess, outputs, crate_name.as_str(), &objects);
     }
+}
+
+/// An option of the command line that asks something of the generated code that ZRMIR has no way to say: rustc's LLVM
+/// backend would do it, and here nothing would. What only changes how fast or how large the code is, as `-C llvm-args`
+/// or `-Z tune-cpu`, is not among them.
+fn dropped_option(sess: &Session) -> Option<&'static str> {
+    let (codegen, unstable) = (&sess.opts.cg, &sess.opts.unstable_opts);
+    let asked = [
+        (codegen.code_model.is_some(), "-C code-model"),
+        (codegen.control_flow_guard != CFGuard::Disabled, "-C control-flow-guard"),
+        (sess.instrument_coverage(), "-C instrument-coverage"),
+        (codegen.profile_generate.enabled(), "-C profile-generate"),
+        (codegen.profile_use.is_some(), "-C profile-use"),
+        (codegen.profile_sample_use.is_some(), "-Z profile-sample-use"),
+        (sess.branch_protection().is_some(), "-Z branch-protection"),
+        (unstable.cf_protection != CFProtection::None, "-Z cf-protection"),
+        (unstable.ehcont_guard, "-Z ehcont-guard"),
+        (unstable.fixed_x18, "-Z fixed-x18"),
+        (unstable.function_return != FunctionReturn::Keep, "-Z function-return"),
+        (unstable.indirect_branch_cs_prefix, "-Z indirect-branch-cs-prefix"),
+        (unstable.instrument_mcount != InstrumentMcount::Disabled, "-Z instrument-mcount"),
+        (unstable.instrument_xray.is_some(), "-Z instrument-xray"),
+        (unstable.min_function_alignment.is_some(), "-Z min-function-alignment"),
+        (unstable.patchable_function_entry != PatchableFunctionEntry::default(), "-Z patchable-function-entry"),
+        (unstable.reg_struct_return, "-Z reg-struct-return"),
+        (unstable.regparm.is_some(), "-Z regparm"),
+        (unstable.retpoline || unstable.retpoline_external_thunk, "-Z retpoline"),
+        (!unstable.sanitizer.is_empty(), "-Z sanitizer"),
+        (sess.stack_protector() != StackProtector::None, "-Z stack-protector"),
+    ];
+    asked.into_iter().find_map(|(asked, option)| asked.then_some(option))
 }
 
 /// The `-C lto` value of a crate whose link rustc would make without the objects of the crates it depends on, because
@@ -1122,19 +1166,24 @@ impl Drop for IgnoreSigpipe {
     }
 }
 
+/// Passes on what `zrust-codegen` reports of a crate it compiled: its line about the object cache where the reports of
+/// the caches go, and what `ZRUST_ZJIT_VERBOSE` and its kin ask for to the user.
+fn forward_reports(reports: &str) {
+    for line in reports.lines() {
+        if line.starts_with(CODEGEN_CACHE_LINE) {
+            report_cache(line);
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
 /// Runs `zrust-codegen`. On failure, returns what it has to say, ready to follow the caller's own sentence.
 fn run_codegen(codegen: &OsStr, arguments: impl FnOnce(&mut Command) -> &mut Command) -> Result<(), String> {
     let mut command = Command::new(codegen);
     match arguments(&mut command).output() {
         Ok(output) if output.status.success() => {
-            // What it reports of a unit it compiled, such as `ZRUST_ZJIT_VERBOSE` asks for, goes on to the user.
-            for line in String::from_utf8_lossy(&output.stderr).lines() {
-                if line.starts_with(CODEGEN_CACHE_LINE) {
-                    report_cache(line);
-                } else {
-                    eprintln!("{line}");
-                }
-            }
+            forward_reports(&String::from_utf8_lossy(&output.stderr));
             Ok(())
         }
         Ok(output) => Err(format!(" ({}):\n{}", output.status, String::from_utf8_lossy(&output.stderr).trim_end())),
