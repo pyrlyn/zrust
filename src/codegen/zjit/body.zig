@@ -528,7 +528,6 @@ const half_bytes = 8;
 const gp_arg_regs_x86_64 = 6;
 /// The shift amounts of a 128-bit integer are taken modulo its width.
 const wide_shift_mask = wide_bits - 1;
-/// The masks and the multiplier of a population count (Hacker's Delight 5-2).
 /// What names an atomic intrinsic.
 const atomic_prefix = "atomic_";
 /// The generic argument of an atomic load or store that says whether it is volatile, after the type and the ordering.
@@ -536,6 +535,7 @@ const volatile_arg = 2;
 const bits_per_byte = 8;
 /// The bits of a C `int` in a 64-bit register.
 const c_int_mask: i64 = 0xffff_ffff;
+/// The masks and the multiplier of a population count (Hacker's Delight 5-2).
 const pop_mask_1: i64 = 0x5555_5555_5555_5555;
 const pop_mask_2: i64 = 0x3333_3333_3333_3333;
 const pop_mask_4: i64 = 0x0f0f_0f0f_0f0f_0f0f;
@@ -2173,7 +2173,13 @@ const Body = struct {
                         break :operated .{ .v = try b.widePointersEqual(op.op, left, try b.read(&op.right)), .kind = boolean };
                     }
                     const x = try b.scalarIn(left, null);
-                    const y = try b.scalarOf(&op.right, null);
+                    const right = try b.read(&op.right);
+                    // Only a shift takes an operand of another type than its left one, and of an amount of 128 bits it
+                    // looks at the low bits alone.
+                    const y: Value = if (try b.wideIn(right)) |amount|
+                        .{ .v = amount.halves[0], .kind = usize_kind }
+                    else
+                        try b.scalarIn(right, null);
                     // The `switchInt` or `assert` that ends the block is the only reader of the boolean.
                     if (b.fusing and !isFloat(x.kind)) if (condOf(op.op, (try b.intInfo(x.kind)).signed)) |cond| {
                         b.fused = .{ .cond = cond, .x = x.v, .y = y.v };
@@ -2251,12 +2257,12 @@ const Body = struct {
         return kind.primitive == .float;
     }
 
-    /// A boolean (0 or 1) from a comparison of two registers.
     /// The boolean a condition is: 1 when it holds.
     fn condition(b: *Body, c: Condition) codegen.Error!VReg {
         return b.compare(c.cond, c.x, c.y);
     }
 
+    /// A boolean (0 or 1) from a comparison of two registers.
     fn compare(b: *Body, cond: ir.CondCode, x: VReg, y: VReg) codegen.Error!VReg {
         const result = b.vreg();
         const yes = b.label();
@@ -2581,8 +2587,6 @@ const Body = struct {
         return b.emitCall(.{ .name = name }, args, .{ .ret2 = .i64 });
     }
 
-    /// A boolean from a comparison of two 128-bit integers: the high halves decide unless they are equal, then the
-    /// low halves, unsigned.
     /// Two wide pointers are equal where both their addresses and what they carry are.
     fn widePointersEqual(b: *Body, op: schema.BinOp, left: Read, right: Read) codegen.Error!VReg {
         const x = try b.pointerPair(left);
@@ -2602,6 +2606,8 @@ const Body = struct {
         };
     }
 
+    /// A boolean from a comparison of two 128-bit integers: the high halves decide unless they are equal, then the
+    /// low halves, unsigned.
     fn wideCompare(b: *Body, op: schema.BinOp, x: Wide, y: Wide) codegen.Error!VReg {
         if (op == .eq or op == .ne) {
             const differ = try b.arith(.@"or", try b.arith(.xor, x.halves[0], y.halves[0]), try b.arith(.xor, x.halves[1], y.halves[1]));
@@ -4464,7 +4470,6 @@ const Body = struct {
         return result;
     }
 
-    /// The number of bits set in a 64-bit register: sums of bits in ever wider fields, then of the bytes by a product.
     /// Reverse the byte order within an integer register. The masks swap pairs of bytes, then pairs of
     /// 16-bit words, then the 32-bit halves. For a narrow value, the groups above its width never enter its
     /// low bits, even when the input was sign-extended. The store keeps exactly its width.
@@ -4490,6 +4495,7 @@ const Body = struct {
         return x;
     }
 
+    /// The number of bits set in a 64-bit register: sums of bits in ever wider fields, then of the bytes by a product.
     fn popCount(b: *Body, x: VReg) codegen.Error!VReg {
         const pairs = try b.arith(.sub, x, try b.arithImm(.@"and", try b.arithImm(.shr, x, 1), pop_mask_1));
         const quads = try b.arith(.add, try b.arithImm(.@"and", pairs, pop_mask_2), try b.arithImm(.@"and", try b.arithImm(.shr, pairs, 2), pop_mask_2));

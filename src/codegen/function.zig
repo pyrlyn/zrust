@@ -191,6 +191,14 @@ pub const Function = struct {
     ret: abi.Passed = .ignore,
     /// By local.
     slots: []const Place = &.{},
+    /// By local: whether the whole of it is assigned by one statement and nothing else can write to it.
+    assigned_once: []const bool = &.{},
+    /// By local: the integer constant such a statement gave it, once it is lowered. Reads take it from here, not from
+    /// memory: an operand LLVM wants as an immediate has to be a constant without any optimization too, and `core`
+    /// computes those from const generics by way of locals.
+    constants: []?Value = &.{},
+    /// The local being assigned, while it is one of `assigned_once`.
+    assigning: ?usize = null,
     /// By MIR block.
     blocks: []const llvm.LLVMBasicBlockRef = &.{},
     /// By MIR block: the landing pad in front of it, once a callee unwinds into the block.
@@ -270,6 +278,9 @@ pub const Function = struct {
         }
         for (body.locals[1 + args.len ..], slots[1 + args.len ..]) |declared, *slot| slot.* = try f.local(declared.ty);
         f.slots = slots;
+        f.assigned_once = try assignedOnce(l.arena, body);
+        f.constants = try l.arena.alloc(?Value, body.locals.len);
+        @memset(f.constants, null);
 
         const blocks = try l.arena.alloc(llvm.LLVMBasicBlockRef, body.blocks.len);
         for (blocks, 0..) |*block, index| {
@@ -490,6 +501,9 @@ pub const Function = struct {
     fn lowerAssign(f: *Function, place: *const schema.Place, assigned: *const schema.Rvalue) codegen.Error!void {
         const l = f.l;
         const into = try f.placeOf(place);
+        const index = place.local.index();
+        f.assigning = if (place.projection.len == 0 and f.assigned_once[index]) index else null;
+        defer f.assigning = null;
         const value: Value = switch (assigned.*) {
             .use => |*operand| return f.write(into, try f.read(operand)),
             .copy_for_deref => |*source| return f.write(into, try f.readPlace(try f.placeOf(source))),
@@ -534,7 +548,6 @@ pub const Function = struct {
         try f.write(into, .{ .scalar = value });
     }
 
-    /// The scalar a place holds, for a result that can only be one.
     /// Compares two wide pointers as rustc's backends do: by the address first, then by what the pointers carry,
     /// both unsigned.
     fn compareWide(f: *Function, op: schema.BinOp, left: Place, right: Read, into: Place) codegen.Error!Value {
@@ -575,6 +588,7 @@ pub const Function = struct {
         return .{ .value = value, .kind = kind };
     }
 
+    /// The scalar a place holds, for a result that can only be one.
     fn scalarAt(f: *Function, into: Place, comptime what: []const u8) codegen.Error!schema.Scalar {
         return switch (into.layout.repr) {
             .scalar => |repr| repr.scalar,
@@ -1552,6 +1566,9 @@ pub const Function = struct {
             // A move leaves its source undefined, which asks nothing of the code that reads it.
             .copy, .move => |*source| {
                 const place = try f.placeOf(source);
+                if (source.projection.len == 0) if (f.constants[source.local.index()]) |known| {
+                    return .{ .read = .{ .scalar = known }, .ty = place.ty };
+                };
                 return .{ .read = try f.readPlace(place), .ty = place.ty };
             },
             .constant => |*constant| {
@@ -1857,7 +1874,10 @@ pub const Function = struct {
                 return l.malformed("a value without a size is assigned to a place that has one", .{});
             },
             .scalar => |scalar| switch (into.layout.repr) {
-                .scalar => |repr| try f.storeScalar(scalar, into.address, repr.scalar),
+                .scalar => |repr| {
+                    try f.storeScalar(scalar, into.address, repr.scalar);
+                    f.keepConstant(into, scalar.value, repr.scalar);
+                },
                 else => return l.malformed("a scalar is assigned to a place that holds none", .{}),
             },
             .memory => |from| {
@@ -1867,6 +1887,16 @@ pub const Function = struct {
                 f.copyBytes(into.address, from.address, into.layout.size);
             },
         }
+    }
+
+    /// Remembers what the local being assigned holds, if `into` is the whole of it and the value is an integer
+    /// constant. It is stored as well: a debugger and a read of a part of the local find it in memory.
+    fn keepConstant(f: *Function, into: Place, value: llvm.LLVMValueRef, kind: schema.Scalar) void {
+        const index = f.assigning orelse return;
+        const slot = &f.slots[index];
+        if (into.address.pointer != slot.address.pointer or into.layout != slot.layout) return;
+        if (llvm.LLVMIsAConstantInt(value) == null) return;
+        f.constants[index] = .{ .value = value, .kind = kind };
     }
 
     /// MIR never assigns a value to a place that overlaps it, which is what `memcpy` asks for.
@@ -1910,6 +1940,41 @@ pub const Function = struct {
         try f.storeScalar(b, into.offset(f.l, pair.b_offset), pair.b);
     }
 };
+
+/// By local: whether one statement assigns the whole of it and nothing else can write to it, so that every read finds
+/// what that statement gave it. An argument comes with a value, and a local whose address is taken, one written in
+/// part and one a terminator writes are left out: more could be said of them, but it is constants this is for.
+fn assignedOnce(arena: std.mem.Allocator, body: *const schema.Body) error{OutOfMemory}![]const bool {
+    const Writes = enum { none, one, more };
+    const writes = try arena.alloc(Writes, body.locals.len);
+    @memset(writes[0 .. 1 + body.arg_count], .more);
+    @memset(writes[1 + body.arg_count ..], .none);
+    for (body.blocks) |*block| {
+        for (block.statements) |*statement| switch (statement.kind) {
+            .assign => |*assign| {
+                const written = &writes[assign.place.local.index()];
+                written.* = if (written.* == .none and assign.place.projection.len == 0) .one else .more;
+                switch (assign.rvalue) {
+                    inline .ref, .reborrow, .address_of => |*taken| writes[taken.place.local.index()] = .more,
+                    else => {},
+                }
+            },
+            .set_discriminant => |*set| writes[set.place.local.index()] = .more,
+            .storage_live, .storage_dead, .assume, .copy_nonoverlapping => {},
+        };
+        switch (block.terminator.kind) {
+            .call => |*call| writes[call.destination.local.index()] = .more,
+            .drop => |*drop| writes[drop.place.local.index()] = .more,
+            .inline_asm => |*assembly| for (assembly.operands) |*operand| if (operand.out_place) |*out| {
+                writes[out.local.index()] = .more;
+            },
+            else => {},
+        }
+    }
+    const once = try arena.alloc(bool, body.locals.len);
+    for (once, writes) |*single, written| single.* = written == .one;
+    return once;
+}
 
 /// Where the switch a block ends with goes when what it switches on is known now, and null when it is not or the
 /// block ends otherwise.
