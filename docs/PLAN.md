@@ -43,10 +43,10 @@ explicit native-only build/link boundary, and the separation from Cargo Slim's i
 - **Pin LLVM 22** — the version Zig 0.17.1 builds against (`find_package(llvm 22)` in Zig's `CMakeLists.txt`). Keep one LLVM for the whole Zig side.
 - [New pass manager](https://llvm.org/docs/NewPassManager.html), [passes](https://llvm.org/docs/Passes.html), [source-level debugging](https://llvm.org/docs/SourceLevelDebugging.html), [LTO](https://llvm.org/docs/LinkTimeOptimization.html), [LLD](https://lld.llvm.org/).
 
-### 1.3 ZRust language
-- [ZRust Reference](https://doc.rust-lang.org/reference/).
+### 1.3 Rust language
+- [Rust Reference](https://doc.rust-lang.org/reference/).
 - [Ferrocene Language Specification (FLS)](https://spec.ferrocene.dev/) ([source](https://github.com/ferrocene/specification)) — the most precise written spec; use its paragraph IDs in test names.
-- [ZRustonomicon](https://doc.rust-lang.org/nomicon/) for unsafe, layout, drop, unwinding.
+- [Rustonomicon](https://doc.rust-lang.org/nomicon/) for unsafe, layout, drop, unwinding.
 
 ### 1.4 Compiler architecture
 - Pipeline vs **query-based/incremental** compilation ([rustc query system](https://rustc-dev-guide.rust-lang.org/query.html)).
