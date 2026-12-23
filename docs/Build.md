@@ -128,3 +128,11 @@ marks it as temporary.
 `mise run ci-windows` (`scripts/ci-windows.sh`) checks the Zig and nightly pins and runs `zig test` on
 `src/zrmir.zig`, `src/frontend_cache.zig`, `src/incremental.zig`, `src/executable_exports.zig` and
 `src/object_cache.zig`.
+
+## SonarCloud
+
+CI-based static analysis runs with the organization-provided `SONAR_TOKEN` on
+main pushes and same-repository non-Dependabot pull requests. Automatic Analysis
+must be disabled before enabling this workflow. Fork PRs are not given the token.
+No coverage report is imported; existing test gates remain independent.
+The scanned scope is the Rust shim and Python/shell build tooling; Zig and compiler test fixtures are not analyzed.
