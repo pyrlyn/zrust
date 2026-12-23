@@ -50,6 +50,7 @@ On Apple Silicon, build the separate [experimental MIR runner](MIR_RUN.md) with 
 | [Recheck library edits with rustc](perf/mir-recheck.md) | `mise run test-mir-recheck -- --source "$RA"` |
 | [Recheck native dependency edits with rustc](perf/mir-deps.md) | `mise run test-mir-deps -- --source "$RA"` |
 | [Recheck transitive edits with rustc](perf/mir-transitive.md) | `mise run test-mir-transitive -- --source "$RA"` |
+| [Recheck a shared dependency with rustc](perf/mir-shared.md) | `mise run test-mir-shared -- --source "$RA"` |
 
 Options of `build.zig`:
 

@@ -43,5 +43,9 @@ class TransitiveOutput(Output):
     entry = bench_mir_transitive
 
 
+class SharedOutput(TransitiveOutput):
+    flags = ("--shared", "--upstream-parser")
+
+
 if __name__ == "__main__":
     unittest.main()

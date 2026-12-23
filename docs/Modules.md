@@ -48,6 +48,8 @@ runs the pinned compiler in private output storage and checks the new dep-info a
 For [native dependency edits](MIR_RUN.md#rechecking-a-dependency-without-cargo), `src/mir/dependency.zig` pairs a rebuilt parser archive with its metadata, supplies those bytes to the caller and binds the private generation to both caches.
 For [transitive edits](MIR_RUN.md#rechecking-a-transitive-dependency-without-cargo), `src/mir/search.zig` creates private library search paths for compiler checks and adapter linking. Both paths use the verified replacement archive and metadata.
 
+For [shared edits](MIR_RUN.md#rechecking-a-shared-dependency-without-cargo), the [project check](../src/mir/project.zig) identifies all independent consumers. The [runner](../src/mir/warm.zig) rebuilds them before the parser and checks the complete generation on subsequent launches.
+
 ## Shim: `libzrust_shim`
 
 Root: `shim/src/lib.rs`, crate `zrust_shim` (`shim/Cargo.toml`, a `dylib` with no `[dependencies]`). Built by

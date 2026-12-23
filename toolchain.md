@@ -48,6 +48,8 @@
 | `mise run bench-mir-deps -- --source PATH --out DIR` | Measure [dependency edits](docs/perf/mir-deps.md) against stock Rust and checked restarts through Cargo |
 | `mise run test-mir-transitive -- --source PATH` | Check a transitive stdx edit through the native parser on rust-analyzer |
 | `mise run bench-mir-transitive -- --source PATH --out DIR` | Measure [transitive edits](docs/perf/mir-transitive.md) against stock Rust and direct-dependency rechecks |
+| `mise run test-mir-shared -- --source PATH` | Check a shared stdx edit through two consumers in a temporary rust-analyzer workspace |
+| `mise run bench-mir-shared -- --source PATH --out DIR` | Measure [shared edits](docs/perf/mir-shared.md) against stock Rust and the single-consumer mode |
 | `mise run check-mir-backend` | Existing strict selection, Cargo JIT and linker tests |
 | `mise run bench-mir -- --out DIR` | Measure checked single-file launches after both builds |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |

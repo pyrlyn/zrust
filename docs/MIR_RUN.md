@@ -171,7 +171,7 @@ Without [a selected transitive dependency](#rechecking-a-transitive-dependency-w
 
 ## Rechecking a transitive dependency without Cargo
 
-For a chain from the caller to `parser` to a local library, pass `--recheck-transitive=CRATE` in addition to [the direct dependency flags](#rechecking-a-dependency-without-cargo). Use the library's Rust crate name as Cargo passes it to `--extern`. The caller must have only the parser as a direct dependency. The parser can have other dependencies. The selected library may have its own dependencies but must have only one consumer in this build.
+For a chain from the caller to `parser` to a local library, pass `--recheck-transitive=CRATE` in addition to [the direct dependency flags](#rechecking-a-dependency-without-cargo). Use the library's Rust crate name as Cargo passes it to `--extern`. The caller must have only the parser as a direct dependency. The parser can have other dependencies. The selected library may have its own dependencies. Only the parser may consume it unless you enable [shared dependency rechecks](#rechecking-a-shared-dependency-without-cargo).
 
 ```sh
 CARGO_BUILD_JOBS=1 mise run test-mir-transitive -- --source "$RA"
@@ -188,7 +188,7 @@ mise run run-mir -- --warm --recheck --recheck-deps --recheck-transitive=stdx \
   --native=parser::is_rust_whitespace --mir-cache="$MIR" --adapter-cache="$ABI" > answers.bin
 ```
 
-1. During the initial Cargo run, the [wrapper](../src/mir/checked.zig) observes all compiler commands, including registry crates. It retains the commands needed for the three requested libraries. For other libraries it reports only the dep-info path and extern files. The [project check](../src/mir/project.zig) requires evidence for each library to exclude a second consumer of the edited crate. Missing commands for fresh artifacts, an unmatched selection or a shared dependency can leave only ordinary warm hits and direct parser rechecks available.
+1. During the initial Cargo run, the [wrapper](../src/mir/checked.zig) observes all compiler commands, including registry crates. It retains the commands needed for the three requested libraries. For other libraries it reports the crate name, dep-info path and extern files. The [project check](../src/mir/project.zig) requires evidence for each library to exclude a second consumer of the edited crate. Missing commands for fresh artifacts, an unmatched selection or a shared dependency can leave only ordinary warm hits and direct parser rechecks available.
 2. After an edit to an existing source of the selected dependency, the pinned compiler rebuilds that library and the parser in order. It checks the caller against the new parser metadata, exports fresh MIR and builds the ABI adapter for a new generation. The [private search directory](../src/mir/search.zig) keeps old Cargo outputs out of transitive resolution. The compiler and linker see matching replacements even when Cargo uses separate output directories.
 3. The [dependency store](../src/mir/dependency.zig) records one `.zmd` archive and metadata pair per rebuilt library. The parser key includes the key of its dependency. The caller MIR and adapter refer to the parser generation. Input and symbol checks precede publication and the [index](../src/mir/warm.zig) changes last. A subsequent caller or parser edit uses the same private dependency. The Cargo target remains available as the original baseline.
 
@@ -203,6 +203,25 @@ mise run run-mir -- --warm --recheck --recheck-deps --recheck-transitive=stdx \
 `transitive_recheck_ns` is the portion of `dep_recheck_ns` spent compiling and checking the selected dependency. The difference covers the parser. The caller and adapter retain their separate timers.
 
 Only one crate may change per direct launch. More changes, incomplete evidence, a damaged pair or a graph mismatch send the request to Cargo before recompilation. After recompilation begins, a compiler error, a different input set, a concurrent mutation detected by the checks or an ABI failure stops execution. Keep inputs and private storage stable and trusted as described under [storage and trust](#storage-and-trust). Omit `--recheck-transitive` to let Cargo handle all transitive edits.
+
+## Rechecking a shared dependency without Cargo
+
+Add `--recheck-shared` to [the transitive command](#rechecking-a-transitive-dependency-without-cargo) from the first launch. It uses a separate warm index. Omit it to restore the single-consumer restriction. The same storage, toolchain and ABI checks apply.
+
+The caller must have exactly one dependency, `parser`. The selected library can feed the parser directly and through independent local libraries. It can also feed two or more such libraries without a direct edge to the parser. Every intermediate consumer must be a direct dependency of the parser and cannot depend on a sibling. The single chain remains eligible.
+
+1. On a clean Cargo build the [wrapper](../src/mir/checked.zig) also records eligible local commands. The [graph check](../src/mir/project.zig) matches dependency files and exact named `--extern` paths to Cargo artifacts. It requires evidence for all other libraries to rule out further consumers. A missing command, renamed edge on the rebuilt paths or deeper graph prevents direct replay of a shared edit.
+2. When only the selected source changes, rustc builds the library once, each intermediate consumer in stable order, then the parser. [Private search paths](../src/mir/search.zig) replace the relevant metadata and archives together. The caller is checked against the new parser and the native adapter is built against the same dependencies. An edit to an intermediate consumer or to multiple crates returns to Cargo before direct compilation.
+3. Each [consumer key](../src/mir/dependency.zig) includes the selected generation. The parser key includes every rebuilt library, even when its own output bytes match the baseline. The MIR and ABI caches follow that parser key. Before [updating the index](../src/mir/warm.zig), the runner verifies all inputs again. A failed direct check stops dispatch. A later caller or parser edit can reuse the complete private set.
+
+For a parser that imports both `stdx` and a local `bridge` that also uses `stdx`, a direct edit reports `cargo_runs=0 dep_analyses=3 root_analyses=1`. Within `dep_recheck_ns`, `transitive_recheck_ns` covers stdx and `consumer_recheck_ns` covers all intermediate libraries together. The remaining time covers the parser. An unchanged repeat requires no compiler calls.
+
+```sh
+CARGO_BUILD_JOBS=1 mise run test-mir-shared -- --source "$RA"
+CARGO_BUILD_JOBS=1 mise run test-mir-shared -- --source "$RA" --upstream-parser
+```
+
+The [rust-analyzer study](perf/mir-shared.md) adds the bridge dependency in a temporary archive. The first test makes both routes affect the answer. The second keeps the upstream parser source intact and checks invalidation when every answer stays the same.
 
 ## Native dependencies
 
