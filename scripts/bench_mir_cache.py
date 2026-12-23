@@ -10,24 +10,27 @@ MODES = ["stock", "cached", "mir"]
 TIERED = ["stock", "tiered", "mir"]
 
 
-def scenarios(root, package, *, edit_parser=False):
-    yield from adapter.scenarios(root, package, edit_parser=edit_parser)
-    if package == "stdx":
+def scenarios(root, package, *, edit_parser=False, transitive=None):
+    edited_package = "stdx" if transitive else package
+    yield from adapter.scenarios(root, edited_package, edit_parser=edit_parser)
+    if edited_package == "stdx":
         # Appending the disjunct keeps native call counts and short-circuiting comparable.
         expr = "c.is_lowercase() || c.is_uppercase()"
         yield from adapter.edit(root / "crates/stdx/src/lib.rs", expr, expr + rf" || c == '\u{{{parser.NBSP:04X}}}'")
 
 
-def sample(root, target, mode, scenario, index, package):
+def sample(root, target, mode, scenario, index, package, *, transitive=None):
     cache = target.parent / f"{mode}-cache"
     extra = [f"--mir-cache={cache}"] if mode in parser.MIR_MODES else []
     if mode in parser.WARM_MODES:
         extra.append("--warm")
     if mode in parser.RECHECK_MODES:
         extra.append("--recheck")
-    if mode == "deps":
+    if mode in parser.DEP_MODES:
         extra.append("--recheck-deps")
-    run = parser.sample if package == "parser" else adapter.sample
+    if mode == "transitive":
+        extra.append("--recheck-transitive=stdx")
+    run = parser.sample if package == "parser" else partial(adapter.sample, transitive=transitive)
     row, answers = run(root, target, mode, scenario, index, package, extra=extra)
     if package == "parser" and mode == "stock":
         adapter.check_edit(target, package, scenario, answers)
@@ -40,20 +43,26 @@ def sample(root, target, mode, scenario, index, package):
             raise RuntimeError(f"wrong MIR path for {package} {scenario}: {row}")
         edited = scenario in ("edit", "edit_hit")
         expected = {1, 2} if edited else {1}
-        if mode == "deps":
-            # Only the edit produces a private archive and metadata pair.
-            row["dep_entries"], row["dep_bytes"] = adapter.entry_stats(cache, "zmd", {int(edited)})
+        # T68 falls back to Cargo for a transitive edit. T69 must replace
+        # both the edited crate and the parser that consumes its metadata.
+        depth = 2 if mode == "transitive" else int(mode == "deps" and not transitive)
+        if mode in parser.DEP_MODES:
+            row["dep_entries"], row["dep_bytes"] = adapter.entry_stats(cache, "zmd", {depth if edited else 0})
             if edited:
                 expected = {2}
         row["mir_entries"], row["mir_bytes"] = adapter.entry_stats(cache, "zmc", expected)
         if mode in parser.WARM_MODES:
-            dependency = mode == "deps" and scenario == "edit"
-            direct = dependency or (mode == "recheck" and scenario == "edit" and package != native.PROBE)
+            dependency = depth if scenario == "edit" else 0
+            direct = dependency > 0 or (mode == "recheck" and scenario == "edit" and package != native.PROBE)
             for count, duration, required in (("rechecked", "recheck_ns", direct),
                                               ("dep_analyses", "dep_recheck_ns", dependency)):
                 elapsed = row.get(duration, 0)
                 if row.get(count, 0) != required or (elapsed <= 0 if required else elapsed != 0):
                     raise RuntimeError(f"wrong {count} for {package} {scenario}: {row}")
+            if mode == "transitive":
+                leaf = row["transitive_recheck_ns"]
+                if not (0 < leaf < row["dep_recheck_ns"] if dependency else leaf == 0):
+                    raise RuntimeError(f"wrong transitive timing for {scenario}: {row}")
             if (row["warm_hit"] != hit or row["warm_stored"] != (not hit) or
                     row["cargo_runs"] != int(not (hit or direct)) or (hit and row["warm_store_ns"])):
                 raise RuntimeError(f"wrong warm path for {package} {scenario}: {row}")
@@ -61,13 +70,18 @@ def sample(root, target, mode, scenario, index, package):
     return row, answers
 
 
-def benchmark(description, modes, parser_modes=(), *, native_packages=tuple(native.CALLS)):
+def benchmark(description, modes, parser_modes=(), *, native_packages=tuple(native.CALLS), prepare=native.prepare,
+              transitive=None, argv=None):
+
     def triple(root, scratch, scenario, index, idle_wait, package):
         if package == "parser":
             return parser.group(root, scratch, scenario, index, idle_wait, package, parser_modes, sample)
-        return adapter.triple(root, scratch, scenario, index, idle_wait, package, modes=modes, run=sample)
+        return adapter.triple(root, scratch, scenario, index, idle_wait, package, modes=modes,
+                              run=partial(sample, transitive=transitive))
 
     edits = {"stdx": "add U+00A0 to char_has_case", native.PROBE: "add U+00A0 to parser whitespace"}
+    if transitive:
+        edits[native.PROBE] = f"add U+00A0 to stdx::char_has_case with {transitive}"
     if "recheck" in parser_modes:
         edits["parser"] = "add U+00A0 to the local is_whitespace leaf"
     calls = {p: native.CALLS[p] for p in native_packages}
@@ -76,8 +90,8 @@ def benchmark(description, modes, parser_modes=(), *, native_packages=tuple(nati
         packages.append("parser")
     tiered = dict(parser_modes=parser_modes, threshold=parser.THRESHOLD) if parser_modes else {}
     parser.benchmark(description, 9, packages, triple,
-                     prepare=native.prepare, fixtures=(native.KEEP, ROOT / "shim/src/mir_adapter.rs"),
-                     scenarios=partial(scenarios, edit_parser="parser" in edits),
+                     argv=argv, prepare=prepare, fixtures=(native.KEEP, ROOT / "shim/src/mir_adapter.rs"),
+                     scenarios=partial(scenarios, edit_parser="parser" in edits, transitive=transitive),
                      native=calls, modes=modes, **tiered, cached_cargo_fingerprint="content",
                      edit={p: edits[p] for p in packages if p in edits})
 
