@@ -11,10 +11,10 @@ fn atomic_read() -> usize {
     COUNTER.load(Ordering::Acquire)
 }
 
-/// Three bytes passed in one register: a `cast` pass mode of a 3-byte unit.
+/// A pointer moved with wrapping arithmetic: the intrinsic `arith_offset`, in `core`'s `wrapping_offset`.
 #[inline(never)]
-fn reversed(bytes: [u8; 3]) -> [u8; 3] {
-    [bytes[2], bytes[1], bytes[0]]
+fn moved(bytes: &[u8; 3], by: isize) -> u8 {
+    unsafe { *bytes.as_ptr().wrapping_offset(by) }
 }
 
 /// The intrinsic `saturating_add`, in `core`'s `u8::saturating_add`.
@@ -39,5 +39,5 @@ fn main() {
     let (signed, unsigned) = two_refusals(black_box(-3.5), black_box(7.9));
     let sum = saturated(black_box(200), black_box(100));
     let bits = ones(black_box(u128::MAX - 1));
-    println!("{} {:?} {} {} {} {}", atomic_read(), reversed(black_box([1, 2, 3])), sum, signed, unsigned, bits);
+    println!("{} {} {} {} {} {}", atomic_read(), moved(&black_box([1, 2, 3]), black_box(2)), sum, signed, unsigned, bits);
 }

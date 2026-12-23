@@ -86,7 +86,8 @@ const Passed = union(enum) {
     ignore,
     direct: schema.Scalar,
     pair: Pair,
-    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of.
+    /// In `count` integer registers of `unit` bytes each, whatever the Rust type is made of. `unit` is a power of two:
+    /// an integer of 3, 5, 6 or 7 bytes has a register of the next size up.
     cast: struct { unit: u64, count: u64 },
     /// In memory, by a pointer aligned to this.
     indirect: u64,
@@ -582,8 +583,19 @@ const Body = struct {
             .cast => |cast| {
                 const unit = cast.rest.unit;
                 const simple = cast.pad_i32_count == 0 and cast.rest_offset == null and cast.prefix.len == 0 and
-                    unit.kind == .integer and unit.size >= 1 and unit.size <= word and std.math.isPowerOfTwo(unit.size);
+                    unit.kind == .integer and unit.size >= 1 and unit.size <= word;
                 if (!simple) return b.unsupported("passing `{s}` in registers of mixed kinds", .{name});
+                if (!std.math.isPowerOfTwo(unit.size)) {
+                    // An integer of 3, 5, 6 or 7 bytes (LLVM's `i24`, `i40`, ...), which is how the Rust ABI passes a
+                    // small aggregate of that size, has a register of the next size up to itself: its caller leaves
+                    // the bits past it undefined and its callee ignores them. `toCast` zeroes them and `fromCast`
+                    // stores only the value. Several such units would lie `unit.size` bytes apart in memory, not a
+                    // register apart; no ABI zrust targets makes them.
+                    if (cast.rest.total != unit.size) {
+                        return b.unsupported("passing `{s}` in several registers of {d} bytes", .{ name, unit.size });
+                    }
+                    return .{ .cast = .{ .unit = std.math.ceilPowerOfTwoAssert(u64, unit.size), .count = 1 } };
+                }
                 const count = std.math.divCeil(u64, cast.rest.total, unit.size) catch unreachable;
                 return .{ .cast = .{ .unit = unit.size, .count = count } };
             },
