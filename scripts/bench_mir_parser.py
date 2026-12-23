@@ -175,6 +175,8 @@ def measure(root, target, mode, scenario, index, package, flags, *, transitive=N
                 if dep["duration"] <= 0:
                     raise RuntimeError(f"invalid Cargo unit timing for {dep}")
                 row[dep["name"] + "_unit_ns"] = round(dep["duration"] * 1e9)
+    elif scenario in ("deleted_private", "deleted_cargo", "revert"):
+        row["cargo_unit_names"] = " ".join(sorted(u["name"] for u in dependencies))
     elif (scenario == "cold") != bool(dependencies):
         raise RuntimeError(f"unexpected Cargo units for {scenario}: {data}")
     # Bracket dependency work independently of Cargo's setup and any overlap

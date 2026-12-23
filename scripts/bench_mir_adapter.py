@@ -19,6 +19,11 @@ def edit(source, before, after):
     try:
         yield "edit"
         yield "edit_hit"
+        # Local verification only: artifacts deleted with the edit in place, then the source restored.
+        yield "deleted_private"
+        yield "deleted_cargo"
+        source.write_text(original)
+        yield "revert"
     finally:
         # An aborted benchmark may already have discarded the archive.
         if source.exists():
@@ -43,7 +48,7 @@ def check_edit(target, package, scenario, answers, *, unchanged=False):
         baseline.write_bytes(answers)
     expected = bytearray(baseline.read_bytes())
     if not unchanged:
-        expected[NBSP] = int((package == native.PROBE) != (scenario in ("edit", "edit_hit")))
+        expected[NBSP] = int((package == native.PROBE) != (scenario in ("edit", "edit_hit", "deleted_private", "deleted_cargo")))
     if answers != expected:
         raise RuntimeError(f"unexpected stock {package} table for {scenario}")
 
@@ -56,7 +61,7 @@ def entry_stats(cache, extension, expected):
 
 
 def sample(root, target, mode, scenario, index, package, *, extra=(), transitive=None):
-    edited = scenario in ("edit", "edit_hit")
+    edited = scenario in ("edit", "edit_hit", "deleted_private", "deleted_cargo")
     dependency_edit = package == native.PROBE and edited
     cached = mode == "cached" or mode in MIR_MODES
     cache = target.parent / f"{mode}-adapter-cache"
@@ -67,6 +72,8 @@ def sample(root, target, mode, scenario, index, package, *, extra=(), transitive
                                  edited=edited and not unchanged, transitive=transitive)
     if mode == "stock":
         check_edit(target, package, scenario, answers, unchanged=unchanged)
+    elif scenario in ("deleted_private", "deleted_cargo", "revert"):
+        pass  # Local verification: record the path, compare only the answers.
     else:
         # Changing the root alone preserves the adapter's import contract.
         hit = cached and scenario != "cold" and not (package == native.PROBE and scenario == "edit")

@@ -33,7 +33,19 @@ def sample(root, target, mode, scenario, index, package, *, transitive=None):
     if mode == "shared":
         extra.append("--recheck-shared")
     run = parser.sample if package == "parser" else partial(adapter.sample, transitive=transitive)
+    deleted = []
+    if mode != "stock" and scenario == "deleted_private":
+        deleted = sorted(cache.glob("*.zmd"))
+    if mode != "stock" and scenario == "deleted_cargo":
+        deleted = sorted(p for p in (target / "zrust-mir").rglob("libedition-*") if p.suffix in (".rlib", ".rmeta"))
+    for path in deleted:
+        path.unlink()
     row, answers = run(root, target, mode, scenario, index, package, extra=extra)
+    if scenario in ("deleted_private", "deleted_cargo", "revert"):
+        print("VERIFY", scenario, mode, "deleted", [p.name for p in deleted],
+              {k: row.get(k) for k in ("cargo_runs", "cargo_unit_names", "mir_hit", "warm_hit", "cache_hit", "rechecked",
+                                       "dep_analyses", "root_analyses", "positives")}, flush=True)
+        return row, answers
     if package == "parser" and mode == "stock":
         adapter.check_edit(target, package, scenario, answers)
     if mode in ("cached", "tiered") and (row["export_ns"] == 0 or row.get("mir_hit") or row.get("mir_stored")):
