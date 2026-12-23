@@ -34,6 +34,11 @@ def sample(root, target, mode, scenario, index, package, *, transitive=None):
     row, answers = run(root, target, mode, scenario, index, package, extra=extra)
     if package == "parser" and mode == "stock":
         adapter.check_edit(target, package, scenario, answers)
+    if scenario == "revert":
+        # Local verification: print the path each mode took after the revert; the answers are compared with stock.
+        print("REVERT", mode, {k: row.get(k) for k in ("cargo_runs", "mir_hit", "warm_hit", "cache_hit", "rechecked",
+                                                       "dep_analyses", "root_analyses", "positives")}, flush=True)
+        return row, answers
     if mode in ("cached", "tiered") and (row["export_ns"] == 0 or row.get("mir_hit") or row.get("mir_stored")):
         raise RuntimeError(f"baseline runner must export fresh MIR: {row}")
     if mode in parser.MIR_MODES:

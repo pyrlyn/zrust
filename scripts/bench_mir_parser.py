@@ -163,7 +163,7 @@ def measure(root, target, mode, scenario, index, package, flags, *, transitive=F
     row["cargo_units"] = len(data)
     unit, = [u for u in data if u["name"] == package]
     dependencies = [u for u in data if u is not unit]
-    if scenario == "edit" and package not in ("stdx", "parser"):
+    if scenario in ("edit", "revert") and package not in ("stdx", "parser"):
         expected = ["parser", "stdx"] if transitive else ["parser"]
         if sorted(u["name"] for u in dependencies) != expected:
             raise RuntimeError(f"expected {expected} to rebuild before {package}: {data}")

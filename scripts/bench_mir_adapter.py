@@ -19,6 +19,9 @@ def edit(source, before, after):
     try:
         yield "edit"
         yield "edit_hit"
+        # Local verification only: the source goes back and every mode must give the stock answer again.
+        source.write_text(original)
+        yield "revert"
     finally:
         # An aborted benchmark may already have discarded the archive.
         if source.exists():
@@ -67,6 +70,8 @@ def sample(root, target, mode, scenario, index, package, *, extra=(), transitive
                                  edited=edited and not unchanged, transitive=transitive)
     if mode == "stock":
         check_edit(target, package, scenario, answers, unchanged=unchanged)
+    elif scenario == "revert":
+        pass  # Local verification: record the path, compare only the answers.
     else:
         # Changing the root alone preserves the adapter's import contract.
         hit = cached and scenario != "cold" and not (package == native.PROBE and scenario == "edit")
