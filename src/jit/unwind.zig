@@ -281,29 +281,35 @@ const DynamicSections = extern struct {
 
 extern "c" fn __unw_add_find_dynamic_unwind_sections(find: *const fn (usize, *DynamicSections) callconv(.c) c_int) c_int;
 
-/// The image's sections, one image per process.
-var registered: struct { code: []const u8 = &.{}, eh_frame: []const u8 = &.{}, unwind_info: []const u8 = &.{} } = .{};
+/// Code with an unwind table of its own, whose offsets are taken from `base`.
+pub const Range = struct { code: []const u8, base: u64, unwind_info: []const u8, eh_frame: []const u8 = &.{} };
 
-/// Tells libunwind where the unwind info of `code` is: `unwind_info` built against `code`'s start, and the image's
-/// `__eh_frame` (empty if none).
-pub fn register(code: []const u8, unwind_info: []const u8, eh_frame: []const u8) !void {
-    // libunwind refuses to add the same finder twice; it reads whatever is registered last.
-    const added = registered.code.len != 0;
-    registered = .{ .code = code, .eh_frame = eh_frame, .unwind_info = unwind_info };
+/// The image's code, one image per process. Read by libunwind on any thread, so set before the program starts.
+var registered: []const Range = &.{};
+/// libunwind refuses to add the same finder twice; it reads whatever is registered last.
+var added = false;
+
+/// Tells libunwind where the unwind info of the image is: a table for each range, and the range's `__eh_frame` (empty
+/// if none). `ranges` is copied; it stays registered until the next call.
+pub fn register(ranges: []const Range) !void {
+    registered = try std.heap.smp_allocator.dupe(Range, ranges);
     if (!added and __unw_add_find_dynamic_unwind_sections(find) != 0) return error.UnwindRegistration;
+    added = true;
 }
 
 fn find(address: usize, info: *DynamicSections) callconv(.c) c_int {
-    const code = registered.code;
-    if (address < @intFromPtr(code.ptr) or address >= @intFromPtr(code.ptr) + code.len) return 0;
-    info.* = .{
-        .dso_base = @intFromPtr(code.ptr),
-        .dwarf_section = @intFromPtr(registered.eh_frame.ptr),
-        .dwarf_section_length = registered.eh_frame.len,
-        .compact_unwind_section = @intFromPtr(registered.unwind_info.ptr),
-        .compact_unwind_section_length = registered.unwind_info.len,
-    };
-    return 1;
+    for (registered) |range| {
+        if (address < @intFromPtr(range.code.ptr) or address >= @intFromPtr(range.code.ptr) + range.code.len) continue;
+        info.* = .{
+            .dso_base = @intCast(range.base),
+            .dwarf_section = @intFromPtr(range.eh_frame.ptr),
+            .dwarf_section_length = range.eh_frame.len,
+            .compact_unwind_section = @intFromPtr(range.unwind_info.ptr),
+            .compact_unwind_section_length = range.unwind_info.len,
+        };
+        return 1;
+    }
+    return 0;
 }
 
 // ---- Tests ----------------------------------------------------------------------------------------------------------

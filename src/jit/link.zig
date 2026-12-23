@@ -38,6 +38,28 @@ pub const Input = struct {
     path: []const u8,
 };
 
+/// What tells a file from any other and from itself after a change, without reading it.
+pub const Identity = extern struct {
+    dev: u64 = 0,
+    ino: u64 = 0,
+    size: u64 = 0,
+    modified: i64 = 0,
+    changed: i64 = 0,
+
+    pub fn of(stat: std.c.Stat) Identity {
+        const ns = std.time.ns_per_s;
+        return .{
+            .dev = @as(u32, @bitCast(stat.dev)),
+            .ino = stat.ino,
+            .size = @bitCast(stat.size),
+            .modified = @as(i64, stat.mtime().sec) *% ns +% stat.mtime().nsec,
+            .changed = @as(i64, stat.ctime().sec) *% ns +% stat.ctime().nsec,
+        };
+    }
+};
+/// A file as it was mapped.
+pub const Seen = struct { bytes: []const u8 = &.{}, identity: Identity = .{} };
+
 /// A linked program, ready to run.
 pub const Program = struct {
     image: pjit.JitImage.Image,
@@ -46,6 +68,10 @@ pub const Program = struct {
     initializers: []const Initializer,
     /// Where the linker's GOT and stubs are, for `Linker.registerDebug`.
     layout: Layout,
+    /// What a stored image needs besides `Notes`.
+    plan: Plan,
+    unwind_info: []const u8,
+    eh_frame: []const u8,
 };
 
 pub const Initializer = *const fn (c_int, [*:null]const ?[*:0]const u8, [*:null]const ?[*:0]const u8) callconv(.c) void;
@@ -54,15 +80,68 @@ pub const Initializer = *const fn (c_int, [*:null]const ?[*:0]const u8, [*:null]
 const Target = struct { run: u64, original: u64 };
 
 /// The thread-local template's offsets in the data part: initial bytes up to `data_end`, zeroes up to `end`.
-const Template = struct { start: u64, data_end: u64, end: u64 };
+pub const Template = struct { start: u64, data_end: u64, end: u64 };
 
 /// Where the linker's own parts of the image are.
 pub const Layout = struct { got: u64, stubs: u64 };
 
-/// A symbol's index in `Linker.globals` (`none` for a local symbol).
-const none = std.math.maxInt(u32);
+/// Where everything goes, before it has addresses: offsets into a code part and a data part.
+pub const Plan = struct {
+    placements: []const Placement,
+    /// Each placement's offset in its part.
+    offsets: []const u64,
+    code_len: u64,
+    data_len: u64,
+    /// The data that is not zero ends here.
+    data_filled: u64,
+    got: u32,
+    stubs_at: u64,
+    template: ?Template,
+    template_alignment: u64,
+};
 
-const Global = struct {
+/// What a link that will be stored leaves room for, and what it writes down (`image.zig`).
+pub const Keep = struct {
+    notes: *Notes,
+    /// A smaller program links about as fast as its image loads.
+    least: u64,
+    /// The room behind the code and behind the data, for the code and data at hand.
+    room: *const fn (code_len: u64, data_len: u64) Room,
+};
+pub const Room = struct { code: u64, data: u64 };
+
+/// No input: a part the linker made itself.
+pub const no_input = std.math.maxInt(u32);
+
+/// What relocating an image found that its bytes do not tell: every place that depends on where the image is mapped or
+/// on a dynamic library, and every place where one input names what another defines. Addresses are run addresses.
+pub const Notes = struct {
+    /// An address in the image.
+    pointers: std.ArrayList(struct { at: u64, to: u64 }) = .empty,
+    /// The address of a symbol outside the image, plus `addend`.
+    bounds: std.ArrayList(struct { at: u64, global: u32, addend: i64 }) = .empty,
+    uses: std.ArrayList(Use) = .empty,
+    descriptors: std.ArrayList(struct { at: u64, offset: u64 }) = .empty,
+    /// Why the image cannot be stored, if it cannot.
+    refusal: ?[]const u8 = null,
+
+    pub const Use = struct { at: u64, global: u32, input: u32, how: How, addend: i64 };
+    /// How a place names its target. `slot`: it loads the address from the GOT, whose entry is a `pointer` of no input:
+    /// it tells who needs the entry. `fixed`: in a way that cannot be redone when the target moves.
+    pub const How = enum(u4) { pointer, branch, page, page_offset, slot, fixed };
+
+    fn take(notes: *Notes, gpa: std.mem.Allocator, other: *const Notes) Error!void {
+        try notes.pointers.appendSlice(gpa, other.pointers.items);
+        try notes.bounds.appendSlice(gpa, other.bounds.items);
+        try notes.uses.appendSlice(gpa, other.uses.items);
+        if (notes.refusal == null) notes.refusal = other.refusal;
+    }
+};
+
+/// A symbol's index in `Linker.globals` (`none` for a local symbol).
+pub const none = std.math.maxInt(u32);
+
+pub const Global = struct {
     name: [:0]const u8,
     /// The name's hash in `Linker.by_name` and `Linker.archive_symbols`.
     hash: u64,
@@ -72,10 +151,14 @@ const Global = struct {
         object: struct { object: u32, symbol: u32 },
         /// An address outside the image: a dynamic library's, or the runner's own.
         absolute: u64,
+        /// An address in the stored image these objects are linked into, where another input defines the symbol.
+        image: u64,
         /// A tentative definition (`.comm`): zero-fill allocated by the linker.
         common: struct { size: u64, alignment: u8 },
     } = .undefined,
     weak: bool = false,
+    /// Defined by more than one loaded object: which one counts depends on their order.
+    repeated: bool = false,
     /// Referenced only weakly (`N_WEAK_REF`): it may stay undefined, at address 0.
     weak_reference: bool = true,
     address: u64 = 0,
@@ -83,8 +166,12 @@ const Global = struct {
     stub: u32 = none,
 };
 
+/// Where an object came from: an input's index, and the member's offset if the input is an archive.
+pub const Origin = struct { input: u32 = 0, member: u64 = 0 };
+
 pub const Loaded = struct {
     object: Object,
+    origin: Origin,
     /// Each section's address in the image, 0 if it is not loaded.
     addresses: []u64,
     /// Each symbol's global, `none` for a local one.
@@ -93,17 +180,21 @@ pub const Loaded = struct {
     local_got: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 };
 
-const Group = enum { text, rodata, eh_frame, data, tdata, tbss, bss };
+pub const Group = enum { text, rodata, eh_frame, data, tdata, tbss, bss };
 
 /// A section of the image: where each loaded section goes, in the order of its group.
-const Placement = struct { object: u32, section: u32, group: Group };
+pub const Placement = struct { object: u32, section: u32, group: Group };
 
 const Archive = struct {
     path: []const u8,
+    input: u32 = 0,
     archive: reader.Archive,
     /// What its members define, with the hash of each name, indexed once every archive is known.
     table: []const reader.Definition,
     hashes: []const u64,
+    /// `table` and `hashes` once `indexArchives` has taken them.
+    indexed: []const reader.Definition = &.{},
+    indexed_hashes: []const u64 = &.{},
     /// Its object members, parsed ahead by `addInputs`, by offset.
     members: []const Member = &.{},
 };
@@ -124,13 +215,13 @@ fn parsedMember(members: []const Member, offset: u64) ?Member {
 
 /// A global's name and the hash it has in `Linker.by_name` (and `archive_symbols`), worked out before the serial
 /// part of the link looks it up.
-const Name = struct { name: [:0]const u8 = "", hash: u64 = 0 };
+pub const Name = struct { name: [:0]const u8 = "", hash: u64 = 0 };
 
 /// An external non-empty symbol of an object, packed so `addParsed` skips local and debug symbols.
 const ExtSym = struct { index: u32, name: [:0]const u8, hash: u64 };
 
 /// Looks a key up by the hash it carries, the one the table's own context gives its name.
-const Prehashed = struct {
+pub const Prehashed = struct {
     pub fn hash(_: Prehashed, key: anytype) u64 {
         return key.hash;
     }
@@ -196,7 +287,7 @@ fn scanMembers(allocator: std.mem.Allocator, archive: reader.Archive) Error![]re
 /// An input as the threads of `addInputs` leave it. Anything missing is redone in order, where it fails with its
 /// message.
 const Prepared = struct {
-    bytes: ?[]const u8 = null,
+    seen: ?Seen = null,
     object: ?Object = null,
     ext_syms: []const ExtSym = &.{},
     archive: ?Archive = null,
@@ -204,8 +295,8 @@ const Prepared = struct {
 
 fn prepare(input: Input, out: *Prepared) void {
     const allocator = std.heap.smp_allocator;
-    const bytes = mapFile(input.path) orelse return;
-    out.bytes = bytes;
+    out.seen = mapFile(input.path) orelse return;
+    const bytes = out.seen.?.bytes;
     switch (input.kind) {
         .object => {
             const object = Object.parse(input.path, bytes) catch return;
@@ -234,7 +325,7 @@ fn prepare(input: Input, out: *Prepared) void {
 }
 
 /// The bytes of a file, mapped read-only for the life of the process.
-fn mapFile(path: []const u8) ?[]const u8 {
+pub fn mapFile(path: []const u8) ?Seen {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buffer.len) return null;
     @memcpy(buffer[0..path.len], path);
@@ -244,15 +335,15 @@ fn mapFile(path: []const u8) ?[]const u8 {
     defer _ = c.close(fd);
     var stat: std.c.Stat = undefined;
     if (c.fstat(fd, &stat) != 0 or stat.size < 0) return null;
-    if (stat.size == 0) return &.{};
+    if (stat.size == 0) return .{ .identity = .of(stat) };
     const address = c.mmap(null, @intCast(stat.size), c.PROT_READ, c.MAP_PRIVATE, fd, 0);
     if (address == -1) return null;
-    return @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(stat.size)];
+    return .{ .bytes = @as([*]const u8, @ptrFromInt(@as(usize, @bitCast(address))))[0..@intCast(stat.size)], .identity = .of(stat) };
 }
 
 /// Runs `work(context, n)` for every `n` below `count`, on up to `limit` threads (`max_threads` at most), the calling
 /// one among them, `batch` at a time. Returns the least `n` whose work failed.
-fn parallel(limit: usize, count: usize, batch: usize, context: anytype, comptime work: fn (@TypeOf(context), usize) bool) ?usize {
+pub fn parallel(limit: usize, count: usize, batch: usize, context: anytype, comptime work: fn (@TypeOf(context), usize) bool) ?usize {
     const none_failed = std.math.maxInt(usize);
     const Shared = struct {
         context: @TypeOf(context),
@@ -296,12 +387,16 @@ pub const Linker = struct {
     loaded_members: std.AutoHashMapUnmanaged(struct { u32, u64 }, void) = .empty,
     /// Globals that were undefined when found; archives are searched for them.
     pending: std.ArrayList(u32) = .empty,
+    /// The files of `addInputs`, by input.
+    seen: []const Seen = &.{},
     /// What went wrong, printed by the caller.
     messages: std.ArrayList(u8) = .empty,
     /// How many threads to link on; null for one per core. The result does not depend on it.
     threads: ?usize = null,
+    /// Where relocating writes down what a stored image needs, if one is to be stored.
+    notes: ?*Notes = null,
 
-    fn threadCount(l: *const Linker) usize {
+    pub fn threadCount(l: *const Linker) usize {
         return l.threads orelse (std.Thread.getCpuCount() catch 1);
     }
 
@@ -310,7 +405,7 @@ pub const Linker = struct {
         return error.LinkFailed;
     }
 
-    fn global(l: *Linker, name: Name) Error!u32 {
+    pub fn global(l: *Linker, name: Name) Error!u32 {
         const entry = try l.by_name.getOrPutAdapted(l.gpa, name, Prehashed{});
         if (!entry.found_existing) {
             entry.key_ptr.* = name.name;
@@ -321,10 +416,14 @@ pub const Linker = struct {
     }
 
     pub fn addObject(l: *Linker, name: []const u8, bytes: []const u8) Error!void {
+        try l.addObjectOf(name, bytes, .{ .input = @intCast(l.objects.items.len) });
+    }
+
+    fn addObjectOf(l: *Linker, name: []const u8, bytes: []const u8, origin: Origin) Error!void {
         const object = Object.parse(name, bytes) catch return l.fail("{s}: not a Mach-O arm64 object, or a damaged one", .{name});
         const ext_syms = try externalSymbols(l.gpa, object);
         defer l.gpa.free(ext_syms);
-        try l.addParsed(object, ext_syms);
+        try l.addParsed(object, ext_syms, origin);
     }
 
     /// Adds the program's inputs in their order. Each file is mapped, parsed and the names it defines are hashed on
@@ -339,16 +438,22 @@ pub const Linker = struct {
                 return true;
             }
         }.work);
-        for (inputs, prepared) |input, ready| {
-            const bytes = ready.bytes orelse return l.fail("cannot read `{s}`", .{input.path});
+        const seen = try l.gpa.alloc(Seen, inputs.len);
+        l.seen = seen;
+        for (inputs, prepared, 0..) |input, ready, n| {
+            seen[n] = ready.seen orelse return l.fail("cannot read `{s}`", .{input.path});
+            const bytes = seen[n].bytes;
             switch (input.kind) {
-                .object => if (ready.object) |object| try l.addParsed(object, ready.ext_syms) else try l.addObject(input.path, bytes),
-                .archive => if (ready.archive) |archive| try l.archives.append(l.gpa, archive) else try l.addArchive(input.path, bytes),
+                .object => if (ready.object) |object| try l.addParsed(object, ready.ext_syms, .{ .input = @intCast(n) }) else try l.addObjectOf(input.path, bytes, .{ .input = @intCast(n) }),
+                .archive => {
+                    if (ready.archive) |archive| try l.archives.append(l.gpa, archive) else try l.addArchive(input.path, bytes);
+                    l.archives.items[l.archives.items.len - 1].input = @intCast(n);
+                },
             }
         }
     }
 
-    fn addParsed(l: *Linker, object: Object, ext_syms: []const ExtSym) Error!void {
+    fn addParsed(l: *Linker, object: Object, ext_syms: []const ExtSym, origin: Origin) Error!void {
         const name = object.name;
         const index: u32 = @intCast(l.objects.items.len);
         const globals = try l.gpa.alloc(u32, object.symbols.len);
@@ -371,13 +476,14 @@ pub const Linker = struct {
                     switch (entry.definition) {
                         .undefined, .common => entry.definition = .{ .object = .{ .object = index, .symbol = i } },
                         .object => |other| {
+                            entry.repeated = true;
                             if (entry.weak and !weak) {
                                 entry.definition = .{ .object = .{ .object = index, .symbol = i } };
                             } else if (!entry.weak and !weak) {
                                 return l.fail("duplicate symbol `{s}` in {s} and {s}", .{ name_of, l.objects.items[other.object].object.name, name });
                             }
                         },
-                        .absolute => {},
+                        .absolute, .image => {},
                     }
                     if (entry.definition == .object and entry.definition.object.object == index) entry.weak = weak;
                 },
@@ -401,7 +507,7 @@ pub const Linker = struct {
                 else => return l.fail("{s}: symbol `{s}` of an unsupported kind", .{ name, name_of }),
             }
         }
-        try l.objects.append(l.gpa, .{ .object = object, .addresses = addresses, .globals = globals });
+        try l.objects.append(l.gpa, .{ .object = object, .origin = origin, .addresses = addresses, .globals = globals });
     }
 
     pub fn addArchive(l: *Linker, path: []const u8, bytes: []const u8) Error!void {
@@ -429,6 +535,8 @@ pub const Linker = struct {
                     entry.value_ptr.* = .{ .archive = @intCast(index), .member = definition.member };
                 }
             }
+            l.archives.items[index].indexed = archive.table;
+            l.archives.items[index].indexed_hashes = archive.hashes;
             l.archives.items[index].table = &.{};
             l.archives.items[index].hashes = &.{};
         }
@@ -448,10 +556,10 @@ pub const Linker = struct {
                 return l.fail("{s}: a damaged member at offset {d}", .{ archive.path, found.member });
             if (!reader.isMachO64(member.bytes)) continue;
             if (parsedMember(archive.members, found.member)) |parsed| {
-                try l.addParsed(parsed.object, parsed.ext_syms);
+                try l.addParsed(parsed.object, parsed.ext_syms, .{ .input = archive.input, .member = found.member });
             } else {
                 const name = try formatMemberName(arena, archive.path, member.name);
-                try l.addObject(name, member.bytes);
+                try l.addObjectOf(name, member.bytes, .{ .input = archive.input, .member = found.member });
             }
         }
     }
@@ -461,24 +569,9 @@ pub const Linker = struct {
         var missing: usize = 0;
         for (l.globals.items) |*g| {
             if (g.definition != .undefined) continue;
-            if (runtimeSymbol(g.name)) |address| {
+            if (try outsideAddress(g.name)) |address| {
                 g.definition = .{ .absolute = address };
                 continue;
-            }
-            // `dlsym` takes the C name, without Mach-O's `_`.
-            if (g.name.len > 1 and g.name[0] == '_') {
-                if (c.dlsym(c.RTLD_DEFAULT, g.name[1..].ptr)) |address| {
-                    g.definition = .{ .absolute = @intFromPtr(address) };
-                    continue;
-                }
-                // A native thread-local of a dynamic library, named by its emulated control variable.
-                if (std.mem.startsWith(u8, g.name, emutls_control_prefix)) {
-                    if (c.dlsym(c.RTLD_DEFAULT, g.name[emutls_control_prefix.len..].ptr)) |descriptor| {
-                        const control = tls.nativeControl(@ptrCast(@alignCast(descriptor))) catch return error.OutOfMemory;
-                        g.definition = .{ .absolute = @intFromPtr(control) };
-                        continue;
-                    }
-                }
             }
             if (g.weak_reference) {
                 g.definition = .{ .absolute = 0 };
@@ -496,6 +589,57 @@ pub const Linker = struct {
     /// Lays the loaded objects out in a fresh image, relocates them, sets up their thread-locals and registers their
     /// unwind info. The process runs the result: one program per process.
     pub fn finish(l: *Linker, arena: std.mem.Allocator) Error!Program {
+        return l.finishKeeping(arena, null);
+    }
+
+    /// `finish`, which also leaves room in the image and writes down what storing it takes, unless it is too small.
+    pub fn finishKeeping(l: *Linker, arena: std.mem.Allocator, keep: ?Keep) Error!Program {
+        const p = try l.plan(arena);
+        var room: Room = .{ .code = 0, .data = 0 };
+        if (keep) |k| if (p.code_len + p.data_len >= k.least) {
+            l.notes = k.notes;
+            room = k.room(p.code_len, p.data_len);
+        };
+        const image = pjit.JitImage.allocImage(@intCast(p.code_len + room.code), @intCast(p.data_len + room.data)) catch
+            return l.fail("cannot map {d} MiB for the program", .{(p.code_len + p.data_len) >> 20});
+        errdefer image.release();
+        const code_base = @intFromPtr(image.code().ptr);
+        const data_base = @intFromPtr(image.data().ptr);
+        const layout: Layout = .{ .got = data_base, .stubs = code_base + p.stubs_at };
+        l.settleSections(p, code_base, data_base);
+        l.settleGlobals(data_base);
+        try l.fill(image, p, layout);
+
+        // Thread-locals: the image's descriptors point at the runner's thunk, with the image's key and offsets into
+        // its template.
+        if (l.hasThreadLocals(p.placements)) {
+            const t: Template = p.template orelse .{ .start = p.data_len, .data_end = p.data_len, .end = p.data_len };
+            const template = image.data()[@intCast(t.start)..@intCast(t.data_end)];
+            const key = tls.setup(template, @intCast(t.end - t.start), @intCast(p.template_alignment)) catch return l.fail("cannot set up the program's thread-locals", .{});
+            try l.fillDescriptors(p.placements, data_base + t.start, data_base + t.end, key);
+        }
+
+        const tables = try l.unwindTables(arena, p.placements, layout, code_base, code_base, p.code_len);
+        unwind.register(&.{.{ .code = image.code()[0..@intCast(p.code_len)], .base = code_base, .unwind_info = tables.info, .eh_frame = tables.eh_frame }}) catch
+            return l.fail("libunwind refused the program's unwind info", .{});
+        seal(image, &.{.{ .at = 0, .len = p.code_len }}) catch return l.fail("cannot make the program's code executable", .{});
+
+        var initializers: std.ArrayList(Initializer) = .empty;
+        for (l.objects.items) |loaded| {
+            for (loaded.object.sections, 0..) |section, s| {
+                if (reader.sectionType(section) != macho.S_MOD_INIT_FUNC_POINTERS or loaded.addresses[s] == 0) continue;
+                const pointers: [*]align(1) const u64 = @ptrFromInt(loaded.addresses[s]);
+                for (pointers[0..@intCast(section.size / 8)]) |pointer| try initializers.append(arena, @ptrFromInt(pointer));
+            }
+        }
+        const main = l.by_name.get("_main") orelse return l.fail("the program defines no `main`", .{});
+        const main_address = l.globals.items[main].address;
+        if (main_address == 0) return l.fail("the program defines no `main`", .{});
+        return .{ .image = image, .main = @ptrFromInt(main_address), .initializers = initializers.items, .layout = layout, .plan = p, .unwind_info = tables.info, .eh_frame = tables.eh_frame };
+    }
+
+    /// Lays the loaded objects out: the code part, then the data part, each from offset 0.
+    pub fn plan(l: *Linker, arena: std.mem.Allocator) Error!Plan {
         const counts = try l.countIndirections(arena);
 
         // Where each loaded section goes, by group, in the order of the objects.
@@ -522,6 +666,7 @@ pub const Linker = struct {
         var stubs_at: ?u64 = null;
         const tlv_alignment = l.maxAlignment(placements.items, .tdata, .tbss);
         var tlv: ?Template = null;
+        var filled: u64 = data_len;
         for (placements.items, offsets) |p, *offset| {
             const section = l.objects.items[p.object].object.sections[p.section];
             const in_code = isCode(p.group);
@@ -539,6 +684,7 @@ pub const Linker = struct {
             cursor.* = std.mem.alignForward(u64, cursor.*, sectionAlignment(section));
             offset.* = cursor.*;
             cursor.* += section.size;
+            if (p.group == .data or p.group == .tdata) filled = data_len;
             if (p.group == .tdata) tlv.?.data_end = data_len;
             if (p.group == .tdata or p.group == .tbss) tlv.?.end = data_len;
         }
@@ -559,76 +705,80 @@ pub const Linker = struct {
         // A call reaches 128 MiB either way, and the stubs follow the text.
         if (code_len > max_branch and stubs_at.? + @as(u64, counts.stubs) * stub_len > max_branch)
             return l.fail("the program's code is {d} MiB; a call of the runner reaches 128 MiB", .{text_end >> 20});
+        return .{
+            .placements = placements.items,
+            .offsets = offsets,
+            .code_len = code_len,
+            .data_len = data_len,
+            .data_filled = filled,
+            .got = counts.got,
+            .stubs_at = stubs_at.?,
+            .template = tlv,
+            .template_alignment = tlv_alignment,
+        };
+    }
 
-        const image = pjit.JitImage.allocImage(@intCast(code_len), @intCast(data_len)) catch
-            return l.fail("cannot map {d} MiB for the program", .{(code_len + data_len) >> 20});
-        errdefer image.release();
-        const code_base = @intFromPtr(image.code().ptr);
-        const data_base = @intFromPtr(image.data().ptr);
-        for (placements.items, offsets) |p, offset| {
-            l.objects.items[p.object].addresses[p.section] = (if (isCode(p.group)) code_base else data_base) + offset;
+    pub fn settleSections(l: *Linker, p: Plan, code_base: u64, data_base: u64) void {
+        for (p.placements, p.offsets) |at, offset| {
+            l.objects.items[at.object].addresses[at.section] = (if (isCode(at.group)) code_base else data_base) + offset;
         }
+    }
+
+    /// Gives the globals their addresses, once the sections have theirs.
+    pub fn settleGlobals(l: *Linker, data_base: u64) void {
         for (l.globals.items) |*g| {
             g.address = switch (g.definition) {
                 .undefined => unreachable,
-                .absolute => |address| address,
+                .absolute, .image => |address| address,
                 .common => data_base + g.address,
                 .object => |at| localAddress(l.objects.items[at.object], at.symbol),
             };
         }
+    }
 
-        const layout: Layout = .{ .got = data_base, .stubs = code_base + stubs_at.? };
-        const got = std.mem.bytesAsSlice(u64, image.data()[0 .. @as(usize, counts.got) * 8]);
+    /// Writes the GOT, the stubs and every section, relocated, into an image open for writing.
+    pub fn fill(l: *Linker, image: pjit.JitImage.Image, p: Plan, layout: Layout) Error!void {
+        const got = @as([*]u64, @ptrFromInt(layout.got))[0..p.got];
         for (l.objects.items) |loaded| {
             var locals = loaded.local_got.iterator();
-            while (locals.next()) |entry| got[entry.value_ptr.*] = localAddress(loaded, entry.key_ptr.*);
+            while (locals.next()) |entry| {
+                got[entry.value_ptr.*] = localAddress(loaded, entry.key_ptr.*);
+                if (l.notes) |notes| if (isInside(loaded, entry.key_ptr.*))
+                    try notes.pointers.append(std.heap.smp_allocator, .{ .at = layout.got + @as(u64, entry.value_ptr.*) * 8, .to = got[entry.value_ptr.*] });
+            }
         }
-        for (l.globals.items) |g| {
-            if (g.got != none) got[g.got] = g.address;
+        for (l.globals.items, 0..) |g, n| {
+            if (g.got != none) {
+                got[g.got] = g.address;
+                if (l.notes) |notes| try l.notePointer(notes, .{ .global = @intCast(n) }, no_input, layout.got + @as(u64, g.got) * 8, 0);
+            }
             if (g.stub != none) writeStub(layout.stubs + g.stub * stub_len, layout.got + g.got * 8);
         }
-        try l.placeAll(image, placements.items, layout);
+        try l.placeAll(image, p.placements, layout);
+    }
 
-        // Thread-locals: the image's descriptors point at the runner's thunk, with the image's key and offsets into
-        // its template.
-        var has_tlv = false;
-        for (placements.items) |p| {
-            if (reader.sectionType(l.objects.items[p.object].object.sections[p.section]) == macho.S_THREAD_LOCAL_VARIABLES) has_tlv = true;
+    pub fn hasThreadLocals(l: *Linker, placements: []const Placement) bool {
+        for (placements) |p| {
+            if (reader.sectionType(l.objects.items[p.object].object.sections[p.section]) == macho.S_THREAD_LOCAL_VARIABLES) return true;
         }
-        if (has_tlv) {
-            const t: Template = tlv orelse .{ .start = data_len, .data_end = data_len, .end = data_len };
-            const template = image.data()[@intCast(t.start)..@intCast(t.data_end)];
-            const key = tls.setup(template, @intCast(t.end - t.start), @intCast(tlv_alignment)) catch return l.fail("cannot set up the program's thread-locals", .{});
-            const template_base = data_base + t.start;
-            for (placements.items) |p| {
-                const loaded = l.objects.items[p.object];
-                const section = loaded.object.sections[p.section];
-                if (reader.sectionType(section) != macho.S_THREAD_LOCAL_VARIABLES) continue;
-                if (section.size % @sizeOf(tls.Descriptor) != 0) return l.fail("{s}: a thread-local descriptor table of {d} bytes", .{ loaded.object.name, section.size });
-                const table: [*]align(1) tls.Descriptor = @ptrFromInt(loaded.addresses[p.section]);
-                for (table[0..@intCast(section.size / @sizeOf(tls.Descriptor))]) |*descriptor| {
-                    const init = descriptor.offset;
-                    if (init < template_base or init > data_base + t.end) return l.fail("{s}: a thread-local whose initial value is outside the template", .{loaded.object.name});
-                    descriptor.* = .{ .thunk = @ptrCast(&tls.thunk), .key = key, .offset = init - template_base };
-                }
+        return false;
+    }
+
+    /// Turns the thread-local descriptors, which hold the address of a variable's initial value, into the runner's.
+    pub fn fillDescriptors(l: *Linker, placements: []const Placement, template_base: u64, template_end: u64, key: usize) Error!void {
+        for (placements) |p| {
+            const loaded = l.objects.items[p.object];
+            const section = loaded.object.sections[p.section];
+            if (reader.sectionType(section) != macho.S_THREAD_LOCAL_VARIABLES) continue;
+            if (section.size % @sizeOf(tls.Descriptor) != 0) return l.fail("{s}: a thread-local descriptor table of {d} bytes", .{ loaded.object.name, section.size });
+            const table: [*]align(1) tls.Descriptor = @ptrFromInt(loaded.addresses[p.section]);
+            for (table[0..@intCast(section.size / @sizeOf(tls.Descriptor))]) |*descriptor| {
+                const init = descriptor.offset;
+                if (init < template_base or init > template_end) return l.fail("{s}: a thread-local whose initial value is outside the template", .{loaded.object.name});
+                descriptor.* = .{ .thunk = @ptrCast(&tls.thunk), .key = key, .offset = init - template_base };
+                if (l.notes) |notes| try notes.descriptors.append(std.heap.smp_allocator, .{ .at = @intFromPtr(descriptor), .offset = init - template_base });
             }
         }
-
-        try l.registerUnwind(arena, placements.items, layout, code_base, code_len);
-        image.endWrite() catch return l.fail("cannot make the program's code executable", .{});
-
-        var initializers: std.ArrayList(Initializer) = .empty;
-        for (l.objects.items) |loaded| {
-            for (loaded.object.sections, 0..) |section, s| {
-                if (reader.sectionType(section) != macho.S_MOD_INIT_FUNC_POINTERS or loaded.addresses[s] == 0) continue;
-                const pointers: [*]align(1) const u64 = @ptrFromInt(loaded.addresses[s]);
-                for (pointers[0..@intCast(section.size / 8)]) |pointer| try initializers.append(arena, @ptrFromInt(pointer));
-            }
-        }
-        const main = l.by_name.get("_main") orelse return l.fail("the program defines no `main`", .{});
-        const main_address = l.globals.items[main].address;
-        if (main_address == 0) return l.fail("the program defines no `main`", .{});
-        return .{ .image = image, .main = @ptrFromInt(main_address), .initializers = initializers.items, .layout = layout };
     }
 
     /// Copies every loaded section into the image and relocates it. Each section is its own work, which reads only
@@ -642,6 +792,8 @@ pub const Linker = struct {
             layout: Layout,
             next: std.atomic.Value(usize) = .init(0),
             failed: std.atomic.Value(usize) = .init(none_failed),
+            workers: std.atomic.Value(usize) = .init(0),
+            notes: [max_threads]Notes = @splat(.{}),
 
             fn run(shared: *@This()) void {
                 // A `MAP_JIT` image is writable only in a thread's own write window; entering it once per worker avoids
@@ -653,6 +805,7 @@ pub const Linker = struct {
                 var quiet = shared.linker.*;
                 quiet.gpa = .failing;
                 quiet.messages = .empty;
+                if (shared.linker.notes != null) quiet.notes = &shared.notes[shared.workers.fetchAdd(1, .monotonic)];
                 while (true) {
                     const start = shared.next.fetchAdd(64, .monotonic);
                     if (start >= shared.placements.len) return;
@@ -679,6 +832,69 @@ pub const Linker = struct {
             try l.place(placements[failed], layout);
             return l.fail("cannot place section {d} of {s}", .{ placements[failed].section, l.objects.items[placements[failed].object].object.name });
         }
+        if (l.notes) |notes| for (&shared.notes) |*own| {
+            try notes.take(std.heap.smp_allocator, own);
+            own.pointers.deinit(std.heap.smp_allocator);
+            own.bounds.deinit(std.heap.smp_allocator);
+            own.uses.deinit(std.heap.smp_allocator);
+        };
+    }
+
+    /// What a relocation names: a global, or an address its own object gives.
+    const Named = union(enum) { global: u32, own: bool };
+
+    fn named(loaded: Loaded, r: Reloc) Named {
+        if (r.r_extern == 0) return .{ .own = loaded.addresses[r.r_symbolnum - 1] != 0 };
+        const g = loaded.globals[r.r_symbolnum];
+        return if (g != none) .{ .global = g } else .{ .own = isInside(loaded, r.r_symbolnum) };
+    }
+
+    /// Whether `of` is an address in the image, which moves with it; not a constant or a dynamic library's.
+    fn isMoving(l: *const Linker, of: Named) bool {
+        return switch (of) {
+            .own => |inside| inside,
+            .global => |g| switch (l.globals.items[g].definition) {
+                .image, .common => true,
+                .object => |at| isInside(l.objects.items[at.object], at.symbol),
+                .absolute, .undefined => false,
+            },
+        };
+    }
+
+    /// Writes down that `input` names `of` at `at`, if another input defines it.
+    fn noteUse(l: *const Linker, notes: *Notes, of: Named, input: u32, at: u64, how: Notes.How, addend: i64) Error!void {
+        const g = switch (of) {
+            .own => return,
+            .global => |g| g,
+        };
+        switch (l.globals.items[g].definition) {
+            .object => |by| if (l.objects.items[by.object].origin.input == input) return,
+            .image => {},
+            .absolute, .common, .undefined => return,
+        }
+        try notes.uses.append(std.heap.smp_allocator, .{ .at = at, .global = g, .input = input, .how = if (l.isMoving(of)) how else .fixed, .addend = addend });
+    }
+
+    /// An absolute 8-byte address at `at`.
+    fn notePointer(l: *const Linker, notes: *Notes, of: Named, input: u32, at: u64, addend: i64) Error!void {
+        const gpa = std.heap.smp_allocator;
+        if (l.isMoving(of)) {
+            const to = switch (of) {
+                .global => |g| l.globals.items[g].address +% @as(u64, @bitCast(addend)),
+                .own => std.mem.readInt(u64, @as(*const [8]u8, @ptrFromInt(at)), .little),
+            };
+            try notes.pointers.append(gpa, .{ .at = at, .to = to });
+        } else switch (of) {
+            .global => |g| if (l.globals.items[g].definition == .absolute) try notes.bounds.append(gpa, .{ .at = at, .global = g, .addend = addend }),
+            .own => {},
+        }
+        try l.noteUse(notes, of, input, at, .pointer, addend);
+    }
+
+    /// An instruction that reaches `of` relative to itself: the same wherever the image is, if the target is in it.
+    fn noteReach(l: *const Linker, notes: *Notes, of: Named, input: u32, at: u64, how: Notes.How, addend: i64) Error!void {
+        if (!l.isMoving(of)) notes.refusal = "code reaches an address outside the image directly";
+        try l.noteUse(notes, of, input, at, how, addend);
     }
 
     fn place(l: *Linker, p: Placement, layout: Layout) Error!void {
@@ -884,6 +1100,7 @@ pub const Linker = struct {
     fn relocateAs(l: *Linker, loaded: Loaded, s: usize, bytes: []u8, address: u64, layout: Layout, in_debug: bool) Error!void {
         const relocs = loaded.object.relocs(s);
         const name = loaded.object.name;
+        const input = loaded.origin.input;
         var addend: i64 = 0;
         var i: usize = 0;
         while (i < relocs.len) : (i += 1) {
@@ -910,6 +1127,15 @@ pub const Linker = struct {
                     // Extern: the bytes are the addend. A section: they are an address in the object, kept relative.
                     const value = if (r.r_extern != 0) t.run +% content else t.run +% (content -% t.original);
                     try writeField(l, name, field, value);
+                    if (l.notes) |notes| {
+                        const of = named(loaded, r);
+                        if (width == 8) {
+                            try l.notePointer(notes, of, input, pc, if (r.r_extern != 0) @bitCast(content) else 0);
+                        } else {
+                            if (l.isMoving(of)) notes.refusal = "a 32-bit field holds an absolute address";
+                            try l.noteUse(notes, of, input, pc, .fixed, 0);
+                        }
+                    }
                 },
                 .ARM64_RELOC_SUBTRACTOR => {
                     if (i + 1 >= relocs.len or relocs[i + 1].r_type != @backingInt(Arm64.ARM64_RELOC_UNSIGNED) or relocs[i + 1].r_address != r.r_address)
@@ -921,6 +1147,11 @@ pub const Linker = struct {
                     const content = try readField(l, name, field);
                     const value = (minuend.run -% subtrahend.run) +% (content -% (minuend.original -% subtrahend.original));
                     try writeField(l, name, field, value);
+                    if (l.notes) |notes| {
+                        const sides = [2]Named{ named(loaded, relocs[i]), named(loaded, r) };
+                        if (l.isMoving(sides[0]) != l.isMoving(sides[1])) notes.refusal = "a difference with an address outside the image";
+                        for (sides) |of| try l.noteUse(notes, of, input, pc, .fixed, 0);
+                    }
                 },
                 .ARM64_RELOC_BRANCH26 => {
                     if (width != 4) return l.fail("{s}: a BRANCH26 relocation of {d} bytes", .{ name, width });
@@ -943,7 +1174,12 @@ pub const Linker = struct {
                     const delta: i64 = @bitCast(to -% pc);
                     if (delta & 3 != 0 or delta < -max_branch or delta >= max_branch)
                         return l.fail("{s}: a call {d} bytes away, beyond the 128 MiB a branch reaches", .{ name, delta });
-                    std.mem.writeInt(u32, field[0..4], (inst & 0xfc00_0000) | (@as(u32, @bitCast(@as(i32, @intCast(delta >> 2)))) & 0x03ff_ffff), .little);
+                    std.mem.writeInt(u32, field[0..4], branchTo(inst, delta), .little);
+                    if (l.notes) |notes| {
+                        const of = named(loaded, r);
+                        const through_stub = of == .global and l.globals.items[of.global].stub != none;
+                        if (!through_stub) try l.noteReach(notes, of, input, pc, .branch, this_addend);
+                    }
                 },
                 .ARM64_RELOC_PAGE21, .ARM64_RELOC_GOT_LOAD_PAGE21, .ARM64_RELOC_TLVP_LOAD_PAGE21 => {
                     if (width != 4) return l.fail("{s}: a PAGE21 relocation of {d} bytes", .{ name, width });
@@ -951,9 +1187,10 @@ pub const Linker = struct {
                     const to = if (kind == .ARM64_RELOC_PAGE21) (try l.target(loaded, r, in_debug)).run +% @as(u64, @bitCast(this_addend)) else try l.gotEntry(loaded, r, layout);
                     const pages: i64 = @as(i64, @bitCast(to >> 12)) - @as(i64, @bitCast(pc >> 12));
                     if (pages < -(1 << 20) or pages >= (1 << 20)) return l.fail("{s}: an `adrp` {d} pages away, beyond the 4 GiB it reaches", .{ name, pages });
-                    const imm: u32 = @bitCast(@as(i32, @intCast(pages)));
-                    const inst = std.mem.readInt(u32, field[0..4], .little);
-                    std.mem.writeInt(u32, field[0..4], (inst & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5), .little);
+                    std.mem.writeInt(u32, field[0..4], pageTo(std.mem.readInt(u32, field[0..4], .little), pages), .little);
+                    if (l.notes) |notes| if (kind == .ARM64_RELOC_PAGE21) {
+                        try l.noteReach(notes, named(loaded, r), input, pc, .page, this_addend);
+                    } else try l.noteUse(notes, named(loaded, r), input, pc, .slot, 0);
                 },
                 .ARM64_RELOC_PAGEOFF12, .ARM64_RELOC_GOT_LOAD_PAGEOFF12, .ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => {
                     if (width != 4) return l.fail("{s}: a PAGEOFF12 relocation of {d} bytes", .{ name, width });
@@ -966,14 +1203,21 @@ pub const Linker = struct {
                     inst = patchPageOffset(inst, to & 0xfff) orelse
                         return l.fail("{s}: a PAGEOFF12 relocation of an instruction {x} it cannot fit (offset {x})", .{ name, inst, to & 0xfff });
                     std.mem.writeInt(u32, field[0..4], inst, .little);
+                    if (l.notes) |notes| if (kind == .ARM64_RELOC_PAGEOFF12) try l.noteReach(notes, named(loaded, r), input, pc, .page_offset, this_addend);
                 },
                 .ARM64_RELOC_POINTER_TO_GOT => {
                     const slot = try l.gotEntry(loaded, r, layout);
+                    if (l.notes) |notes| try l.noteUse(notes, named(loaded, r), input, pc, .slot, 0);
                     if (r.r_pcrel != 0) {
                         if (width != 4) return l.fail("{s}: a pc-relative POINTER_TO_GOT of {d} bytes", .{ name, width });
                         const delta = std.math.cast(i32, @as(i64, @bitCast(slot -% pc))) orelse return l.fail("{s}: a GOT entry beyond 2 GiB", .{name});
                         std.mem.writeInt(i32, field[0..4], delta, .little);
-                    } else try writeField(l, name, field, slot);
+                    } else {
+                        try writeField(l, name, field, slot);
+                        if (l.notes) |notes| {
+                            if (width == 8) try notes.pointers.append(std.heap.smp_allocator, .{ .at = pc, .to = slot }) else notes.refusal = "a 32-bit field holds an absolute address";
+                        }
+                    }
                 },
             }
         }
@@ -990,6 +1234,11 @@ pub const Linker = struct {
             if (index & (macho.INDIRECT_SYMBOL_LOCAL | macho.INDIRECT_SYMBOL_ABS) != 0) continue; // relocated as it is
             if (index >= loaded.object.symbols.len) return l.fail("{s}: an indirect symbol {d}, which does not exist", .{ loaded.object.name, index });
             slots[k] = l.symbolTarget(loaded, index).run;
+            if (l.notes) |notes| {
+                const g = loaded.globals[index];
+                const of: Named = if (g != none) .{ .global = g } else .{ .own = isInside(loaded, index) };
+                try l.notePointer(notes, of, loaded.origin.input, @intFromPtr(&slots[k]), 0);
+            }
         }
     }
 
@@ -1029,9 +1278,9 @@ pub const Linker = struct {
         }
     }
 
-    /// Builds the image's `__unwind_info` from every object's `__compact_unwind` and `__eh_frame` and hands it to
-    /// libunwind.
-    fn registerUnwind(l: *Linker, arena: std.mem.Allocator, placements: []const Placement, layout: Layout, code_base: u64, code_len: u64) Error!void {
+    /// Builds the `__unwind_info` of the code at `code_base` from every object's `__compact_unwind` and `__eh_frame`, its
+    /// offsets taken from `base`.
+    pub fn unwindTables(l: *Linker, arena: std.mem.Allocator, placements: []const Placement, layout: Layout, base: u64, code_base: u64, code_len: u64) Error!struct { info: []const u8, eh_frame: []const u8 } {
         const per_object = try arena.alloc([]const unwind.Entry, l.objects.items.len);
         @memset(per_object, &.{});
         const Context = struct {
@@ -1052,6 +1301,7 @@ pub const Linker = struct {
                 var quiet = ctx.linker.*;
                 quiet.gpa = .failing;
                 quiet.messages = .empty;
+                quiet.notes = null;
                 var list: std.ArrayList(unwind.Entry) = .empty;
                 quiet.extractCompactUnwind(std.heap.smp_allocator, ctx.linker.objects.items[o], ctx.layout, ctx.code_base, ctx.code_len, &list) catch {
                     list.deinit(std.heap.smp_allocator);
@@ -1063,6 +1313,7 @@ pub const Linker = struct {
         }.work);
         if (failed) |o| {
             var scratch: std.ArrayList(unwind.Entry) = .empty;
+            l.notes = null;
             try l.extractCompactUnwind(arena, l.objects.items[o], layout, code_base, code_len, &scratch);
             return error.OutOfMemory;
         }
@@ -1111,9 +1362,8 @@ pub const Linker = struct {
                     return l.fail("a function at {x} whose unwind info is DWARF has no FDE", .{entry.start});
             }
         }
-        const table = unwind.build(l.gpa, code_base, entries.items) catch |err| return l.fail("cannot build the program's unwind info: {s}", .{@errorName(err)});
-        const eh_frame: []const u8 = if (eh_start == 0) &.{} else @as([*]const u8, @ptrFromInt(eh_start))[0 .. eh_end - eh_start];
-        unwind.register(@as([*]const u8, @ptrFromInt(code_base))[0..code_len], table, eh_frame) catch return l.fail("libunwind refused the program's unwind info", .{});
+        const table = unwind.build(l.gpa, base, entries.items) catch |err| return l.fail("cannot build the program's unwind info: {s}", .{@errorName(err)});
+        return .{ .info = table, .eh_frame = if (eh_start == 0) &.{} else @as([*]const u8, @ptrFromInt(eh_start))[0 .. eh_end - eh_start] };
     }
 };
 
@@ -1121,7 +1371,7 @@ const stub_len = 12;
 /// The most threads the linker reads and places its inputs on: mapping files and copying their sections stop getting
 /// faster well before a big machine's count of cores.
 const max_threads = 8;
-const max_branch = 128 << 20;
+pub const max_branch = 128 << 20;
 const max_missing_listed = 20;
 /// The prefix of an emulated thread-local's control variable, with Mach-O's `_`.
 const emutls_control_prefix = "___emutls_v.";
@@ -1130,6 +1380,43 @@ const personality_at = 16;
 
 pub fn debuggerAttached() bool {
     return debug.traced();
+}
+
+/// A part of an image's code.
+pub const Range = struct { at: u64, len: u64 };
+
+/// Makes an image's code executable for this thread and flushes the instruction cache over `ranges`, which are all of
+/// it: flushing the room left behind the code would only fault it in.
+pub fn seal(image: pjit.JitImage.Image, ranges: []const Range) error{ProtectFailed}!void {
+    if (comptime !tls.native) return image.endWrite() catch error.ProtectFailed;
+    jit.pthread_jit_write_protect_np(1);
+    for (ranges) |range| flush(image.code()[@intCast(range.at)..][0..@intCast(range.len)]);
+    // What other threads flushed takes effect in this one at a barrier, which a flush ends with.
+    if (ranges.len == 0) flush(image.code()[0..@min(4, image.code_len)]);
+}
+
+/// Has the processor see code just written.
+pub fn flush(code: []const u8) void {
+    if (comptime tls.native) jit.sys_icache_invalidate(@ptrCast(@constCast(code.ptr)), code.len);
+}
+const jit = struct {
+    extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+    extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+};
+
+/// The address of a symbol no object defines: the runner's own, or a loaded dynamic library's. Null if there is none.
+pub fn outsideAddress(name: [:0]const u8) error{OutOfMemory}!?u64 {
+    if (runtimeSymbol(name)) |address| return address;
+    // `dlsym` takes the C name, without Mach-O's `_`.
+    if (name.len < 2 or name[0] != '_') return null;
+    if (c.dlsym(c.RTLD_DEFAULT, name[1..].ptr)) |address| return @intFromPtr(address);
+    // A native thread-local of a dynamic library, named by its emulated control variable.
+    if (std.mem.startsWith(u8, name, emutls_control_prefix)) {
+        if (c.dlsym(c.RTLD_DEFAULT, name[emutls_control_prefix.len..].ptr)) |descriptor| {
+            return @intFromPtr(tls.nativeControl(@ptrCast(@alignCast(descriptor))) catch return error.OutOfMemory);
+        }
+    }
+    return null;
 }
 
 /// The symbols the runner itself defines for the program.
@@ -1178,14 +1465,19 @@ fn localAddress(loaded: Loaded, index: u32) u64 {
     return base +% (symbol.n_value -% loaded.object.sections[s].addr);
 }
 
+/// Whether a symbol's address is one in the image: not absolute, and in a section that is loaded.
+pub fn isInside(loaded: Loaded, index: u32) bool {
+    return loaded.object.symbols[index].n_type.bits.type != .abs and localAddress(loaded, index) != 0;
+}
+
 /// The highest relocation type of arm64 Mach-O the runner applies (`ARM64_RELOC_ADDEND`); 11 is arm64e's.
 const max_reloc_type = @backingInt(Arm64.ARM64_RELOC_ADDEND);
 
-fn isCode(group: Group) bool {
+pub fn isCode(group: Group) bool {
     return group == .text or group == .rodata or group == .eh_frame;
 }
 
-fn sectionAlignment(section: macho.section_64) u64 {
+pub fn sectionAlignment(section: macho.section_64) u64 {
     return @as(u64, 1) << @intCast(@min(section.@"align", 14));
 }
 
@@ -1220,6 +1512,17 @@ fn writeField(l: *Linker, name: []const u8, field: []u8, value: u64) Error!void 
     }
 }
 
+/// A `b` or `bl` that branches `delta` bytes.
+pub fn branchTo(inst: u32, delta: i64) u32 {
+    return (inst & 0xfc00_0000) | (@as(u32, @bitCast(@as(i32, @intCast(delta >> 2)))) & 0x03ff_ffff);
+}
+
+/// An `adrp` of the page `pages` away.
+pub fn pageTo(inst: u32, pages: i64) u32 {
+    const imm: u32 = @bitCast(@as(i32, @intCast(pages)));
+    return (inst & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5);
+}
+
 /// `add` (immediate), 32 or 64 bits, flags or not.
 fn isAddImmediate(inst: u32) bool {
     return inst & 0x1f00_0000 == 0x1100_0000;
@@ -1227,7 +1530,7 @@ fn isAddImmediate(inst: u32) bool {
 
 /// An `add` or a load or store (unsigned immediate) with `offset` (the low 12 bits of an address) put in its
 /// immediate, scaled by the access size; null if the offset is not a multiple of it.
-fn patchPageOffset(inst: u32, offset: u64) ?u32 {
+pub fn patchPageOffset(inst: u32, offset: u64) ?u32 {
     if (isAddImmediate(inst)) return (inst & ~@as(u32, 0x003f_fc00)) | (@as(u32, @intCast(offset)) << 10);
     if (inst & 0x3b00_0000 != 0x3900_0000) return null;
     var scale: u5 = @intCast(inst >> 30);
@@ -1264,6 +1567,7 @@ test {
     _ = debug;
     _ = tls;
     _ = unwind;
+    _ = @import("image.zig");
 }
 
 test "objects written by zjit: calls, stubs, GOT and page loads, data pointers, thread-locals" {
@@ -1497,6 +1801,7 @@ test "malformed relocations and local symbols return LinkFailed or 0 instead of 
             .indirect = &.{},
         },
         .addresses = &addrs,
+        .origin = .{},
         .globals = &globals_map,
     };
     try t.expectEqual(@as(u64, 0), localAddress(loaded_local, 0));
@@ -1548,6 +1853,7 @@ test "malformed relocations and local symbols return LinkFailed or 0 instead of 
                 .indirect = &.{},
             },
             .addresses = &addrs,
+            .origin = .{},
             .globals = &globals_map,
         };
         var buf = [_]u8{ 0, 0, 0, 0 };
