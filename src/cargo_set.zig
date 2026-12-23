@@ -367,7 +367,7 @@ fn say(comptime format: []const u8, args: anytype) void {
 
 const Set = struct { description: []const u8, name: []const u8 };
 
-fn identify(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace: []const u8, args: []const []const u8) !?Set {
+pub fn identify(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace: []const u8, args: []const []const u8) !?Set {
     const inputs = try collect(arena, io, env, namespace, args) orelse return null;
     const description = try describe(arena, inputs);
     return .{ .description = description, .name = try std.fmt.allocPrint(arena, "{x}", .{cache.contentsHash(description)}) };
@@ -610,16 +610,22 @@ fn keepSessions(arena: Allocator, io: std.Io, from: Dir, to: Trees, sessions: Se
     }
 }
 
-/// Stores the set of a build that succeeded, whose JSON messages are `messages`.
-pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace_path: []const u8, args: []const []const u8, messages: []const u8, external_only: bool) !u8 {
+/// Stores the set of a build that succeeded, whose JSON messages are `messages`. `before` is what the inputs were when
+/// the build started, null where Cargo had yet to write `Cargo.lock`.
+pub fn save(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace_path: []const u8, args: []const []const u8, messages: []const u8, external_only: bool, before: ?Set) !u8 {
     const store_path = env.get(store_env) orelse "";
     if (store_path.len == 0) {
         say("set {s} to the directory of the prepared sets", .{store_env});
         return 2;
     }
-    // Before the inputs are read again below: a file that changed during the build would name the wrong set.
     const set = try identify(arena, io, env, namespace_path, args) orelse {
         say("cannot prepare a Cargo set: no Cargo.lock", .{});
+        return 1;
+    };
+    // The units may come from the inputs as they were or as they are now, and a set is found by its inputs alone.
+    if (before) |started| if (!eql(u8, started.name, set.name)) {
+        const changed = try std.mem.join(arena, ", ", try differences(arena, started.description, set.description));
+        say("cannot prepare a Cargo set: {s} changed during the build, run it again", .{changed});
         return 1;
     };
     const namespace = try Dir.cwd().realPathFileAlloc(io, namespace_path, arena);

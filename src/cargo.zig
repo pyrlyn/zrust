@@ -23,10 +23,22 @@ fn optimized(args: []const []const u8) ?bool {
     var release = bench;
     for (args[1..]) |arg| {
         if (eql(u8, arg, "--")) break;
-        if (eql(u8, arg, "--release") or eql(u8, arg, "-r")) release = true;
+        if (eql(u8, arg, "--release") or shortRelease(arg)) release = true;
         if (eql(u8, arg, "--profile") or cli.namedValue(arg, "--profile") != null) return null;
     }
     return release;
+}
+
+/// Whether `-r` is among the short options of `arg`, which Cargo takes in one word, as in `-vr`. The rest of the word
+/// after an option with a value is that value.
+fn shortRelease(arg: []const u8) bool {
+    if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
+    for (arg[1..]) |letter| switch (letter) {
+        'r' => return true,
+        'v', 'q', 'h' => {},
+        else => return false,
+    };
+    return false;
 }
 
 // Cargo can decide that an entire crate is fresh without running rustc. Give
@@ -55,6 +67,7 @@ const messages_limit = 1 << 30;
 fn prepare(init: std.process.Init, argv: []const []const u8, env: *std.process.Environ.Map, dir: []const u8, args: []const []const u8, external: bool) !u8 {
     const arena = init.arena.allocator();
     const json: []const []const u8 = &.{"--message-format=json-render-diagnostics"};
+    const before = try cargo_set.identify(arena, init.io, env, dir, args);
     var child = std.process.spawn(init.io, .{
         .argv = try std.mem.concat(arena, []const u8, &.{ argv, json }),
         .environ_map = env,
@@ -70,7 +83,7 @@ fn prepare(init: std.process.Init, argv: []const []const u8, env: *std.process.E
         .exited => |code| if (code != 0) return code,
         else => return 1,
     }
-    return cargo_set.save(arena, init.io, env, dir, args, messages, external);
+    return cargo_set.save(arena, init.io, env, dir, args, messages, external, before);
 }
 
 pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
@@ -235,6 +248,10 @@ test "only native dev units get frontend threads, and fewer once they were compi
 test "Cargo arguments stop at the program boundary" {
     try std.testing.expectEqual(false, optimized(&.{ "run", "--", "--release" }).?);
     try std.testing.expectEqual(true, optimized(&.{ "test", "-r" }).?);
+    try std.testing.expectEqual(true, optimized(&.{ "run", "-vr" }).?);
+    try std.testing.expectEqual(true, optimized(&.{ "build", "-rq" }).?);
+    // The value of `-p`, `-F` and `-j` is not options.
+    try std.testing.expectEqual(false, optimized(&.{ "build", "-vv", "-pring", "-Frt", "-j4" }).?);
     try std.testing.expectEqual(true, optimized(&.{"bench"}).?);
     try std.testing.expect(optimized(&.{ "build", "--profile=other" }) == null);
 }
