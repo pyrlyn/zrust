@@ -113,6 +113,9 @@ Benchmark tasks (`bench-tokio`, `bench-tokio-incremental`, `bench`, `bench-cargo
 ## CI
 
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests. Tools come from `jdx/mise-action`.
+A pull request starts it once, when it is opened, reopened or marked ready for review; drafts and later pushes start
+nothing. To run it for the last commit, comment `/ci` or `run ci` on the pull request (`ci-command.yml`). A failed job
+stops the rest of the run.
 
 | Job | Runs | Steps |
 | --- | --- | --- |

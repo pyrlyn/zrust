@@ -1,15 +1,22 @@
+# Order: Linux, then macOS and Windows; a failed job stops the rest. The repository has no linter.
+# A pull request starts CI once, when it is opened or marked ready for review; drafts and later
+# pushes start nothing. Comment `/ci` or `run ci` on the pull request to run it for the last commit
+# (ci-command.yml). `manual-result` copies the result of such a run to the commit.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A pull request and the manual runs on its branch share a group, so a new run replaces the old one.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'push' && github.ref || github.event.pull_request.head.label || format('{0}:{1}', github.repository_owner, github.ref_name) }}
   cancel-in-progress: true
 
 # Linux is the gate: macOS and Windows start only after it is green, and then run in parallel.
@@ -17,6 +24,7 @@ concurrency:
 jobs:
   build-linux:
     name: build (ubuntu-latest)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps: &unix-build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,6 +125,9 @@ jobs:
     name: build (windows-latest)
     runs-on: windows-latest
     needs: [build-linux]
+    permissions:
+      contents: read
+      actions: write # stop the run when this job fails
     # Git Bash: the Windows subset task is a bash script. A full `zig build` is not supported yet
     # (no llvm-config or libLLVM-22 dylib on this OS; see toolchain.md).
     defaults:
@@ -132,3 +143,28 @@ jobs:
 
       - name: Windows subset
         run: mise run ci-windows
+
+      - if: failure()
+        uses: pyrlyn/ci/.github/actions/stop-run@6ef9d2e4bb1b1e1bcd3b33fad962d0de7e29d106
+
+  # The macOS job takes its steps from the Linux one, so a job of its own stops Windows for it.
+  macos-failed:
+    name: stop after macOS failed
+    needs: [build-macos]
+    if: failure() && needs.build-macos.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - uses: pyrlyn/ci/.github/actions/stop-run@6ef9d2e4bb1b1e1bcd3b33fad962d0de7e29d106
+
+  manual-result:
+    name: manual result
+    needs: [build-linux, build-macos, build-windows]
+    if: always() && github.event_name == 'workflow_dispatch'
+    permissions:
+      statuses: write
+    uses: pyrlyn/ci/.github/workflows/ci-report.yml@6ef9d2e4bb1b1e1bcd3b33fad962d0de7e29d106
+    with:
+      needs: ${{ toJSON(needs) }}

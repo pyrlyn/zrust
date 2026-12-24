@@ -70,6 +70,7 @@ The CI workflow is `.github/workflows/ci.yml`. After checkout, the first tool st
 | --- | --- | --- | --- |
 | `actions/checkout` | local | https://github.com/actions/checkout | Check out the repository in CI (not a toolchain install; mise cannot replace it) |
 | `jdx/mise-action` | local | https://github.com/jdx/mise-action | Install mise itself and the `mise.toml` tools. mise cannot install the action that bootstraps it |
+| `pyrlyn/ci` | local | https://github.com/pyrlyn/ci | Start CI from a `/ci` comment on a pull request, stop the run when a job fails, copy the result of a manual run to its commit |
 
 Jobs, all without `continue-on-error`:
 
