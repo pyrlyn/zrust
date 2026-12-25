@@ -33,7 +33,7 @@ def dependencies(shape, crates):
     return [sorted({0, index % bottom}) if index >= bottom else [] for index in range(crates)]
 
 
-def library(index, uses, salt=1000, line=False):
+def library(index, uses, salt=1000, line=False, *, extra=""):
     """One library. Its only private function comes first, so an added line moves everything below it."""
     functions = "".join(f"""
 pub fn f{f}(x: u64) -> u64 {{
@@ -64,7 +64,7 @@ fn hidden(x: u64) -> u64 {{
 }}
 {functions}
 pub fn run(x: u64) -> u64 {{
-    f0(x){calls}
+    f0(x){calls}{extra}
 }}
 """
 
@@ -79,11 +79,13 @@ def manifest(name, uses):
             + "".join(f'c{used} = {{ path = "../c{used}" }}\n' for used in uses))
 
 
-def answer(uses, salt, mark):
+def answer(uses, salt, mark, *, overrides=None):
     """What the program prints when the bottom library has `salt`. A dependent that was wrongly left alone shows."""
+    salts = {0: salt, **(overrides or {})}
+
     def value(function, index):
         steps = range(ARGUMENT % 7 + 1)
-        return (ARGUMENT * 3 ^ (salt if index == 0 else 1000)) + sum(
+        return (ARGUMENT * 3 ^ salts.get(index, 1000)) + sum(
             k + (k ^ function) + len(f"{k}-{function}") + 3 * k for k in steps)
     total = sum(value(0, index) + sum(value(1, below) for below in used) for index, used in enumerate(uses))
     return f"{mark} {total}\n"

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const cache = @import("frontend_cache.zig");
+const reuse = @import("cargo_reuse.zig");
 const object_cache = @import("object_cache.zig");
 const cli = @import("rustc_args.zig");
 const eql = std.mem.eql;
@@ -81,6 +82,10 @@ fn counts(name: []const u8) bool {
         if (eql(u8, name, exact)) return true;
     }
     return false;
+}
+
+pub fn lessName(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 const Input = struct { name: []const u8, value: []const u8 };
@@ -196,11 +201,7 @@ fn collect(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, na
     try inputs.append(arena, .{ .name = "the SDK", .value = try std.mem.concat(arena, u8, &.{ sdk, "\n", version }) });
 
     const names = try arena.dupe([]const u8, env.keys());
-    std.mem.sort([]const u8, names, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    std.mem.sort([]const u8, names, {}, lessName);
     for (names) |name| if (counts(name)) {
         try inputs.append(arena, .{ .name = try std.fmt.allocPrint(arena, "${s}", .{name}), .value = env.get(name).? });
     };
@@ -217,9 +218,12 @@ const Placing = enum {
     link,
     /// A copy of its own, for whatever Cargo or a build script may write to, and for units of the workspace.
     clone,
+    /// A copy of its own of an output that the unit's reuse record has under a second name, which is made again in the
+    /// target instead of being kept twice.
+    retained,
 };
 
-const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
+pub const Entry = struct { placing: Placing, size: u64, hash: cache.Fingerprint, path: []const u8 };
 
 fn endsWithAny(path: []const u8, extensions: []const []const u8) bool {
     for (extensions) |ext| if (endsWith(u8, path, ext)) return true;
@@ -234,7 +238,7 @@ const linked_in_units = [_][]const u8{ ".rlib", ".rmeta", ".zrgenerics", ".dylib
 const linked_in_sessions = [_][]const u8{ ".o", ".bin", ".rmeta" };
 
 /// The largest files come first: hashing starts with them and no thread is left alone with one at the end.
-fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
+pub fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
     std.mem.sort(Entry, entries, {}, struct {
         fn lessThan(_: void, a: Entry, b: Entry) bool {
             return if (a.size != b.size) a.size > b.size else std.mem.lessThan(u8, a.path, b.path);
@@ -249,7 +253,7 @@ fn printManifest(arena: Allocator, entries: []Entry) ![]const u8 {
 
 /// Null for anything `printManifest` did not write. A path that leaves the target directory is refused: the store is
 /// trusted, but nothing is written outside of the target because of a line in a file.
-fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
+pub fn parseManifest(arena: Allocator, text: []const u8) !?[]const Entry {
     const digits = cache.fingerprint_len * 2;
     const tail = "end ".len + digits + 1;
     if (text.len < tail) return null;
@@ -310,6 +314,12 @@ const Placer = struct {
             .link => placer.from.hardLink(entry.path, placer.to, entry.path, placer.io, .{}) catch
                 try copy(placer.io, placer.from, placer.to, entry.path),
             .clone => {},
+            .retained => {
+                const at = std.mem.lastIndexOf(u8, entry.path, "/out/") orelse return error.Corrupt;
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const second = try std.fmt.bufPrint(&buffer, "{s}/{s}/{s}", .{ entry.path[0..at], reuse.folder, &reuse.blobName(entry.path[at + "/out/".len ..]) });
+                try placer.to.hardLink(entry.path, placer.to, second, placer.io, .{});
+            },
         }
         if (!eql(u8, &try hashFile(placer.io, placer.to, entry.path), &entry.hash)) return error.Corrupt;
         if (endsWith(u8, entry.path, ".dylib")) placer.mapProcMacro(entry.path);
@@ -572,7 +582,12 @@ fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []con
             .directory => try to.units.createDirPath(io, path),
             .file => {
                 if (endsWith(u8, path, ".rcgu.o")) continue;
-                if (endsWithAny(path, linked)) {
+                // The outputs under their first name are kept below; a file of the record that is no longer one of
+                // them is left out, and the record then misses.
+                if (startsWith(u8, found.path, reuse.folder ++ "/") and endsWith(u8, found.path, ".zr")) continue;
+                if (retained(io, dir, found.path)) {
+                    try keepFile(arena, io, from, to.units, path, .retained, entries);
+                } else if (endsWithAny(path, linked)) {
                     try to.libraries.createDirPath(io, std.fs.path.dirname(path).?);
                     try keepFile(arena, io, from, to.libraries, path, .link, entries);
                 } else try keepFile(arena, io, from, to.units, path, .clone, entries);
@@ -581,6 +596,16 @@ fn keepDirectory(arena: Allocator, io: std.Io, from: Dir, to: Trees, root: []con
             else => return error.Unsupported,
         }
     }
+}
+
+/// Whether the reuse record holds the output at `path`, relative to the unit, under its second name.
+fn retained(io: std.Io, unit: Dir, path: []const u8) bool {
+    if (!startsWith(u8, path, "out/")) return false;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const second = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ reuse.folder, &reuse.blobName(path["out/".len..]) }) catch return false;
+    const record = unit.statFile(io, second, .{}) catch return false;
+    const output = unit.statFile(io, path, .{}) catch return false;
+    return record.kind == .file and record.inode == output.inode;
 }
 
 fn keepFile(arena: Allocator, io: std.Io, from: Dir, to: Dir, path: []const u8, placing: Placing, entries: *std.ArrayList(Entry)) !void {

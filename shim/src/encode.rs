@@ -894,7 +894,11 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
             }
             other => (String::new(), other.display(RemapPathScopeComponents::DEBUGINFO).to_string()),
         };
+        // A strict debug crate is left alone when only bodies below it changed (`interface_hash.rs`): the checksum it
+        // has of a file of another crate would then be an old one, and a debugger would doubt the right source.
+        let own = !file.is_imported() || !crate::backend::zjit_debug(self.tcx.sess);
         let kind = match file.src_hash.kind {
+            _ if !own => None,
             SourceFileHashAlgorithm::Md5 => Some(z::HashKind::Md5),
             SourceFileHashAlgorithm::Sha1 => Some(z::HashKind::Sha1),
             SourceFileHashAlgorithm::Sha256 => Some(z::HashKind::Sha256),

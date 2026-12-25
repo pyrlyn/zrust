@@ -31,6 +31,7 @@ const usage =
     \\  ZRUST_BACKEND=zjit-debug   strict dev/test, LLVM release/bench
     \\  ZRUST_CARGO_PROFILE        custom profile mapping, e.g. quick=dev or ship=release
     \\  ZRUST_CARGO_SETS=<dir>     where `cargo prepare` keeps its sets and `cargo build` looks for one
+    \\  ZRUST_REUSE_COMPACT=adaptive   try four codegen units in small native debug dependencies
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
     \\
@@ -128,6 +129,10 @@ fn cargoProfile(dir: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, std.fs.path.basename(parent), "build"))
         return std.fs.path.basename(std.fs.path.dirname(parent) orelse return null);
     return null;
+}
+
+test {
+    _ = @import("cargo_reuse.zig");
 }
 
 test "build script probes inherit the profile of their Cargo unit" {
@@ -318,6 +323,9 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
         try cargo.frontendArgs(arena, init.io, chosen, &environ, environ.get(incremental.size_file_env)),
     });
     const shown = try std.mem.join(arena, " ", rustc);
+    if (dev and options.replace) {
+        if (try @import("cargo_reuse.zig").run(init, chosen, argv, &environ)) |status| return status;
+    }
 
     if (options.replace and std.process.can_replace) {
         const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &environ });
