@@ -89,6 +89,18 @@ ZRUST_ZJIT_VERBOSE=2 cargo test -p tokio --features full --lib --tests --no-run 
 scripts/zjit_coverage.py < build.log
 ```
 
+## Internal codegen times
+
+`ZRUST_CODEGEN_TIMES=1` prints one `zrust-codegen-times-v1:` line per `zrust-codegen` process: decode of
+the module, lowering of MIR to zjit IR, instruction selection (including register allocation and machine
+code into the object), writing the object file, and LLVM when zjit leaves a unit. Times are summed across
+threads. Any other non-empty value is a file the line is appended to.
+
+Unoptimized AArch64 objects skip zjit's per-instruction assembler operand checks (those stay in zjit's
+own tests) and build zjit at `.fast`, so instruction selection does not run `regalloc.verifySource`. The
+objects, unwind tables and line rows match `Module.addFunc`. The MIR lowering in this repository stays
+a safe build.
+
 ## Provider accounting (T25)
 
 `ZRUST_BACKEND_AUDIT=1` prints one versioned summary per `zrust-codegen` process on stderr. `units` counts

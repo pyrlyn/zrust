@@ -23,6 +23,11 @@ def write_crate(path: Path) -> Path:
 
 
 def rustc(crate: Path, out: Path, cache: Path, verbose: Path, zrust: Path) -> subprocess.CompletedProcess:
+    # The driver realpath's CARGO_MANIFEST_DIR. On macOS tempfile is under /var/folders,
+    # a symlink to /private/var/folders; keys only match when these paths are the same.
+    crate = crate.resolve()
+    out = out.resolve()
+    cache = cache.resolve()
     env = dict(os.environ)
     env.update(
         ZRUST_CRATE_CACHE=str(cache),

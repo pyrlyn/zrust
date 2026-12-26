@@ -1,0 +1,14 @@
+{
+  "cpu": "Apple M4 Pro (Virtual)",
+  "ncpu": 6,
+  "mem_bytes": 10737418240,
+  "os": "26.6.2",
+  "os_name": "macOS",
+  "build": "25G83",
+  "zig": "0.17.1",
+  "rustc": "rustc 1.102.0-nightly (20fe935d5 2026-11-23)",
+  "zrust_base": "a8a11bb2511f",
+  "rust_analyzer": "ab4c80c6aaef780c7f046b53bf5ecb54be4715ea",
+  "jobs": 4,
+  "rounds_after": 5
+}

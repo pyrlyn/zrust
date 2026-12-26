@@ -406,6 +406,7 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True, help="a clean rust-analyzer at the pinned commit")
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"), help="the ZRust installation to measure")
     parser.add_argument("--base", type=Path, help="another ZRust installation to alternate with")
+    parser.add_argument("--jobs", type=int, default=16, help="cargo -j for every build (16 in the Apple Silicon procedure)")
     parser.add_argument("--out", type=Path, required=True, help="a directory to create")
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--scenarios", default="sources", type=lambda text: text.split(","),
@@ -418,12 +419,14 @@ def main():
     args = parser.parse_args()
     if args.keep_timings and "sources" not in args.scenarios:
         parser.error("--keep-timings requires the sources scenario")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     out = args.out.resolve()
     out.mkdir()
     bench_lsp.prepare(out, args.checkout, args.prefix, args.base or args.prefix)
     # Not "base": a checkout has the name of its mode, and that directory is the base installation.
     modes = ["nightly", *(["current"] if args.base else []), "jit"]
-    configs = {mode: bench_lsp.config(out, mode, native=mode != "nightly") for mode in modes}
+    configs = {mode: bench_lsp.config(out, mode, native=mode != "nightly", jobs=args.jobs) for mode in modes}
     rows, details, prepared = [], [], []
     # The stock build has no prepared sets, and the control needs the target of a row to follow.
     runs = [(mode, scenario) for scenario in args.scenarios for mode in modes

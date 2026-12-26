@@ -10,6 +10,21 @@ const llvm_major = "22";
 const codegen_llvm_name = "zrust_codegen_llvm";
 
 pub fn build(b: *std.Build) void {
+    // A leftover profiling session's ZRUST_BACKEND=zjit-debug turns LLVM fallbacks into
+    // errors, ZRUST_INCREMENTAL=always flips the incremental tests, and ZRUST_RUSTC
+    // changes crate-cache keys. Same idea as addRustCommand dropping RUSTUP_TOOLCHAIN.
+    for ([_][]const u8{
+        "ZRUST_BACKEND",
+        "ZRUST_INCREMENTAL",
+        "ZRUST_CODEGEN_TIMES",
+        "ZRUST_RUSTC",
+        "ZRUST_ZJIT_VERBOSE",
+        "ZRUST_BACKEND_AUDIT",
+        "CARGO_TARGET_DIR",
+    }) |name| {
+        _ = b.graph.environ_map.swapRemove(name);
+    }
+
     const target = b.standardTargetOptions(.{});
     // Optimized unless asked otherwise: a debug build of the code generator takes several times longer over a crate,
     // most of it decoding ZRMIR. The safety checks stay on, so a fault in the lowering is a panic that names its line.
@@ -92,8 +107,17 @@ pub fn build(b: *std.Build) void {
     });
     codegen.root_module.addOptions("build_options", options);
     // zjit compiles unoptimized builds without LLVM (docs/ZJIT.md). Only its x86-64 and AArch64 code generators are
-    // needed, and none of its bytecode front end.
-    const zjit = b.dependency("zjit", .{ .target = target, .optimize = optimize, .bc2jit = false, .targets = "x86_64,aarch64" });
+    // needed, and none of its bytecode front end. `.fast` drops zjit's register-allocator verifier (`verifySource`)
+    // and the other runtime-safety checks inside instruction selection; operand validation of the AArch64 assembler
+    // is off as well (`validate`/`hooks`). The lowering in this repository stays at `optimize` (safe by default).
+    const zjit = b.dependency("zjit", .{
+        .target = target,
+        .optimize = .fast,
+        .bc2jit = false,
+        .targets = "x86_64,aarch64",
+        .validate = false,
+        .hooks = false,
+    });
     codegen.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
     b.installArtifact(codegen);
 
@@ -887,6 +911,9 @@ fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, ru
     // Every test program is compiled with LLVM's verifier on: invalid IR is a bug in the lowering, which a build
     // would not notice before LLVM crashes on it or miscompiles.
     zrust.setEnvironmentVariable(verify_env, "1");
+    zrust.removeEnvironmentVariable("ZRUST_BACKEND");
+    zrust.removeEnvironmentVariable("ZRUST_INCREMENTAL");
+    zrust.removeEnvironmentVariable("ZRUST_CODEGEN_TIMES");
     zrust.addFileArg(source);
     zrust.addArgs(rustc_args);
     return zrust;
@@ -1264,6 +1291,8 @@ fn addLlvmOnDemandTests(
         stderr: ?[]const u8 = null,
         /// Exact versioned per-process summary for the single-unit audit fixture.
         audit: ?[]const u8 = null,
+        /// Whether to print the internal decode/lower/isel/write breakdown.
+        times: bool = false,
         exit_code: u8,
     };
     for ([_]Case{
@@ -1292,6 +1321,11 @@ fn addLlvmOnDemandTests(
             .object_cache = true,
             .exit_code = 0,
         },
+        .{
+            .name = "report internal codegen times when asked",
+            .times = true,
+            .exit_code = 0,
+        },
     }) |case| {
         const run = std.Build.Step.Run.create(b, case.name);
         run.addArgs(&.{ "sh", "-c", compile_each, "sh" });
@@ -1307,7 +1341,7 @@ fn addLlvmOnDemandTests(
         if (case.stderr) |text| {
             run.expectStdErrMatch(text);
             run.expectStdErrMatch(llvm_half);
-        } else if (case.audit == null) {
+        } else if (case.audit == null and !case.times) {
             run.expectStdErrEqual("");
         }
         if (case.audit) |report| {
@@ -1315,6 +1349,14 @@ fn addLlvmOnDemandTests(
             run.expectStdErrMatch(report);
         } else {
             run.removeEnvironmentVariable("ZRUST_BACKEND_AUDIT");
+        }
+        if (case.times) {
+            run.setEnvironmentVariable("ZRUST_CODEGEN_TIMES", "1");
+            run.expectStdErrMatch("zrust-codegen-times-v1:");
+            run.expectStdErrMatch("decode_ms=");
+            run.expectStdErrMatch("isel_ms=");
+        } else {
+            run.removeEnvironmentVariable("ZRUST_CODEGEN_TIMES");
         }
         run.expectExitCode(case.exit_code);
         step.dependOn(&run.step);
