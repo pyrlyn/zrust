@@ -20,6 +20,13 @@ mise run bench-cold -- --checkout "$RA" --prefix "$PWD/zig-out" --out "$NEW_DIR"
 
 `--base` adds a second ZRust installation to the rotation. `--bound` and
 `--workspace` are optional and take about 7 and 25 minutes at five rounds.
+`--jobs` sets Cargo's `-j` (16 in the procedure above). `--forge` names a
+verified [Forge v0.2.4](https://github.com/0xtlt/forge/releases/tag/v0.2.4)
+tree and adds `forge` and stock stable to the rotation for scenarios that
+are not prepared sets. Forge is invoked with `--no-store`, `FORGE_POWER=max`
+and `FORGE_SCHEDULER=0`, so the comparison is the backend on an empty target,
+not Forge's store or its default of leaving cores free. A same-host run is
+[T74](t74/results.md).
 
 `--scenarios` picks what a build may find in place. None of them stands in
 for another:
@@ -58,6 +65,8 @@ turns and swap places every round. All times are seconds.
   build scripts, and is not counted by them.
 
 The median averages the two middle values. The p95 is the nearest rank.
+The summary refuses rows where a scenario or mode misses a round or repeats
+one; see [rows that do not count](strict-lsp.md#rows-that-do-not-count).
 
 ## The other files
 
@@ -94,5 +103,5 @@ The median averages the two middle values. The p95 is the nearest rank.
   `deferred` turns off cache priming, proc macros and build scripts in the
   server. These times start at the launch of the server, after the build.
 
-The last measured change is T52, with metadata that does not wait for the functions and sessions in the prepared set:
-[results and raw rows](t52/results.md).
+The last measured ZRust-vs-ZRust change is T52, with metadata that does not wait for the functions and sessions in the prepared set:
+[results and raw rows](t52/results.md). The last same-host comparison with Forge is [T74](t74/results.md).

@@ -3,7 +3,7 @@
 # only distributed that way. rust-toolchain.toml keeps the same pin so rustup
 # and cargo pick it when walking up from a crate.
 
-min_version = "2026.11.14"
+min_version = "2026.12.7"
 
 [tools]
 zig = "0.17.1"
@@ -34,7 +34,7 @@ python3 scripts/difftest.py --seed 1 --count 12 --jobs 4
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-rust-upstream-suite" }, { task = "test-native-atomic-encoding" }, { task = "test-bench-cargo" }, { task = "test-target-size" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
+run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-rust-upstream-suite" }, { task = "test-native-atomic-encoding" }, { task = "test-bench-cargo" }, { task = "test-target-size" }, { task = "test-bench-scripts" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
@@ -108,6 +108,15 @@ run = "python3 scripts/rust_ui_subset.py run"
 description = "Test AArch64 atomic instruction and supported-set matrix without LLVM"
 run = "zig test src/atomics_native_test.zig"
 
+[tasks.test-bench-scripts]
+description = "Test the accounting of the other benchmark scripts without building anything"
+run = """
+python3 -B -m unittest discover -s scripts -p test_bench_slots.py
+python3 -B -m unittest discover -s scripts -p test_bench_tokio.py
+python3 -B -m unittest discover -s scripts -p "test_zbmk_*.py"
+python3 -B -m unittest discover -s tests/support -p test_edit_kinds.py
+"""
+
 [tasks.test-backend-audit]
 description = "Test provider audit accounting without building ZRust"
 run = """
@@ -162,6 +171,7 @@ run = [
     "python3 -B -m unittest discover -s scripts -p test_bench_cargo.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_lsp.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_cold.py",
+    "python3 -B -m unittest discover -s scripts -p test_bench_rebuild.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_growth.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_layout.py",
     "python3 -B -m unittest discover -s scripts -p test_bench_mir.py",
@@ -275,6 +285,26 @@ run = "python3 -B scripts/bench_mir_deps.py --rounds 0"
 description = "Compare stock Rust and MIR restarts with and without Cargo after editing the parser dependency"
 depends = ["build-mir"]
 run = "python3 -B scripts/bench_mir_deps.py"
+
+[tasks.test-mir-transitive]
+description = "Check transitive stdx edits without Cargo on rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py --rounds 0"
+
+[tasks.bench-mir-transitive]
+description = "Compare stock Rust and MIR restarts after editing a transitive dependency of the parser caller"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py"
+
+[tasks.test-mir-shared]
+description = "Check stdx edits with two consumers in rust-analyzer (pass --source PATH)"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py --shared --rounds 0"
+
+[tasks.bench-mir-shared]
+description = "Compare stock Rust and MIR restarts after editing stdx shared by parser and a local bridge"
+depends = ["build-mir"]
+run = "python3 -B scripts/bench_mir_transitive.py --shared"
 
 [tasks.check-mir-backend]
 description = "Check existing strict selection, Cargo profiles and the native linker"

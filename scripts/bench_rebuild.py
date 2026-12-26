@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import bench_lsp
+import cargo_external
 
 # Passes only for the crates `PROFILE` names; every other rustc runs as it is.
 WRAPPER = r"""#!/bin/bash
@@ -46,6 +47,10 @@ def summary(rows):
     `main`'s or read back from its CSV, where a pass rustc did not print is empty."""
     body = [r for r in rows if r["step"] == "body"]
     names = list(dict.fromkeys(r["variant"] for r in body))
+    # Pairs are only fair when every variant ran every round once: a missing or repeated run is not a result.
+    rounds = {name: sorted(int(r["index"]) for r in body if r["variant"] == name) for name in names}
+    if len({tuple(found) for found in rounds.values()}) > 1 or any(len(found) != len(set(found)) for found in rounds.values()):
+        raise ValueError(f"body edit rounds differ between variants, a run is missing or repeated: {rounds}")
     by = {(r["variant"], int(r["index"])): r for r in body}
     measures = [k for k in dict.fromkeys(k for r in body for k in r) if k == "build" or k.startswith(("lib_", "bin_"))]
 
@@ -67,6 +72,13 @@ def summary(rows):
             row.update(paired=round(statistics.median(c - b for b, c in pairs), 3), faster=sum(c < b for b, c in pairs))
             out.append(row)
     return out
+
+
+def program_version(binary, marker):
+    """The first line of `binary --version`, which must carry exactly `marker`: a program from another round fails."""
+    stdout = subprocess.run([binary, "--version"], capture_output=True, check=True, timeout=60).stdout
+    cargo_external.check_version(stdout, marker)
+    return stdout.decode().splitlines()[0].strip()
 
 
 def write(stream, rows):
@@ -116,9 +128,10 @@ def main():
             subprocess.run(cmd, cwd=out / "jit", env=dict(env, LIVE=str(live)), stdout=log, stderr=log, check=True)
         wall = time.perf_counter() - start
         built, = (out / "jit").glob(str(binary.relative_to(out / "jit")))
-        version = subprocess.check_output([built, "--version"], text=True).strip()
-        if marker not in version:
-            raise SystemExit(f"{name} {step} {index}: the program says {version!r}, not {marker!r}")
+        try:
+            version = program_version(built, marker)
+        except RuntimeError as error:
+            raise SystemExit(f"{name} {step} {index}: {error}") from error
         row = dict(variant=name, step=step, index=index, build=round(wall, 3))
         for log in live.glob("*.log"):
             kind = crate_type(log.with_suffix(".args").read_text())

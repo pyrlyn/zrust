@@ -8,6 +8,7 @@ const inputs = @import("inputs.zig");
 const project = @import("project.zig");
 const keying = @import("adapter_key.zig");
 const Store = @import("adapter_store.zig").Store;
+const Library = @import("native.zig").Library;
 const Fingerprint = cache.Fingerprint;
 const Bytes = []const u8;
 const Dir = std.Io.Dir;
@@ -21,8 +22,17 @@ const Record = struct {
     graph: Fingerprint,
     evidence: checked.Evidence,
     parser: ?dependency.Record = null,
+    upstream: []dependency.Record = &.{},
+
     mir: Fingerprint,
     adapter: ?Fingerprint,
+
+    fn chain(self: *const Record) project.Chain {
+        return .{
+            .parser = if (self.parser) |*p| p else null,
+            .upstream = self.upstream,
+        };
+    }
 };
 
 pub const Hit = struct {
@@ -38,13 +48,25 @@ const Edit = struct {
     env: std.process.Environ.Map,
     expected: Bytes,
     dep_env: ?std.process.Environ.Map = null,
+    upstream_envs: []std.process.Environ.Map = &.{},
     record: Record,
 };
+
+// All intermediate consumers depend only on the first (edited) library
+// within this set. Parser receives the entire generation.
+fn parents(bindings: []const dependency.Binding, index: usize) []const dependency.Binding {
+    return bindings[0..@min(index, 1)];
+}
 
 pub const Attempt = struct {
     recheck: bool = false,
     rechecked: bool = false,
     recheck_deps: bool = false,
+    transitive: ?Bytes = null,
+    shared: bool = false,
+    dep_analyses: usize = 0,
+    consumer_recheck_ns: i96 = 0,
+    transitive_recheck_ns: i96 = 0,
     dep_recheck_ns: i96 = 0,
     recheck_ns: i96 = 0,
     mir_store_ns: i96 = 0,
@@ -61,12 +83,13 @@ pub const Attempt = struct {
     mir_hit: bool = false,
     mir_stored: bool = false,
 
-    pub fn begin(init: std.process.Init, config: keying.Cache, rustc: []const Bytes, manifest: Bytes, package: Bytes, root: Bytes, native: ?Bytes, adapter: ?Bytes, recheck: bool, recheck_deps: bool) !Attempt {
+    pub fn begin(init: std.process.Init, config: keying.Cache, rustc: []const Bytes, manifest: Bytes, package: Bytes, root: Bytes, native: ?Bytes, adapter: ?Bytes, recheck: bool, recheck_deps: bool, transitive: ?Bytes, shared: bool) !Attempt {
         const started = Timestamp.now(init.io, .real).nanoseconds;
         const arena = init.arena.allocator();
         const file = try Dir.cwd().realPathFileAlloc(init.io, manifest, arena);
         var hash = cache.Hasher.init();
-        hash.codegen(if (recheck_deps) "zrust-recheck-deps-1" else if (recheck) "zrust-recheck-1" else "zrust-warm-1");
+        hash.codegen(if (shared) "zrust-recheck-shared-1" else if (recheck_deps) "zrust-recheck-deps-1" else if (recheck) "zrust-recheck-1" else "zrust-warm-1");
+        if (transitive) |name| hash.env("transitive", name);
         hash.flag(try std.process.currentPathAlloc(init.io, arena));
         hash.flag(file);
         hash.flag(manifest);
@@ -80,7 +103,7 @@ pub const Attempt = struct {
         const names = try arena.dupe(Bytes, init.environ_map.keys());
         std.mem.sort(Bytes, names, {}, keying.lessThan);
         for (names) |name| hash.env(name, init.environ_map.get(name));
-        return .{ .recheck_deps = recheck_deps, .recheck = recheck, .init = init, .config = config, .rustc = rustc, .root = std.fs.path.dirname(file) orelse return error.UntrackedInput, .key = hash.final(), .started = started };
+        return .{ .shared = shared, .transitive = transitive, .recheck_deps = recheck_deps, .recheck = recheck, .init = init, .config = config, .rustc = rustc, .root = std.fs.path.dirname(file) orelse return error.UntrackedInput, .key = hash.final(), .started = started };
     }
 
     fn source(self: Attempt, store: Store, evidence: checked.Evidence) !@import("adapter_store.zig").Pair {
@@ -111,11 +134,17 @@ pub const Attempt = struct {
         const installation = try config.identity(arena, init.io, self.rustc);
         var check = installation;
         if (!eql(u8, &record.installation, &check.final())) return error.ChangedTools;
-        const parser = if (record.parser) |*p| p else null;
-        if (parser) |p| {
-            try p.verify(init, self.root, self.rustc[0], started);
+        if (record.parser) |p| try p.verify(init, self.root, self.rustc[0], started);
+        if (record.upstream.len != 0) {
+            const leaf = record.upstream[0];
+            if (record.parser == null or (!self.shared and record.upstream.len != 1) or
+                !eql(u8, leaf.name, self.transitive orelse return error.ChangedCommand)) return error.ChangedCommand;
+            for (record.upstream) |dep| {
+                if ((dep.generation == null) != (leaf.generation == null)) return error.ChangedInputs;
+                try dep.verify(init, self.root, self.rustc[0], started);
+            }
         }
-        const graph = try project.fingerprint(init, self.root, messages, record.evidence.command, started, parser);
+        const graph = try project.fingerprint(init, self.root, messages, record.evidence.command, started, record.chain());
         if (!eql(u8, &record.graph, &graph)) return error.ChangedProject;
         return installation;
     }
@@ -137,20 +166,42 @@ pub const Attempt = struct {
         var hit: Hit = .{ .installation = installation, .payload = entry.bytes[entry.split..], .messages = messages, .adapter = record.adapter };
         const root_changed = !eql(u8, expected, manifest);
         var dep_env: ?std.process.Environ.Map = null;
+        var upstream_envs: []std.process.Environ.Map = &.{};
         if (record.parser) |*parser| {
             if (!self.recheck_deps) return null;
-            hit.replacement = try parser.load(init, store, record.evidence.key);
-            // One edit domain per run. Every other dependency still has
-            // to satisfy its original rustc checksums.
-            const current = try inputs.observe(init, parser.manifest, null, self.root, !root_changed) orelse return null;
-            if (!eql(u8, current, parser.manifest)) {
+            // Load the old chain before accepting any edits. A missing or
+            // mixed generation cannot authorize a partial rebuild.
+            var previous: []dependency.Binding = &.{};
+            if (record.upstream.len != 0) {
+                const leaf = &record.upstream[0];
+                if (leaf.generation != null) {
+                    previous = try arena.alloc(dependency.Binding, record.upstream.len);
+                    for (record.upstream, 0..) |item, i| {
+                        previous[i] = try item.load(init, store, parents(previous, i)) orelse return error.ChangedInputs;
+                    }
+                }
+                const current = try inputs.observe(init, leaf.manifest, null, self.root, !root_changed) orelse return null;
+                if (!eql(u8, current, leaf.manifest)) {
+                    upstream_envs = try arena.alloc(std.process.Environ.Map, record.upstream.len);
+                    for (record.upstream, 0..) |item, i| {
+                        upstream_envs[i] = try item.recipe.directEnv(init, env, record.queries.compiler);
+                    }
+                    leaf.manifest = current;
+                }
+            }
+            hit.replacement = try parser.load(init, store, previous);
+            if (hit.replacement) |dep| {
+                if (!eql(u8, &dep.key, &record.evidence.key)) return error.ChangedInputs;
+            } else if (previous.len != 0) return error.ChangedInputs;
+            const current = try inputs.observe(init, parser.manifest, null, self.root, !root_changed and upstream_envs.len == 0) orelse return null;
+            if (upstream_envs.len != 0 or !eql(u8, current, parser.manifest)) {
                 dep_env = try parser.recipe.directEnv(init, env, record.queries.compiler);
                 parser.manifest = current;
             }
         }
         if (root_changed or dep_env != null) {
             const recipe = record.evidence.recipe orelse return null;
-            try recipe.validate(init, self.rustc[0], self.root, self.config.shim, record.evidence.command);
+            try recipe.validate(init, self.rustc[0], self.root, .{ .caller = self.config.shim }, record.evidence.command);
             // A corrupt or missing adapter belongs on the ordinary Cargo path.
             // Its identity and symbols are checked again against the new MIR.
             if (adapter) |path| {
@@ -158,7 +209,7 @@ pub const Attempt = struct {
                 defer adapters.close(init.io);
                 _ = try adapters.read(arena, init.io, .adapter, record.adapter.?) orelse return null;
             }
-            hit.edit = .{ .dep_env = dep_env, .env = try recipe.directEnv(init, env, record.queries.compiler), .expected = expected, .record = record };
+            hit.edit = .{ .upstream_envs = upstream_envs, .dep_env = dep_env, .env = try recipe.directEnv(init, env, record.queries.compiler), .expected = expected, .record = record };
         }
         return hit;
     }
@@ -170,7 +221,19 @@ pub const Attempt = struct {
         self.rechecked = true;
         if (edit.dep_env) |*env| {
             const start = Timestamp.now(self.init.io, .awake);
-            hit.replacement = try edit.record.parser.?.compile(self.init, env, self.rustc[0]);
+            var upstream: []const dependency.Binding = if (hit.replacement) |dep| dep.upstream else &.{};
+            if (edit.upstream_envs.len != 0) {
+                const fresh = try self.init.arena.allocator().alloc(dependency.Binding, edit.record.upstream.len);
+                for (edit.record.upstream, edit.upstream_envs, 0..) |*item, *dep_env, i| {
+                    fresh[i] = try item.compile(self.init, dep_env, self.rustc[0], parents(fresh, i));
+                    self.dep_analyses += 1;
+                    if (i == 0) self.transitive_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
+                }
+                if (fresh.len > 1) self.consumer_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds() - self.transitive_recheck_ns;
+                upstream = fresh;
+            }
+            hit.replacement = try edit.record.parser.?.compile(self.init, env, self.rustc[0], upstream);
+            self.dep_analyses += 1;
             self.dep_recheck_ns = start.durationTo(.now(self.init.io, .awake)).toNanoseconds();
             // Only a freshly checked dependency authorizes another adapter.
             hit.adapter = null;
@@ -180,7 +243,7 @@ pub const Attempt = struct {
         const recipe = edit.record.evidence.recipe.?;
         if (hit.replacement) |*dep| {
             edit.record.evidence.key = dep.key;
-            return edit.record.parser.?.recheckCaller(self.init, &edit.env, self.rustc[0], recipe, edit.expected, dep);
+            return edit.record.parser.?.recheckCaller(self.init, &edit.env, self.rustc[0], recipe, edit.record.evidence.deps, edit.expected, dep);
         }
         return recipe.run(self.init, &edit.env, self.rustc[0], edit.expected);
     }
@@ -192,7 +255,7 @@ pub const Attempt = struct {
         const start = Timestamp.now(init.io, .awake);
         var record = edit.record;
         // Verify the unchanged Cargo baseline as well as the newly
-        // checked inputs after both compiler invocations and binding.
+        // checked inputs after all compiler invocations and binding.
         _ = try self.verify(record, hit.messages, self.started);
         try self.checkDependencies(record.evidence, self.started);
         if (!try inputs.currentAt(init, edit.expected, self.started, self.root)) return error.ChangedInputs;
@@ -202,6 +265,9 @@ pub const Attempt = struct {
             const lib = library orelse return error.MissingNativeArtifact;
             record.adapter = lib.stats.key orelse return error.MissingNativeArtifact;
             try lib.publishPending(init.io);
+            if (edit.upstream_envs.len != 0) {
+                for (hit.replacement.?.upstream) |dep| try dep.publish(init.io, store);
+            }
             try hit.replacement.?.publish(init.io, store);
         }
         record.mir = cache.contentsHash(try std.mem.concat(arena, u8, &.{ edit.expected, payload }));
@@ -215,9 +281,15 @@ pub const Attempt = struct {
         self.stored = true;
     }
 
-    pub fn publish(self: *Attempt, session: *const checked.Session, messages: Bytes, adapter: ?Fingerprint) !void {
+    pub fn publish(self: *Attempt, session: *const checked.Session, messages: Bytes, library: ?Library) !void {
         self.mir_hit = session.hit;
         self.mir_stored = session.manifest.len != 0;
+        // A freshly loaded adapter can run even when its cache write failed.
+        // Only a reusable adapter can back an index for the next process.
+        const adapter = if (library) |lib| blk: {
+            if (!lib.stats.hit and !lib.stats.stored) return;
+            break :blk lib.stats.key orelse return;
+        } else null;
         const evidence = session.evidence orelse return;
         const init = self.init;
         const arena = init.arena.allocator();
@@ -225,10 +297,23 @@ pub const Attempt = struct {
         defer self.store_ns = start.durationTo(.now(init.io, .awake)).toNanoseconds();
         const kept = try project.artifacts(init, messages);
         var parser: ?dependency.Record = null;
-        if (self.recheck_deps and session.parser != null and evidence.recipe != null) {
-            parser = dependency.Record.capture(init, self.root, self.rustc[0], session.parser.?, evidence.command, evidence.key) catch null;
+        var upstream: []dependency.Record = &.{};
+        if (self.recheck_deps and session.parser != null and evidence.recipe != null and evidence.command.files.len == 1) {
+            parser = dependency.Record.capture(init, self.root, self.rustc[0], session.parser.?, "parser", evidence.recipe.?, evidence.key) catch null;
+            if (parser != null and session.leaf != null and self.transitive != null) {
+                if (dependency.Record.capture(init, self.root, self.rustc[0], session.leaf.?, self.transitive.?, null, evidence.key) catch null) |leaf| {
+                    upstream = project.captureUpstream(init, self.root, self.rustc[0], &parser.?, leaf, session.edges.items, self.shared) catch &.{};
+                }
+            }
         }
-        const graph = try project.fingerprint(init, self.root, kept, evidence.command, self.started, if (parser) |*p| p else null);
+        var chain: project.Chain = .{ .parser = if (parser) |*p| p else null, .upstream = upstream, .seed_edges = session.edges.items };
+        const graph = project.fingerprint(init, self.root, kept, evidence.command, self.started, chain) catch |err| blk: {
+            if (err != error.UnprovenChain) return err;
+            // Keep ordinary warm hits and parser-only rechecks available.
+            chain.upstream = &.{};
+            upstream = &.{};
+            break :blk try project.fingerprint(init, self.root, kept, evidence.command, self.started, chain);
+        };
         // A concurrent writer can replace a .zmc at the same invocation key.
         // Bind the record to the exact stream the parent validated.
         const entry = try self.source(session.store, evidence);
@@ -238,6 +323,7 @@ pub const Attempt = struct {
         var installation = session.installation;
         const record: Record = .{
             .parser = parser,
+            .upstream = upstream,
             .queries = self.queries,
             .installation = installation.final(),
             .tools = try keying.tools(arena, init.io, init.environ_map, self.queries),

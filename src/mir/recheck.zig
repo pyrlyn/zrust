@@ -74,7 +74,7 @@ pub const Recipe = struct {
         return env;
     }
 
-    pub fn validate(self: Recipe, init: std.process.Init, rustc: Bytes, root: Bytes, shim: ?Bytes, command: inputs.Command) !void {
+    pub fn validate(self: Recipe, init: std.process.Init, rustc: Bytes, root: Bytes, kind: union(enum) { caller: Bytes, dependency: Bytes }, command: inputs.Command) !void {
         const arena = init.arena.allocator();
         if (self.argv.len < 2 or !eql(u8, self.argv[0], rustc) or !eql(u8, self.cwd, root)) return error.ChangedCommand;
         const parsed = try inputs.Command.parse(arena, self.argv);
@@ -85,7 +85,7 @@ pub const Recipe = struct {
             for (lists[0], lists[1]) |a, b| if (!eql(u8, a, b)) return error.ChangedCommand;
         }
         var output = false;
-        var parser = false;
+        var name: ?Bytes = null;
         var target = false;
         var emit = false;
         var backend = false;
@@ -93,7 +93,7 @@ pub const Recipe = struct {
         for (self.argv, 0..) |_, i| {
             const opt = cli.optionAt(self.argv, i) orelse continue;
             switch (opt.name) {
-                .crate_name => parser = eql(u8, opt.value, "parser"),
+                .crate_name => name = opt.value,
                 .target => target = true,
                 .emit => emit = true,
                 .out_dir => {
@@ -101,7 +101,7 @@ pub const Recipe = struct {
                     output = true;
                 },
                 .unstable => if (cli.namedValue(opt.value, "codegen-backend")) |value| {
-                    if (backend or !eql(u8, value, shim orelse return error.ChangedCommand)) return error.ChangedCommand;
+                    if (backend or !eql(u8, value, if (kind == .caller) kind.caller else return error.ChangedCommand)) return error.ChangedCommand;
                     backend = true;
                 },
                 .codegen => {
@@ -117,9 +117,9 @@ pub const Recipe = struct {
             }
         }
         if (!output or !target or !emit) return error.ChangedCommand;
-        if (shim != null) {
+        if (kind == .caller) {
             if (!backend or !linker) return error.ChangedCommand;
-        } else if (!parser or backend or linker) return error.ChangedCommand;
+        } else if (!eql(u8, name orelse return error.ChangedCommand, kind.dependency) or backend or linker) return error.ChangedCommand;
     }
 
     pub fn run(self: Recipe, init: std.process.Init, env: *const Env, rustc: Bytes, expected: Bytes) !Bytes {

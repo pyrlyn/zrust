@@ -205,7 +205,6 @@ pub const Unit = struct {
         return try std.fmt.allocPrint(u.arena, "{s}:{d}:{d}", .{ file.name, span.start_line, span.start_col });
     }
 
-    /// Refuses what zjit does not compile. The caller falls back to LLVM, which can.
     /// The path a `loc` names a file by: as it is where it is absolute, otherwise under the directory it was found in.
     pub fn sourcePath(u: *const Unit, id: schema.FileId) codegen.Error![]const u8 {
         const file = &u.source.files[id.index()];
@@ -217,6 +216,7 @@ pub const Unit = struct {
         return path;
     }
 
+    /// Refuses what zjit does not compile. The caller falls back to LLVM, which can.
     pub fn unsupported(u: *const Unit, comptime what: []const u8, args: anytype) codegen.Error {
         return codegen.fail(u.diagnostic, u.arena, what ++ " is not supported by zjit", args);
     }

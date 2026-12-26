@@ -86,9 +86,23 @@ class Notices(unittest.TestCase):
         self.assertEqual(packaging.notices_for(["libz.so.1", "libzstd.so.1", "libLLVM-22.so"]),
                          ["LLVM.txt", "zlib.txt", "zstd.txt"])
 
+    def test_linux_gcc_runtime_and_lzma_have_notices(self):
+        # What conda-forge's libLLVM and libxml2 link on x86_64 Linux; the first dry run stopped at libgcc_s.
+        linux = ["libLLVM.so.22.1", "libgcc_s.so.1", "libicudata.so.78", "libicuuc.so.78", "liblzma.so.5",
+                 "libstdc++.so.6", "libxml2.so.16", "libz.so.1", "libzrust_codegen_llvm.so", "libzstd.so.1"]
+        self.assertEqual(packaging.notices_for(linux), [
+            "GCC-runtime-GPL-3.0.txt", "GCC-runtime-exception-3.1.txt", "ICU.txt", "LLVM.txt", "liblzma.txt",
+            "libxml2.txt", "zlib.txt", "zstd.txt"])
+        self.assertIn("Version 3, 29 June 2007", (packaging.LICENSES / "GCC-runtime-GPL-3.0.txt").read_text())
+        self.assertIn("GCC RUNTIME LIBRARY EXCEPTION", (packaging.LICENSES / "GCC-runtime-exception-3.1.txt").read_text())
+
+    def test_every_unknown_library_is_named(self):
+        with self.assertRaisesRegex(ValueError, "libffi.so.8, libtinfo.so.6"):
+            packaging.notices_for(["libffi.so.8", "libz.so.1", "libtinfo.so.6"])
+
     def test_one_notice_does_not_cover_another_library(self):
         # Before, any one non-empty notice let the whole archive through.
-        for unknown in ("libstdc++.so.6", "liblzma.5.dylib", "libzz.dylib"):
+        for unknown in ("libffi.so.8", "libtinfo.so.6", "libzz.dylib"):
             with self.subTest(unknown=unknown), self.assertRaises(ValueError):
                 packaging.notices_for([*self.MAC, unknown])
 

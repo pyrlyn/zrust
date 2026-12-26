@@ -839,8 +839,14 @@ impl<'c, 'tcx> Encoder<'c, 'tcx> {
         if let Some(id) = self.symbols.get(&key) {
             return id;
         }
-        let thread_local = self.tcx.is_thread_local_static(internal(self.tcx, def.def_id()));
+        let def_id = internal(self.tcx, def.def_id());
         let name = Instance::from(def).mangled_name();
+        // The static then holds the address of the symbol, null where nothing defines it, and is not at the symbol
+        // itself, which is all a symbol says here.
+        if self.tcx.codegen_fn_attrs(def_id).import_linkage.is_some() {
+            self.unsupported(format!("the foreign static `{name}` has a `#[linkage]`, which is not supported yet"))
+        }
+        let thread_local = self.tcx.is_thread_local_static(def_id);
         self.symbols.insert(key, z::Symbol { name, kind: z::SymbolKind::Static { thread_local } })
     }
 

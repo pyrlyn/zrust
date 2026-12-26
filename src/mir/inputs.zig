@@ -137,6 +137,14 @@ pub const Command = struct {
         return if (waited) self.dependencies(arena, io) else fingerprint(paths, io, null);
     }
 
+    // Freeze only the set we checked. A file can appear and disappear
+    // between the initial and final scans of the original search paths.
+    pub fn verifiedSearch(self: Command, arena: std.mem.Allocator, io: std.Io, expected: Fingerprint) ![]Bytes {
+        const paths = try self.searchSet(arena, io);
+        if (!eql(u8, &try fingerprint(paths, io, null), &expected)) return error.ChangedInputs;
+        return paths;
+    }
+
     pub fn dependencies(self: Command, arena: std.mem.Allocator, io: std.Io) !Fingerprint {
         return self.dependenciesSince(arena, io, null);
     }

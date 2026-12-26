@@ -21,6 +21,10 @@ zrust cargo build --locked -p app --bin app            # later, in a clean check
 Without `ZRUST_CARGO_SETS` nothing changes. The store is a directory you own and trust. There is no server and no
 network access. Delete a set, or the store, to free its space.
 
+Sets still key the real workspace path, so they do not move between worktrees. For `RUSTC=zrust-rustc` on every
+host, including Linux, [WORKSPACE_CACHE](WORKSPACE_CACHE.md) remaps that path and can skip rustc from
+`ZRUST_CRATE_CACHE`.
+
 ## What is in a set
 
 Cargo's directory of each unit (`<profile>/build/<package>/<hash>`): the library and its metadata, dep-info,
@@ -64,6 +68,13 @@ zrust: no prepared Cargo set: changed since the closest set: Cargo.lock, $RUSTFL
 ```
 
 Values of variables are stored and shown only as hashes and names.
+
+`prepare` reads these inputs before it starts Cargo and again when Cargo is done. Where they differ, the artifacts may
+have been built from either version, so it saves no set and says which input to look at:
+
+```text
+zrust: cannot prepare a Cargo set: Cargo.lock changed during the build, run it again
+```
 
 ## Integrity
 

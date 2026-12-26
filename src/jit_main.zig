@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("jit/link.zig");
+const stored = @import("jit/image.zig");
 /// The C library functions the runner uses.
 const c = struct {
     const FILE = opaque {};
@@ -20,6 +21,7 @@ const c = struct {
     extern "c" fn dlerror() [*:0]const u8;
     extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
     extern "c" fn fclose(f: *FILE) c_int;
+    extern "c" fn ferror(f: *FILE) c_int;
     extern "c" fn fread(buf: [*]u8, size: usize, count: usize, f: *FILE) usize;
     extern "c" fn fwrite(buf: [*]const u8, size: usize, count: usize, f: *FILE) usize;
     extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
@@ -52,6 +54,8 @@ const manifest_name = "manifest";
 const manifest_env = "ZRUST_JIT_MANIFEST";
 /// The environment variable that has the runner show the program to debuggers even when none runs it.
 const debug_env = "ZRUST_JIT_DEBUG";
+/// The environment variable that says what to do with the program's stored image (`stored.Options`).
+const image_env = "ZRUST_JIT_IMAGE";
 /// How a launcher begins, which tells it from a manifest. It names the program to run, so it drops the manifest that a
 /// program started by another one inherits: the runner would take the start for the other one running itself again.
 pub const launcher_head =
@@ -146,6 +150,12 @@ fn programName(manifest_path: []const u8) []const u8 {
     return dir[0 .. dir.len - kept_suffix.len];
 }
 
+test "a path that opens and cannot be read is an error, not an empty file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InputOutput, readAll(arena.allocator(), "/"));
+}
+
 test "a program is named after the directory of its manifest, or after the manifest anywhere else" {
     try std.testing.expectEqualStrings("/t/debug/hello", programName("/t/debug/hello.jit/manifest"));
     try std.testing.expectEqualStrings("./manifest", programName("./manifest"));
@@ -153,7 +163,8 @@ test "a program is named after the directory of its manifest, or after the manif
     try std.testing.expectEqualStrings("a/manifest", programName("a/manifest"));
 }
 
-/// The arguments, with each `@file` replaced by the arguments the file holds, one per line as rustc writes them.
+/// The arguments, with each `@file` replaced by the arguments the file holds, one per line as rustc writes them: with a
+/// backslash in front of every space and backslash.
 fn expand(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (args) |arg| {
@@ -163,9 +174,31 @@ fn expand(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u
         }
         const text = try readAll(arena, arg[1..]);
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-        while (lines.next()) |line| try out.append(arena, line);
+        while (lines.next()) |line| try out.append(arena, try unescape(arena, line));
     }
     return out.items;
+}
+
+fn unescape(arena: std.mem.Allocator, line: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, line, '\\') == null) return line;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == '\\' and i + 1 < line.len) i += 1;
+        try out.append(arena, line[i]);
+    }
+    return out.items;
+}
+
+test "an argument of a response file is what rustc escaped" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "/t/a.o", "/t/a.o" },
+        .{ "/My\\ Projects/a.o", "/My Projects/a.o" },
+        .{ "a\\\\b", "a\\b" },
+        .{ "a\\", "a\\" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try unescape(arena.allocator(), case[0]));
 }
 
 fn readAll(arena: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -178,13 +211,16 @@ fn readAll(arena: std.mem.Allocator, path: []const u8) ![]u8 {
         if (n == 0) break;
         try out.appendSlice(arena, buffer[0..n]);
     }
+    // The end of the file and a failed read both give nothing more.
+    if (c.ferror(f) != 0) return error.InputOutput;
     return out.items;
 }
 
 fn writeAll(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     const f = c.fopen(try arena.dupeSentinel(u8, path, 0), "wb") orelse return error.AccessDenied;
-    defer _ = c.fclose(f);
-    if (c.fwrite(bytes.ptr, 1, bytes.len, f) != bytes.len) return error.NoSpaceLeft;
+    const written = c.fwrite(bytes.ptr, 1, bytes.len, f);
+    // What is still buffered is written here: a full disk may show only now.
+    if (c.fclose(f) != 0 or written != bytes.len) return error.NoSpaceLeft;
 }
 
 /// Keeps an object rustc will delete: a hard link costs no copy. Where one cannot be made, a copy.
@@ -204,6 +240,27 @@ fn findLibrary(arena: std.mem.Allocator, dirs: []const []const u8, name: []const
         }
     }
     return null;
+}
+
+/// The name of a kept object. rustc puts a tag of its own run before `.rcgu.o` in an incremental build: without it the
+/// same unit has the same name after an edit, and the stored image knows it again. The index tells names apart.
+fn keptName(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const suffix = ".rcgu.o";
+    const name = std.fs.path.basename(path);
+    if (!std.mem.endsWith(u8, name, suffix)) return name;
+    const stem = name[0 .. name.len - suffix.len];
+    return std.mem.concat(arena, u8, &.{ stem[0 .. std.mem.lastIndexOfScalar(u8, stem, '.') orelse stem.len], suffix });
+}
+
+test "a kept object has one name in every run of rustc" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "/t/probe.0s9in71z8q3pg6j556zjmina5.1mpqv71.rcgu.o", "probe.0s9in71z8q3pg6j556zjmina5.rcgu.o" },
+        .{ "/t/probe.0s9in71z8q3pg6j556zjmina5.0igzmjq.rcgu.o", "probe.0s9in71z8q3pg6j556zjmina5.rcgu.o" },
+        .{ "/t/probe.rcgu.o", "probe.rcgu.o" },
+        .{ "/t/native.v2.o", "native.v2.o" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try keptName(arena.allocator(), case[0]));
 }
 
 /// Removes the objects an earlier link kept in the directory; the manifest is rewritten after.
@@ -293,7 +350,7 @@ fn link(arena: std.mem.Allocator, raw_args: []const []const u8) !u8 {
             // Kept one by one, not merged (`ld -r` would replace their DWARF with a debug map naming objects rustc
             // deletes). The index keeps apart two inputs of one name from different directories.
             .object => kept: {
-                const kept = try std.fmt.allocPrint(arena, "{s}/{d}-{s}", .{ kept_dir, own, std.fs.path.basename(path) });
+                const kept = try std.fmt.allocPrint(arena, "{s}/{d}-{s}", .{ kept_dir, own, try keptName(arena, path) });
                 own += 1;
                 keep(arena, path, kept) catch return fail("cannot keep the object `{s}`", .{path});
                 break :kept try absolute(arena, kept);
@@ -364,6 +421,7 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     }
     const DylibLoad = struct {
         paths: []const [:0]const u8,
+        thread: ?std.Thread = null,
         failed_path: ?[:0]const u8 = null,
         // `dlerror`'s text belongs to the thread that called `dlopen` and is freed when it exits: keep a copy.
         failed_err_buf: [1024]u8 = undefined,
@@ -381,22 +439,48 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
             }
         }
 
+        /// Whether every library is loaded, once the loading thread is done.
+        pub fn wait(state: *@This()) bool {
+            if (state.thread) |thread| thread.join();
+            state.thread = null;
+            return state.failed_path == null;
+        }
+
         fn failedErr(state: *const @This()) []const u8 {
             return state.failed_err_buf[0..state.failed_err_len];
         }
     };
     var dylib_load: DylibLoad = .{ .paths = dylibs.items };
-    const dylib_thread: ?std.Thread = if (dylibs.items.len > 0)
-        std.Thread.spawn(.{}, DylibLoad.run, .{&dylib_load}) catch null
-    else
-        null;
-    if (dylib_thread == null and dylibs.items.len > 0) dylib_load.run();
+    if (dylibs.items.len > 0) {
+        dylib_load.thread = std.Thread.spawn(.{}, DylibLoad.run, .{&dylib_load}) catch null;
+        if (dylib_load.thread == null) dylib_load.run();
+    }
+
+    var inputs: std.ArrayList(native.Input) = .empty;
+    lines.reset();
+    while (lines.next()) |line| {
+        const archive = std.mem.startsWith(u8, line, "archive ");
+        if (!archive and !std.mem.startsWith(u8, line, "object ")) continue;
+        const path = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
+        try inputs.append(arena, .{ .kind = if (archive) .archive else .object, .path = path });
+    }
+
+    // Debug info is copied and relocated only for a debugger: when one runs the program, or when asked (to attach one
+    // later). It takes the objects, which a stored image leaves unread.
+    const debugged = std.c.getenv(debug_env) != null or native.debuggerAttached();
+    const options: stored.Options = if (std.c.getenv(image_env)) |text| .parse(std.mem.span(text)) else .{};
+    var store: ?stored.Store = if (debugged or options.off) null else try .open(arena, options, manifest_path, manifest, try arena.dupeSentinel(u8, try selfPath(arena), 0), inputs.items);
+    if (store) |*s| {
+        if (try s.start(&dylib_load)) |ready| return start(arena, manifest_path, program_args, ready);
+    }
 
     var linker: native.Linker = .{ .gpa = arena };
-    const program = linkProgram(arena, &linker, manifest, dylib_thread, &dylib_load) catch |err| {
-        // The loading thread has been joined on every error path. A library that did not load is the first thing to
-        // fix, even when linking objects failed too, as before loading moved to its own thread.
-        if (dylib_load.failed_path) |path| return fail("cannot load `{s}`: {s}", .{ path, dylib_load.failedErr() });
+    const program = linkProgram(arena, &linker, inputs.items, &dylib_load, if (store) |*s| s.keep() else null) catch |err| {
+        // A library that did not load is the first thing to fix, even when linking objects failed too.
+        if (!dylib_load.wait()) {
+            const path = dylib_load.failed_path.?;
+            return fail("cannot load `{s}`: {s}", .{ path, dylib_load.failedErr() });
+        }
         switch (err) {
             error.LinkFailed => {
                 std.debug.print("zrust-jit: cannot link `{s}`:\n{s}", .{ manifest_path, linker.messages.items });
@@ -406,15 +490,18 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
         }
     };
 
-    // Debug info is copied and relocated only for a debugger: when one runs the program, or when asked (to attach one
-    // later).
-    if (std.c.getenv(debug_env) != null or native.debuggerAttached()) {
+    if (debugged) {
         linker.registerDebug(arena, program.layout) catch |err| switch (err) {
             error.LinkFailed => std.debug.print("zrust-jit: debuggers will not see the program:\n{s}", .{linker.messages.items}),
             else => |e| return e,
         };
     }
+    if (store) |*s| s.save(&linker, program);
+    return start(arena, manifest_path, program_args, .{ .main = program.main, .initializers = program.initializers });
+}
 
+/// Runs the program, whose end is the process's.
+fn start(arena: std.mem.Allocator, manifest_path: []const u8, program_args: []const []const u8, program: stored.Start) !u8 {
     const name = programName(manifest_path);
     const argv = try arena.allocSentinel(?[*:0]const u8, program_args.len + 1, null);
     argv[0] = try arena.dupeSentinel(u8, name, 0);
@@ -429,24 +516,10 @@ fn run(arena: std.mem.Allocator, input_path: []const u8, program_args: []const [
     c.exit(status);
 }
 
-fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, manifest: []const u8, dylib_thread: ?std.Thread, dylib_load: anytype) !native.Program {
-    var dylib_joined = false;
-    errdefer if (!dylib_joined) if (dylib_thread) |t| t.join();
-    var inputs: std.ArrayList(native.Input) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
-    while (lines.next()) |line| {
-        const archive = std.mem.startsWith(u8, line, "archive ");
-        if (!archive and !std.mem.startsWith(u8, line, "object ")) continue;
-        const path = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
-        try inputs.append(arena, .{ .kind = if (archive) .archive else .object, .path = path });
-    }
-    try linker.addInputs(inputs.items);
+fn linkProgram(arena: std.mem.Allocator, linker: *native.Linker, inputs: []const native.Input, dylibs: anytype, keeping: ?native.Keep) !native.Program {
+    try linker.addInputs(inputs);
     try linker.resolveArchives(arena);
-    if (dylib_thread) |t| {
-        t.join();
-        dylib_joined = true;
-    }
-    if (dylib_load.failed_path != null) return error.DylibFailed;
+    if (!dylibs.wait()) return error.DylibFailed;
     try linker.resolveDynamic();
-    return linker.finish(arena);
+    return linker.finishKeeping(arena, keeping);
 }

@@ -16,6 +16,8 @@ from bench_tokio_incremental import counts
 
 TARGET = "aarch64-apple-darwin"
 MODES = ("nightly", "current", "jit")
+# Modes whose rows must carry a live ZRust backend audit. Stock rustc and Forge do not.
+ZRUST_MODES = ("current", "jit")
 CONFIG = cargo_external.RUST_ANALYZER
 # Cargo may replay stderr even for fresh dependencies. Save only live rustc
 # compilations and forward diagnostics to Cargo in the original format.
@@ -46,7 +48,11 @@ def probe(binary, workspace, marker, symbol, log):
         try:
             if not select.select([editor.stdout], [], [], 90)[0]:
                 raise TimeoutError("no result from Vim")
-            row = json.loads(editor.stdout.readline())
+            line = editor.stdout.readline()
+            # Vim prints nothing when it rejects the version, the symbol or its kind.
+            if not line:
+                raise RuntimeError(f"Vim rejected the LSP response or failed, see its stderr and {log}")
+            row = json.loads(line)
             if row["symbol"] != symbol or row["version"].split()[0] != env["PROBE_VERSION"]:
                 raise RuntimeError(f"wrong LSP response: {row}")
             end = time.perf_counter()
@@ -81,11 +87,11 @@ def install(native, prefix):
         shutil.copy2(prefix / name, native / name)
 
 
-def config(out, mode, native=None, package=CONFIG["package"], binary=CONFIG["binary"]):
+def config(out, mode, native=None, package=CONFIG["package"], binary=CONFIG["binary"], jobs=16):
     """The build command of `mode`, its environment and its program. `native` runs the mode through `zrust cargo`."""
     native = mode == "jit" if native is None else native
     rc = Path(toolchain_rustc(NIGHTLY_TOOLCHAIN))
-    cmd = [rc.with_name("cargo"), "build", "--offline", "--locked", "-j16",
+    cmd = [rc.with_name("cargo"), "build", "--offline", "--locked", f"-j{jobs}",
            "-p", package, "--bin", binary]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ZRUST_", "CARGO_", "RUST"))}
     env.update(RUSTC=str(rc), RUSTC_WRAPPER=str(out / "wrapper"), CARGO_INCREMENTAL="1",
@@ -176,7 +182,7 @@ def account(live, mode, step):
     units = reused = 0
     if step == "noop" and logs:
         raise RuntimeError("unexpected compilation without a source change")
-    if mode != "nightly":
+    if mode in ZRUST_MODES:
         for path in logs:
             regular, hits, _, _ = counts(path.with_suffix(".reuse"))
             entries = backend_audit.read(path.read_text(errors="replace").splitlines())

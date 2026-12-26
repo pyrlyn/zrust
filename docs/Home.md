@@ -33,6 +33,7 @@ Markdown links.
 - [Release workflow and binary installation](release.md)
 - [Run checked MIR and promote a hot leaf](MIR_RUN.md)
 - [Prepared Cargo sets](CARGO_SETS.md): `zrust cargo prepare`.
+- [Workspace path remapping and the crate cache](WORKSPACE_CACHE.md): a second checkout of the same sources.
 - [A smaller target directory](SMALL_TARGET.md): Cargo and rustc settings and what each saves.
 - [Differential tests on generated programs](DIFFTEST.md): `mise run difftest`.
 - [Pinned upstream Rust compiler tests](UPSTREAM_TESTS.md): rustc's own tests run through ZRust.
@@ -40,7 +41,7 @@ Markdown links.
 
 ## Plan and history
 
-- [Project plan](PLAN.md): the two tracks, what to study, phases of Track B. The README carries the same text.
+- [Project plan](PLAN.md): the two tracks, what to study, phases of Track B.
 - [Agent prompt for Track A](AGENT_PROMPT.md): the original implementation instructions and phases A0 to A8.
   [plan/README.md](../plan/README.md) records where the implementation departed from it.
 
@@ -68,6 +69,8 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [Repeat a checked MIR launch without Cargo or rustc](perf/mir-warm.md)
 - [Recheck a library edit with rustc, skipping Cargo](perf/mir-recheck.md)
 - [Rebuild a native dependency and recheck its caller without Cargo](perf/mir-deps.md)
+- [Recheck a transitive edit through the native parser](perf/mir-transitive.md)
+- [Recheck a shared dependency and its consumers](perf/mir-shared.md)
 - [Executables without exported symbols](perf/2026-12-executable-exports.md)
 - [Which crates are compiled incrementally](perf/2026-12-incremental-choice.md)
 - [Rebuilds after an edit: units reused under `-C incremental`](perf/2026-12-incremental-rebuilds.md)
@@ -105,8 +108,11 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T47: cold starts of rust-analyzer](perf/t47/results.md)
 - [T52: less work before the first answer](perf/t52/results.md)
 - [Live target size for native Tokio tests](perf/t54/results.md)
+- [T72: starting a JIT program from its stored image](perf/t72/results.md)
 - [T55: what makes a cold start grow with the project](perf/t55/analysis.md)
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
 - [T55.2. Adaptive codegen for small dependents](perf/t55/layout/results.md)
 - [T55.2. API edits in wide and deep graphs](perf/t55/api/results.md)
 - [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)
+- [T73. Forge v0.2.4 on Linux x86-64 versus ZRust](perf/t73/results.md)
+- [T74. Cold start of rust-analyzer: Forge v0.2.4 versus ZRust](perf/t74/results.md)

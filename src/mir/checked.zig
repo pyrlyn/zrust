@@ -13,7 +13,23 @@ const Timestamp = std.Io.Timestamp;
 const Fingerprint = cache.Fingerprint;
 const eql = std.mem.eql;
 const prefix = "zrust-cache ";
-const dep_prefix = "zrust-parser ";
+const dep_prefix = "zrust-dependency ";
+const edge_prefix = "zrust-externs ";
+
+fn transitive(env: *const std.process.Environ.Map) ?Bytes {
+    const value = env.get(recheck.flag) orelse return null;
+    const named = @import("../rustc_args.zig").namedValue;
+    return named(value, "deps") orelse named(value, "shared");
+}
+
+// Cargo's artifact messages lack reverse edges. Only eligible local
+// consumers may need full commands. Never retain registry arguments.
+pub const Edge = struct {
+    dep_info: Bytes,
+    files: []const Bytes,
+    name: Bytes,
+    recipe: ?recheck.Recipe = null,
+};
 const directory = "ZRUST_MIR_STORE";
 const identity = "ZRUST_MIR_IDENTITY";
 
@@ -37,6 +53,8 @@ pub const Evidence = struct {
 pub const Session = struct {
     evidence: ?Evidence = null,
     parser: ?recheck.Recipe = null,
+    leaf: ?recheck.Recipe = null,
+    edges: std.ArrayList(Edge) = .empty,
     expected: Fingerprint,
     store: Store,
     installation: cache.Hasher,
@@ -64,8 +82,12 @@ pub const Session = struct {
         for ([_]Bytes{ "RUSTC_WORKSPACE_WRAPPER", "RUSTC_WRAPPER" }) |key| {
             if (env.get(key)) |value| if (value.len != 0) return error.ConflictingRustcWrapper;
         }
-        try env.put("RUSTC_WORKSPACE_WRAPPER", try std.process.executablePathAlloc(io, arena));
-        try env.put("RUSTC_WRAPPER", "");
+        // Include registry crates when proving the edited crate has
+        // no other consumer, even through a Cargo patch.
+        const exe = try std.process.executablePathAlloc(io, arena);
+        const all = transitive(env) != null;
+        try env.put("RUSTC_WORKSPACE_WRAPPER", if (all) "" else exe);
+        try env.put("RUSTC_WRAPPER", if (all) exe else "");
         return .{ .expected = request(env), .store = store, .installation = installation, .lookup_ns = elapsed(io, begin) };
     }
 
@@ -76,6 +98,9 @@ pub const Session = struct {
         var payload: std.ArrayList(u8) = .empty;
         var lines = std.mem.tokenizeScalar(u8, stdout, '\n');
         var seen = false;
+        // Two crates of the graph can have one name, as two versions of a package do. Which of them an edit concerns is
+        // then unknown, so neither is taken for it: the next run asks Cargo.
+        var ambiguous = false;
         while (lines.next()) |line| {
             if (std.mem.startsWith(u8, line, prefix)) {
                 if (seen) return error.DuplicateMir;
@@ -95,13 +120,21 @@ pub const Session = struct {
                     _ = try std.fmt.hexToBytes(&self.key, status[0..64]);
                     self.manifest = try std.fmt.hexToBytes(try arena.alloc(u8, (status.len - 64) / 2), status[64..]);
                 }
-            } else if (std.mem.startsWith(u8, line, dep_prefix)) {
-                if (self.parser != null) return error.AmbiguousNativeArtifact;
-                var parts = std.mem.splitScalar(u8, line[dep_prefix.len..], ' ');
+            } else if (std.mem.startsWith(u8, line, dep_prefix) or std.mem.startsWith(u8, line, edge_prefix)) {
+                const edge = std.mem.startsWith(u8, line, edge_prefix);
+                const len = if (edge) edge_prefix.len else dep_prefix.len;
+                var parts = std.mem.splitScalar(u8, line[len..], ' ');
                 if (!eql(u8, parts.first(), &std.fmt.bytesToHex(self.expected, .lower))) return error.ChangedMirRequest;
                 const data = parts.rest();
                 const bytes = try std.fmt.hexToBytes(try arena.alloc(u8, data.len / 2), data);
-                self.parser = try std.json.parseFromSliceLeaky(recheck.Recipe, arena, bytes, .{});
+                if (edge) {
+                    try self.edges.append(arena, try std.json.parseFromSliceLeaky(Edge, arena, bytes, .{}));
+                } else {
+                    const record = try std.json.parseFromSliceLeaky(struct { parser: bool, recipe: recheck.Recipe }, arena, bytes, .{});
+                    const slot = if (record.parser) &self.parser else &self.leaf;
+                    if (slot.* != null) ambiguous = true;
+                    slot.* = record.recipe;
+                }
             } else if (line[0] == '{') {
                 try messages.print(arena, "{s}\n", .{line});
             } else {
@@ -109,6 +142,10 @@ pub const Session = struct {
             }
         }
         if (!seen or payload.items.len == 0 or !std.mem.endsWith(u8, stdout, "\n")) return error.MissingMir;
+        if (ambiguous) {
+            self.parser = null;
+            self.leaf = null;
+        }
         self.payload = payload.items;
         try messages.appendSlice(arena, self.payload);
         return messages.items;
@@ -150,6 +187,29 @@ fn identifiedCompiler(env: *const std.process.Environ.Map, argv: []const Bytes) 
     return argv.len != 0 and rustc.len != 0 and eql(u8, argv[0], rustc);
 }
 
+test "two crates of one name are taken for neither, and the run goes on" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const expected: Fingerprint = @splat(7);
+    const tag = std.fmt.bytesToHex(expected, .lower);
+    const recipe: recheck.Recipe = .{ .argv = &.{"rustc"}, .cwd = "/", .env = expected };
+    const Record = struct { parser: bool, recipe: recheck.Recipe };
+    const parser = try std.json.Stringify.valueAlloc(arena, Record{ .parser = true, .recipe = recipe }, .{});
+    const leaf = try std.json.Stringify.valueAlloc(arena, Record{ .parser = false, .recipe = recipe }, .{});
+    for ([_]usize{ 1, 2, 3 }) |parsers| {
+        var stdout: std.ArrayList(u8) = .empty;
+        for (0..parsers) |_| try stdout.print(arena, dep_prefix ++ "{s} {x}\n", .{ &tag, parser });
+        try stdout.print(arena, dep_prefix ++ "{s} {x}\n", .{ &tag, leaf });
+        try stdout.print(arena, prefix ++ "{s} 0 skip\npayload\n", .{&tag});
+        var session: Session = .{ .expected = expected, .store = undefined, .installation = undefined, .lookup_ns = 0 };
+        _ = try session.collect(arena, stdout.items);
+        try std.testing.expectEqual(parsers == 1, session.parser != null);
+        try std.testing.expectEqual(parsers == 1, session.leaf != null);
+        try std.testing.expectEqualStrings("payload\n", session.payload);
+    }
+}
+
 test "only the identified compiler may use the checked MIR cache" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
@@ -179,6 +239,13 @@ fn commandKey(init: std.process.Init, argv: []const Bytes, deps: Fingerprint) !F
     return hash.final();
 }
 
+fn dependencyReceipt(init: std.process.Init, comptime tag: Bytes, record: anytype) !void {
+    const arena = init.arena.allocator();
+    const data = try std.json.Stringify.valueAlloc(arena, record, .{});
+    const line = try std.fmt.allocPrint(arena, tag ++ "{x} {x}\n", .{ request(init.environ_map), data });
+    try std.Io.File.stdout().writeStreamingAll(init.io, line);
+}
+
 pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -190,11 +257,25 @@ pub fn wrapper(init: std.process.Init, argv: []const Bytes, backend: Bytes) !u8 
         // Only a successful Cargo build with a matching artifact can
         // authorize this command. Do not delay pipelined metadata delivery.
         const env = init.environ_map;
-        if (eql(u8, env.get(recheck.flag) orelse "", "deps") and eql(u8, env.get("CARGO_CRATE_NAME") orelse "", "parser")) {
+        if (!identifiedCompiler(env, argv)) return std.process.replace(io, .{ .argv = argv });
+        const leaf = transitive(env);
+        const name = env.get("CARGO_CRATE_NAME") orelse "";
+        const parser = eql(u8, name, "parser");
+        if ((parser and (leaf != null or eql(u8, env.get(recheck.flag) orelse "", "deps"))) or
+            (leaf != null and eql(u8, name, leaf.?)))
+        {
             if (try recheck.Recipe.capture(init, argv)) |recipe| {
-                const data = try std.json.Stringify.valueAlloc(arena, recipe, .{});
-                const line = try std.fmt.allocPrint(arena, dep_prefix ++ "{x} {x}\n", .{ request(env), data });
-                try std.Io.File.stdout().writeStreamingAll(io, line);
+                try dependencyReceipt(init, dep_prefix, .{ .parser = parser, .recipe = recipe });
+            }
+        } else if (leaf != null) {
+            if (inputs.Command.parse(arena, argv) catch null) |cmd| {
+                const shared = std.mem.startsWith(u8, env.get(recheck.flag).?, "shared=");
+                try dependencyReceipt(init, edge_prefix, Edge{
+                    .dep_info = cmd.dep_info,
+                    .files = cmd.files,
+                    .name = name,
+                    .recipe = if (shared and !std.fs.path.isAbsolute(cmd.root)) try recheck.Recipe.capture(init, argv) else null,
+                });
             }
         }
         return std.process.replace(io, .{ .argv = argv });

@@ -104,7 +104,7 @@ class ColdBenchmark(unittest.TestCase):
                     report = root / "target/cargo-timings/cargo-timing-probe.html"
                     report.parent.mkdir(parents=True)
                     report.write_text(f"const UNIT_DATA = {json.dumps(data)};")
-                row = dict(mode=mode, scenario=scenario, rustc=2, build=1, total=2)
+                row = dict(mode=mode, scenario=scenario, round=index, rustc=2, build=1, total=2)
                 return row, root, root / "unused"
 
             argv = ["bench-cold", "--checkout", "/unused", "--out", str(out), "--rounds", "1"]
@@ -191,11 +191,75 @@ class ColdBenchmark(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench_cold.change_dependency(root, Path(tmp), home)
 
+    def test_forge_config_uses_the_wrapper_and_no_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, forge = Path(tmp) / "out", Path(tmp) / "forge"
+            out.mkdir()
+            (out / "wrapper").write_text("#!/bin/sh\n")
+            (forge / "bin").mkdir(parents=True)
+            (forge / "bin/forge").write_text("forge")
+            (forge / "backend").mkdir()
+            with patch.object(bench_cold.bench_lsp, "toolchain_rustc", return_value="/rust/1.101.0/bin/rustc"):
+                cmd, env, binary = bench_cold.extra_config(out, "forge", forge, 6)
+            self.assertEqual(cmd[0], forge / "bin/forge")
+            self.assertIn("--no-store", cmd)
+            self.assertEqual(env["FORGE_POWER"], "max")
+            self.assertEqual(env["FORGE_JOBS"], "6")
+            self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.101.0")
+            self.assertEqual(env["FORGE_RUSTC"], "/rust/1.101.0/bin/rustc")
+            self.assertTrue(str(binary).endswith("debug/rust-analyzer"))
+            cmd, env, _ = bench_cold.extra_config(out, "stable", forge, 6)
+            self.assertEqual(Path(cmd[0]).name, "cargo")
+            self.assertNotIn("--no-store", cmd)
+
+    def test_forge_and_stable_join_the_sources_rotation(self):
+        def sample(base, mode, scenario, index, config, *, timings=False):
+            calls.append((mode, scenario, index, timings))
+            root = base / mode
+            root.mkdir(exist_ok=True)
+            if timings:
+                report = root / "target/cargo-timings/cargo-timing-probe.html"
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text('const UNIT_DATA = [{"i": 0, "name": "u", "version": "1", "mode": "todo",'
+                                  '"target": "", "start": 0, "duration": 1, "unblocked_units": [],'
+                                  '"unblocked_rmeta_units": []}];')
+            return dict(mode=mode, scenario=scenario, round=index, rustc=2, build=1, total=2), root, root / "unused"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out, forge = Path(tmp) / "out", Path(tmp) / "forge"
+            forge.mkdir()
+            calls = []
+            argv = ["bench-cold", "--checkout", "/unused", "--out", str(out), "--rounds", "1",
+                    "--jobs", "6", "--forge", str(forge)]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(bench_cold.bench_lsp, "prepare"), \
+                    patch.object(bench_cold.bench_lsp, "config", return_value=(["cargo"], {}, Path("bin"))), \
+                    patch.object(bench_cold, "extra_config", return_value=(["forge"], {}, Path("bin"))), \
+                    patch.object(bench_cold.bench_cargo, "verify_forge"), \
+                    patch.object(bench_cold, "record_host"), \
+                    patch.object(bench_cold, "sample", side_effect=sample), \
+                    patch.object(bench_cold, "instrument", return_value=([], None)), \
+                    redirect_stdout(io.StringIO()):
+                (forge / "manifest.json").write_text(json.dumps(
+                    {"git_sha": "8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9", "version": "v0.2.4"}))
+                bench_cold.main()
+            timed = [(m, s, i) for m, s, i, timings in calls if not timings]
+            self.assertEqual([m for m, _, _ in timed], ["nightly", "jit", "forge", "stable"])
+
     def test_summary_keeps_scenarios_and_modes_apart(self):
-        rows = [dict(scenario=s, mode=m, rustc=2, build=v, total=v + 1) for s, m, v in
-                [("sources", "jit", 1), ("sources", "jit", 3), ("sources", "nightly", 9)]]
+        rows = [dict(scenario=s, mode=m, round=r, rustc=2, build=v, total=v + 1) for s, m, r, v in
+                [("sources", "jit", 1, 1), ("sources", "jit", 2, 3), ("sources", "nightly", 1, 9), ("sources", "nightly", 2, 9)]]
         summary = bench_cold.summarize(rows)
-        self.assertEqual([(s["mode"], s["total_median"], s["total_p95"]) for s in summary], [("jit", 3, 4), ("nightly", 10, 10)])
+        self.assertEqual([(s["mode"], s["runs"], s["total_median"], s["total_p95"]) for s in summary],
+                         [("jit", 2, 3, 4), ("nightly", 2, 10, 10)])
+
+    def test_summary_refuses_a_missing_or_repeated_run(self):
+        rows = [dict(scenario=s, mode=m, round=r, rustc=2, build=1.0, total=2.0)
+                for r in (1, 2) for s, m in (("sources", "nightly"), ("sources", "jit"), ("crates", "jit"))]
+        self.assertEqual(len(bench_cold.summarize(rows)), 3)
+        for broken in (rows[:-1], rows + [rows[0]], [r for r in rows if (r["mode"], r["round"]) != ("nightly", 1)]):
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "missing or repeated"):
+                bench_cold.summarize(broken)
 
 
 if __name__ == "__main__":

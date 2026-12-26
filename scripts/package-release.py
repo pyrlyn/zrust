@@ -32,17 +32,24 @@ NOTICES = (
     (re.compile(r"libicu(uc|data|i18n)\."), ("ICU.txt",)),
     # LGPL-2.1: the notice says where its source is, which the license requires.
     (re.compile(r"libiconv\."), ("libiconv-LGPL-2.1.txt", "libiconv-SOURCE.txt")),
+    # Linux only: conda-forge's libLLVM links GCC's runtime, which is GPL-3 with the Runtime Library Exception.
+    (re.compile(r"lib(gcc_s|stdc\+\+)\."), ("GCC-runtime-GPL-3.0.txt", "GCC-runtime-exception-3.1.txt")),
+    (re.compile(r"liblzma\."), ("liblzma.txt",)),
 )
 
 
 def notices_for(libraries):
     """The license files that cover `libraries`; refuses a library that none covers."""
-    needed = set()
+    needed, unknown = set(), []
     for name in libraries:
         found = next((files for pattern, files in NOTICES if pattern.match(name)), None)
         if found is None:
-            raise ValueError(f"no license notice for bundled library {name}")
-        needed.update(found)
+            unknown.append(name)
+        else:
+            needed.update(found)
+    # Name them all: each one found costs a release run on the platform that bundles it.
+    if unknown:
+        raise ValueError(f"no license notice for bundled libraries: {', '.join(unknown)}")
     for file in needed:
         if not (LICENSES / file).is_file() or (LICENSES / file).stat().st_size == 0:
             raise ValueError(f"missing license text release/licenses/{file}")

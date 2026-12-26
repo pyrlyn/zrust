@@ -38,8 +38,22 @@ class CargoTrials(unittest.TestCase):
             _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False, cross=False), self.root)
         self.assertEqual(env["RUSTUP_TOOLCHAIN"], "channel-host")
         self.assertEqual(env["CARGO_TARGET_DIR"], str(self.root / "storage/target"))
-        for key in ("RUSTC_WRAPPER", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_BUILD_DIR", "FORGE_STORE"):
+        for key in ("RUSTC_WRAPPER", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_BUILD_DIR", "FORGE_STORE",
+                    "ZRUST_CRATE_CACHE", "ZRUST_OBJECT_CACHE"):
             self.assertNotIn(key, env)
+
+    def test_cross_sets_the_crate_and_object_caches(self):
+        with patch.object(runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            args = SimpleNamespace(sdk=None, trace=False, cross=True, base=None)
+            _, env = runner.setup("zrust", args, self.root)
+        self.assertEqual(env["ZRUST_OBJECT_CACHE"], str(self.root / "storage/objects"))
+        self.assertEqual(env["ZRUST_CRATE_CACHE"], str(self.root / "storage/crates"))
+        other = self.root / "other"
+        other.mkdir()
+        with patch.object(runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False, cross=False, base=None), other)
+        self.assertNotIn("ZRUST_CRATE_CACHE", env)
+        self.assertNotIn("ZRUST_OBJECT_CACHE", env)
 
     def test_replayed_stderr_is_not_new_work(self):
         log = self.root / "log"
@@ -64,15 +78,31 @@ class CargoTrials(unittest.TestCase):
             runner.create_output(self.root / "trial")
         (self.root / "shared").mkdir()
         (self.root / "shared").chmod(0o777)
-        for path in (self.root / "../other", "/etc/results", self.root / "shared/result"):
+        for path in (self.root / "../other", self.root / "shared/result"):
             with self.assertRaises(ArgumentTypeError):
                 runner.create_output(path)
+        # A directory of someone else's. Not a system one: root owns those, and the tests may run as root.
+        with patch.object(runner.os, "getuid", return_value=os.getuid() + 1), self.assertRaises(ArgumentTypeError):
+            runner.create_output(self.root / "theirs")
+        self.assertFalse((self.root / "theirs").exists())
 
     def test_unverified_forge_is_rejected(self):
         (self.root / "bin").mkdir()
         (self.root / "bin/forge").write_text("unknown")
         with self.assertRaises(ValueError):
             runner.verify_forge(self.root.resolve())
+
+    def test_forge_backend_matches_the_host(self):
+        suffix = ".dylib" if os.sys.platform == "darwin" else ".so"
+        path = runner.forge_backend(self.root)
+        self.assertEqual(path.name, "librustc_codegen_forge" + suffix)
+        self.assertEqual(path.parent.name, "backend")
+
+    def test_forge_release_pin(self):
+        self.assertEqual(runner.FORGE_RELEASE, ("8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9", "v0.2.4"))
+        self.assertEqual(runner.STABLE, "1.101.0")
+        self.assertEqual(runner.FORGE_MACOS_ARM64["bin/forge"],
+                         "6fc149f63db4baaa6396954d47472b768d2a2e77a5ee816458df3898a68f9b51")
 
     def test_timed_runs_do_not_walk_the_target(self):
         with patch.object(runner, "disk", wraps=runner.disk) as walk:

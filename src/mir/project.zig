@@ -154,7 +154,69 @@ fn workspace(init: std.process.Init, hash: *cache.Hasher, root: Bytes, started: 
     }
 }
 
-pub fn fingerprint(init: std.process.Init, root: Bytes, messages: Bytes, command: inputs.Command, started: ?i96, parser: ?*const @import("dependency.zig").Record) !cache.Fingerprint {
+const Dependency = @import("dependency.zig").Record;
+const Edge = @import("checked.zig").Edge;
+
+fn mentions(edge: Edge, dep: *const Dependency) bool {
+    for (edge.files) |file| {
+        if (std.ascii.eqlIgnoreCase(Path.stem(file), Path.stem(dep.metadata))) return true;
+    }
+    return false;
+}
+
+fn byMetadata(_: void, a: Dependency, b: Dependency) bool {
+    return lessThan({}, a.metadata, b.metadata);
+}
+
+// Cargo's order depends on scheduling. Always hash and replay the leaf
+// first, then independent direct consumers in a stable order.
+pub fn captureUpstream(init: std.process.Init, root: Bytes, rustc: Bytes, parser: *const Dependency, leaf: Dependency, edges: []const Edge, shared: bool) ![]Dependency {
+    const arena = init.arena.allocator();
+    const direct = try leaf.referencedBy(parser.recipe);
+    var list: std.ArrayList(Dependency) = .empty;
+    try list.append(arena, leaf);
+    // Reject conflicting receipts before filtering by the selected edge.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try seen.put(arena, parser.command.dep_info, {});
+    try seen.put(arena, leaf.command.dep_info, {});
+    for (edges) |edge| {
+        if ((try seen.getOrPut(arena, edge.dep_info)).found_existing) return error.UnprovenChain;
+        if (!mentions(edge, &leaf)) continue;
+        if (!shared) return error.UnprovenChain;
+        const recipe = edge.recipe orelse return error.UnprovenChain;
+        if (!try leaf.referencedBy(recipe)) return error.UnprovenChain;
+        const consumer = try Dependency.capture(init, root, rustc, recipe, edge.name, parser.recipe, leaf.seed);
+        if (!eql(u8, edge.dep_info, consumer.command.dep_info) or edge.files.len != consumer.command.files.len) return error.UnprovenChain;
+        for (edge.files, consumer.command.files) |a, b| if (!eql(u8, a, b)) return error.UnprovenChain;
+        for (list.items[1..]) |other| {
+            if (eql(u8, other.name, consumer.name) or try other.referencedBy(recipe) or
+                try consumer.referencedBy(other.recipe)) return error.UnprovenChain;
+        }
+        try list.append(arena, consumer);
+    }
+    if (!direct and list.items.len < 3) return error.UnprovenChain;
+    std.mem.sort(Dependency, list.items[1..], {}, byMetadata);
+    return list.items;
+}
+
+// A fresh Cargo artifact without a receipt cannot prove that it is
+// independent of every rebuilt library.
+fn checkConsumer(edges: []const Edge, info: Bytes, upstream: []const Dependency) !void {
+    for (edges) |edge| {
+        if (!eql(u8, info, edge.dep_info)) continue;
+        for (upstream) |*dep| if (mentions(edge, dep)) return error.UnprovenChain;
+        return;
+    }
+    return error.UnprovenChain;
+}
+
+pub const Chain = struct {
+    parser: ?*const Dependency,
+    upstream: []const Dependency,
+    seed_edges: ?[]const Edge = null,
+};
+
+pub fn fingerprint(init: std.process.Init, root: Bytes, messages: Bytes, command: inputs.Command, started: ?i96, chain: Chain) !cache.Fingerprint {
     const arena = init.arena.allocator();
     var hash = cache.Hasher.init();
     try workspace(init, &hash, root, started);
@@ -162,7 +224,9 @@ pub fn fingerprint(init: std.process.Init, root: Bytes, messages: Bytes, command
     var compiled: std.StringHashMapUnmanaged(void) = .empty;
     var lines = std.mem.tokenizeScalar(u8, messages, '\n');
     var selected = false;
-    var replaced = false;
+    const replaced = try arena.alloc(bool, 1 + chain.upstream.len);
+    @memset(replaced, false);
+    const parser = chain.parser;
     // Only a direct rebuild requires pre-existing artifacts throughout
     // the run. On a Cargo seed they can still be under construction.
     const stable_since = if (parser != null and parser.?.generation != null) started else null;
@@ -213,23 +277,33 @@ pub fn fingerprint(init: std.process.Init, root: Bytes, messages: Bytes, command
         }
         const info = dep orelse return error.UntrackedInput;
         const manifest = try inputs.readManifest(init, info, src);
-        // Keep hashing the untouched Cargo files and dep-info. Only the
-        // bound local parser has a separate, newer source manifest.
-        if (parser != null and eql(u8, parser.?.command.dep_info, info)) {
-            const p = parser.?;
-            if (replaced or external or !eql(u8, msg.target.name, "parser") or !eql(u8, src, p.command.root) or
+        // Keep the original Cargo evidence in the graph even when
+        // a private generation has a newer source manifest.
+        for (0..replaced.len) |i| {
+            const p = if (i == 0) parser orelse continue else &chain.upstream[i - 1];
+            if (!eql(u8, p.command.dep_info, info)) {
+                if (chain.upstream.len != 0 and eql(u8, msg.target.name, p.name)) return error.UnprovenChain;
+                continue;
+            }
+            if (replaced[i] or external or !eql(u8, msg.target.name, p.name) or !eql(u8, src, p.command.root) or
                 msg.filenames.len != 2 or !((eql(u8, msg.filenames[0], p.archive) and eql(u8, msg.filenames[1], p.metadata)) or
                 (eql(u8, msg.filenames[1], p.archive) and eql(u8, msg.filenames[0], p.metadata)))) return error.InvalidNativeArtifact;
-            // The seed must refer to exactly the dep-info verified here,
-            // even if another Cargo process rewrites it during capture.
             if (p.generation == null and !eql(u8, manifest, p.manifest)) return error.ChangedInputs;
-            if (started != null and !try inputs.currentAt(init, p.manifest, started, root)) return error.ChangedInputs;
-            replaced = true;
-        } else if (!try inputs.currentAt(init, manifest, started, root)) return error.ChangedInputs;
+            // Only parser and the selected leaf may have an edit pending.
+            if ((started != null or i >= 2) and !try inputs.currentAt(init, p.manifest, started, root)) return error.ChangedInputs;
+            replaced[i] = true;
+            break;
+        } else {
+            if (chain.upstream.len != 0) {
+                if (chain.seed_edges) |edges| try checkConsumer(edges, info, chain.upstream);
+            }
+            if (!try inputs.currentAt(init, manifest, started, root)) return error.ChangedInputs;
+        }
         hash.source(src, cache.contentsHash(manifest));
     }
     var it = scripts.keyIterator();
     while (it.next()) |name| if (!compiled.contains(name.*)) return error.UntrackedBuildScript;
-    if (!selected or (parser != null and !replaced)) return error.UntrackedInput;
+    if (!selected or (parser != null and !replaced[0])) return error.UntrackedInput;
+    for (replaced[1..]) |seen| if (!seen) return error.UnprovenChain;
     return hash.final();
 }

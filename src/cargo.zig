@@ -23,7 +23,7 @@ fn optimized(args: []const []const u8) ?bool {
     var release = bench;
     for (args[1..]) |arg| {
         if (eql(u8, arg, "--")) break;
-        if (eql(u8, arg, "--release") or eql(u8, arg, "-r")) release = true;
+        if (eql(u8, arg, "--release") or shortRelease(arg)) release = true;
         if (eql(u8, arg, "--profile") or cli.namedValue(arg, "--profile") != null) return null;
     }
     return release;
@@ -61,6 +61,18 @@ pub fn adaptiveLayout(env: *const std.process.Environ.Map) bool {
     return eql(u8, env.get("ZRUST_REUSE_COMPACT") orelse "", "adaptive");
 }
 
+/// Whether `-r` is among the short options of `arg`, which Cargo takes in one word, as in `-vr`. The rest of the word
+/// after an option with a value is that value.
+fn shortRelease(arg: []const u8) bool {
+    if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
+    for (arg[1..]) |letter| switch (letter) {
+        'r' => return true,
+        'v', 'q', 'h' => {},
+        else => return false,
+    };
+    return false;
+}
+
 // Cargo can decide that an entire crate is fresh without running rustc. Give
 // each native installation its own graph, including the host dependencies.
 // A launcher embeds paths, so an identical installation elsewhere must miss.
@@ -88,6 +100,7 @@ const messages_limit = 1 << 30;
 fn prepare(init: std.process.Init, argv: []const []const u8, env: *std.process.Environ.Map, dir: []const u8, args: []const []const u8, external: bool) !u8 {
     const arena = init.arena.allocator();
     const json: []const []const u8 = &.{"--message-format=json-render-diagnostics"};
+    const before = try cargo_set.identify(arena, init.io, env, dir, args);
     var child = std.process.spawn(init.io, .{
         .argv = try std.mem.concat(arena, []const u8, &.{ argv, json }),
         .environ_map = env,
@@ -103,7 +116,7 @@ fn prepare(init: std.process.Init, argv: []const []const u8, env: *std.process.E
         .exited => |code| if (code != 0) return code,
         else => return 1,
     }
-    return cargo_set.save(arena, init.io, env, dir, args, messages, external);
+    return cargo_set.save(arena, init.io, env, dir, args, messages, external, before);
 }
 
 pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
@@ -210,14 +223,32 @@ pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []con
     return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link });
 }
 
+fn alreadySetsFrontendJobs(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) {
+        if (std.mem.startsWith(u8, args[i], "--jobs-frontend")) return true;
+        const option = cli.optionAt(args, i) orelse {
+            i += 1;
+            continue;
+        };
+        if (option.name == .unstable and cli.namedValue(option.value, "threads") != null) return true;
+        i += option.args;
+    }
+    return false;
+}
+
 /// The threads of rustc's own frontend, for `args` as rustc will get them. Passed here and not in Cargo's flags: their
 /// number is no input of what a unit compiles to. `recorded` is the crate's size file (`incremental.zig`), if it has one.
+/// `ZRUST_FRONTEND_JOBS` applies on every host; without it, only `zrust cargo` native dev units get a default.
 pub fn frontendArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, env: *const std.process.Environ.Map, recorded: ?[]const u8) ![]const []const u8 {
-    const unit = nativeDevUnit(args, env) orelse return &.{};
     // rustc refuses the number given twice, and `trybuild` passes `-Zthreads=1` with every test it compiles.
-    if (unit.threads) return &.{};
+    if (alreadySetsFrontendJobs(args)) return &.{};
     const chosen = env.get(frontend_jobs_env) orelse "";
-    const jobs = if (chosen.len > 0) chosen else if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
+    if (chosen.len > 0) {
+        return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{chosen}) });
+    }
+    const unit = nativeDevUnit(args, env) orelse return &.{};
+    const jobs = if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
     return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{jobs}) });
 }
 
@@ -266,9 +297,27 @@ test "only native dev units get frontend threads, and fewer once they were compi
     }
 }
 
+test "ZRUST_FRONTEND_JOBS applies outside native Apple Silicon cargo" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    const args = [_][]const u8{ "--crate-name", "app" };
+    try std.testing.expectEqual(0, (try frontendArgs(arena, io, &args, &env, null)).len);
+    try env.put(frontend_jobs_env, "4");
+    try std.testing.expectEqualStrings("--jobs-frontend=4", (try frontendArgs(arena, io, &args, &env, null))[1]);
+    const own = try std.mem.concat(arena, []const u8, &.{ &args, &.{"-Zthreads=1"} });
+    try std.testing.expectEqual(0, (try frontendArgs(arena, io, own, &env, null)).len);
+}
+
 test "Cargo arguments stop at the program boundary" {
     try std.testing.expectEqual(false, optimized(&.{ "run", "--", "--release" }).?);
     try std.testing.expectEqual(true, optimized(&.{ "test", "-r" }).?);
+    try std.testing.expectEqual(true, optimized(&.{ "run", "-vr" }).?);
+    try std.testing.expectEqual(true, optimized(&.{ "build", "-rq" }).?);
+    // The value of `-p`, `-F` and `-j` is not options.
+    try std.testing.expectEqual(false, optimized(&.{ "build", "-vv", "-pring", "-Frt", "-j4" }).?);
     try std.testing.expectEqual(true, optimized(&.{"bench"}).?);
     try std.testing.expect(optimized(&.{ "build", "--profile=other" }) == null);
 }

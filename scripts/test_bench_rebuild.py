@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bench_rebuild import WRAPPER, crate_type, passes, summary
+from bench_rebuild import WRAPPER, crate_type, passes, program_version, summary
 from sample_areas import areas
 
 # The shape of a macOS `sample` report: a waiting main thread, then the thread rustc compiles on.
@@ -60,6 +60,32 @@ class RebuildTools(unittest.TestCase):
                                      base_max=3.0, candidate_median=2.0, candidate_min=1.5, candidate_max=3.5,
                                      paired=-0.5, faster=2))
         self.assertEqual((total["rounds"], total["candidate_median"], total["paired"], total["faster"]), (2, 1.05, 0.05, 1))
+
+    def test_summary_refuses_a_missing_or_repeated_run(self):
+        def row(variant, index):
+            return dict(variant=variant, step="body", index=str(index), build="1.0")
+        complete = [row(v, i) for i in (1, 2) for v in ("a", "b")]
+        self.assertEqual(summary(complete)[0]["rounds"], 2)
+        for rows in (complete[:-1], complete + [row("b", 2)], complete + [row("b", 3)]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "missing or repeated"):
+                summary(rows)
+
+    def test_the_program_must_carry_exactly_the_marker_of_its_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "rust-analyzer")
+
+            def says(line):
+                program.write_text(f"#!/bin/sh\necho '{line}'\n")
+                program.chmod(0o700)
+                return program
+
+            self.assertEqual(program_version(says("rust-analyzer 0.0.0-zr1 (ab4c80c 2026-12-07)"), "-zr1"),
+                             "rust-analyzer 0.0.0-zr1 (ab4c80c 2026-12-07)")
+            # A substring is not enough: round 1 must not accept round 10's program, nor the cold row any marker.
+            for line, marker in (("rust-analyzer 0.0.0-zr10", "-zr1"), ("rust-analyzer 0.0.0-zr2", ""),
+                                 ("rust-analyzer 0.0.0", "-zr1"), ("", "")):
+                with self.subTest(line=line, marker=marker), self.assertRaises(RuntimeError):
+                    program_version(says(line), marker)
 
     def test_areas_count_the_compiler_thread_and_nested_areas_in_both(self):
         found, total = areas([REPORT, REPORT])

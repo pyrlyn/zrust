@@ -100,4 +100,5 @@ directory, and can start from a [prepared set](CARGO_SETS.md) of dependency unit
 
 In JIT mode rustc is given `zrust-jit-ld` as its linker. It links nothing: it keeps the objects, writes a manifest
 and a launcher script, and `zrust-jit` later links the objects in memory and runs `main` (`src/jit/link.zig`).
+The linked image of a large program is kept beside its objects and patched after an edit (`src/jit/image.zig`).
 Details: [ZJIT](ZJIT.md#jit-mode-opt-in).

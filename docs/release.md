@@ -26,8 +26,10 @@ collects licenses: every library in the archive's `lib/` must match an entry in
 `scripts/package-release.py`, whose license text from `release/licenses/` goes
 into `THIRD_PARTY_LICENSES/`; a library without one stops packaging. Only GNU
 libiconv is LGPL (2.1), and its notice names the exact source archive. zlib,
-zstd (BSD-3-Clause), libxml2 (MIT), ICU and LLVM/libc++ carry their own
-permissive licenses. With **Publish** checked, the final job verifies the
+zstd (BSD-3-Clause), libxml2 (MIT), liblzma (0BSD), ICU and LLVM/libc++ carry
+their own permissive licenses. On Linux, GCC's `libgcc_s` and `libstdc++` ship
+with GPL-3 and the GCC Runtime Library Exception 3.1. Packaging names every
+library without a notice at once. With **Publish** checked, the final job verifies the
 default branch and version again, attaches the tested files, and publishes a
 GitHub Release with generated notes. The separate Homebrew tap is not modified
 by the repository's default Actions token.

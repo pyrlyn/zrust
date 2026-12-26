@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import bench_mir_parser
+import bench_mir_transitive
 from bench_output_cases import OutputCases
 
 
@@ -18,9 +19,32 @@ class Help(unittest.TestCase):
 
 class Output(OutputCases, unittest.TestCase):
     module = bench_mir_parser
+    entry = bench_mir_parser
+    flags = ()
 
     def argv(self, out):
-        return ["bench_mir_parser.py", "--source", str(self.root), "--out", str(out)]
+        return [self.entry.__file__, *self.flags, "--source", str(self.root), "--out", str(out)]
+
+    def main(self):
+        self.entry.main()
+
+    def refused(self, out):
+        # A parser error on a forwarded flag must not count as an output rejection.
+        with patch.object(self.module, "create_output", wraps=self.module.create_output) as check, \
+                patch.object(self.module.cargo_external, "create", side_effect=AssertionError("prepared workspace")):
+            super().refused(out)
+        check.assert_called_once_with(str(out))
+
+    def test_empty_output(self):
+        self.refused("")
+
+
+class TransitiveOutput(Output):
+    entry = bench_mir_transitive
+
+
+class SharedOutput(TransitiveOutput):
+    flags = ("--shared", "--upstream-parser")
 
 
 if __name__ == "__main__":

@@ -22,8 +22,26 @@ import cargo_fixture
 import target_size
 
 ROOT = Path(__file__).resolve().parents[1]
-STABLE = "1.100.1"
+# Forge v0.2.4's default stable plugin. Cross-frontend numbers vs ZRust's pinned
+# nightly are diagnostic only; rank each tool against its own stock LLVM.
+STABLE = "1.101.0"
 GIB = 1024**3
+FORGE_RELEASE = ("8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9", "v0.2.4")
+# Independent SHA-256 of the Linux x86-64 v0.2.4 archive members we invoke.
+FORGE_LINUX_X64 = {
+    "bin/forge": "f982c54762543413cf9784b7291b111abfc2ea1e39a75e544b3251046317f450",
+    "backend/librustc_codegen_forge.so": "8d08c4d2145bab071b6fc72d8cb377b1aa87792a4f81ae3c1101e8981c6f39d1",
+}
+# Independent SHA-256 of the macOS arm64 v0.2.4 archive members we invoke.
+FORGE_MACOS_ARM64 = {
+    "bin/forge": "6fc149f63db4baaa6396954d47472b768d2a2e77a5ee816458df3898a68f9b51",
+    "backend/librustc_codegen_forge.dylib": "1952a53cef8b6be77f7d028bbef2affae9cf93bfffb502231a4ca5668c467fde",
+}
+# Historical T37 pin, kept so an old macOS v0.2.0 tree is still rejected by hash.
+FORGE_MACOS_ARM64_V020 = {
+    "bin/forge": "c86887921f09b6483533945a908d5934efc00e293037da102b6cc72492177906",
+    "backend/librustc_codegen_forge.dylib": "043f9a98e17dcc913c08a1428507797ef8a827dbae4cc24a73f3776b9edcb797",
+}
 
 
 def command(*args):
@@ -108,14 +126,21 @@ def setup(tool, args, root):
                    ZRUST_CACHE_VERBOSE=str(root / "reuse"))
     if args.cross and tool in ("zrust", "base"):
         env["ZRUST_OBJECT_CACHE"] = str(storage / "objects")
+        env["ZRUST_CRATE_CACHE"] = str(storage / "crates")
     if args.trace:
         env["CARGO_LOG"] = "cargo::util::rustc=trace"
         env["RUSTFLAGS"] = "-Ztime-passes"
     if tool == "forge":
         env.update(FORGE_HOME=str(storage / "forge"), FORGE_CARGO=str(cargo), FORGE_RUSTC=str(rc),
-                   FORGE_BACKEND=str(args.forge / "backend/librustc_codegen_forge.dylib"))
+                   FORGE_BACKEND=str(forge_backend(args.forge)))
         cargo = args.forge / "bin/forge"
     return cargo, env
+
+
+def forge_backend(root):
+    """The default plugin next to `bin/forge` (`.so` on Linux, `.dylib` on macOS)."""
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    return root / "backend" / ("librustc_codegen_forge" + suffix)
 
 
 def phases(text):
@@ -292,17 +317,14 @@ def create_output(name):
 
 
 def verify_forge(root):
-    # The manifest is shipped alongside the executable, so check the actual
-    # files against independent hashes from the pinned arm64 release.
-    files = {
-        "bin/forge": "c86887921f09b6483533945a908d5934efc00e293037da102b6cc72492177906",
-        "backend/librustc_codegen_forge.dylib": "043f9a98e17dcc913c08a1428507797ef8a827dbae4cc24a73f3776b9edcb797",
-    }
+    """Refuse a Forge tree that is not the pinned v0.2.4 release this harness measures."""
+    files = FORGE_LINUX_X64 if sys.platform.startswith("linux") else FORGE_MACOS_ARM64
+    label = "Linux x86-64 Forge v0.2.4" if sys.platform.startswith("linux") else "arm64 Forge v0.2.4"
     for name, digest in files.items():
         path = root / name
         if (path.resolve() != path or not path.is_file()
                 or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
-            raise ValueError(f"unexpected arm64 Forge v0.2.0 payload: {name}")
+            raise ValueError(f"unexpected {label} payload: {name}")
 
 
 def main():
@@ -374,12 +396,14 @@ def main():
     if args.forge:
         paths.append(args.forge)
         meta["forge"] = json.loads((args.forge / "manifest.json").read_text())
-        if (meta["forge"]["git_sha"], meta["forge"]["version"]) != ("3d67651fed3d7c99d6664f549d66b2c7a3504063", "v0.2.0"):
-            parser.error("expected the pinned v0.2.0 release")
+        if (meta["forge"]["git_sha"], meta["forge"]["version"]) != FORGE_RELEASE:
+            parser.error(f"expected the pinned {FORGE_RELEASE[1]} release ({FORGE_RELEASE[0]})")
     for i, path in enumerate(paths):
         for subdir in ("bin", "lib", "backend"):
             for file in (path / subdir).glob("*"):
-                if path == args.forge and file.name not in ("forge", "librustc_codegen_forge.dylib"):
+                if path == args.forge and file.name not in (
+                    "forge", "librustc_codegen_forge.dylib", "librustc_codegen_forge.so",
+                ):
                     continue
                 if file.is_file() and not file.is_symlink():
                     meta["tools"][f"{i}/{subdir}/{file.name}"] = [file.stat().st_size, hashlib.sha256(file.read_bytes()).hexdigest()]

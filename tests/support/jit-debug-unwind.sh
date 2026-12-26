@@ -37,6 +37,8 @@ for log in "$work/dep.log" "$work/main.log"; do
     }
 done
 
+# The run below stores an image, which the debugger's run must leave alone: it has no debug info.
+export ZRUST_JIT_IMAGE=always
 expected='drop guard
 caught true'
 output=$("$work/unwind_main")
@@ -44,6 +46,8 @@ if [ "$output" != "$expected" ]; then
     printf 'unexpected output of the JIT run:\n%s\n' "$output" >&2
     exit 1
 fi
+
+test -s "$work/unwind_main.jit/image"
 
 line=$(grep -n '// breakpoint' "$dep_source" | cut -d: -f1)
 # LLDB cannot run the launcher's shell; it runs the runner on the launcher instead. Launching under a debugger can

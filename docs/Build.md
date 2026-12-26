@@ -49,6 +49,8 @@ On Apple Silicon, build the separate [experimental MIR runner](MIR_RUN.md) with 
 | [Repeat launches without Cargo or rustc](perf/mir-warm.md) | `mise run test-mir-warm -- --source "$RA"` |
 | [Recheck library edits with rustc](perf/mir-recheck.md) | `mise run test-mir-recheck -- --source "$RA"` |
 | [Recheck native dependency edits with rustc](perf/mir-deps.md) | `mise run test-mir-deps -- --source "$RA"` |
+| [Recheck transitive edits with rustc](perf/mir-transitive.md) | `mise run test-mir-transitive -- --source "$RA"` |
+| [Recheck a shared dependency with rustc](perf/mir-shared.md) | `mise run test-mir-shared -- --source "$RA"` |
 
 Options of `build.zig`:
 
@@ -80,7 +82,8 @@ zig build test-run-pass  # only the programs in tests/run-pass
 - zjit refusals, LTO refusals, multi-crate builds, incremental reuse, the object cache, loading LLVM on demand;
 - on Apple Silicon also JIT mode, `zrust cargo`, prepared sets and the native ABI checks.
 
-Tests compile with `ZRUST_VERIFY_IR=1`, which has LLVM verify every module.
+Tests compile with `ZRUST_VERIFY_IR=1`, which has LLVM verify every module it compiles. A module that comes out of the
+object cache is not compiled, so it is not verified again.
 
 The header directives of a run-pass program (`runPassPrograms` in `build.zig`): `expect-stdout`, `expect-exit`,
 `expect-panic`, `rustc-flags`, `unsupported`, `zjit: strict`. An unknown directive stops the build. The table with
@@ -111,6 +114,9 @@ Benchmark tasks (`bench-tokio`, `bench-tokio-incremental`, `bench`, `bench-cargo
 ## CI
 
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests. Tools come from `jdx/mise-action`.
+A pull request starts it once, when it is opened, reopened or marked ready for review; drafts and later pushes start
+nothing. To run it for the last commit, comment `/ci` or `run ci` on the pull request (`ci-command.yml`). A failed job
+stops the rest of the run.
 
 | Job | Runs | Steps |
 | --- | --- | --- |

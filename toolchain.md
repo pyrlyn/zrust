@@ -27,7 +27,7 @@
 | `mise run build` | `zig build` |
 | `mise run test` | `zig build test` |
 | `mise run smoke` | version checks of `zrust` and `zrust-codegen`, a listing of `zig-out/lib`, documentation checks, and the differential tests of seed 1 (`scripts/test_difftest.py`, then 12 generated programs) |
-| `mise run ci` | `build`, then `test`, then `smoke` (Linux and macOS CI) |
+| `mise run ci` | the checks of the scripts, then `build`, then `test`, then `smoke` (Linux and macOS CI) |
 | `mise run ci-windows` | `bash scripts/ci-windows.sh`: checks the Zig and rustc pins, then the unit tests that do not need LLVM |
 | `mise run build-mir` | Build the [experimental Apple Silicon MIR runner](docs/MIR_RUN.md) and shim |
 | `mise run run-mir -- FILE.rs` | Run the installed experimental runner |
@@ -46,6 +46,10 @@
 | `mise run bench-mir-recheck -- --source PATH --out DIR` | Measure [library edits](docs/perf/mir-recheck.md) against stock Rust and warm MIR |
 | `mise run test-mir-deps -- --source PATH` | Check direct parser rebuilds and caller and adapter invalidation on rust-analyzer |
 | `mise run bench-mir-deps -- --source PATH --out DIR` | Measure [dependency edits](docs/perf/mir-deps.md) against stock Rust and checked restarts through Cargo |
+| `mise run test-mir-transitive -- --source PATH` | Check a transitive stdx edit through the native parser on rust-analyzer |
+| `mise run bench-mir-transitive -- --source PATH --out DIR` | Measure [transitive edits](docs/perf/mir-transitive.md) against stock Rust and direct-dependency rechecks |
+| `mise run test-mir-shared -- --source PATH` | Check a shared stdx edit through two consumers in a temporary rust-analyzer workspace |
+| `mise run bench-mir-shared -- --source PATH --out DIR` | Measure [shared edits](docs/perf/mir-shared.md) against stock Rust and the single-consumer mode |
 | `mise run check-mir-backend` | Existing strict selection, Cargo JIT and linker tests |
 | `mise run bench-mir -- --out DIR` | Measure checked single-file launches after both builds |
 | `mise run test-zrmir` | `zig test src/zrmir.zig` |
@@ -60,19 +64,20 @@
 
 ## GitHub Actions
 
-The CI workflow is `.github/workflows/ci.yml`. After checkout, the first tool step is `jdx/mise-action`, which runs `mise install`. Every later step is `mise run`. There is no SonarCloud job, and no release workflow.
+The CI workflow is `.github/workflows/ci.yml`. After checkout, the first tool step is `jdx/mise-action`, which runs `mise install`. Every later step is `mise run`. There is no SonarCloud job. Releases have a workflow of their own, `.github/workflows/release.yml`.
 
 | Package | Where | Source | Why here |
 | --- | --- | --- | --- |
 | `actions/checkout` | local | https://github.com/actions/checkout | Check out the repository in CI (not a toolchain install; mise cannot replace it) |
 | `jdx/mise-action` | local | https://github.com/jdx/mise-action | Install mise itself and the `mise.toml` tools. mise cannot install the action that bootstraps it |
+| `pyrlyn/ci` | local | https://github.com/pyrlyn/ci | Start CI from a `/ci` comment on a pull request, stop the run when a job fails, copy the result of a manual run to its commit |
 
 Jobs, all without `continue-on-error`:
 
 | Job name | Runner | When it runs | Commands |
 | --- | --- | --- | --- |
-| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run ci` (build, test, smoke in order) |
-| `build (macos-latest)` | `macos-latest` | after Linux is green, in parallel with Windows | same as Linux |
+| `build (ubuntu-latest)` | `ubuntu-latest` | first, the gate | `mise run ci` (the checks of the scripts, build, test, smoke in order), then the native provider fixtures and rustc's UI subset |
+| `build (macos-latest)` | `macos-latest` | after Linux is green, in parallel with Windows | `mise run ci` and the native provider fixtures as on Linux, and the stock compiler cross-CGU oracle |
 | `build (windows-latest)` | `windows-latest` | after Linux is green, in parallel with macOS | `mise run ci-windows` |
 
 ### What a full Windows build would need
