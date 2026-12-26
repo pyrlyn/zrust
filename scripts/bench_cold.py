@@ -11,10 +11,15 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import time
 
+import bench_cargo
 import bench_lsp
+from bench_tokio import sdkroot
 import cargo_external
+
+ROOT = Path(__file__).resolve().parents[1]
 
 BREAKDOWN_FIELDS = ("mode", "package", "version", "kind", "start", "duration", "frontend", "codegen")
 
@@ -39,6 +44,8 @@ SETS = {"external": ["--external"], "crates": []}
 EDITS = {"hir-ty": "private", "hir-ty-line": "line", "dependency": "dependency"}
 # The control: the edit of the row before it once more, in a new checkout and with the target that row left.
 CONTROL = "ready"
+# rustc -Ztime-passes is a nightly flag. Forge and stock stable use stable rustc.
+TIME_PASSES_MODES = ("nightly", "current", "jit")
 
 
 def percentile(values, share):
@@ -241,12 +248,72 @@ def change_dependency(root, out, cargo_home):
     lock.write_text(text)
 
 
+def extra_config(out, mode, forge, jobs):
+    """Stock stable Cargo, or Forge wrapping it. Nightly already comes from bench_lsp.config."""
+    rc = Path(bench_lsp.toolchain_rustc(bench_cargo.STABLE))
+    cargo = rc.with_name("cargo")
+    cmd = [cargo, "build", "--offline", "--locked", f"-j{jobs}",
+           "-p", bench_lsp.CONFIG["package"], "--bin", bench_lsp.CONFIG["binary"]]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ZRUST_", "CARGO_", "RUST", "FORGE_"))}
+    path = [p for p in env.get("PATH", "").split(os.pathsep) if "/mise/shims" not in p]
+    env.update(RUSTC=str(rc), RUSTC_WRAPPER=str(out / "wrapper"), CARGO_INCREMENTAL="1",
+               PATH=os.pathsep.join([str(rc.parent), *path]),
+               CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+               RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+               RUSTUP_TOOLCHAIN=bench_cargo.STABLE)
+    if sdk := sdkroot():
+        env["SDKROOT"] = sdk
+    target = out / mode / "target"
+    env["CARGO_TARGET_DIR"] = str(target)
+    env["CARGO_BUILD_BUILD_DIR"] = str(target)
+    if mode == "forge":
+        # FORGE_RUSTC must be a real rustc: Forge replaces RUSTC_WRAPPER and probes `$FORGE_RUSTC -vV`.
+        env.update(FORGE_CARGO=str(cargo), FORGE_RUSTC=str(rc),
+                   FORGE_BACKEND=str(bench_cargo.forge_backend(forge)),
+                   FORGE_POWER="max", FORGE_SCHEDULER="0", FORGE_JOBS=str(jobs))
+        cmd = [forge / "bin/forge", *cmd[1:], "--no-store"]
+    return cmd, env, target / "debug" / bench_lsp.CONFIG["binary"]
+
+
+def record_host(out, args, modes):
+    """What the run used, so the results note does not have to reconstruct it."""
+    info = dict(revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+                host=subprocess.check_output(["uname", "-sm"], text=True).strip(),
+                python=sys.version.split()[0], modes=modes, rounds=args.rounds, jobs=args.jobs,
+                scenarios=args.scenarios, keep_timings=bool(args.keep_timings),
+                command=["mise", "run", "bench-cold", "--", *[a for a in sys.argv[1:]]])
+    if sys.platform == "darwin":
+        for key, flag in (("cpu", "machdep.cpu.brand_string"), ("ncpu", "hw.ncpu"), ("memsize", "hw.memsize")):
+            try:
+                info[key] = subprocess.check_output(["sysctl", "-n", flag], text=True).strip()
+            except subprocess.CalledProcessError:
+                pass
+        try:
+            info["macos"] = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
+        except subprocess.CalledProcessError:
+            pass
+    versions = {}
+    for channel in [bench_lsp.NIGHTLY_TOOLCHAIN] + ([bench_cargo.STABLE] if args.forge else []):
+        rc = Path(bench_lsp.toolchain_rustc(channel))
+        versions[channel] = [subprocess.check_output([rc, "-vV"], text=True).strip(),
+                             subprocess.check_output([rc.with_name("cargo"), "-V"], text=True).strip()]
+    info["versions"] = versions
+    if args.forge:
+        info["forge"] = json.loads((args.forge / "manifest.json").read_text())
+        info["forge_version"] = subprocess.check_output([args.forge / "bin/forge", "--version"], text=True).strip()
+    (out / "host.json").write_text(json.dumps(info, indent=2) + "\n")
+
+
 def sample(out, mode, scenario, index, config, timings=False):
     cmd, env, binary = config
     name = f"{mode}-{scenario}-{index}" + ("-timings" if timings else "")
     live = out / name
     live.mkdir()
     env = dict(env, LIVE=str(live))
+    if mode == "forge":
+        home = live / "forge-home"
+        home.mkdir()
+        env["FORGE_HOME"] = str(home)
     store = "crates" if scenario in EDITS else scenario if scenario in SETS else None
     if store:
         env["ZRUST_CARGO_SETS"] = str(out / f"{mode}-sets-{store}")
@@ -259,7 +326,7 @@ def sample(out, mode, scenario, index, config, timings=False):
         start = time.perf_counter()
         subprocess.run([*cmd, "--timings"] if timings else cmd, cwd=root, env=env, stdout=log, stderr=log, check=True)
         built = time.perf_counter()
-        if mode != "nightly":
+        if "zrust-*" in binary.parts:
             binary, = root.glob(str(binary.relative_to(root)))
         symbol = "probe_" + name.replace("-", "_")
         init, request, end, version = bench_lsp.probe(binary, out / "editor", marker, symbol, live / "editor")
@@ -267,7 +334,7 @@ def sample(out, mode, scenario, index, config, timings=False):
     # Whether a changed dependency loses the set is what its row reports.
     if (install is not None) != bool(store) and step != "dependency":
         raise RuntimeError(f"{name}: {'no' if install is None else 'a'} prepared set was used, see {live / 'cargo'}")
-    account = bench_lsp.account(live, "nightly" if mode == "nightly" else "jit", "noop" if scenario == CONTROL else "cold")
+    account = bench_lsp.account(live, mode, "noop" if scenario == CONTROL else "cold")
     row = dict(mode=mode, scenario=scenario, round=index, install=install or 0,
                build=built - start, init=init, request=request, total=end - start, version=version, **account)
     return row, root, binary
@@ -315,7 +382,7 @@ def instrument(out, mode, scenario, config):
     env = dict(env, LIVE=str(live))
     if scenario in SETS:
         env["ZRUST_CARGO_SETS"] = str(out / f"{mode}-sets-{scenario}")
-    elif mode != "nightly":
+    elif mode in bench_lsp.ZRUST_MODES:
         # An installation of its own, which no prepared set knows.
         tools = Path(cmd[0]).parent
         shutil.copytree(tools.parent, live / "installation")
@@ -338,7 +405,7 @@ def instrument(out, mode, scenario, config):
     groups = {}
     # A probe of a build script has arguments but no log of a compilation.
     for path in live.glob("*.log"):
-        kind = unit_kind(path.with_suffix(".args").read_text().splitlines(), mode != "nightly")
+        kind = unit_kind(path.with_suffix(".args").read_text().splitlines(), mode in bench_lsp.ZRUST_MODES)
         groups.setdefault(kind, []).append(passes(path.read_text(errors="replace")))
     rows = [dict(mode=mode, scenario=scenario, units=kind, compilations=len(group),
                  **{phase: round(sum(p[phase] for p in group), 3) for phase in dict.fromkeys(PASSES.values())})
@@ -406,6 +473,8 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True, help="a clean rust-analyzer at the pinned commit")
     parser.add_argument("--prefix", type=Path, default=Path("zig-out"), help="the ZRust installation to measure")
     parser.add_argument("--base", type=Path, help="another ZRust installation to alternate with")
+    parser.add_argument("--forge", type=Path, help="Forge v0.2.4 tree: adds forge and stock stable to the sources rotation")
+    parser.add_argument("--jobs", type=int, default=16, help="cargo -j for every build (16 in the Apple Silicon procedure)")
     parser.add_argument("--out", type=Path, required=True, help="a directory to create")
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--scenarios", default="sources", type=lambda text: text.split(","),
@@ -418,16 +487,37 @@ def main():
     args = parser.parse_args()
     if args.keep_timings and "sources" not in args.scenarios:
         parser.error("--keep-timings requires the sources scenario")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.forge:
+        args.forge = args.forge.resolve()
+        bench_cargo.verify_forge(args.forge)
+        meta = json.loads((args.forge / "manifest.json").read_text())
+        if (meta["git_sha"], meta["version"]) != bench_cargo.FORGE_RELEASE:
+            parser.error(f"expected the pinned {bench_cargo.FORGE_RELEASE[1]} release ({bench_cargo.FORGE_RELEASE[0]})")
     out = args.out.resolve()
     out.mkdir()
     bench_lsp.prepare(out, args.checkout, args.prefix, args.base or args.prefix)
     # Not "base": a checkout has the name of its mode, and that directory is the base installation.
     modes = ["nightly", *(["current"] if args.base else []), "jit"]
-    configs = {mode: bench_lsp.config(out, mode, native=mode != "nightly") for mode in modes}
+    if args.forge:
+        modes += ["forge", "stable"]
+        snapshot = out / "snapshot"
+        if snapshot.exists():
+            for mode in ("forge", "stable"):
+                if not (out / mode).exists():
+                    shutil.copytree(snapshot, out / mode)
+    configs = {}
+    for mode in modes:
+        if mode in ("forge", "stable"):
+            configs[mode] = extra_config(out, mode, args.forge, args.jobs)
+        else:
+            configs[mode] = bench_lsp.config(out, mode, native=mode != "nightly", jobs=args.jobs)
+    record_host(out, args, modes)
     rows, details, prepared = [], [], []
-    # The stock build has no prepared sets, and the control needs the target of a row to follow.
+    # Prepared sets are ZRust-only. Stock nightly, Forge and stable compile from sources.
     runs = [(mode, scenario) for scenario in args.scenarios for mode in modes
-            if scenario != CONTROL and (scenario not in {**SETS, **EDITS} or mode != "nightly")]
+            if scenario != CONTROL and (scenario not in {**SETS, **EDITS} or mode in bench_lsp.ZRUST_MODES)]
     for mode in modes:
         if any(m == mode and scenario in {**SETS, **EDITS} for m, scenario in runs):
             prepared += prepare_sets(out, mode, configs[mode])
@@ -442,7 +532,7 @@ def main():
             shutil.rmtree(root)
     phases, servers = [], {}
     for mode, scenario in runs:
-        if scenario in EDITS:
+        if scenario in EDITS or mode not in TIME_PASSES_MODES:
             continue
         found, cpu = instrument(out, mode, scenario, configs[mode])
         phases += found

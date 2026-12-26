@@ -1,0 +1,27 @@
+start 2026-12-26T20:42:45Z
+Darwin arm64
+Apple M5 Pro (Virtual)
+6
+10737418240
+ProductName:		macOS
+ProductVersion:		26.6.2
+BuildVersion:		25G83
+--- rustc nightly ---
+rustc 1.102.0-nightly (20fe935d5 2026-11-23)
+binary: rustc
+commit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201
+commit-date: 2026-11-23
+host: aarch64-apple-darwin
+release: 1.102.0-nightly
+LLVM version: 23.1.6
+--- rustc stable ---
+rustc 1.101.0 (4fe83d837 2026-12-22)
+binary: rustc
+commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25
+commit-date: 2026-12-22
+host: aarch64-apple-darwin
+release: 1.101.0
+LLVM version: 23.1.8
+--- forge ---
+forge v0.2.4 (8df6d5b6ec4e, stable channel)
+cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)
