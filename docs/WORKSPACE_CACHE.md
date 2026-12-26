@@ -24,14 +24,41 @@ when a crate's outputs are already on disk.
   standalone `zrust rustc` / `zrust build` keeps real paths).
 - **`ZRUST_CRATE_CACHE=<dir>`**. After a successful rustc that emits `link` or
   `obj`, the driver stores the matching files from `--out-dir` under a BLAKE3 of
-  the remapped arguments, `CARGO_PKG_*`, the package sources, and stamps of
-  `zrust-codegen` / `ZRUST_RUSTC`. A later rustc with the same key restores those
-  files and does not run rustc. Unset, empty, `0` or `off` leaves the cache off.
-  A miss never fails the build.
+  everything the crate is compiled from (below). A later rustc with the same key
+  restores those files and does not run rustc. Unset, empty, `0` or `off` leaves
+  the cache off. A miss never fails the build.
 
 `scripts/bench_cargo.py --cross` sets both `ZRUST_OBJECT_CACHE` and
 `ZRUST_CRATE_CACHE` under the trial's storage so a second copy of the sources
 into an empty target can hit them.
+
+## What the key holds
+
+The key is made before rustc runs, so it holds what can be known then:
+
+- the remapped arguments, and the contents of every `--extern` crate. The metadata
+  of a crate holds a hash of each crate below it, so a change anywhere in the
+  dependency graph reaches the key;
+- the files of the package, without `target` and `.git`; those of `OUT_DIR`; and
+  the native libraries in `-L` directories of the workspace or the target
+  directory;
+- `CARGO_PKG_*`, `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, `CARGO_CRATE_NAME`,
+  `CARGO_BIN_NAME` and `OUT_DIR`, with the workspace and the target directory
+  replaced by placeholders;
+- `ZRUST_BACKEND`, `ZRUST_DEV_UNIT`, `ZRUST_ZRMIR_ONLY`, and stamps of
+  `zrust-codegen` and `ZRUST_RUSTC`.
+
+After a compilation rustc's dep-info says what was read. The crate is not stored
+when that names a file outside the package and `OUT_DIR` (`include_str!("../../x")`),
+another environment variable (`cargo:rustc-env`, `option_env!`), or when the key is
+no longer the one from before the compilation. An input that cannot be read, or a
+response file (`@path`), leaves the crate out of the cache as well.
+
+Files are stored as rustc wrote them; only the dep-info and rustc's messages have
+the paths of the checkout replaced. A crate that reads `CARGO_MANIFEST_DIR`, or
+whose outputs name the workspace or the target directory (debug information of a
+linked program on macOS, for one), is stored for its own checkout and compiled again
+in another.
 
 ## Enable and disable
 
@@ -58,7 +85,8 @@ checkouts; the crate cache skips rustc as well.
 python3 -m unittest scripts.test_bench_cargo
 zig build test
 # The driver tests in src/workspace_path.zig and src/crate_cache.zig, and
-# scripts/test_crate_cache.py (two copies of a tiny crate, second is a hit).
+# scripts/test_crate_cache.py (two copies of a tiny crate, second is a hit; a
+# crate whose inputs changed is not).
 python3 -B scripts/test_crate_cache.py
 ```
 
@@ -66,17 +94,19 @@ python3 -B scripts/test_crate_cache.py
 
 - The crate cache is off unless `ZRUST_CRATE_CACHE` names a directory. A timed
   clean build that left it on would leak hits across rounds.
-- Only invocations that emit `link` or `obj`, name `--out-dir` and `--crate-name`,
-  and are not `--print` are stored. `cargo check` is not.
-- Stored files have the workspace path and `CARGO_TARGET_DIR` rewritten to
-  placeholders and back. A format that embeds those paths in a way a byte
-  replace misses (compressed debug, some rlib members) can still mention the
-  old checkout; rustc then compiles on the next miss.
+- Only invocations that emit `dep-info` with `link` or `obj`, as Cargo's do, name
+  `--out-dir` and `--crate-name`, and are not `--print` are stored. `cargo check`
+  is not.
+- A path of the checkout in a compressed part of an output is not seen, and is
+  restored as it is. ZRust and rustc write none by default.
+- A file or a variable that a procedural macro reads without telling rustc is not
+  seen either, as in Cargo.
 - rustc's stdout and stderr are buffered until it exits when the crate cache is
   on, so they can be stored. Without the cache the driver still replaces itself
   with rustc.
 - Remapping does not rewrite build-script `OUT_DIR` contents. A crate whose
-  build script embeds the checkout path in generated sources will miss.
+  build script embeds the checkout path in generated sources will miss in another
+  checkout.
 - `zrust cargo prepare` / `ZRUST_CARGO_SETS` still keys the workspace path, so a
   prepared set does not move between worktrees. The crate cache is the portable
   path for `RUSTC=zrust-rustc` on Linux, where `zrust cargo` does not run.
