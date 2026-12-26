@@ -34,7 +34,7 @@ python3 scripts/difftest.py --seed 1 --count 12 --jobs 4
 
 [tasks.ci]
 description = "Build, test and smoke-check, as CI does on Linux and macOS"
-run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-rust-upstream-suite" }, { task = "test-native-atomic-encoding" }, { task = "test-bench-cargo" }, { task = "test-target-size" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
+run = [{ task = "test-zjit-coverage" }, { task = "test-backend-audit" }, { task = "test-bench-backend-audit" }, { task = "test-rust-upstream-suite" }, { task = "test-native-atomic-encoding" }, { task = "test-bench-cargo" }, { task = "test-target-size" }, { task = "test-bench-scripts" }, { task = "build" }, { task = "test" }, { task = "smoke" }]
 
 [tasks.test-zrmir]
 description = "ZRMIR unit tests (no LLVM)"
@@ -107,6 +107,15 @@ run = "python3 scripts/rust_ui_subset.py run"
 [tasks.test-native-atomic-encoding]
 description = "Test AArch64 atomic instruction and supported-set matrix without LLVM"
 run = "zig test src/atomics_native_test.zig"
+
+[tasks.test-bench-scripts]
+description = "Test the accounting of the other benchmark scripts without building anything"
+run = """
+python3 -B -m unittest discover -s scripts -p test_bench_slots.py
+python3 -B -m unittest discover -s scripts -p test_bench_tokio.py
+python3 -B -m unittest discover -s scripts -p "test_zbmk_*.py"
+python3 -B -m unittest discover -s tests/support -p test_edit_kinds.py
+"""
 
 [tasks.test-backend-audit]
 description = "Test provider audit accounting without building ZRust"

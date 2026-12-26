@@ -45,8 +45,13 @@ pub fn alreadyRemaps(args: []const []const u8) bool {
 
 /// The directory of the nearest `Cargo.lock` from `start` upwards, else `start` itself
 /// when that path exists, else null.
+///
+/// An absolute `start` keeps its spelling: rustc's arguments spell the workspace the
+/// same way, so the root of a checkout under a symbolic link (macOS `/var` and `/tmp`)
+/// has to stay unresolved to be found in them.
 pub fn rootFrom(arena: std.mem.Allocator, io: std.Io, start: []const u8) ?[]const u8 {
-    var dir: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, start, arena) catch return null;
+    const real = std.Io.Dir.cwd().realPathFileAlloc(io, start, arena) catch return null;
+    var dir: []const u8 = if (std.fs.path.isAbsolute(start)) start else real;
     const original = dir;
     while (true) {
         const lock = std.fs.path.join(arena, &.{ dir, "Cargo.lock" }) catch return original;
@@ -77,7 +82,7 @@ pub fn remapFlags(arena: std.mem.Allocator, root: []const u8) ![]const []const u
 }
 
 /// `path` with `root` replaced by `replacement` when `path` is `root` or under it.
-/// The comparison is on UTF-8 bytes; both sides should already be real paths.
+/// The comparison is on UTF-8 bytes; both sides should spell the path the same way.
 pub fn rebase(arena: std.mem.Allocator, path: []const u8, root: []const u8, replacement: []const u8) ![]const u8 {
     if (eql(u8, path, root)) return replacement;
     if (path.len > root.len and startsWith(u8, path, root) and path[root.len] == std.fs.path.sep) {

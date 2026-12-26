@@ -556,7 +556,7 @@ Limitations:
 
 ## Tests
 
-- Run-pass programs with the header `// zjit: strict` (37 of the 45, every one zjit compiles alone) are built
+- Run-pass programs with the header `// zjit: strict` (78 of the 91, every one zjit compiles alone) are built
   unoptimized with `ZRUST_BACKEND=zjit`, so zjit alone compiles them, then linked, run and compared with stock rustc.
   Among them: `panics`, `panic_in_cleanup`, `panic_in_c_abi`, `panic_abort` (unwinding), `ops` and `casts` (i128),
   `traits`, `closures` and `unsized_drops` (vtables), `line_tables` (DWARF, compared line and column), `thread_locals`. Every other
