@@ -28,7 +28,7 @@ nightly `rustc` does everything up to monomorphized MIR, and ZRust replaces the 
 
 People who work on the compiler itself, and people who want to measure it: the repository carries benchmarks against
 stock rustc on tokio, rust-analyzer and generated workspaces (see [Home](Home.md), "Measurements"). The version in
-`build.zig.zon` is `0.0.0`, and there is no release workflow ([toolchain.md](../toolchain.md)).
+`build.zig.zon` is `0.0.0`; `.github/workflows/release.yml` builds the archives of a release.
 
 ## What works today
 

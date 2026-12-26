@@ -64,9 +64,13 @@ class CargoTrials(unittest.TestCase):
             runner.create_output(self.root / "trial")
         (self.root / "shared").mkdir()
         (self.root / "shared").chmod(0o777)
-        for path in (self.root / "../other", "/etc/results", self.root / "shared/result"):
+        for path in (self.root / "../other", self.root / "shared/result"):
             with self.assertRaises(ArgumentTypeError):
                 runner.create_output(path)
+        # A directory of someone else's. Not a system one: root owns those, and the tests may run as root.
+        with patch.object(runner.os, "getuid", return_value=os.getuid() + 1), self.assertRaises(ArgumentTypeError):
+            runner.create_output(self.root / "theirs")
+        self.assertFalse((self.root / "theirs").exists())
 
     def test_unverified_forge_is_rejected(self):
         (self.root / "bin").mkdir()

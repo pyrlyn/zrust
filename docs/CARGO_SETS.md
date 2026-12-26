@@ -64,6 +64,13 @@ zrust: no prepared Cargo set: changed since the closest set: Cargo.lock, $RUSTFL
 
 Values of variables are stored and shown only as hashes and names.
 
+`prepare` reads these inputs before it starts Cargo and again when Cargo is done. Where they differ, the artifacts may
+have been built from either version, so it saves no set and says which input to look at:
+
+```text
+zrust: cannot prepare a Cargo set: Cargo.lock changed during the build, run it again
+```
+
 ## Integrity
 
 The manifest has the BLAKE3 hash of every file and ends with one of its own. Each file is hashed **after** it is put

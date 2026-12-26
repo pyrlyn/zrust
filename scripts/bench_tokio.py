@@ -405,6 +405,12 @@ def percent(value: float, base: float) -> str:
     return f"{(value - base) / base * 100:+.1f}%" if base else "n/a"
 
 
+def against(summary: list[tuple], first: str) -> tuple:
+    """What the medians are compared with: those of the variant `first`, or nothing where none of its builds
+    succeeded. Another variant in its place would be read as the one the table names."""
+    return summary[0][1:] if summary and summary[0][0] == first else (0, 0, 0, 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("variants", nargs="*", default=DEFAULT_VARIANTS, help=f"any of {', '.join(VARIANTS)}")
@@ -493,7 +499,7 @@ def main() -> int:
             statistics.median(row["final_bytes"] for row in mine),
         ))
     if summary:
-        _, base_s, base_cpu, base_peak, base_final = summary[0]
+        base_s, base_cpu, base_peak, _ = against(summary, args.variants[0])
         print("\n| variant | build, s | vs first | CPU, s | vs first | peak target, MB | vs first | final target, MB |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for name, build_s, cpu, peak, final in summary:

@@ -199,6 +199,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_jit_link_tests.step);
     b.step("test-jit-link", "Run the unit tests of the JIT mode's linker").dependOn(&run_jit_link_tests.step);
 
+    // The linker that writes launchers: its arguments, its files and the names it gives.
+    const run_jit_tests = b.addRunArtifact(b.addTest(.{ .root_module = jit.root_module }));
+    test_step.dependOn(&run_jit_tests.step);
+    b.step("test-jit", "Run the unit tests of the JIT mode's runner").dependOn(&run_jit_tests.step);
+
     // The driver's choice of the crates rustc compiles incrementally.
     const incremental_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -257,6 +262,9 @@ pub fn build(b: *std.Build) void {
     }
     addZjitRefusalTests(b, test_step, target.result.cpu.arch);
     addLtoRefusalTests(b, test_step);
+    addOptionRefusalTests(b, test_step);
+    test_step.dependOn(addExternWeakTest(b));
+    test_step.dependOn(addEmulatedTlsTest(b));
     addMultiCrateTests(b, test_step);
 
     // The shim's own unit tests, such as those of the placeholders for type names (`shim/src/deferred_names.rs`).
@@ -312,6 +320,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed module past the last --in", "\x05\x00\x00\x00", "zrust-codegen: invalid or duplicate module index 5 (of 2)"));
     test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed module sent twice", "\x00\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x00", "zrust-codegen: invalid or duplicate module index 0 (of 2)"));
     test_step.dependOn(addIndexedStreamTest(b, codegen, "refuse an indexed stream cut inside an index", "\x01\x00", "zrust-codegen: the standard input ends before module 1 of 2"));
+    test_step.dependOn(addCutStreamTest(b, codegen));
     test_step.dependOn(addUnpairedOutputTest(b, codegen));
     test_step.dependOn(addVerifyValueTest(b, codegen));
     test_step.dependOn(addUnverifiedBuildTest(b));
@@ -323,6 +332,7 @@ pub fn build(b: *std.Build) void {
     // Only there do the objects of a linked crate stay beside it, for their debug information.
     if (target.result.os.tag.isDarwin()) test_step.dependOn(addStaleObjectsTest(b));
     test_step.dependOn(addObjectCacheTest(b));
+    test_step.dependOn(addCacheReportFileTest(b));
     test_step.dependOn(addOptimizedObjectCacheTest(b));
     addLlvmOnDemandTests(b, test_step, codegen, target);
     test_step.dependOn(addZjitObjectCacheTest(b));
@@ -875,6 +885,56 @@ fn addLtoRefusalTests(b: *std.Build, step: *std.Build.Step) void {
     step.dependOn(&library.step);
 }
 
+/// Options that change the code or the data rustc asks its backend for and that ZRust does not implement. Compiling
+/// without what they ask for would give a program that lacks it and nobody told, so each is refused by its name.
+fn addOptionRefusalTests(b: *std.Build, step: *std.Build.Step) void {
+    const Refusal = struct { args: []const []const u8, expect: []const u8 };
+    for ([_]Refusal{
+        .{ .args = &.{ "-C", "target-cpu=native" }, .expect = "zrust: `-C target-cpu=native` is not supported" },
+        .{ .args = &.{ "-C", "code-model=large" }, .expect = "zrust: `-C code-model` is not supported" },
+        .{ .args = &.{ "-C", "instrument-coverage" }, .expect = "zrust: `-C instrument-coverage` is not supported" },
+        .{ .args = &.{ "-C", "profile-generate" }, .expect = "zrust: `-C profile-generate` is not supported" },
+        .{ .args = &.{ "-Z", "instrument-mcount" }, .expect = "zrust: `-Z instrument-mcount` is not supported" },
+        .{ .args = &.{ "-Z", "sanitizer=address" }, .expect = "zrust: `-Z sanitizer` is not supported" },
+    }) |case| {
+        const refused = addZrustRustc(b, describe(b, "refuse", "hello.rs", case.args), b.path("tests/run-pass/hello.rs"), case.args);
+        refused.addArg("-o");
+        _ = refused.addOutputFileArg("hello");
+        refused.expectStdErrMatch(case.expect);
+        refused.expectExitCode(1);
+        step.dependOn(&refused.step);
+    }
+}
+
+/// `#[linkage = "extern_weak"]` on a foreign static asks for the address of the symbol, or null where nothing defines
+/// it, which a plain reference to the symbol is not.
+fn addExternWeakTest(b: *std.Build) *std.Build.Step {
+    const refused = addZrustRustc(b, "refuse a foreign static with a linkage of its own", b.path("tests/shim-refusals/extern_weak.rs"), &.{ "--edition", "2024", "-o" });
+    _ = refused.addOutputFileArg("extern_weak");
+    refused.expectStdErrMatch("zrust: the foreign static `zrust_test_missing` has a `#[linkage]`, which is not supported");
+    refused.expectExitCode(1);
+    return &refused.step;
+}
+
+/// The size an emulated thread-local static has in its control variable is the size of its template, no more.
+fn addEmulatedTlsTest(b: *std.Build) *std.Build.Step {
+    const dump = addZrustRustc(b, "dump emulated_tls.rs with emulated thread-locals", b.path("tests/support/emulated_tls.rs"), &.{ "--edition", "2024", "-Ztls-model=emulated", "--out-dir" });
+    dump.setEnvironmentVariable("ZRUST_ZRMIR_ONLY", "1");
+    const modules = dump.addOutputDirectoryArg("emulated-tls-zrmir");
+    dump.expectStdErrMatch(dump_warning);
+    dump.expectExitCode(0);
+    const check = b.addSystemCommand(&.{"sh"});
+    check.setName("check the size of an emulated thread-local static");
+    check.addFileArg(b.path("tests/support/emulated-tls.sh"));
+    check.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+    check.addDirectoryArg(modules);
+    check.step.dependOn(b.getInstallStep());
+    check.has_side_effects = true;
+    check.expectStdOutMatch("{ i64 24, i64 8, ptr null, ptr ");
+    check.expectExitCode(0);
+    return &check.step;
+}
+
 fn addZrustRustc(b: *std.Build, name: []const u8, source: std.Build.LazyPath, rustc_args: []const []const u8) *std.Build.Step.Run {
     const zrust = std.Build.Step.Run.create(b, name);
     zrust.addFileArg(b.graph.path(.install_bin, "zrust"));
@@ -1174,6 +1234,29 @@ fn addObjectCacheTest(b: *std.Build) *std.Build.Step {
     const run = std.Build.Step.Run.create(b, "run hello.rs linked from cached objects");
     run.addFileArg(exe);
     run.expectStdOutEqual("hello\n");
+    return &run.step;
+}
+
+/// `ZRUST_CACHE_VERBOSE` naming a file sends the report of the caches there. What the code generator says about the
+/// object cache is part of it, for a build that streams its modules as for one that writes them out.
+fn addCacheReportFileTest(b: *std.Build) *std.Build.Step {
+    const run = b.addSystemCommand(&.{ "sh", "-c",
+        \\set -eu
+        \\work=$(mktemp -d)
+        \\trap 'rm -rf "$work"' EXIT
+        \\export ZRUST_OBJECT_CACHE="$work/cache" ZRUST_CACHE_VERBOSE="$work/report"
+        \\"$1" rustc "$2" --out-dir "$work" 2>"$work/stderr"
+        \\cat "$work/report"
+        \\if grep 'object cache:' "$work/stderr"; then echo "the report went to the standard error"; fi
+    , "sh" });
+    run.setName("write the object cache's report to the file ZRUST_CACHE_VERBOSE names");
+    run.addFileArg(b.graph.path(.install_bin, "zrust"));
+    run.addFileArg(b.path("tests/run-pass/hello.rs"));
+    run.step.dependOn(b.getInstallStep());
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.expectStdOutMatch("zrust-codegen: object cache:");
+    run.expectExitCode(0);
     return &run.step;
 }
 
@@ -2100,6 +2183,19 @@ fn addIndexedStreamTest(b: *std.Build, codegen: *std.Build.Step.Compile, name: [
     run.addArgs(&.{ "--stdin-indexed", "--in", "1.zrmir", "2.zrmir", "--out", "1.o", "2.o" });
     run.setStdIn(.{ .bytes = stdin });
     run.expectStdErrMatch(expect);
+    run.expectExitCode(1);
+    return &run.step;
+}
+
+/// A stream that ends early leaves some modules without input. Those that did arrive are still compiled and still
+/// reported: here the first, one byte that is no module, whose own error used to be lost.
+fn addCutStreamTest(b: *std.Build, codegen: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(codegen);
+    run.setName("report the modules that arrived before a stream was cut");
+    run.addArgs(&.{ "--stdin-indexed", "--in", "1.zrmir", "2.zrmir", "--out", "1.o", "2.o" });
+    run.setStdIn(.{ .bytes = "\x00\x00\x00\x00" ++ "\x01\x00\x00\x00\x00\x00\x00\x00" ++ "x" });
+    run.expectStdErrMatch("zrust-codegen: the standard input ends before module 2 of 2");
+    run.expectStdErrMatch("1.zrmir");
     run.expectExitCode(1);
     return &run.step;
 }

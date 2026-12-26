@@ -98,6 +98,9 @@ pub const Session = struct {
         var payload: std.ArrayList(u8) = .empty;
         var lines = std.mem.tokenizeScalar(u8, stdout, '\n');
         var seen = false;
+        // Two crates of the graph can have one name, as two versions of a package do. Which of them an edit concerns is
+        // then unknown, so neither is taken for it: the next run asks Cargo.
+        var ambiguous = false;
         while (lines.next()) |line| {
             if (std.mem.startsWith(u8, line, prefix)) {
                 if (seen) return error.DuplicateMir;
@@ -129,7 +132,7 @@ pub const Session = struct {
                 } else {
                     const record = try std.json.parseFromSliceLeaky(struct { parser: bool, recipe: recheck.Recipe }, arena, bytes, .{});
                     const slot = if (record.parser) &self.parser else &self.leaf;
-                    if (slot.* != null) return error.AmbiguousNativeArtifact;
+                    if (slot.* != null) ambiguous = true;
                     slot.* = record.recipe;
                 }
             } else if (line[0] == '{') {
@@ -139,6 +142,10 @@ pub const Session = struct {
             }
         }
         if (!seen or payload.items.len == 0 or !std.mem.endsWith(u8, stdout, "\n")) return error.MissingMir;
+        if (ambiguous) {
+            self.parser = null;
+            self.leaf = null;
+        }
         self.payload = payload.items;
         try messages.appendSlice(arena, self.payload);
         return messages.items;
@@ -178,6 +185,29 @@ fn runFresh(init: std.process.Init, argv: []const Bytes, ns: i96) !u8 {
 fn identifiedCompiler(env: *const std.process.Environ.Map, argv: []const Bytes) bool {
     const rustc = env.get("RUSTC") orelse return false;
     return argv.len != 0 and rustc.len != 0 and eql(u8, argv[0], rustc);
+}
+
+test "two crates of one name are taken for neither, and the run goes on" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const expected: Fingerprint = @splat(7);
+    const tag = std.fmt.bytesToHex(expected, .lower);
+    const recipe: recheck.Recipe = .{ .argv = &.{"rustc"}, .cwd = "/", .env = expected };
+    const Record = struct { parser: bool, recipe: recheck.Recipe };
+    const parser = try std.json.Stringify.valueAlloc(arena, Record{ .parser = true, .recipe = recipe }, .{});
+    const leaf = try std.json.Stringify.valueAlloc(arena, Record{ .parser = false, .recipe = recipe }, .{});
+    for ([_]usize{ 1, 2, 3 }) |parsers| {
+        var stdout: std.ArrayList(u8) = .empty;
+        for (0..parsers) |_| try stdout.print(arena, dep_prefix ++ "{s} {x}\n", .{ &tag, parser });
+        try stdout.print(arena, dep_prefix ++ "{s} {x}\n", .{ &tag, leaf });
+        try stdout.print(arena, prefix ++ "{s} 0 skip\npayload\n", .{&tag});
+        var session: Session = .{ .expected = expected, .store = undefined, .installation = undefined, .lookup_ns = 0 };
+        _ = try session.collect(arena, stdout.items);
+        try std.testing.expectEqual(parsers == 1, session.parser != null);
+        try std.testing.expectEqual(parsers == 1, session.leaf != null);
+        try std.testing.expectEqualStrings("payload\n", session.payload);
+    }
 }
 
 test "only the identified compiler may use the checked MIR cache" {

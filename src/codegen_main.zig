@@ -336,10 +336,12 @@ pub fn main(init: std.process.Init) !u8 {
     var limited: ?std.Io.Threaded = if (threads) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
     defer if (limited) |*pool| pool.deinit();
     const io = if (limited) |*pool| pool.io() else init.io;
+    var failed = false;
     if (from_stdin) {
+        // Some modules never came. What the others have to say is still reported below, as for modules read from files.
         if (try stream(init.gpa, results, io, units, workers, options, stdin_indexed)) |reason| {
             std.debug.print("zrust-codegen: {s}\n", .{reason});
-            return 1;
+            failed = true;
         }
     } else {
         var queue: Queue = .{ .units = units, .order = try largestFirst(results, io, units) };
@@ -349,8 +351,8 @@ pub fn main(init: std.process.Init) !u8 {
         try group.await(io);
     }
 
-    var failed = false;
-    if (helpers) |path| if (helpers_from) |previous| {
+    // No object of a build that has failed is linked, so its helpers are not needed either.
+    if (failed) {} else if (helpers) |path| if (helpers_from) |previous| {
         _ = addHelpersOf(io, previous) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Unavailable => {
@@ -368,7 +370,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         };
     };
-    if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
+    if (failed) {} else if (helpers) |path| if (!atomics.registry.empty() and atomics.registry.hasTarget()) {
         var diagnostic: zrmir.Diagnostic = .{};
         object_cache.unlinkOutput(io, path);
         writeAtomicHelpers(results, io, path, &diagnostic) catch |err| switch (err) {

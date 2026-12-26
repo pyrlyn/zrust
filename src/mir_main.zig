@@ -211,7 +211,11 @@ fn run(init: std.process.Init, diag: *zrmir.Diagnostic) !u8 {
         .cache = if (adapter_cache) |path| .{ .path = path, .env = init.environ_map, .shim = shim, .installation = if (session) |c| c.installation else null } else null,
     }, payload, session != null);
     if (session) |*c| {
-        const store_ns = try c.publish(init.io);
+        // The run has its MIR already. A store that cannot keep it costs the next run time and this one nothing.
+        const store_ns = c.publish(init.io) catch |err| failed: {
+            if (options.trace) std.debug.print("zrust-run-mir: the MIR is not kept: {s}\n", .{@errorName(err)});
+            break :failed 0;
+        };
         if (attempt) |*a| {
             try ready.bind(arena, init.io, diag);
             a.publish(c, messages, ready.library) catch |err| {

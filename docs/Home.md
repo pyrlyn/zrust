@@ -40,7 +40,7 @@ Markdown links.
 
 ## Plan and history
 
-- [Project plan](PLAN.md): the two tracks, what to study, phases of Track B. The README carries the same text.
+- [Project plan](PLAN.md): the two tracks, what to study, phases of Track B.
 - [Agent prompt for Track A](AGENT_PROMPT.md): the original implementation instructions and phases A0 to A8.
   [plan/README.md](../plan/README.md) records where the implementation departed from it.
 

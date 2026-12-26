@@ -82,7 +82,8 @@ zig build test-run-pass  # only the programs in tests/run-pass
 - zjit refusals, LTO refusals, multi-crate builds, incremental reuse, the object cache, loading LLVM on demand;
 - on Apple Silicon also JIT mode, `zrust cargo`, prepared sets and the native ABI checks.
 
-Tests compile with `ZRUST_VERIFY_IR=1`, which has LLVM verify every module.
+Tests compile with `ZRUST_VERIFY_IR=1`, which has LLVM verify every module it compiles. A module that comes out of the
+object cache is not compiled, so it is not verified again.
 
 The header directives of a run-pass program (`runPassPrograms` in `build.zig`): `expect-stdout`, `expect-exit`,
 `expect-panic`, `rustc-flags`, `unsupported`, `zjit: strict`. An unknown directive stops the build. The table with

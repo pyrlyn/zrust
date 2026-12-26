@@ -96,7 +96,7 @@ shim set for each other.
 | `ZRUST_INCREMENTAL` | Which crates `-C incremental` holds for: `auto` (default, those large enough to gain from it), `always`, `never`. |
 | `ZRUST_OBJECT_CACHE=<dir>` | Keep object files in `<dir>`, keyed by the module's bytes, and reuse them. Off when unset. |
 | `ZRUST_OBJECT_CACHE_MAX_MB=<n>` | Trim the object cache past `n` MiB (default 10240). |
-| `ZRUST_CACHE_VERBOSE=1` | Report how many units came from rustc's incremental cache and from the object cache. |
+| `ZRUST_CACHE_VERBOSE=1` | Report how many units came from rustc's incremental cache and from the object cache. Any other value is a file the reports are appended to instead. |
 | `ZRUST_CODEGEN_THREADS=<n>` | Threads for the code generator, instead of what rustc's jobserver has free. |
 | `ZRUST_VERIFY_IR=1` or `each` | Have LLVM verify the IR of every module, or verify after every pass too. |
 | `ZRUST_KEEP_ZRMIR=1` | Keep the ZRMIR files of a build. |

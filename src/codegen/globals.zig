@@ -78,7 +78,8 @@ fn declareEmulated(l: *const Lowering, item: *const schema.Static) codegen.Error
     module.define(control, item.linkage, item.visibility);
     llvm.LLVMSetAlignment(control, @intCast(l.source.target.pointer_width / 8));
     var values = [_]llvm.LLVMValueRef{
-        llvm.LLVMConstInt(word, item.init.memory.bytes.len, 0),
+        // The bytes are written in hexadecimal, two digits for each.
+        llvm.LLVMConstInt(word, item.init.memory.bytes.len / 2, 0),
         llvm.LLVMConstInt(word, item.init.@"align", 0),
         llvm.LLVMConstNull(pointer),
         template,

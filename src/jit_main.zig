@@ -21,6 +21,7 @@ const c = struct {
     extern "c" fn dlerror() [*:0]const u8;
     extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
     extern "c" fn fclose(f: *FILE) c_int;
+    extern "c" fn ferror(f: *FILE) c_int;
     extern "c" fn fread(buf: [*]u8, size: usize, count: usize, f: *FILE) usize;
     extern "c" fn fwrite(buf: [*]const u8, size: usize, count: usize, f: *FILE) usize;
     extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
@@ -149,6 +150,12 @@ fn programName(manifest_path: []const u8) []const u8 {
     return dir[0 .. dir.len - kept_suffix.len];
 }
 
+test "a path that opens and cannot be read is an error, not an empty file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InputOutput, readAll(arena.allocator(), "/"));
+}
+
 test "a program is named after the directory of its manifest, or after the manifest anywhere else" {
     try std.testing.expectEqualStrings("/t/debug/hello", programName("/t/debug/hello.jit/manifest"));
     try std.testing.expectEqualStrings("./manifest", programName("./manifest"));
@@ -156,7 +163,8 @@ test "a program is named after the directory of its manifest, or after the manif
     try std.testing.expectEqualStrings("a/manifest", programName("a/manifest"));
 }
 
-/// The arguments, with each `@file` replaced by the arguments the file holds, one per line as rustc writes them.
+/// The arguments, with each `@file` replaced by the arguments the file holds, one per line as rustc writes them: with a
+/// backslash in front of every space and backslash.
 fn expand(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (args) |arg| {
@@ -166,9 +174,31 @@ fn expand(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u
         }
         const text = try readAll(arena, arg[1..]);
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-        while (lines.next()) |line| try out.append(arena, line);
+        while (lines.next()) |line| try out.append(arena, try unescape(arena, line));
     }
     return out.items;
+}
+
+fn unescape(arena: std.mem.Allocator, line: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, line, '\\') == null) return line;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == '\\' and i + 1 < line.len) i += 1;
+        try out.append(arena, line[i]);
+    }
+    return out.items;
+}
+
+test "an argument of a response file is what rustc escaped" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "/t/a.o", "/t/a.o" },
+        .{ "/My\\ Projects/a.o", "/My Projects/a.o" },
+        .{ "a\\\\b", "a\\b" },
+        .{ "a\\", "a\\" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try unescape(arena.allocator(), case[0]));
 }
 
 fn readAll(arena: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -181,13 +211,16 @@ fn readAll(arena: std.mem.Allocator, path: []const u8) ![]u8 {
         if (n == 0) break;
         try out.appendSlice(arena, buffer[0..n]);
     }
+    // The end of the file and a failed read both give nothing more.
+    if (c.ferror(f) != 0) return error.InputOutput;
     return out.items;
 }
 
 fn writeAll(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     const f = c.fopen(try arena.dupeSentinel(u8, path, 0), "wb") orelse return error.AccessDenied;
-    defer _ = c.fclose(f);
-    if (c.fwrite(bytes.ptr, 1, bytes.len, f) != bytes.len) return error.NoSpaceLeft;
+    const written = c.fwrite(bytes.ptr, 1, bytes.len, f);
+    // What is still buffered is written here: a full disk may show only now.
+    if (c.fclose(f) != 0 or written != bytes.len) return error.NoSpaceLeft;
 }
 
 /// Keeps an object rustc will delete: a hard link costs no copy. Where one cannot be made, a copy.
