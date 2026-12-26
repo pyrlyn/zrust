@@ -6,6 +6,8 @@ const incremental = @import("incremental.zig");
 
 const cargo = @import("cargo.zig");
 const cli = @import("rustc_args.zig");
+const crate_cache = @import("crate_cache.zig");
+const workspace_path = @import("workspace_path.zig");
 
 const usage =
     \\usage: zrust rustc <rustc arguments>
@@ -33,6 +35,12 @@ const usage =
     \\  ZRUST_CARGO_SETS=<dir>     where `cargo prepare` keeps its sets and `cargo build` looks for one
     \\  ZRUST_INCREMENTAL    which crates `-C incremental` holds for: auto (the default: those large enough to gain
     \\                       from it), always (all, as the command line says) or never
+    \\  ZRUST_RELOCATE_WORKSPACE  remap the workspace root to `.` so another checkout hits the caches (on when a
+    \\                       cache is set; `1` forces it, `0`/`off` leaves real paths)
+    \\  ZRUST_CRATE_CACHE=<dir>  keep rustc outputs keyed by remapped sources and flags, and restore them in another
+    \\                       checkout. Unset leaves the cache off
+    \\  ZRUST_FRONTEND_JOBS=<n>  `--jobs-frontend` for every rustc the driver starts (unset: Apple Silicon cargo only)
+    \\  ZRUST_OBJECT_CACHE=<dir>  keep object files keyed by ZRMIR (docs/ZRMIR.md)
     \\
 ;
 
@@ -311,30 +319,122 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
         return 2;
     };
     const chosen = try chooseIncremental(init.io, arena, args, mode, &environ);
+    const remapped = try withWorkspaceRemap(arena, init.io, chosen, &environ);
     const argv = try std.mem.concat(arena, []const u8, &.{
         rustc,
         &.{try std.fmt.allocPrint(arena, "-Zcodegen-backend={s}", .{shim})},
-        try executable_exports.withRule(arena, chosen, host.os.tag.isDarwin()),
-        try cargo.frontendArgs(arena, init.io, chosen, &environ, environ.get(incremental.size_file_env)),
+        try executable_exports.withRule(arena, remapped.args, host.os.tag.isDarwin()),
+        try cargo.frontendArgs(arena, init.io, remapped.args, &environ, environ.get(incremental.size_file_env)),
     });
     const shown = try std.mem.join(arena, " ", rustc);
 
-    if (options.replace and std.process.can_replace) {
+    if (try answerFromCrateCache(init, remapped, &environ)) |code| return code;
+
+    const cache_dir = environ.get(crate_cache.dir_env);
+    const capture = crate_cache.enabled(cache_dir) and crate_cache.Invocation.read(remapped.args).cacheable();
+    if (options.replace and std.process.can_replace and !capture) {
         const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &environ });
         std.debug.print("zrust: cannot run `{s}`: {s}\n", .{ shown, @errorName(err) });
         return 2;
     }
-    var child = std.process.spawn(init.io, .{ .argv = argv, .environ_map = &environ }) catch |err| {
+    if (!capture) {
+        var child = std.process.spawn(init.io, .{ .argv = argv, .environ_map = &environ }) catch |err| {
+            std.debug.print("zrust: cannot run `{s}`: {s}\n", .{ shown, @errorName(err) });
+            return 2;
+        };
+        return switch (try child.wait(init.io)) {
+            .exited => |code| code,
+            else => |term| {
+                std.debug.print("zrust: rustc was terminated: {f}\n", .{term});
+                return 1;
+            },
+        };
+    }
+    const result = std.process.run(arena, init.io, .{
+        .argv = argv,
+        .environ_map = &environ,
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024 * 1024),
+    }) catch |err| {
         std.debug.print("zrust: cannot run `{s}`: {s}\n", .{ shown, @errorName(err) });
         return 2;
     };
-    return switch (try child.wait(init.io)) {
-        .exited => |code| code,
+    try writeStdio(init.io, result.stdout, result.stderr);
+    const code: u8 = switch (result.term) {
+        .exited => |status| status,
         else => |term| {
             std.debug.print("zrust: rustc was terminated: {f}\n", .{term});
             return 1;
         },
     };
+    if (code == 0) storeCrate(arena, init.io, remapped, &environ, result.stderr, result.stdout);
+    return code;
+}
+
+const Remap = struct { args: []const []const u8, root: ?[]const u8 };
+
+fn withWorkspaceRemap(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    env: *const std.process.Environ.Map,
+) !Remap {
+    const cache_on = crate_cache.enabled(env.get(crate_cache.dir_env)) or
+        crate_cache.enabled(env.get("ZRUST_OBJECT_CACHE"));
+    if (!workspace_path.relocateEnabled(env.get(workspace_path.relocate_env), cache_on) or workspace_path.alreadyRemaps(args)) {
+        return .{ .args = args, .root = workspace_path.findRoot(arena, io, args, env) };
+    }
+    const root = workspace_path.findRoot(arena, io, args, env) orelse return .{ .args = args, .root = null };
+    const flags = try workspace_path.remapFlags(arena, root);
+    return .{ .args = try std.mem.concat(arena, []const u8, &.{ args, flags }), .root = root };
+}
+
+fn writeStdio(io: std.Io, stdout_bytes: []const u8, stderr_bytes: []const u8) !void {
+    if (stdout_bytes.len != 0) {
+        var buf: [1024]u8 = undefined;
+        var out: std.Io.File.Writer = .init(.stdout(), io, &buf);
+        try out.interface.writeAll(stdout_bytes);
+        try out.interface.flush();
+    }
+    if (stderr_bytes.len != 0) {
+        var buf: [1024]u8 = undefined;
+        var err: std.Io.File.Writer = .init(.stderr(), io, &buf);
+        try err.interface.writeAll(stderr_bytes);
+        try err.interface.flush();
+    }
+}
+
+fn answerFromCrateCache(init: std.process.Init, remapped: Remap, env: *const std.process.Environ.Map) !?u8 {
+    const arena = init.arena.allocator();
+    const dir = env.get(crate_cache.dir_env);
+    if (!crate_cache.enabled(dir)) return null;
+    const inv = crate_cache.Invocation.read(remapped.args);
+    if (!inv.cacheable()) return null;
+    const root = remapped.root orelse return null;
+    const digest = crate_cache.key(arena, init.io, remapped.args, env, root) catch return null;
+    const hit = crate_cache.fetch(arena, init.io, dir.?, digest, inv, root, env.get("CARGO_TARGET_DIR")) orelse return null;
+    try writeStdio(init.io, hit.stdout, hit.stderr);
+    if (env.get("ZRUST_CACHE_VERBOSE")) |verbose| {
+        if (verbose.len != 0 and !std.mem.eql(u8, verbose, "0")) {
+            std.debug.print("zrust: crate cache: hit {s}\n", .{inv.crate_name orelse "?"});
+        }
+    }
+    return 0;
+}
+
+fn storeCrate(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    remapped: Remap,
+    env: *const std.process.Environ.Map,
+    stderr: []const u8,
+    stdout: []const u8,
+) void {
+    const dir = env.get(crate_cache.dir_env) orelse return;
+    const inv = crate_cache.Invocation.read(remapped.args);
+    const root = remapped.root orelse return;
+    const digest = crate_cache.key(arena, io, remapped.args, env, root) catch return;
+    crate_cache.store(arena, io, dir, digest, inv, root, env.get("CARGO_TARGET_DIR"), stderr, stdout);
 }
 
 /// The arguments rustc gets: `rustc_args`, without `-C incremental` if the crate is not to be compiled incrementally

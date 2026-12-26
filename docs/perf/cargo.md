@@ -10,6 +10,8 @@ tags:
 No overall advantage established. The two backends have no common prebuilt frontend here.
 Compare each with its own LLVM control. Cross-table observations are diagnostic only.
 
+A later same-host run on Linux x86-64 against Forge v0.2.4 is [T73](t73/results.md).
+
 ## Reproduce
 
 The [release list](https://github.com/0xtlt/forge/releases) identified

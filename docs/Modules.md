@@ -23,6 +23,8 @@ which behaves as `zrust rustc` when started under that name).
 | `src/executable_exports.zig` | The rule that links an executable without exported symbols on Apple targets. |
 | `src/cargo.zig` | `zrust cargo`: environment and arguments for Cargo, Apple Silicon only. |
 | `src/cargo_set.zig` | Prepared sets of compiled Cargo units ([CARGO_SETS](CARGO_SETS.md)). |
+| `src/workspace_path.zig` | Remap the Cargo workspace root so another checkout hashes the same ([WORKSPACE_CACHE](WORKSPACE_CACHE.md)). |
+| `src/crate_cache.zig` | Content-addressed rustc outputs for a second checkout ([WORKSPACE_CACHE](WORKSPACE_CACHE.md)). |
 
 Depends on: the Zig standard library and the build options `build.zig` passes in (version, pinned toolchain, path
 of its rustc). It does not link LLVM or zjit.
