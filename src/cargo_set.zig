@@ -66,7 +66,8 @@ const neutral_env = std.StaticStringMap(void).initComptime(.{
     .{"CARGO_LOG"},           .{"CARGO_MAKEFLAGS"},           .{"CARGO"},                  .{"RUST_LOG"},
     .{"RUST_BACKTRACE"},      .{"RUST_TEST_THREADS"},         .{"RUST_RECURSION_COUNT"},   .{store_env},
     .{"ZRUST_BACKEND_AUDIT"}, .{"ZRUST_CACHE_VERBOSE"},       .{"ZRUST_FRONTEND_JOBS"},    .{"ZRUST_CODEGEN_THREADS"},
-    .{"ZRUST_OBJECT_CACHE"},  .{"ZRUST_OBJECT_CACHE_MAX_MB"},
+    .{"ZRUST_OBJECT_CACHE"},  .{"ZRUST_OBJECT_CACHE_MAX_MB"}, .{"ZRUST_CRATE_CACHE"},
+    .{"ZRUST_RELOCATE_WORKSPACE"},
 });
 
 /// Build scripts find their tools in `PATH` and need not say so, hence it counts. So does everything Cargo, rustc,
@@ -681,7 +682,9 @@ test "the environment of compilers counts and the place and the noise of a build
     for ([_][]const u8{ "RUSTFLAGS", "CARGO_PROFILE_DEV_DEBUG", "CC_aarch64_apple_darwin", "PATH", "SDKROOT", "ZRUST_INCREMENTAL" }) |name| {
         try testing.expect(counts(name));
     }
-    for ([_][]const u8{ "CARGO_TARGET_DIR", "CARGO_TERM_COLOR", "ZRUST_BACKEND_AUDIT", "HOME", "LIVE", store_env }) |name| {
+    for ([_][]const u8{ "CARGO_TARGET_DIR", "CARGO_TERM_COLOR", "ZRUST_BACKEND_AUDIT", "HOME", "LIVE", store_env,
+        "ZRUST_CRATE_CACHE", "ZRUST_RELOCATE_WORKSPACE" }) |name|
+    {
         try testing.expect(!counts(name));
     }
 }

@@ -1,0 +1,100 @@
+{
+  "revision": "c26b8815f37a99e7dbedfd442f1368c1c2c67e0a",
+  "host": "Linux x86_64",
+  "linker": "GNU ld (GNU Binutils for Ubuntu) 2.42",
+  "versions": {
+    "nightly-2026-11-24": [
+      "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+      "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)\nrelease: 1.102.0-nightly\ncommit-hash: ae8f06eb41b8c4a534d0f280f1b9d287f45ead73\ncommit-date: 2026-11-21\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 24.4.0 (noble) [64-bit]"
+    ],
+    "1.101.0": [
+      "rustc 1.101.0 (4fe83d837 2026-12-22)\nbinary: rustc\ncommit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8",
+      "cargo 1.101.0 (6b5fa4792 2026-12-16)\nrelease: 1.101.0\ncommit-hash: 6b5fa4792519f6f5da5af5cc67d7f00ae8170532\ncommit-date: 2026-12-16\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 24.4.0 (noble) [64-bit]"
+    ]
+  },
+  "tools": {
+    "0/bin/zrust-codegen": [
+      18630744,
+      "d28787cf5d432e5d29a60ea36c24769edaa100e52d1f9398e92dccdfe4d84ee0"
+    ],
+    "0/bin/zrust": [
+      4348344,
+      "dcf55166ea0dbabc5441cf4aee207cd69b02f0a556d75660b2f0dc69dfd7c248"
+    ],
+    "0/bin/zrust-jit-ld": [
+      3921520,
+      "8ebc442866692a92df65f743c28ecb46196c78f9beeaa0059821fe521d05376a"
+    ],
+    "0/bin/zrust-jit": [
+      3921520,
+      "8ebc442866692a92df65f743c28ecb46196c78f9beeaa0059821fe521d05376a"
+    ],
+    "0/bin/zrust-rustc": [
+      4348344,
+      "dcf55166ea0dbabc5441cf4aee207cd69b02f0a556d75660b2f0dc69dfd7c248"
+    ],
+    "0/lib/libzrust_codegen_llvm.so": [
+      8422512,
+      "a879dc53413d37b394d334f96cf6f04955bce9cc16d839ca4d3d0d14766546ac"
+    ],
+    "0/lib/libzrust_shim.so": [
+      2541464,
+      "4782c75f5e5f583cc24a80986d87fa07055472ed15a89f2e38dfc5fb6e25ace1"
+    ],
+    "1/bin/forge": [
+      60524704,
+      "f982c54762543413cf9784b7291b111abfc2ea1e39a75e544b3251046317f450"
+    ],
+    "1/backend/librustc_codegen_forge.so": [
+      28624040,
+      "8d08c4d2145bab071b6fc72d8cb377b1aa87792a4f81ae3c1101e8981c6f39d1"
+    ]
+  },
+  "command": {
+    "runs": 5,
+    "cases": [
+      "cli",
+      "workspace"
+    ],
+    "profiles": [
+      "debug",
+      "release"
+    ],
+    "tools": [
+      "nightly",
+      "zrust",
+      "forge",
+      "stable"
+    ],
+    "cross": false,
+    "same_sources": false,
+    "trace": false,
+    "check": true,
+    "peak": false,
+    "min_free_gib": null,
+    "edits": 20,
+    "jobs": 2
+  },
+  "frontends": {
+    "nightly": "nightly-2026-11-24",
+    "zrust": "nightly-2026-11-24",
+    "forge": "1.101.0",
+    "stable": "1.101.0"
+  },
+  "direct_ranking": false,
+  "forge": {
+    "name": "forge",
+    "version": "v0.2.4",
+    "channel": "stable",
+    "git_sha": "8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9",
+    "rustc_toolchain": "1.101.0",
+    "rustc_toolchains": [
+      "1.101.0",
+      "1.100.1",
+      "1.99.1",
+      "nightly-2026-11-13"
+    ],
+    "target": "x86_64-unknown-linux-gnu",
+    "built_at": "2026-12-25T16:02:28Z"
+  }
+}

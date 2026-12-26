@@ -38,8 +38,22 @@ class CargoTrials(unittest.TestCase):
             _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False, cross=False), self.root)
         self.assertEqual(env["RUSTUP_TOOLCHAIN"], "channel-host")
         self.assertEqual(env["CARGO_TARGET_DIR"], str(self.root / "storage/target"))
-        for key in ("RUSTC_WRAPPER", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_BUILD_DIR", "FORGE_STORE"):
+        for key in ("RUSTC_WRAPPER", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_BUILD_DIR", "FORGE_STORE",
+                    "ZRUST_CRATE_CACHE", "ZRUST_OBJECT_CACHE"):
             self.assertNotIn(key, env)
+
+    def test_cross_sets_the_crate_and_object_caches(self):
+        with patch.object(runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            args = SimpleNamespace(sdk=None, trace=False, cross=True, base=None)
+            _, env = runner.setup("zrust", args, self.root)
+        self.assertEqual(env["ZRUST_OBJECT_CACHE"], str(self.root / "storage/objects"))
+        self.assertEqual(env["ZRUST_CRATE_CACHE"], str(self.root / "storage/crates"))
+        other = self.root / "other"
+        other.mkdir()
+        with patch.object(runner.bench_tokio, "toolchain_rustc", return_value="/rust/channel-host/bin/rustc"):
+            _, env = runner.setup("zrust", SimpleNamespace(sdk=None, trace=False, cross=False, base=None), other)
+        self.assertNotIn("ZRUST_CRATE_CACHE", env)
+        self.assertNotIn("ZRUST_OBJECT_CACHE", env)
 
     def test_replayed_stderr_is_not_new_work(self):
         log = self.root / "log"
@@ -73,6 +87,16 @@ class CargoTrials(unittest.TestCase):
         (self.root / "bin/forge").write_text("unknown")
         with self.assertRaises(ValueError):
             runner.verify_forge(self.root.resolve())
+
+    def test_forge_backend_matches_the_host(self):
+        suffix = ".dylib" if os.sys.platform == "darwin" else ".so"
+        path = runner.forge_backend(self.root)
+        self.assertEqual(path.name, "librustc_codegen_forge" + suffix)
+        self.assertEqual(path.parent.name, "backend")
+
+    def test_forge_release_pin(self):
+        self.assertEqual(runner.FORGE_RELEASE, ("8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9", "v0.2.4"))
+        self.assertEqual(runner.STABLE, "1.101.0")
 
     def test_timed_runs_do_not_walk_the_target(self):
         with patch.object(runner, "disk", wraps=runner.disk) as walk:
