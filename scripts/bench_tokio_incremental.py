@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Incremental-rebuild benchmark of tokio's test targets: stock rustc against ZRust.
 
-Every variant starts from an empty target directory and runs the same Cargo command four times:
+Every variant starts from an empty target directory and runs the same Cargo command four times, five with the object cache:
 
     cargo test -p tokio --features full --lib --tests --no-run
 

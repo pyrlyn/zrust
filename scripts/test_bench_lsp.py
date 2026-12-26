@@ -94,6 +94,13 @@ class EditorBenchmark(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             account(self.root, "jit", "noop")
 
+    def test_stock_modes_do_not_require_a_zrust_audit(self):
+        self.log.unlink()
+        for mode in ("nightly", "forge", "stable"):
+            with self.subTest(mode=mode):
+                result = account(self.root, mode, "cold")
+                self.assertEqual((result["rustc"], result["native"], result["llvm_compile"]), (0, 0, 0))
+
     def test_a_change_that_compiled_nothing_is_not_a_measurement(self):
         # Cargo found the old outputs fresh, or only metadata probes ran: no live audit backs the row.
         self.log.unlink()

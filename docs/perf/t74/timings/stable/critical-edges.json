@@ -1,0 +1,377 @@
+[
+  {
+    "producer": {
+      "i": 136,
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "mode": "todo",
+      "target": " build-script"
+    },
+    "dependent": {
+      "i": 135,
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "mode": "run-custom-build",
+      "target": " build-script (run)"
+    },
+    "release": "full",
+    "milestone_source": "unit_end",
+    "producer_start_s": 0.2,
+    "producer_finish_s": 0.33,
+    "producer_milestone_s": 0.33,
+    "dependent_start_s": 0.32,
+    "scheduler_slack_s": null,
+    "release_overlap_s": 0.01,
+    "execution_overlap_s": 0.01
+  },
+  {
+    "producer": {
+      "i": 135,
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "mode": "run-custom-build",
+      "target": " build-script (run)"
+    },
+    "dependent": {
+      "i": 134,
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "full",
+    "milestone_source": "unit_end",
+    "producer_start_s": 0.32,
+    "producer_finish_s": 0.96,
+    "producer_milestone_s": 0.96,
+    "dependent_start_s": 0.96,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0
+  },
+  {
+    "producer": {
+      "i": 134,
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 148,
+      "name": "quote",
+      "version": "1.0.45",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 0.96,
+    "producer_finish_s": 1.19,
+    "producer_milestone_s": 1.1,
+    "dependent_start_s": 1.14,
+    "scheduler_slack_s": 0.04,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0.05
+  },
+  {
+    "producer": {
+      "i": 148,
+      "name": "quote",
+      "version": "1.0.45",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 202,
+      "name": "syn",
+      "version": "2.0.117",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 1.14,
+    "producer_finish_s": 1.23,
+    "producer_milestone_s": 1.21,
+    "dependent_start_s": 1.22,
+    "scheduler_slack_s": 0.01,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0.01
+  },
+  {
+    "producer": {
+      "i": 202,
+      "name": "syn",
+      "version": "2.0.117",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 30,
+      "name": "derive-where",
+      "version": "1.6.1",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "full",
+    "milestone_source": "unit_end",
+    "producer_start_s": 1.22,
+    "producer_finish_s": 3.08,
+    "producer_milestone_s": 3.08,
+    "dependent_start_s": 11.46,
+    "scheduler_slack_s": 8.38,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0
+  },
+  {
+    "producer": {
+      "i": 30,
+      "name": "derive-where",
+      "version": "1.6.1",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 160,
+      "name": "ra-ap-rustc_type_ir",
+      "version": "0.166.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "full",
+    "milestone_source": "unit_end",
+    "producer_start_s": 11.46,
+    "producer_finish_s": 12.0,
+    "producer_milestone_s": 12.0,
+    "dependent_start_s": 12.0,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0
+  },
+  {
+    "producer": {
+      "i": 160,
+      "name": "ra-ap-rustc_type_ir",
+      "version": "0.166.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 54,
+      "name": "hir-def",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 12.0,
+    "producer_finish_s": 13.76,
+    "producer_milestone_s": 13.67,
+    "dependent_start_s": 13.76,
+    "scheduler_slack_s": 0.09,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0
+  },
+  {
+    "producer": {
+      "i": 54,
+      "name": "hir-def",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 57,
+      "name": "hir-ty",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 13.76,
+    "producer_finish_s": 25.0,
+    "producer_milestone_s": 18.65,
+    "dependent_start_s": 18.85,
+    "scheduler_slack_s": 0.2,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 6.15
+  },
+  {
+    "producer": {
+      "i": 57,
+      "name": "hir-ty",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 56,
+      "name": "hir-ide",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 18.85,
+    "producer_finish_s": 33.8,
+    "producer_milestone_s": 27.68,
+    "dependent_start_s": 27.69,
+    "scheduler_slack_s": 0.01,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 1.65
+  },
+  {
+    "producer": {
+      "i": 56,
+      "name": "hir-ide",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 53,
+      "name": "hir",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 27.69,
+    "producer_finish_s": 29.34,
+    "producer_milestone_s": 28.36,
+    "dependent_start_s": 28.36,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0.98
+  },
+  {
+    "producer": {
+      "i": 53,
+      "name": "hir",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 72,
+      "name": "ide-db",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 28.36,
+    "producer_finish_s": 31.869999999999997,
+    "producer_milestone_s": 30.4,
+    "dependent_start_s": 30.4,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 1.47
+  },
+  {
+    "producer": {
+      "i": 72,
+      "name": "ide-db",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 70,
+      "name": "ide-assists",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 30.4,
+    "producer_finish_s": 34.18,
+    "producer_milestone_s": 31.97,
+    "dependent_start_s": 33.81,
+    "scheduler_slack_s": 1.84,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0.37
+  },
+  {
+    "producer": {
+      "i": 70,
+      "name": "ide-assists",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 69,
+      "name": "ide",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 33.81,
+    "producer_finish_s": 38.06,
+    "producer_milestone_s": 36.38,
+    "dependent_start_s": 36.38,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 1.68
+  },
+  {
+    "producer": {
+      "i": 69,
+      "name": "ide",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 167,
+      "name": "rust-analyzer",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "release": "rmeta",
+    "milestone_source": "cargo_frontend_end",
+    "producer_start_s": 36.38,
+    "producer_finish_s": 39.21,
+    "producer_milestone_s": 38.23,
+    "dependent_start_s": 38.23,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0.98
+  },
+  {
+    "producer": {
+      "i": 167,
+      "name": "rust-analyzer",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": ""
+    },
+    "dependent": {
+      "i": 168,
+      "name": "rust-analyzer",
+      "version": "0.0.0",
+      "mode": "todo",
+      "target": " rust-analyzer \"bin\""
+    },
+    "release": "full",
+    "milestone_source": "unit_end",
+    "producer_start_s": 38.23,
+    "producer_finish_s": 43.879999999999995,
+    "producer_milestone_s": 43.88,
+    "dependent_start_s": 43.88,
+    "scheduler_slack_s": 0.0,
+    "release_overlap_s": 0,
+    "execution_overlap_s": 0
+  }
+]

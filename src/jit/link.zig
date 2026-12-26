@@ -926,32 +926,8 @@ pub const Linker = struct {
                 }
             }
             if (!has_debug) continue;
-            // The defined symbols, each as long as the distance to the next in its section.
-            var symbols: std.ArrayList(debug.Symbol) = .empty;
-            for (loaded.object.symbols, 0..) |symbol, i| {
-                if (symbol.n_type.bits.is_stab != 0 or symbol.n_type.bits.type != .sect) continue;
-                const s = symbol.n_sect - 1;
-                if (loaded.addresses[s] == 0) continue;
-                const name = loaded.object.symbolName(symbol);
-                if (name.len == 0 or std.mem.startsWith(u8, name, "ltmp") or std.mem.startsWith(u8, name, "l_") or std.mem.startsWith(u8, name, "L")) continue;
-                const section = loaded.object.sections[s];
-                try symbols.append(arena, .{
-                    .name = name,
-                    .address = localAddress(loaded, @intCast(i)),
-                    .size = loaded.addresses[s] + section.size, // the end of the section, cut below
-                    .code = section.flags & (macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS) != 0,
-                });
-            }
-            std.sort.pdq(debug.Symbol, symbols.items, {}, struct {
-                fn lessThan(_: void, a: debug.Symbol, b: debug.Symbol) bool {
-                    return a.address < b.address;
-                }
-            }.lessThan);
-            for (symbols.items, 0..) |*symbol, i| {
-                const end = if (i + 1 < symbols.items.len) @min(symbol.size, symbols.items[i + 1].address) else symbol.size;
-                symbol.size = end -| symbol.address;
-            }
-            const bytes = debug.write(arena, loaded.object.name, sections.items, symbols.items) catch return error.OutOfMemory;
+            const symbols = try debugSymbols(arena, loaded);
+            const bytes = debug.write(arena, loaded.object.name, sections.items, symbols) catch return error.OutOfMemory;
             debug.register(arena, bytes) catch return error.OutOfMemory;
         }
     }
@@ -1454,6 +1430,35 @@ fn groupOf(section: *align(1) const macho.section_64) Group {
     return .rodata;
 }
 
+/// The symbols an object defines in the image, each as long as the distance to the next in its section.
+fn debugSymbols(arena: std.mem.Allocator, loaded: Loaded) Error![]debug.Symbol {
+    var symbols: std.ArrayList(debug.Symbol) = .empty;
+    for (loaded.object.symbols, 0..) |symbol, i| {
+        if (symbol.n_type.bits.is_stab != 0 or symbol.n_type.bits.type != .sect) continue;
+        if (localAddress(loaded, @intCast(i)) == 0) continue;
+        const s = symbol.n_sect - 1;
+        const name = loaded.object.symbolName(symbol);
+        if (name.len == 0 or std.mem.startsWith(u8, name, "ltmp") or std.mem.startsWith(u8, name, "l_") or std.mem.startsWith(u8, name, "L")) continue;
+        const section = loaded.object.sections[s];
+        try symbols.append(arena, .{
+            .name = name,
+            .address = localAddress(loaded, @intCast(i)),
+            .size = loaded.addresses[s] + section.size, // the end of the section, cut below
+            .code = section.flags & (macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS) != 0,
+        });
+    }
+    std.sort.pdq(debug.Symbol, symbols.items, {}, struct {
+        fn lessThan(_: void, a: debug.Symbol, b: debug.Symbol) bool {
+            return a.address < b.address;
+        }
+    }.lessThan);
+    for (symbols.items, 0..) |*symbol, i| {
+        const end = if (i + 1 < symbols.items.len) @min(symbol.size, symbols.items[i + 1].address) else symbol.size;
+        symbol.size = end -| symbol.address;
+    }
+    return symbols.items;
+}
+
 /// The run address of a symbol defined in `loaded` (0 for one in a section that is not loaded).
 fn localAddress(loaded: Loaded, index: u32) u64 {
     const symbol = loaded.object.symbols[index];
@@ -1806,6 +1811,8 @@ test "malformed relocations and local symbols return LinkFailed or 0 instead of 
     };
     try t.expectEqual(@as(u64, 0), localAddress(loaded_local, 0));
     try t.expectEqual(@as(u64, 0), localAddress(loaded_local, 1));
+    // Nor may the list for debuggers, which has no entry for either.
+    try t.expectEqual(@as(usize, 0), (try debugSymbols(arena, loaded_local)).len);
 
     // 2. gotEntry must return LinkFailed on out-of-range r_symbolnum instead of panicking.
     const bad_got_reloc: Reloc = .{
