@@ -334,6 +334,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(addObjectCacheTest(b));
     test_step.dependOn(addCacheReportFileTest(b));
     test_step.dependOn(addOptimizedObjectCacheTest(b));
+    test_step.dependOn(addCrateCacheWorktreeTest(b));
     addLlvmOnDemandTests(b, test_step, codegen, target);
     test_step.dependOn(addZjitObjectCacheTest(b));
     // JIT mode is Apple Silicon only so far (docs/ZJIT.md).
@@ -1256,6 +1257,20 @@ fn addCacheReportFileTest(b: *std.Build) *std.Build.Step {
     run.setCwd(b.path("."));
     run.has_side_effects = true;
     run.expectStdOutMatch("zrust-codegen: object cache:");
+    run.expectExitCode(0);
+    return &run.step;
+}
+
+/// Two copies of a tiny crate share `ZRUST_CRATE_CACHE`; the second rustc restores the outputs
+/// and does not run rustc (`docs/WORKSPACE_CACHE.md`).
+fn addCrateCacheWorktreeTest(b: *std.Build) *std.Build.Step {
+    const run = b.addSystemCommand(&.{"python3"});
+    run.setName("two checkouts hit ZRUST_CRATE_CACHE");
+    run.addArgs(&.{"-B"});
+    run.addFileArg(b.path("scripts/test_crate_cache.py"));
+    run.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+    run.step.dependOn(b.getInstallStep());
+    run.has_side_effects = true;
     run.expectExitCode(0);
     return &run.step;
 }

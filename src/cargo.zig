@@ -189,14 +189,32 @@ pub fn targetArgs(arena: std.mem.Allocator, args: []const []const u8, bin: []con
     return std.mem.concat(arena, []const u8, &.{ args, &.{"-Cprefer-dynamic"}, link });
 }
 
+fn alreadySetsFrontendJobs(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) {
+        if (std.mem.startsWith(u8, args[i], "--jobs-frontend")) return true;
+        const option = cli.optionAt(args, i) orelse {
+            i += 1;
+            continue;
+        };
+        if (option.name == .unstable and cli.namedValue(option.value, "threads") != null) return true;
+        i += option.args;
+    }
+    return false;
+}
+
 /// The threads of rustc's own frontend, for `args` as rustc will get them. Passed here and not in Cargo's flags: their
 /// number is no input of what a unit compiles to. `recorded` is the crate's size file (`incremental.zig`), if it has one.
+/// `ZRUST_FRONTEND_JOBS` applies on every host; without it, only `zrust cargo` native dev units get a default.
 pub fn frontendArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, env: *const std.process.Environ.Map, recorded: ?[]const u8) ![]const []const u8 {
-    const unit = nativeDevUnit(args, env) orelse return &.{};
     // rustc refuses the number given twice, and `trybuild` passes `-Zthreads=1` with every test it compiles.
-    if (unit.threads) return &.{};
+    if (alreadySetsFrontendJobs(args)) return &.{};
     const chosen = env.get(frontend_jobs_env) orelse "";
-    const jobs = if (chosen.len > 0) chosen else if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
+    if (chosen.len > 0) {
+        return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{chosen}) });
+    }
+    const unit = nativeDevUnit(args, env) orelse return &.{};
+    const jobs = if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
     return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{jobs}) });
 }
 
@@ -243,6 +261,20 @@ test "only native dev units get frontend threads, and fewer once they were compi
         const given = try std.mem.concat(arena, []const u8, &.{ &args, own });
         try std.testing.expectEqual(0, (try frontendArgs(arena, io, given, &env, size)).len);
     }
+}
+
+test "ZRUST_FRONTEND_JOBS applies outside native Apple Silicon cargo" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    const args = [_][]const u8{ "--crate-name", "app" };
+    try std.testing.expectEqual(0, (try frontendArgs(arena, io, &args, &env, null)).len);
+    try env.put(frontend_jobs_env, "4");
+    try std.testing.expectEqualStrings("--jobs-frontend=4", (try frontendArgs(arena, io, &args, &env, null))[1]);
+    const own = try std.mem.concat(arena, []const u8, &.{ &args, &.{"-Zthreads=1"} });
+    try std.testing.expectEqual(0, (try frontendArgs(arena, io, own, &env, null)).len);
 }
 
 test "Cargo arguments stop at the program boundary" {

@@ -21,6 +21,10 @@ zrust cargo build --locked -p app --bin app            # later, in a clean check
 Without `ZRUST_CARGO_SETS` nothing changes. The store is a directory you own and trust. There is no server and no
 network access. Delete a set, or the store, to free its space.
 
+Sets still key the real workspace path, so they do not move between worktrees. For `RUSTC=zrust-rustc` on every
+host, including Linux, [WORKSPACE_CACHE](WORKSPACE_CACHE.md) remaps that path and can skip rustc from
+`ZRUST_CRATE_CACHE`.
+
 ## What is in a set
 
 Cargo's directory of each unit (`<profile>/build/<package>/<hash>`): the library and its metadata, dep-info,

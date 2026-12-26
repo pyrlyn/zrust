@@ -33,6 +33,7 @@ Markdown links.
 - [Release workflow and binary installation](release.md)
 - [Run checked MIR and promote a hot leaf](MIR_RUN.md)
 - [Prepared Cargo sets](CARGO_SETS.md): `zrust cargo prepare`.
+- [Workspace path remapping and the crate cache](WORKSPACE_CACHE.md): a second checkout of the same sources.
 - [A smaller target directory](SMALL_TARGET.md): Cargo and rustc settings and what each saves.
 - [Differential tests on generated programs](DIFFTEST.md): `mise run difftest`.
 - [Pinned upstream Rust compiler tests](UPSTREAM_TESTS.md): rustc's own tests run through ZRust.
@@ -111,3 +112,4 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T55: what makes a cold start grow with the project](perf/t55/analysis.md)
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
 - [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)
+- [T73. Forge v0.2.4 on Linux x86-64 versus ZRust](perf/t73/results.md)
