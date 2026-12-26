@@ -32,6 +32,11 @@ FORGE_LINUX_X64 = {
     "bin/forge": "f982c54762543413cf9784b7291b111abfc2ea1e39a75e544b3251046317f450",
     "backend/librustc_codegen_forge.so": "8d08c4d2145bab071b6fc72d8cb377b1aa87792a4f81ae3c1101e8981c6f39d1",
 }
+# Independent SHA-256 of the macOS arm64 v0.2.4 archive members we invoke.
+FORGE_MACOS_ARM64 = {
+    "bin/forge": "6fc149f63db4baaa6396954d47472b768d2a2e77a5ee816458df3898a68f9b51",
+    "backend/librustc_codegen_forge.dylib": "1952a53cef8b6be77f7d028bbef2affae9cf93bfffb502231a4ca5668c467fde",
+}
 # Historical T37 pin, kept so an old macOS v0.2.0 tree is still rejected by hash.
 FORGE_MACOS_ARM64_V020 = {
     "bin/forge": "c86887921f09b6483533945a908d5934efc00e293037da102b6cc72492177906",
@@ -313,8 +318,8 @@ def create_output(name):
 
 def verify_forge(root):
     """Refuse a Forge tree that is not the pinned v0.2.4 release this harness measures."""
-    files = FORGE_LINUX_X64 if sys.platform.startswith("linux") else FORGE_MACOS_ARM64_V020
-    label = "Linux x86-64 Forge v0.2.4" if sys.platform.startswith("linux") else "arm64 Forge v0.2.0"
+    files = FORGE_LINUX_X64 if sys.platform.startswith("linux") else FORGE_MACOS_ARM64
+    label = "Linux x86-64 Forge v0.2.4" if sys.platform.startswith("linux") else "arm64 Forge v0.2.4"
     for name, digest in files.items():
         path = root / name
         if (path.resolve() != path or not path.is_file()

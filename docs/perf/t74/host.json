@@ -1,0 +1,70 @@
+{
+  "revision": "a8a11bb2511fdc6a95363a8b1b080c6a4e0cd3c9",
+  "host": "Darwin arm64",
+  "python": "3.14.8",
+  "modes": [
+    "nightly",
+    "jit",
+    "forge",
+    "stable"
+  ],
+  "rounds": 10,
+  "jobs": 4,
+  "scenarios": [
+    "sources"
+  ],
+  "keep_timings": true,
+  "command": [
+    "mise",
+    "run",
+    "bench-cold",
+    "--",
+    "--checkout",
+    "/Users/lume/zrust-bench/rust-analyzer",
+    "--prefix",
+    "/Users/lume/agent/repos/zrust/zig-out",
+    "--forge",
+    "/Users/lume/zrust-bench/forge-v0.2.4",
+    "--out",
+    "/Users/lume/zrust-bench/t74-cold",
+    "--rounds",
+    "10",
+    "--jobs",
+    "4",
+    "--scenarios",
+    "sources",
+    "--keep-timings"
+  ],
+  "cpu": "Apple M5 Pro (Virtual)",
+  "ncpu": "6",
+  "memsize": "10737418240",
+  "macos": "26.6.2",
+  "versions": {
+    "nightly-2026-11-24": [
+      "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: aarch64-apple-darwin\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+      "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)"
+    ],
+    "1.101.0": [
+      "rustc 1.101.0 (4fe83d837 2026-12-22)\nbinary: rustc\ncommit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25\ncommit-date: 2026-12-22\nhost: aarch64-apple-darwin\nrelease: 1.101.0\nLLVM version: 23.1.8",
+      "cargo 1.101.0 (6b5fa4792 2026-12-16)"
+    ]
+  },
+  "forge": {
+    "name": "forge",
+    "version": "v0.2.4",
+    "channel": "stable",
+    "git_sha": "8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9",
+    "rustc_toolchain": "1.101.0",
+    "rustc_toolchains": [
+      "1.101.0",
+      "1.100.1",
+      "1.99.1",
+      "nightly-2026-11-13"
+    ],
+    "target": "aarch64-apple-darwin",
+    "built_at": "2026-12-25T16:17:38Z"
+  },
+  "forge_version": "forge v0.2.4 (8df6d5b6ec4e, stable channel)\ncargo 1.101.0 (6b5fa4792 2026-12-16)",
+  "zrust_built_from": "a8a11bb2511fdc6a95363a8b1b080c6a4e0cd3c9",
+  "note": "forge --version recorded with RUSTUP_TOOLCHAIN=1.101.0; the in-tree rust-toolchain.toml would otherwise make it print nightly cargo."
+}

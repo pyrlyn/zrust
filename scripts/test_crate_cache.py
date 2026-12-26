@@ -23,6 +23,15 @@ def write_crate(path: Path) -> Path:
 
 
 def rustc(crate: Path, out: Path, cache: Path, verbose: Path, zrust: Path) -> subprocess.CompletedProcess:
+    # Cache keys compare UTF-8 path bytes against the real workspace root. On
+    # macOS tempfile is under /var/folders, a symlink to /private/var/folders,
+    # so unresolved argv and CARGO_MANIFEST_DIR miss the remapped prefix and
+    # two copies of the crate get two keys.
+    out.mkdir(parents=True, exist_ok=True)
+    crate = crate.resolve()
+    out = out.resolve()
+    cache = cache.resolve()
+    verbose = verbose.resolve()
     env = dict(os.environ)
     env.update(
         ZRUST_CRATE_CACHE=str(cache),
@@ -32,7 +41,6 @@ def rustc(crate: Path, out: Path, cache: Path, verbose: Path, zrust: Path) -> su
         CARGO_PKG_VERSION="0.1.0",
         CARGO_TARGET_DIR=str(out),
     )
-    out.mkdir(parents=True, exist_ok=True)
     return subprocess.run(
         [
             str(zrust),
