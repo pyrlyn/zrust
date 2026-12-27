@@ -41,7 +41,7 @@ Markdown links.
 
 ## Plan and history
 
-- [Project plan](PLAN.md): the two tracks, what to study, phases of Track B. The README carries the same text.
+- [Project plan](PLAN.md): the two tracks, what to study, phases of Track B.
 - [Agent prompt for Track A](AGENT_PROMPT.md): the original implementation instructions and phases A0 to A8.
   [plan/README.md](../plan/README.md) records where the implementation departed from it.
 
@@ -113,4 +113,5 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T55: how long a start takes as the project grows](perf/t55/results.md)
 - [T57. Strict builds through an unsaved rust-analyzer answer](perf/t57/results.md)
 - [T73. Forge v0.2.4 on Linux x86-64 versus ZRust](perf/t73/results.md)
+- [T74. Cold start of rust-analyzer: Forge v0.2.4 versus ZRust](perf/t74/results.md)
 - [T75: codegen inside zrust-codegen versus Forge](perf/t75/results.md)

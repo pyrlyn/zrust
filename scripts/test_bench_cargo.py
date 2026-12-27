@@ -78,9 +78,13 @@ class CargoTrials(unittest.TestCase):
             runner.create_output(self.root / "trial")
         (self.root / "shared").mkdir()
         (self.root / "shared").chmod(0o777)
-        for path in (self.root / "../other", "/etc/results", self.root / "shared/result"):
+        for path in (self.root / "../other", self.root / "shared/result"):
             with self.assertRaises(ArgumentTypeError):
                 runner.create_output(path)
+        # A directory of someone else's. Not a system one: root owns those, and the tests may run as root.
+        with patch.object(runner.os, "getuid", return_value=os.getuid() + 1), self.assertRaises(ArgumentTypeError):
+            runner.create_output(self.root / "theirs")
+        self.assertFalse((self.root / "theirs").exists())
 
     def test_unverified_forge_is_rejected(self):
         (self.root / "bin").mkdir()
@@ -97,6 +101,8 @@ class CargoTrials(unittest.TestCase):
     def test_forge_release_pin(self):
         self.assertEqual(runner.FORGE_RELEASE, ("8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9", "v0.2.4"))
         self.assertEqual(runner.STABLE, "1.101.0")
+        self.assertEqual(runner.FORGE_MACOS_ARM64["bin/forge"],
+                         "6fc149f63db4baaa6396954d47472b768d2a2e77a5ee816458df3898a68f9b51")
 
     def test_timed_runs_do_not_walk_the_target(self):
         with patch.object(runner, "disk", wraps=runner.disk) as walk:

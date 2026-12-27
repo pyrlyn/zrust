@@ -97,9 +97,9 @@ shim set for each other.
 | `ZRUST_OBJECT_CACHE=<dir>` | Keep object files in `<dir>`, keyed by the module's bytes, and reuse them. Off when unset. |
 | `ZRUST_OBJECT_CACHE_MAX_MB=<n>` | Trim the object cache past `n` MiB (default 10240). |
 | `ZRUST_RELOCATE_WORKSPACE` | Remap the Cargo workspace root to `.` so another checkout hits the caches. On when a cache is set; `1` forces it, `0`/`off` leaves real paths. Cargo only. |
-| `ZRUST_CRATE_CACHE=<dir>` | Keep rustc outputs in `<dir>`, keyed by remapped sources and flags, and restore them in another checkout. Off when unset. |
+| `ZRUST_CRATE_CACHE=<dir>` | Keep rustc outputs in `<dir>`, keyed by all their inputs, and restore them in another checkout ([Workspace cache](WORKSPACE_CACHE.md)). Off when unset. |
 | `ZRUST_FRONTEND_JOBS=<n>` | `--jobs-frontend` for every rustc the driver starts. Unset: Apple Silicon `zrust cargo` only. |
-| `ZRUST_CACHE_VERBOSE=1` | Report how many units came from rustc's incremental cache and from the object cache. |
+| `ZRUST_CACHE_VERBOSE=1` | Report how many units came from rustc's incremental cache and from the object cache. Any other value is a file the reports are appended to instead. |
 | `ZRUST_CODEGEN_THREADS=<n>` | Threads for the code generator, instead of what rustc's jobserver has free. |
 | `ZRUST_VERIFY_IR=1` or `each` | Have LLVM verify the IR of every module, or verify after every pass too. |
 | `ZRUST_KEEP_ZRMIR=1` | Keep the ZRMIR files of a build. |

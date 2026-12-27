@@ -15,6 +15,12 @@ import bench_tokio_incremental as incremental
 
 @unittest.skipUnless(os.name == "posix", "the fixture uses POSIX shell executables")
 class TokioResults(unittest.TestCase):
+    def test_medians_are_compared_with_the_first_variant_or_nothing(self):
+        stock, zrust = ("stock", 10.0, 20.0, 30, 40), ("zrust", 5.0, 6.0, 7, 8)
+        self.assertEqual(bench.against([stock, zrust], "stock"), stock[1:])
+        base = bench.against([zrust], "stock")
+        self.assertEqual([bench.percent(value, of) for value, of in zip(zrust[1:], base)], ["n/a"] * 4)
+
     def test_a_failed_binary_without_a_libtest_result_is_counted(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

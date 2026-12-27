@@ -19,6 +19,11 @@ vendor() {
     cat >"$work/vendor/$1/build.rs" <<'RS'
 fn main() {
     println!("cargo:rerun-if-env-changed=DEP_INPUT");
+    // An input of the set that changes while Cargo builds.
+    if let Ok(path) = std::env::var("DEP_TOUCHES") {
+        use std::io::Write;
+        std::fs::File::options().append(true).open(path).unwrap().write_all(b"\n# touched\n").unwrap();
+    }
     println!("cargo:rustc-env=DEP_VALUE={}", std::env::var("DEP_INPUT").unwrap_or("1".into()));
     // A library in name only, which an install must not try to load.
     std::fs::write(format!("{}/empty.dylib", std::env::var("OUT_DIR").unwrap()), "").unwrap();
@@ -153,6 +158,14 @@ invoke run
 says 'is not what was stored'
 expect "$everything" 'app 1 util'
 test -d "$work"/sets/*.rejected
+checkout
+invoke run
+says 'no prepared Cargo set: the store has no set'
+
+# A set is found by its inputs. Units built while those change belong to neither state of them, so nothing is kept.
+checkout
+if DEP_TOUCHES="$app/Cargo.lock" "$driver" cargo prepare >"$work/out" 2>"$work/log"; then echo "a set of two states was kept" >&2; exit 1; fi
+says 'cannot prepare a Cargo set: Cargo.lock changed during the build'
 checkout
 invoke run
 says 'no prepared Cargo set: the store has no set'

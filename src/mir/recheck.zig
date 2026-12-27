@@ -24,6 +24,9 @@ fn environment(arena: std.mem.Allocator, env: *const Env) !cache.Fingerprint {
     hash.env("RUSTUP_HOME", try keying.rustupHome(arena, env));
     outer: for (names) |name| {
         if (starts(u8, name, "CARGO_PKG_")) continue;
+        // Homebrew's rustup is a script that sets this for itself: where to
+        // look up a default toolchain. RUSTUP_TOOLCHAIN is set and wins.
+        if (eql(u8, name, "RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS")) continue;
         for ([_]Bytes{
             "CARGO",                   "CARGO_HOME",         "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH",  "CARGO_CRATE_NAME",
             "CARGO_PRIMARY_PACKAGE",   "CARGO_MAKEFLAGS",    "RUSTUP_HOME",        "RUST_RECURSION_COUNT", "RUSTC_WRAPPER",
@@ -33,6 +36,27 @@ fn environment(arena: std.mem.Allocator, env: *const Env) !cache.Fingerprint {
         hash.env(name, env.get(name));
     }
     return hash.final();
+}
+
+test "what rustup and Cargo add for their own use is no environment change" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: Env = .init(arena);
+    try env.put("HOME", "/home/user");
+    try env.put("RUSTUP_TOOLCHAIN", "pinned");
+    const before = try environment(arena, &env);
+
+    try env.put("RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS", "/opt/homebrew/etc/rustup/settings.toml");
+    try env.put("RUST_RECURSION_COUNT", "1");
+    try env.put("CARGO_PKG_NAME", "parser");
+    try std.testing.expectEqual(before, try environment(arena, &env));
+
+    try env.put("RUSTUP_TOOLCHAIN", "other");
+    try std.testing.expect(!eql(u8, &before, &try environment(arena, &env)));
+    try env.put("RUSTUP_TOOLCHAIN", "pinned");
+    try env.put("PROJECT_SETTING", "changed");
+    try std.testing.expect(!eql(u8, &before, &try environment(arena, &env)));
 }
 
 pub const Recipe = struct {

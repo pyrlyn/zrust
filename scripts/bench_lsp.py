@@ -16,6 +16,8 @@ from bench_tokio_incremental import counts
 
 TARGET = "aarch64-apple-darwin"
 MODES = ("nightly", "current", "jit")
+# Modes whose rows must carry a live ZRust backend audit. Stock rustc and Forge do not.
+ZRUST_MODES = ("current", "jit")
 CONFIG = cargo_external.RUST_ANALYZER
 # Cargo may replay stderr even for fresh dependencies. Save only live rustc
 # compilations and forward diagnostics to Cargo in the original format.
@@ -177,7 +179,7 @@ def account(live, mode, step):
     units = reused = 0
     if step == "noop" and logs:
         raise RuntimeError("unexpected compilation without a source change")
-    if mode != "nightly":
+    if mode in ZRUST_MODES:
         for path in logs:
             regular, hits, _, _ = counts(path.with_suffix(".reuse"))
             entries = backend_audit.read(path.read_text(errors="replace").splitlines())
