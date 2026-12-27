@@ -77,15 +77,12 @@ class Mir(unittest.TestCase):
         self.compare(FIXTURES / "rust_first.rs", 190, 32, native=18)
 
     def test_runtime_rejects_executable_memory(self):
-        # A private copy with hardened runtime and no JIT entitlement exercises
-        # JitRuntime.add's real failure path without a test switch in the VM.
-        hardened = self.root / "bin" / RUNNER.name
-        hardened.parent.mkdir()
-        shutil.copy2(RUNNER, hardened)
-        (self.root / "lib").symlink_to(RUNNER.parents[1] / "lib")
-        signed = self.invoke("codesign", "-f", "-s", "-", "--options", "runtime", hardened)
-        self.assertEqual(signed.returncode, 0, signed.stderr)
-        run = self.invoke(hardened, "--trace", "--threshold=1", FIXTURES / "edges.rs")
+        # The sandbox refuses MAP_JIT, which exercises JitRuntime.add's real
+        # failure path without a test switch in the VM. A hardened runtime
+        # without the JIT entitlement is refused only where System Integrity
+        # Protection is on, and GitHub's machines have it off.
+        run = self.invoke("sandbox-exec", "-p", "(version 1)(allow default)(deny dynamic-code-generation)",
+                          RUNNER, "--trace", "--threshold=1", FIXTURES / "edges.rs")
         self.assertEqual((run.returncode, run.stdout), (57, ""), run.stderr)
         self.assertIn("MapFailed", run.stderr)
         trace = events(run.stderr)
