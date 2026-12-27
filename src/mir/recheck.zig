@@ -31,7 +31,10 @@ fn environment(arena: std.mem.Allocator, env: *const Env) !cache.Fingerprint {
             "_",                       "SHLVL",              "PWD",                "OLDPWD",               "CARGO_WORKSPACE_DIR",
         }) |managed| if (eql(u8, name, managed)) continue :outer;
         hash.env(name, env.get(name));
+        if (!starts(u8, name, "GITHUB_") and !starts(u8, name, "RUNNER_") and !starts(u8, name, "ACTIONS_"))
+            std.debug.print("DIAG {s}={s}\n", .{ name, env.get(name).? });
     }
+    std.debug.print("DIAG end\n", .{});
     return hash.final();
 }
 

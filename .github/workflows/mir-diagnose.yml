@@ -1,0 +1,52 @@
+# Temporary: why the MIR runner tests fail on GitHub's macOS machines. Never merged.
+name: MIR diagnose
+
+on:
+  push:
+    branches: [claude/mir-ci-diagnose]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          version: "2026.12.7"
+      - name: Machine
+        run: |
+          csrutil status || true
+          sw_vers
+          command -v -a rustup cargo python3
+          file "$(command -v rustup)"
+          rustup --version
+          env | cut -d= -f1 | sort | tr '\n' ' '
+          env | grep -v '^\(GITHUB\|RUNNER\|ACTIONS\)_' | sort > /tmp/base
+          rustup run nightly-2026-11-24-aarch64-apple-darwin /usr/bin/env | grep -v '^\(GITHUB\|RUNNER\|ACTIONS\)_' | sort > /tmp/run
+          diff /tmp/base /tmp/run || true
+      - name: Executable memory under the hardened runtime
+        run: |
+          cat > /tmp/jit.c <<'C'
+          #include <errno.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          int main(void) {
+            int kinds[] = {MAP_JIT, 0};
+            for (int i = 0; i < 2; i++) {
+              void *p = mmap(0, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | kinds[i], -1, 0);
+              printf("MAP_JIT=%d %s\n", kinds[i] != 0, p == MAP_FAILED ? strerror(errno) : "mapped");
+            }
+          }
+          C
+          cc /tmp/jit.c -o /tmp/jit && /tmp/jit
+          codesign -f -s - --options runtime /tmp/jit && codesign -dv /tmp/jit && /tmp/jit
+      - name: One recheck test, with the runner's own words
+        run: |
+          mise run build-mir
+          python3 scripts/test_mir.py -v Mir.test_recheck_module_edit_runs_rustc_and_promotes_again \
+            Mir.test_runtime_rejects_executable_memory 2>&1 | cut -c1-3000

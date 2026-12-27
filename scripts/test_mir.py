@@ -521,6 +521,7 @@ class Mir(unittest.TestCase):
 
     def checked_mir(self, letters, hit, *flags, root="check", cacheable=True):
         run = self.predicate(root, "--mir-cache=mir", *flags)
+        print("RUN", flags, run.stderr.decode(errors="replace"), flush=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual((len(run.stdout), sum(run.stdout)), (0x110000 - 0x800, len(letters)))
         self.assertTrue(all(run.stdout[ord(c)] == 1 for c in letters))
