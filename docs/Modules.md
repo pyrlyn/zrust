@@ -67,6 +67,7 @@ project and uses rustc's own crates through `rustc_private` ([toolchain.md](../t
 | `shim/src/deferred_names.rs` | Type names printed only when a report of the code generator needs one. |
 | `shim/src/collect_ahead.rs` | Runs the item collector's queries on all threads ahead of the collector. |
 | `shim/src/early_metadata.rs` | Lets the metadata of a debug library be written before its functions are collected. |
+| `shim/src/deferred_analysis.rs` | Lets that metadata leave before every body is borrow-checked; the rest of `MIR_checking` runs at `codegen_crate`. |
 | `shim/src/stale_objects.rs` | Removes object files that earlier compilations of a crate left in its output directory. |
 
 ## ZRMIR: `src/zrmir.zig` and `src/zrmir/`

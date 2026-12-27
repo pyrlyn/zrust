@@ -33,10 +33,13 @@ fingerprints, proc macros, and build scripts with what they printed and wrote.
 - **The packages the build makes a program of are left out**, libraries included: a clean build always compiles
   them. Their build scripts are kept.
 - `--external` leaves out every package of the workspace.
-- **rustc's incremental sessions of those packages are kept.** A clean checkout then compiles the functions an edit
-  changed, not the whole package. rustc and the shim check a session themselves: one made with other flags, another
-  rustc or another ZRust is not used. Other packages of the workspace have no session in a set, so an edit in one of
-  them compiles all of it. `--external` keeps no session.
+- **rustc's incremental sessions of those packages are kept.** `prepare` sets `ZRUST_INCREMENTAL=always` so those
+  sessions exist even for crates `auto` would skip on a first compile. A later `zrust cargo` that puts a set in place
+  also uses `always`, so a crate compiled again continues that session. A cold build with no set uses `auto`. An
+  explicit `ZRUST_INCREMENTAL` is left alone. A clean checkout then compiles the functions an edit changed, not the
+  whole package. rustc and the shim check a session themselves: one made with other flags, another rustc or another
+  ZRust is not used. Other packages of the workspace have no session in a set, so an edit in one of them compiles all
+  of it. `--external` keeps no session.
 - Loose `.rcgu.o` files are left out. The rlib beside them has the same objects and debug information.
 
 Cargo runs with content fingerprints (`build.fingerprint = "content"`), since a new checkout has new modification
@@ -53,7 +56,7 @@ A set is used only when all of these are the same as when it was made:
 | Arguments that select packages, targets, features or a profile | features |
 | Cargo configuration files up to the root and in the Cargo home | flags, sources, `[env]` |
 | The C compiler's path, size and time, the SDK's path and version | what build scripts compile and link with |
-| `RUST*`, `CARGO*`, `ZRUST_*`, compiler variables, `PATH`, `SDKROOT` and the like | flags and undeclared inputs of build scripts |
+| `RUST*`, `CARGO*`, `ZRUST_*`, compiler variables, `PATH`, `SDKROOT` and the like | flags and undeclared inputs of build scripts. `ZRUST_INCREMENTAL` is left out: `prepare` forces `always` so the set contains sessions, and a later `zrust cargo` uses `auto`; copied units stay valid, and a crate compiled again follows the current mode |
 | Paths of the workspace and of the Cargo home | debug information, `env!`, absolute paths in outputs |
 
 The key names what Cargo cannot see. Cargo checks the rest after a hit: source contents, declared

@@ -1,0 +1,47 @@
+{
+  "revision": "32c0e1d1544e9e6a2ffeb75e69112acce3b163e9",
+  "host": "Darwin arm64",
+  "python": "3.14.8",
+  "modes": [
+    "nightly",
+    "current",
+    "jit"
+  ],
+  "rounds": 10,
+  "jobs": 4,
+  "scenarios": [
+    "sources"
+  ],
+  "keep_timings": true,
+  "command": [
+    "mise",
+    "run",
+    "bench-cold",
+    "--",
+    "--checkout",
+    "/Users/lume/zrust-bench/rust-analyzer",
+    "--prefix",
+    "/Users/lume/agent/repos/zrust/zig-out",
+    "--base",
+    "/tmp/zrust-main/zig-out",
+    "--out",
+    "/Users/lume/zrust-bench/cold-frontend",
+    "--rounds",
+    "10",
+    "--jobs",
+    "4",
+    "--scenarios",
+    "sources",
+    "--keep-timings"
+  ],
+  "cpu": "Apple M4 Pro (Virtual)",
+  "ncpu": "6",
+  "memsize": "10737418240",
+  "macos": "26.6.2",
+  "versions": {
+    "nightly-2026-11-24": [
+      "rustc 1.102.0-nightly (20fe935d5 2026-11-23)\nbinary: rustc\ncommit-hash: 20fe935d50367c0ff8872c2ebfa050c5c99d9201\ncommit-date: 2026-11-23\nhost: aarch64-apple-darwin\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+      "cargo 1.102.0-nightly (ae8f06eb4 2026-11-21)"
+    ]
+  }
+}

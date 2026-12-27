@@ -400,6 +400,15 @@ pub fn build(b: *std.Build) void {
         generics_list.expectExitCode(0);
         b.step("test-generics-list", "Check that libraries share generic functions through the list beside their metadata").dependOn(&generics_list.step);
         test_step.dependOn(&generics_list.step);
+        const deferred_mir = b.addSystemCommand(&.{"sh"});
+        deferred_mir.addFileArg(b.path("tests/support/deferred-mir-check.sh"));
+        deferred_mir.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+        deferred_mir.step.dependOn(b.getInstallStep());
+        deferred_mir.has_side_effects = true;
+        deferred_mir.expectStdOutMatch("metadata precedes MIR_checking, borrowck still fails, eager order restored, #[expect] kept");
+        deferred_mir.expectExitCode(0);
+        b.step("test-deferred-mir-check", "Check that a debug library's metadata leaves before MIR_checking and that borrowck still fails").dependOn(&deferred_mir.step);
+        test_step.dependOn(&deferred_mir.step);
         const parallel_frontend = b.addSystemCommand(&.{"sh"});
         parallel_frontend.addFileArg(b.path("tests/support/parallel-frontend.sh"));
         parallel_frontend.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));

@@ -102,8 +102,9 @@ def config(out, mode, native=None, package=CONFIG["package"], binary=CONFIG["bin
     env["CARGO_BUILD_BUILD_DIR"] = str(target)
     if mode != "nightly":
         tools = out / ("native/bin" if mode == "jit" else "base/bin")
+        # Leave `ZRUST_INCREMENTAL` unset: `zrust cargo` chooses (`auto` on a cold build, `always` on `prepare`).
         env.update(RUSTC=str(tools / "zrust-rustc"), ZRUST_RUSTC=str(rc),
-                   ZRUST_INCREMENTAL="always", ZRUST_BACKEND="zjit-debug", ZRUST_BACKEND_AUDIT="1")
+                   ZRUST_BACKEND="zjit-debug", ZRUST_BACKEND_AUDIT="1")
     if native:
         cmd = [tools / "zrust", "cargo", *cmd[1:]]
         target = target / "zrust-*" / TARGET

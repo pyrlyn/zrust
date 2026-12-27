@@ -115,3 +115,4 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T73. Forge v0.2.4 on Linux x86-64 versus ZRust](perf/t73/results.md)
 - [T74. Cold start of rust-analyzer: Forge v0.2.4 versus ZRust](perf/t74/results.md)
 - [T75: codegen inside zrust-codegen versus Forge](perf/t75/results.md)
+- [Cold debug rust-analyzer: deferred MIR checking and incremental auto](perf/cold-frontend/results.md)

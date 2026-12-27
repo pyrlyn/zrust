@@ -80,7 +80,8 @@ zig build test-run-pass  # only the programs in tests/run-pass
 - `test-run-pass`: every program is built and run by stock rustc and by ZRust (twice, with and without `-O`), and
   compared with the directives in its header comments;
 - zjit refusals, LTO refusals, multi-crate builds, incremental reuse, the object cache, loading LLVM on demand;
-- on Apple Silicon also JIT mode, `zrust cargo`, prepared sets and the native ABI checks.
+- on Apple Silicon also JIT mode, `zrust cargo`, prepared sets, deferred MIR checking of debug libraries, and the
+  native ABI checks.
 
 Tests compile with `ZRUST_VERIFY_IR=1`, which has LLVM verify every module it compiles. A module that comes out of the
 object cache is not compiled, so it is not verified again.
