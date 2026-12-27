@@ -429,7 +429,7 @@ of `codegen_crate`, beside the crates above (`shim/src/deferred_analysis.rs`).
 - An error in a body that metadata did not need appears after the crates above have started. Cargo still fails the
   build.
 - `cargo check` does not generate code and has no `codegen_crate` to finish the loop, so it keeps rustc's own order.
-- A binary, a dynamic library, LLVM and `zjit` (not `zjit-debug`) keep rustc's own order.
+- A binary, a dynamic library, LLVM, `zjit` (not `zjit-debug`) and the MIR runner (`ZRUST_RUN_MIR`) keep rustc's own order.
 - `ZRUST_MIR_CHECK_AFTER_METADATA=0` (also `off` or `false`) restores rustc's own order. Unset is the deferred order.
   Use a fresh target when changing it.
 - `zig build test-deferred-mir-check` checks the order of the passes, that a borrowck error still fails, and that the

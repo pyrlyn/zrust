@@ -8,8 +8,9 @@
 //! `codegen_crate`, beside the crates above. An error in a body that metadata did not need appears after they have
 //! started; Cargo still fails the build.
 //!
-//! Off when `ZRUST_MIR_CHECK_AFTER_METADATA` is `0`/`off`/`false`, when the crate is not a strict-debug rlib, or when
-//! the compilation does not generate code (`cargo check` has no `codegen_crate` to finish the loop).
+//! Off when `ZRUST_MIR_CHECK_AFTER_METADATA` is `0`/`off`/`false`, when `ZRUST_BACKEND` is not `zjit-debug`, when the
+//! crate is not a strict-debug rlib, when the compilation does not generate code (`cargo check` has no `codegen_crate`
+//! to finish the loop), or when `ZRUST_RUN_MIR` is set (the MIR runner dumps bodies and keeps rustc's own order).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,7 +29,14 @@ const AFTER_METADATA_ENV: &str = "ZRUST_MIR_CHECK_AFTER_METADATA";
 static PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn provide(providers: &mut Providers) {
-    providers.queries.required_analysis = required_analysis;
+    // Only replace rustc's provider when this compilation can defer. A dump-only MIR run
+    // (`ZRUST_RUN_MIR`) and any other backend keep rustc's own `required_analysis`.
+    if after_metadata_enabled()
+        && std::env::var("ZRUST_BACKEND").is_ok_and(|value| value == "zjit-debug")
+        && std::env::var_os("ZRUST_RUN_MIR").is_none()
+    {
+        providers.queries.required_analysis = required_analysis;
+    }
 }
 
 fn after_metadata_enabled() -> bool {
