@@ -410,8 +410,57 @@ a file beside it, `lib<crate>-<hash>.zrgenerics`, and a crate above reads it whe
 - A list that is missing or cut short counts as empty: the crate above compiles the functions itself, under names of
   its own. Stock rustc, which does not know the file, does the same.
 - rustc's hash of the metadata does not cover the list. The list is therefore read in every incremental session, and
-  Cargo compiles the crates above again whenever it has compiled the library again.
+  the driver checks it separately before restoring a dependent.
 - `ZRUST_GENERICS_IN_METADATA=1` goes back to rustc's own way. Use a fresh target when changing it.
+
+### Reusing a dependent in strict debug
+
+Cargo still schedules every dirty unit. For the pinned native dev layout, `zrust-rustc` keeps a single successful
+result beside the unit's `out/`, which Cargo clears before the next invocation. This includes dep-info, the library
+or native launcher and its JIT inputs, and rustc messages. The local copies are hard links. A prepared set carries
+the records of the libraries it keeps. It still excludes the program package.
+
+The shim rewrites the two crate hashes before rustc's metadata notification. A refusal before writing leaves rustc's
+hash. Any write error stops the compiler before notifying Cargo. The driver forwards diagnostics as rustc runs and
+writes an interface record only after successful exit. A reader waits on the producing wrapper's lock before checking
+the metadata and versioned generic list against this record. Each dependency key includes the crate hash, the complete
+list digest and the keys below it. A binary also checks the input archive against the producer's digest. The launcher
+continues to read the **current** archives at their original paths.
+
+The key includes the working directory, rustc arguments before automatic thread selection, the tool namespace,
+frontend file stamps and the environment. Jobserver descriptors, `_` and the benchmark log directory `LIVE` are
+excluded unless tracked in dep-info, in which case the unit is ineligible. Source checks require a BLAKE3 checksum
+from rustc for every file in the dep-info rule. Unsupported paths, extra outputs, native link inputs and missing
+records can prevent reuse. As with Cargo, undeclared inputs of build scripts and procedural macros are outside this
+check. Keep the local target and prepared store trusted.
+
+A hit checks the saved files in a staging directory before renaming it into place. It replays diagnostics and artifact
+notifications, omitting backend audit lines. Incremental sessions are left to rustc. Set `ZRUST_REUSE_VERBOSE=1`
+for hits and miss reasons. Cargo can repeat old output for fresh units. Use the live compiler count from
+`mise run bench-reuse` for measurements.
+
+A local edit can reject a record by checking its authenticated dep-info before staging the old archive.
+For a launcher with eight or more distinct library paths, the driver can check inputs in parallel.
+Reading the first 40 metadata bytes can reject an interface early. A hit still requires the full checks
+above. The driver checks a matching pair of archive and metadata paths together and folds the results
+in argument order. On a miss it can check the dependencies while rustc runs, holding shared producer
+locks through publication. A failed check prevents recording. Small input sets, dynamic libraries and
+low descriptor limits use serial checks. The [API edit measurements](perf/t55/api/results.md)
+compare both default layouts against main using `mise run bench-layout -- --candidate fixed`.
+
+#### Optional layout for small dependents
+
+Set `ZRUST_REUSE_COMPACT=adaptive` to try four codegen units on a strict native debug miss.
+This experiment uses a distinct Cargo target and prepared set. Its extra compiler flag also enters
+the unit key, so crossing the size limit cannot restore an output from the other layout. All
+dependency and source proofs still apply. The default and release behavior are unchanged.
+
+A candidate library needs an incremental argument, at least one metadata dependency and a
+readable Rust root of at most 32 KiB. Explicit unit counts, other external inputs, `OUT_DIR`
+or a root containing `mod`, `include` or `macro` keep the ordinary layout. These are conservative
+byte checks. A comment can disqualify a small crate and generated code can outgrow a short root.
+Use `mise run test-reuse -- --adaptive` for the size boundary and
+`mise run bench-layout -- --help` for the three-way graph comparison.
 
 ## JIT mode (opt-in)
 

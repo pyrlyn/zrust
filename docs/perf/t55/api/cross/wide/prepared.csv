@@ -1,0 +1,4 @@
+arm,mode,scenario,seconds,files,bytes
+main,current,crates,9.363,1816,199724702
+reuse,jit,crates,8.846,2616,200225427
+adaptive,jit,crates,9.489,2616,194575678

@@ -41,7 +41,7 @@ PHASE_FIELDS = ("mode", "scenario", "units", "compilations", *dict.fromkeys(PASS
 # The scenarios that start from a prepared set (docs/CARGO_SETS.md), and how each set is made.
 SETS = {"external": ["--external"], "crates": []}
 # Edits below most of the workspace, and a changed third-party package. They start from the set of `crates`.
-EDITS = {"hir-ty": "private", "hir-ty-line": "line", "dependency": "dependency"}
+EDITS = {"hir-ty": "private", "hir-ty-api": "hir-ty-api", "hir-ty-line": "line", "dependency": "dependency"}
 # The control: the edit of the row before it once more, in a new checkout and with the target that row left.
 CONTROL = "ready"
 # rustc -Ztime-passes is a nightly flag. Forge and stock stable use stable rustc.

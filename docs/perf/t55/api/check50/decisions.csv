@@ -1,0 +1,13 @@
+scenario,attempt,kept,reason
+sources,1,0,sustained load
+sources,2,1,
+noop,1,1,
+large-body,1,1,
+large-api,1,1,
+middle-body,1,1,
+middle-api,1,1,
+leaf-body,1,1,
+leaf-api,1,1,
+stored-large-body,1,1,
+stored-leaf-body,1,1,
+stored-leaf-api,1,1,

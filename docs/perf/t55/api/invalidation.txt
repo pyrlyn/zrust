@@ -1,0 +1,29 @@
+second write failed before Cargo notification
+prepare 100 rustc c0 c1 app
+body 101 rustc c0 zrust-reuse app hit
+no-op 101 rustc
+prepared body 102 rustc c0 app zrust-reuse c1 hit
+incremental 103 rustc c1 app SourceChanged
+API 104 rustc c0 c1 app DependencyChanged
+generic 105 rustc c0 c1 app DependencyChanged
+inline 106 rustc c0 c1 app DependencyChanged
+constant 107 rustc c0 c1 app DependencyChanged
+const fn 108 rustc c0 c1 app DependencyChanged
+macro 108 rustc c0 c1 app DependencyChanged
+original definitions 107 rustc c0 c1 app DependencyChanged
+environment 108 rustc c0 c1 app EnvironmentChanged
+instantiate 108 rustc c0 c1 app DependencyChanged
+T52 109 rustc c0 c1 app DependencyChanged
+damaged 110 rustc c0 c1 DamagedOutput
+tool 111 rustc c0 c1 app EnvironmentChanged
+retry 112 rustc c0 zrust-reuse c1 hit
+moved lines 113 rustc c0 c1 app DependencyChanged
+flags 114 rustc c0 c1 app zrust-reuse c1 NoRecord
+feature on 115 rustc c0 c1 app
+search path 115 rustc build_script_build c1 app zrust-reuse c1 Unsupported
+native input 115 rustc c1 app zrust-reuse c1 Unsupported
+launcher 1000 NoRecord 13 compilations
+launcher 1001 hit 1 compilations
+launcher 1002 ArchiveMismatch 2 compilations
+launcher 1003 hit 1 compilations
+separate targets, layout transitions 21 4 21 4 explicit 8

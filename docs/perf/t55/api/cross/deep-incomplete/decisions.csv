@@ -1,0 +1,47 @@
+scenario,attempt,kept,reason
+sources,1,0,sustained load
+sources,2,0,sustained load
+sources,3,0,other compiler
+sources,4,0,sustained load
+sources,5,0,sustained load
+sources,6,0,sustained load
+sources,7,0,sustained load
+sources,8,0,sustained load
+sources,9,0,sustained load
+sources,10,0,other compiler
+sources,11,0,sustained load
+sources,12,1,
+sources,13,1,
+sources,14,1,
+sources,15,0,other compiler
+sources,16,0,other compiler
+sources,17,1,
+sources,18,0,other compiler
+sources,19,0,other compiler
+sources,20,0,other compiler
+sources,21,0,other compiler
+sources,22,0,other compiler
+sources,23,0,other compiler
+sources,24,0,sustained load
+sources,25,0,sustained load
+sources,26,0,other compiler
+sources,27,0,sustained load
+sources,28,0,other compiler
+sources,29,1,
+sources,30,0,other compiler
+sources,31,1,
+noop,1,1,
+noop,2,1,
+noop,3,1,
+noop,4,1,
+noop,5,1,
+noop,6,1,
+large-body,1,1,
+large-body,2,1,
+large-body,3,1,
+large-body,4,1,
+large-body,5,1,
+large-body,6,1,
+large-api,1,1,
+large-api,2,1,
+large-api,3,1,

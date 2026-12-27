@@ -1,0 +1,11 @@
+shape,crates,mode,scenario,runs,rustc,build_median,build_p95,relaunch_median,relaunch_p95,total_median,total_p95
+deep,200,current,sources,3,201,26.092,31.332,0.054,0.059,26.372,31.467
+deep,200,current,body,3,201,20.071,23.904,0.055,0.056,20.201,24.022
+deep,200,current,api,3,201,19.846,24.007,0.054,0.055,19.965,24.13
+deep,200,current,stored-body,3,201,26.698,26.98,0.056,0.058,26.823,27.108
+deep,200,current,stored-api,3,201,24.709,26.012,0.057,0.059,24.834,26.134
+deep,200,jit,sources,3,201,25.464,26.735,0.057,0.059,25.592,26.996
+deep,200,jit,body,3,1,3.394,3.433,0.056,0.058,3.514,3.561
+deep,200,jit,api,3,201,20.423,22.356,0.056,0.057,20.543,22.489
+deep,200,jit,stored-body,3,2,3.393,4.12,0.057,0.057,3.525,4.242
+deep,200,jit,stored-api,3,201,27.019,27.121,0.056,0.057,27.138,27.252

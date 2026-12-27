@@ -174,7 +174,7 @@ fn emitsCode(value: []const u8) bool {
 }
 
 /// Whether `text` can be part of a file's name as it is: the command line is not trusted to name a file elsewhere.
-fn isNamePart(text: []const u8) bool {
+pub fn isNamePart(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;

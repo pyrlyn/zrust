@@ -2,7 +2,7 @@
 status: in progress
 priority: P0
 complexity: 5
-readiness: 15%
+readiness: 20%
 agent: Claude Code / claude-fable-5-2
 ---
 
@@ -118,3 +118,17 @@ so. This is the first.
 3. Unit tests for both without a compiler (`mise run test-bench-cargo`), and `docs/perf/growth.md`.
 4. Ten alternating rounds, raw rows and a report in `docs/perf/t55/`. Compare with the analysis, and stop if they
    contradict it.
+
+### Stage 2
+
+1. `shim/src/interface_hash.rs`: the crate hash covers the metadata without the checksums of the source files. It is
+   set at rustc's message that the metadata is written, which comes before Cargo can read it and before rustc reads the
+   file back for the library. No patched rustc is needed. A strict debug crate no longer carries the checksum of a file
+   of another crate in its debug information, as it would go stale.
+2. `zrust-rustc` keeps a library's outputs and messages beside what they were made from: arguments, tracked
+   environment, contents of its sources, and for each crate below the crate hash and the list of generic functions. It
+   answers with them when all are the same. A crate below that is a proc macro counts by the contents of its library.
+3. Tests: each kind of edit of the task's list, with a digest that leaves something out made to fail.
+4. Measure what an answered unit costs, on the chain of 200 above all.
+5. Edits that add a line still change the hash, as positions are in the metadata. Find out how much of that is only for
+   messages. If it needs a patched rustc, stop and bring the numbers.
