@@ -107,16 +107,14 @@ pub fn build(b: *std.Build) void {
     });
     codegen.root_module.addOptions("build_options", options);
     // zjit compiles unoptimized builds without LLVM (docs/ZJIT.md). Only its x86-64 and AArch64 code generators are
-    // needed, and none of its bytecode front end. `.fast` drops zjit's register-allocator verifier (`verifySource`)
-    // and the other runtime-safety checks inside instruction selection; operand validation of the AArch64 assembler
-    // is off as well (`validate`/`hooks`). The lowering in this repository stays at `optimize` (safe by default).
+    // needed, and none of its bytecode front end. `-Dzjit-fast` is for measuring what zjit's own checks cost
+    // (docs/ZJIT.md): without them a fault in zjit is wrong machine code instead of a failed build.
+    const zjit_fast = b.option(bool, "zjit-fast", "Build zjit without its runtime checks, to measure them (default: off)") orelse false;
     const zjit = b.dependency("zjit", .{
         .target = target,
-        .optimize = .fast,
+        .optimize = if (zjit_fast) .fast else optimize,
         .bc2jit = false,
         .targets = "x86_64,aarch64",
-        .validate = false,
-        .hooks = false,
     });
     codegen.root_module.addImport("pyrlyn_jit", zjit.module("pyrlyn_jit"));
     b.installArtifact(codegen);

@@ -691,71 +691,7 @@ pub fn define(u: *Unit, text: []const u8, sym: u32, binding: object.Binding, nam
 
 /// Compiles a function and defines `sym` as its code.
 fn defineFunc(u: *Unit, func: *const zjit.ir.Func, sym: u32, binding: object.Binding, name: []const u8) codegen.Error!void {
-    addCompiled(u.module, u.arena, func, sym, binding) catch |err| return compileFailed(u, err, name, .{ .func = func });
-}
-
-/// `Module.addFunc` always runs the AArch64 assembler with operand validation on. That check is for
-/// catching encoder bugs in zjit itself; a debug rust-analyzer build pays it on every instruction.
-/// The object, unwind tables and line rows are the same as `addFunc`.
-fn addCompiled(m: *object.Module, gpa: std.mem.Allocator, f: *const zjit.ir.Func, sym: u32, binding: object.Binding) !void {
-    if (m.target.arch == .aarch64) {
-        if (comptime @TypeOf(zjit.aarch64_compiler) != void) return addAarch64Func(m, gpa, f, sym, binding);
-    }
-    return m.addFunc(gpa, f, sym, binding);
-}
-
-fn addAarch64Func(m: *object.Module, gpa: std.mem.Allocator, f: *const zjit.ir.Func, sym: u32, binding: object.Binding) !void {
-    for (f.blocks.items) |b| for (b.ops.items) |o| switch (o) {
-        .call => |c| if (c.sym == zjit.ir.no_sym and !c.indirect) return error.AbsoluteCall,
-        else => {},
-    };
-    if (f.hasPads()) try f.checkPads(gpa);
-    var cb = zjit.CodeBuffer.init(gpa);
-    defer cb.deinit();
-    const UnwindPtr = @typeInfo(@FieldType(zjit.aarch64_compiler.Options, "unwind")).optional.child;
-    const UnwindInfo = @typeInfo(UnwindPtr).pointer.child;
-    var info: UnwindInfo = .{};
-    defer info.deinit(gpa);
-    const apple = m.target.format == .macho;
-    _ = try zjit.aarch64_compiler.lower(gpa, f, zjit.aarch64.AssemblerT(.{ .validate = false }).init(&cb), .{
-        .apple = apple,
-        .unwind = &info,
-        .canonical_pairs = apple,
-    });
-    try cb.finalize();
-    const syms = try gpa.alloc(u32, f.symbols.items.len);
-    defer gpa.free(syms);
-    for (f.symbols.items, syms) |s, *o| o.* = try m.symbol(s.name);
-    try m.addCode(sym, binding, cb.code(), cb.relocs.items, syms);
-    const personality: ?u32 = if (f.personality != zjit.ir.no_sym) syms[f.personality] else null;
-    try m.addUnwind(sym, @intCast(cb.code().len), &info, personality);
-    if (info.lines.items.len == 0) return;
-    const first: u32 = @intCast(m.line_rows.items.len);
-    const file_of = try gpa.alloc(?u32, f.files.items.len);
-    defer gpa.free(file_of);
-    @memset(file_of, null);
-    try m.line_rows.ensureUnusedCapacity(m.gpa, info.lines.items.len);
-    for (info.lines.items) |l| {
-        var row = l;
-        row.file = file_of[l.file] orelse found: {
-            const index = try debugFileIndex(m, f.files.items[l.file]);
-            file_of[l.file] = index;
-            break :found index;
-        };
-        m.line_rows.appendAssumeCapacity(row);
-    }
-    try m.line_funcs.append(m.gpa, .{ .sym = sym, .size = @intCast(cb.code().len), .first = first, .len = @intCast(info.lines.items.len) });
-}
-
-fn debugFileIndex(m: *object.Module, name: []const u8) object.Error!u32 {
-    if (m.files_by_name.get(name)) |i| return i;
-    const own = try m.gpa.dupe(u8, name);
-    errdefer m.gpa.free(own);
-    const i: u32 = @intCast(m.files.items.len);
-    try m.files.append(m.gpa, own);
-    errdefer _ = m.files.pop();
-    try m.files_by_name.put(m.gpa, own, i);
-    return i;
+    u.module.addFunc(u.arena, func, sym, binding) catch |err| return compileFailed(u, err, name, .{ .func = func });
 }
 
 /// The IR a failure quotes: the text it was read from, or the function that was built without any, which is written

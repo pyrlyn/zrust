@@ -96,10 +96,11 @@ the module, lowering of MIR to zjit IR, instruction selection (including registe
 code into the object), writing the object file, and LLVM when zjit leaves a unit. Times are summed across
 threads. Any other non-empty value is a file the line is appended to.
 
-Unoptimized AArch64 objects skip zjit's per-instruction assembler operand checks (those stay in zjit's
-own tests) and build zjit at `.fast`, so instruction selection does not run `regalloc.verifySource`. The
-objects, unwind tables and line rows match `Module.addFunc`. The MIR lowering in this repository stays
-a safe build.
+zjit is built like the rest of `zrust-codegen` (`safe` by default): its register-allocator verifier and its bounds and
+overflow checks run in every build, and its AArch64 assembler checks each operand and reads each word back. A fault in
+zjit is then a failed build that names the function, not wrong machine code. `zig build -Dzjit-fast` builds zjit without
+the runtime checks, to measure them; the assembler's operand checks stay. What all of them cost is in
+[T75](perf/t75/results.md).
 
 ## Provider accounting (T25)
 

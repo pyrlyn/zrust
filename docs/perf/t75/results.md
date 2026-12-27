@@ -14,13 +14,14 @@ were `hir-ty` (6.51 vs 1.38), `hir-ide` (3.79 vs 0.23), `hir-def` (4.36 vs 1.39)
 for `zrust-codegen`, and the code generator itself. They are not wall time of the build.
 
 This note splits the work **inside** `zrust-codegen` on the same cold debug rust-analyzer sources build, names
-the dominant internal step, and records a safe fix of that step. The 3-second sources goal in
-[cold-start.md](../cold-start.md) is unchanged. Nothing here is a prepared-set or warm result.
+the dominant internal step, and records what zjit's own checks cost there. The checks stay on
+([Decision](#decision)). The 3-second sources goal in [cold-start.md](../cold-start.md) is unchanged. Nothing here
+is a prepared-set or warm result.
 
 ## Dominant internal step
 
 **Instruction selection (`isel`)**: zjit `addFunc` / `lower` through register allocation and machine-code
-emission into the object. On one instrumented sources build before the fix, summed across every `zrust-codegen`
+emission into the object. On one instrumented sources build before the trial, summed across every `zrust-codegen`
 process (and across its threads, so the sum can exceed wall time):
 
 | Step | Summed ms | Share of the five steps |
@@ -41,15 +42,16 @@ Forge compiles in-process. ZRust's remaining isel cost on AArch64 was zjit's ass
 read-back of every encoded word, on every instruction. `regalloc.verifySource` also ran because zjit was built
 `.safe`. Neither is part of the object.
 
-## What changed
+## What was measured
 
-1. **AArch64 objects skip assembler operand validation.** `defineFunc` compiles through
-   `aarch64_compiler.lower` with `AssemblerT(.{ .validate = false })`, then the same `addCode` / `addUnwind` /
-   line rows as `Module.addFunc`. x86-64 still uses `addFunc`. Text-IR shims still use `addFunc`. zjit's own
-   tests keep validation on.
-2. **zjit is built `.fast`, with `-Dvalidate=false -Dhooks=false`.** That drops `verifySource` and the other
+The "after" figures below are of a trial build without zjit's checks:
+
+1. **No operand validation in the AArch64 assembler.** `defineFunc` compiled through `aarch64_compiler.lower` with
+   `AssemblerT(.{ .validate = false })`, then the same `addCode` / `addUnwind` / line rows as `Module.addFunc`.
+   x86-64 and the text-IR shims still used `addFunc`.
+2. **zjit built `.fast`, with `-Dvalidate=false -Dhooks=false`.** That drops `verifySource` and the other
    runtime-safety checks inside instruction selection and object writing. The MIR lowering in this repository
-   stays the default `.safe` build.
+   stayed the default `.safe` build.
 
 `ZRUST_CODEGEN_TIMES` (`1` or a file path) prints one `zrust-codegen-times-v1:` line per process so this split
 can be taken again without a sampling profiler.
@@ -100,11 +102,21 @@ build. Making isel cheaper does not take the sources column to 3 s. A `total` th
 starts at Cargo and would be at least the build.
 
 T74 on a similar virtual Mac, 10 rounds: ZRust `total` 31.614 s, Forge 35.934 s. ZRust was already faster on
-`total` because of init. The codegen *section* was still slower. This change cuts the internal isel and write
+`total` because of init. The codegen *section* was still slower. The trial cuts the internal isel and write
 processor time of that section; it does not close the section gap, which still includes encode and wait, and it
 does not make a sources build three seconds.
 
-## Correctness
+## Decision
+
+The checks stay on. Without them an immediate that does not fit, a register given to two values or an overflow inside
+zjit is silently wrong machine code in the program being built, and the tests of this repository would no longer see
+it either. They cost processor time (24% of `zrust-codegen` here) and no build time that was measured.
+
+`zig build -Dzjit-fast` builds zjit `.fast`, for repeating the second part of the trial. The first part needs a copy of
+`Module.addFunc` in this repository and was not kept: an option of zjit itself is the place for it. Turning the checks
+off pays only once code generation is on the critical path of the build.
+
+## Correctness of the trial
 
 `zig build test` (full suite). `zig test src/codegen/times.zig`. `hello`, `enums`, `line_tables`, `collections`
 and `unwinding` compiled with `ZRUST_BACKEND=zjit-debug` and ran. Line tables and landing pads still come from
