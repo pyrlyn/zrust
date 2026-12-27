@@ -45,6 +45,10 @@ jobs:
           C
           cc /tmp/jit.c -o /tmp/jit && /tmp/jit
           codesign -f -s - --options runtime /tmp/jit && codesign -dv /tmp/jit && /tmp/jit
+          for op in dynamic-code-generation 'process-codesigning*' 'file-map-executable'; do
+            echo "sandbox: deny $op"
+            sandbox-exec -p "(version 1)(allow default)(deny $op)" /tmp/jit || true
+          done
       - name: One recheck test, with the runner's own words
         run: |
           mise run build-mir
