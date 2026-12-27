@@ -21,14 +21,15 @@ jobs:
         run: |
           csrutil status || true
           sw_vers
-          command -v -a rustup cargo python3
-          file "$(command -v rustup)"
-          rustup --version
+          type -a rustup cargo python3 || true
+          file "$(command -v rustup)" || true
+          rustup --version || true
           env | cut -d= -f1 | sort | tr '\n' ' '
           env | grep -v '^\(GITHUB\|RUNNER\|ACTIONS\)_' | sort > /tmp/base
           rustup run nightly-2026-11-24-aarch64-apple-darwin /usr/bin/env | grep -v '^\(GITHUB\|RUNNER\|ACTIONS\)_' | sort > /tmp/run
           diff /tmp/base /tmp/run || true
       - name: Executable memory under the hardened runtime
+        if: always()
         run: |
           cat > /tmp/jit.c <<'C'
           #include <errno.h>
@@ -43,6 +44,7 @@ jobs:
             }
           }
           C
+          set +e
           cc /tmp/jit.c -o /tmp/jit && /tmp/jit
           codesign -f -s - --options runtime /tmp/jit && codesign -dv /tmp/jit && /tmp/jit
           for op in dynamic-code-generation 'process-codesigning*' 'file-map-executable'; do
@@ -50,6 +52,7 @@ jobs:
             sandbox-exec -p "(version 1)(allow default)(deny $op)" /tmp/jit || true
           done
       - name: One recheck test, with the runner's own words
+        if: always()
         run: |
           mise run build-mir
           python3 scripts/test_mir.py -v Mir.test_recheck_module_edit_runs_rustc_and_promotes_again \
