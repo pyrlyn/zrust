@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const executable_exports = @import("executable_exports.zig");
 const incremental = @import("incremental.zig");
 
+const cache = @import("frontend_cache.zig");
 const cargo = @import("cargo.zig");
 const cli = @import("rustc_args.zig");
 const crate_cache = @import("crate_cache.zig");
@@ -330,10 +331,10 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
     });
     const shown = try std.mem.join(arena, " ", rustc);
 
-    if (try answerFromCrateCache(init, remapped, &environ)) |code| return code;
+    const cached = CachedCrate.of(arena, init.io, remapped, &environ);
+    if (cached) |crate| if (try crate.restore(init, &environ)) return 0;
 
-    const cache_dir = environ.get(crate_cache.dir_env);
-    const capture = crate_cache.enabled(cache_dir) and crate_cache.Invocation.read(remapped.args).cacheable();
+    const capture = cached != null;
     if (options.replace and std.process.can_replace and !capture) {
         const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &environ });
         std.debug.print("zrust: cannot run `{s}`: {s}\n", .{ shown, @errorName(err) });
@@ -369,7 +370,13 @@ fn runRustc(init: std.process.Init, supplied: []const []const u8, options: Rustc
             return 1;
         },
     };
-    if (code == 0) storeCrate(arena, init.io, remapped, &environ, result.stderr, result.stdout);
+    if (code == 0) {
+        // A file that changed while rustc ran may have been read before or after.
+        const after = CachedCrate.of(arena, init.io, remapped, &environ);
+        if (after) |crate| if (std.mem.eql(u8, &crate.digest, &cached.?.digest)) {
+            crate_cache.store(arena, init.io, crate.dir, crate.digest, crate.inv, &environ, crate.root, result.stderr, result.stdout);
+        };
+    }
     return code;
 }
 
@@ -406,38 +413,38 @@ fn writeStdio(io: std.Io, stdout_bytes: []const u8, stderr_bytes: []const u8) !v
     }
 }
 
-fn answerFromCrateCache(init: std.process.Init, remapped: Remap, env: *const std.process.Environ.Map) !?u8 {
-    const arena = init.arena.allocator();
-    const dir = env.get(crate_cache.dir_env);
-    if (!crate_cache.enabled(dir)) return null;
-    const inv = crate_cache.Invocation.read(remapped.args);
-    if (!inv.cacheable()) return null;
-    const root = remapped.root orelse return null;
-    const digest = crate_cache.key(arena, init.io, remapped.args, env, root) catch return null;
-    const hit = crate_cache.fetch(arena, init.io, dir.?, digest, inv, root, env.get("CARGO_TARGET_DIR")) orelse return null;
-    try writeStdio(init.io, hit.stdout, hit.stderr);
-    if (env.get("ZRUST_CACHE_VERBOSE")) |verbose| {
-        if (verbose.len != 0 and !std.mem.eql(u8, verbose, "0")) {
-            std.debug.print("zrust: crate cache: hit {s}\n", .{inv.crate_name orelse "?"});
-        }
-    }
-    return 0;
-}
+/// A compilation that the crate cache can answer or keep.
+const CachedCrate = struct {
+    dir: []const u8,
+    inv: crate_cache.Invocation,
+    root: []const u8,
+    digest: cache.Fingerprint,
 
-fn storeCrate(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    remapped: Remap,
-    env: *const std.process.Environ.Map,
-    stderr: []const u8,
-    stdout: []const u8,
-) void {
-    const dir = env.get(crate_cache.dir_env) orelse return;
-    const inv = crate_cache.Invocation.read(remapped.args);
-    const root = remapped.root orelse return;
-    const digest = crate_cache.key(arena, io, remapped.args, env, root) catch return;
-    crate_cache.store(arena, io, dir, digest, inv, root, env.get("CARGO_TARGET_DIR"), stderr, stdout);
-}
+    fn of(arena: std.mem.Allocator, io: std.Io, remapped: Remap, env: *const std.process.Environ.Map) ?CachedCrate {
+        const dir = env.get(crate_cache.dir_env);
+        if (!crate_cache.enabled(dir)) return null;
+        const inv = crate_cache.Invocation.read(remapped.args);
+        if (!inv.cacheable()) return null;
+        const root = remapped.root orelse return null;
+        const digest = crate_cache.key(arena, io, remapped.args, env, root) catch return null;
+        return .{ .dir = dir.?, .inv = inv, .root = root, .digest = digest };
+    }
+
+    /// Whether the outputs were there, and are restored.
+    fn restore(crate: CachedCrate, init: std.process.Init, env: *const std.process.Environ.Map) !bool {
+        const arena = init.arena.allocator();
+        const target_dir = env.get("CARGO_TARGET_DIR");
+        const hit = crate_cache.fetch(arena, init.io, crate.dir, crate.digest, crate.inv, crate.root, target_dir) orelse
+            return false;
+        try writeStdio(init.io, hit.stdout, hit.stderr);
+        if (env.get("ZRUST_CACHE_VERBOSE")) |verbose| {
+            if (verbose.len != 0 and !std.mem.eql(u8, verbose, "0")) {
+                std.debug.print("zrust: crate cache: hit {s}\n", .{crate.inv.crate_name orelse "?"});
+            }
+        }
+        return true;
+    }
+};
 
 /// The arguments rustc gets: `rustc_args`, without `-C incremental` if the crate is not to be compiled incrementally
 /// (`incremental.zig`). Unless none is, the shim is told where to record the crate's size: `auto` chooses by it the next

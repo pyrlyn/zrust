@@ -1,6 +1,9 @@
 //! A content-addressed cache of rustc outputs, so a second checkout of the same
 //! sources skips rustc. Keys use workspace-relative paths (`workspace_path.zig`).
 //! Off unless `ZRUST_CRATE_CACHE` names a directory. A miss never fails a build.
+//!
+//! The key holds what is known before rustc runs. rustc's dep-info then says what it did read, and a
+//! compilation that read anything else is not kept (`reach`).
 
 const std = @import("std");
 const cli = @import("rustc_args.zig");
@@ -8,7 +11,7 @@ const cache = @import("frontend_cache.zig");
 const workspace = @import("workspace_path.zig");
 
 pub const dir_env = "ZRUST_CRATE_CACHE";
-const layout_version = "zrust-crate-cache-2";
+const layout_version = "zrust-crate-cache-3";
 const files_dir = "files";
 const stderr_name = "stderr";
 const stdout_name = "stdout";
@@ -16,6 +19,8 @@ const manifest_name = "manifest";
 
 const eql = std.mem.eql;
 const startsWith = std.mem.startsWith;
+const endsWith = std.mem.endsWith;
+const Environ = std.process.Environ.Map;
 
 /// Empty, unset or `0`/`off` leaves the cache off.
 pub fn enabled(value: ?[]const u8) bool {
@@ -30,6 +35,8 @@ pub const Invocation = struct {
     out_dir: ?[]const u8 = null,
     /// rustc is asked only for metadata or prints, not objects: do not cache those.
     generates_code: bool = false,
+    /// rustc says what it read. Without that nothing tells whether the key holds all of it.
+    dep_info: bool = false,
     print: bool = false,
 
     pub fn read(args: []const []const u8) Invocation {
@@ -48,6 +55,7 @@ pub const Invocation = struct {
                     if (std.mem.indexOf(u8, option.value, "link") != null or
                         std.mem.indexOf(u8, option.value, "obj") != null)
                         inv.generates_code = true;
+                    if (std.mem.indexOf(u8, option.value, "dep-info") != null) inv.dep_info = true;
                 },
                 .codegen => {
                     if (cli.namedValue(option.value, "extra-filename")) |extra| inv.extra_filename = extra;
@@ -60,37 +68,105 @@ pub const Invocation = struct {
     }
 
     pub fn cacheable(inv: Invocation) bool {
-        return inv.generates_code and !inv.print and inv.out_dir != null and inv.crate_name != null;
+        return inv.generates_code and inv.dep_info and !inv.print and inv.out_dir != null and inv.crate_name != null;
     }
 };
 
-/// BLAKE3 of the layout version, the remapped rustc arguments, and the package sources.
+/// Package variables whose value names the checkout: a crate that reads one belongs to it.
+const checkout_env = [_][]const u8{ "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH" };
+/// The other variables of a package that Cargo sets for rustc, next to every `CARGO_PKG_*`.
+const package_env = [_][]const u8{ "CARGO_BIN_NAME", "CARGO_CRATE_NAME", "OUT_DIR" };
+/// Variables of the driver that change what a crate compiles to.
+const driver_env = [_][]const u8{ "ZRUST_BACKEND", "ZRUST_DEV_UNIT", "ZRUST_ZRMIR_ONLY" };
+
+fn oneOf(names: []const []const u8, name: []const u8) bool {
+    for (names) |known| if (eql(u8, known, name)) return true;
+    return false;
+}
+
+/// Whether `key` holds the environment variable.
+fn keyed(name: []const u8) bool {
+    return startsWith(u8, name, "CARGO_PKG_") or oneOf(&checkout_env, name) or oneOf(&package_env, name);
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// BLAKE3 of the layout version, the remapped rustc arguments, the crates they link, the package's variables, its
+/// sources, and what its build script left. An input that cannot be read is an error: the crate is not cached then.
 pub fn key(
     arena: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
-    env: *const std.process.Environ.Map,
+    env: *const Environ,
     root: []const u8,
 ) !cache.Fingerprint {
     var hash = cache.Hasher.init();
     hash.flag(layout_version);
     const target_dir = env.get("CARGO_TARGET_DIR");
     for (args) |arg| {
+        if (cli.isResponseFile(arg)) return error.ResponseFile;
         // Remap flags name the real root; the placeholder in other args already covers it.
         if (startsWith(u8, arg, "--remap-path-prefix") or startsWith(u8, arg, "-Zremap-cwd-prefix")) continue;
         hash.flag(try workspace.normalizeArg(arena, arg, root, target_dir));
     }
+    const build_dir = std.fs.path.dirname(Invocation.read(args).out_dir orelse "") orelse "";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (valueOf(args, &i, "--extern", "--extern=")) |value| {
+            // The metadata of a crate holds a hash of every crate below it, so the direct ones stand for all.
+            const at = std.mem.indexOfScalar(u8, value, '=') orelse continue;
+            hash.external(value[0..at], try fileHash(io, value[at + 1 ..]));
+        } else if (valueOf(args, &i, "-L", "-L")) |value| {
+            if (startsWith(u8, value, "dependency=") or startsWith(u8, value, "crate=")) continue;
+            const at = std.mem.indexOfScalar(u8, value, '=');
+            const dir = if (at) |equals| value[equals + 1 ..] else value;
+            // Native libraries that a build script made. Those of the system are named by the arguments alone.
+            if (within(dir, root) or within(dir, target_dir orelse "") or within(dir, build_dir))
+                try hashTree(arena, io, &hash, "native", dir, .all);
+        }
+    }
     try stampFile(arena, io, &hash, "zrust-codegen", env.get("ZRUST_CODEGEN"));
     try stampFile(arena, io, &hash, "zrust-rustc", env.get("ZRUST_RUSTC"));
-    if (env.get("CARGO_PKG_NAME")) |name| hash.env("CARGO_PKG_NAME", name);
-    if (env.get("CARGO_PKG_VERSION")) |ver| hash.env("CARGO_PKG_VERSION", ver);
-    if (env.get("CARGO_PKG_FEATURES")) |feat| hash.env("CARGO_PKG_FEATURES", feat);
+    for (driver_env) |name| hash.env(name, env.get(name));
+    const names = try arena.dupe([]const u8, env.keys());
+    std.mem.sort([]const u8, names, {}, lessThan);
+    for (names) |name| if (keyed(name)) {
+        hash.env(name, try workspace.normalizeArg(arena, env.get(name).?, root, target_dir));
+    };
     // Sources: every regular file under the package, except `target`. Paths relative
     // to the workspace root, so a moved checkout keeps the key.
     if (env.get("CARGO_MANIFEST_DIR")) |manifest| {
-        try hashTree(arena, io, &hash, root, manifest);
+        try hashTree(arena, io, &hash, try workspace.rebase(arena, manifest, root, ""), manifest, .package);
     }
+    if (env.get("OUT_DIR")) |generated| try hashTree(arena, io, &hash, "OUT_DIR", generated, .all);
     return hash.final();
+}
+
+/// The value of an option at `args[i.*]` that `rustc_args.zig` does not read, in either spelling. `i` is left at the
+/// last argument of the option.
+fn valueOf(args: []const []const u8, i: *usize, separate: []const u8, joined: []const u8) ?[]const u8 {
+    const arg = args[i.*];
+    if (eql(u8, arg, separate)) {
+        if (i.* + 1 == args.len) return null;
+        i.* += 1;
+        return args[i.*];
+    }
+    return if (startsWith(u8, arg, joined)) arg[joined.len..] else null;
+}
+
+/// Whether `path` is `dir` or in it. Nothing is in a directory without a name.
+fn within(path: []const u8, dir: []const u8) bool {
+    if (dir.len == 0 or !startsWith(u8, path, dir)) return false;
+    return path.len == dir.len or std.fs.path.isSep(path[dir.len]) or std.fs.path.isSep(dir[dir.len - 1]);
+}
+
+fn fileHash(io: std.Io, path: []const u8) !cache.Fingerprint {
+    const gpa = std.heap.page_allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(bytes);
+    return cache.contentsHash(bytes);
 }
 
 fn stampFile(
@@ -109,37 +185,115 @@ fn stampFile(
     hash.external(name, cache.contentsHash(stamp));
 }
 
-fn hashTree(arena: std.mem.Allocator, io: std.Io, hash: *cache.Hasher, root: []const u8, dir_path: []const u8) !void {
+/// What of a directory is an input: all of it, or a package without what is built or kept next to its sources.
+const Part = enum { all, package };
+const not_sources = [_][]const u8{ "target", ".git" };
+
+/// Every file in `dir_path`, by its contents and its path there, after `label`.
+fn hashTree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    hash: *cache.Hasher,
+    label: []const u8,
+    dir_path: []const u8,
+    part: Part,
+) !void {
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterate();
     var names: std.ArrayList([]const u8) = .empty;
-    while (it.next(io) catch null) |entry| {
-        if (eql(u8, entry.name, "target") or eql(u8, entry.name, ".git")) continue;
+    while (try it.next(io)) |entry| {
+        if (part == .package and oneOf(&not_sources, entry.name)) continue;
         try names.append(arena, try arena.dupe(u8, entry.name));
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    std.mem.sort([]const u8, names.items, {}, lessThan);
     for (names.items) |name| {
         const path = try std.fs.path.join(arena, &.{ dir_path, name });
+        const inner = try std.fmt.allocPrint(arena, "{s}/{s}", .{ label, name });
         const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
         switch (st.kind) {
-            .directory => try hashTree(arena, io, hash, root, path),
-            .file => {
-                const relative = try workspace.rebase(arena, path, root, "");
-                const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch continue;
-                hash.source(relative, cache.contentsHash(bytes));
-            },
+            .directory => try hashTree(arena, io, hash, inner, path, part),
+            .file => hash.source(inner, try fileHash(io, path)),
             else => {},
         }
     }
 }
 
+/// Which checkouts the outputs of a compilation can be restored in.
+pub const Reach = enum {
+    /// It read something the key does not hold.
+    none,
+    /// It read a path of its checkout.
+    checkout,
+    all,
+};
+
+/// The reach of the compilation that just wrote its dep-info to `inv.out_dir`. The paths in there are relative to the
+/// working directory, which Cargo and the driver share with rustc.
+pub fn reach(arena: std.mem.Allocator, io: std.Io, inv: Invocation, env: *const Environ) Reach {
+    return reachInner(arena, io, inv, env) catch .none;
+}
+
+fn reachInner(arena: std.mem.Allocator, io: std.Io, inv: Invocation, env: *const Environ) !Reach {
+    const cwd = std.Io.Dir.cwd();
+    const package = try cwd.realPathFileAlloc(io, env.get("CARGO_MANIFEST_DIR") orelse return .none, arena);
+    const generated: []const u8 = if (env.get("OUT_DIR")) |dir| try cwd.realPathFileAlloc(io, dir, arena) else "";
+    var found: Reach = .none;
+    for (try matchingOutputs(arena, io, inv)) |output| {
+        if (!isDepInfo(output)) continue;
+        if (found == .none) found = .all;
+        const text = try cwd.readFileAlloc(io, output, arena, .unlimited);
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| {
+            const env_prefix = "# env-dep:";
+            if (startsWith(u8, line, env_prefix)) {
+                const pair = line[env_prefix.len..];
+                const name = pair[0 .. std.mem.indexOfScalar(u8, pair, '=') orelse pair.len];
+                if (!keyed(name)) return .none;
+                if (oneOf(&checkout_env, name)) found = .checkout;
+            } else if (line[0] != '#' and endsWith(u8, line, ":")) {
+                const source = try cwd.realPathFileAlloc(io, line[0 .. line.len - 1], arena);
+                if (within(source, generated)) continue;
+                if (!within(source, package)) return .none;
+                var parts = std.mem.tokenizeAny(u8, source[package.len..], "/\\");
+                while (parts.next()) |name| if (oneOf(&not_sources, name)) return .none;
+            }
+        }
+    }
+    return found;
+}
+
+fn isDepInfo(path: []const u8) bool {
+    return endsWith(u8, path, ".d");
+}
+
 fn hexKey(digest: cache.Fingerprint) [cache.fingerprint_len * 2]u8 {
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// The key of a compilation that belongs to one checkout.
+fn checkoutKey(digest: cache.Fingerprint, root: []const u8, target_dir: ?[]const u8) cache.Fingerprint {
+    var hash = cache.Hasher.init();
+    hash.external(root, digest);
+    hash.flag(target_dir orelse "");
+    return hash.final();
+}
+
+/// Whether `bytes` name the workspace or the target directory, as they are spelled or resolved.
+fn namesCheckout(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+    root: []const u8,
+    target_dir: ?[]const u8,
+) bool {
+    for ([_][]const u8{ root, target_dir orelse "" }) |path| {
+        if (path.len == 0) continue;
+        if (std.mem.indexOf(u8, bytes, path) != null) return true;
+        const real = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch continue;
+        if (std.mem.indexOf(u8, bytes, real) != null) return true;
+    }
+    return false;
 }
 
 fn entryDir(arena: std.mem.Allocator, cache_root: []const u8, digest: cache.Fingerprint) ![]const u8 {
@@ -158,6 +312,16 @@ fn rewrite(arena: std.mem.Allocator, bytes: []const u8, from: []const u8, to: []
     }
     try out.appendSlice(arena, rest);
     return out.items;
+}
+
+fn toPlaceholders(arena: std.mem.Allocator, text: []const u8, root: []const u8, target_dir: ?[]const u8) ![]const u8 {
+    const out = try rewrite(arena, text, root, workspace.key_placeholder);
+    return if (target_dir) |dir| rewrite(arena, out, dir, "/zrust-target") else out;
+}
+
+fn fromPlaceholders(arena: std.mem.Allocator, text: []const u8, root: []const u8, target_dir: ?[]const u8) ![]const u8 {
+    const out = try rewrite(arena, text, workspace.key_placeholder, root);
+    return if (target_dir) |dir| rewrite(arena, out, "/zrust-target", dir) else out;
 }
 
 /// Files in `out_dir` whose names contain the crate and extra-filename.
@@ -183,7 +347,7 @@ pub const Stored = struct {
     stdout: []const u8,
 };
 
-/// Restore a cached compilation into `inv.out_dir`. Null on a miss.
+/// Restore a cached compilation into `inv.out_dir`: one that any checkout can have, or this one's. Null on a miss.
 pub fn fetch(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -193,7 +357,10 @@ pub fn fetch(
     root: []const u8,
     target_dir: ?[]const u8,
 ) ?Stored {
-    return fetchInner(arena, io, cache_root, digest, inv, root, target_dir) catch null;
+    for ([_]cache.Fingerprint{ digest, checkoutKey(digest, root, target_dir) }) |entry| {
+        if (fetchInner(arena, io, cache_root, entry, inv, root, target_dir) catch null) |stored| return stored;
+    }
+    return null;
 }
 
 fn fetchInner(
@@ -221,18 +388,20 @@ fn fetchInner(
         const src = try std.fs.path.join(arena, &.{ dir, files_dir, name });
         const dest = try std.fs.path.join(arena, &.{ dest_dir, name });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, src, arena, .unlimited) catch return null;
-        var rewritten = try rewrite(arena, bytes, workspace.key_placeholder, root);
-        if (target_dir) |td| rewritten = try rewrite(arena, rewritten, "/zrust-target", td);
+        // Only the dep-info is text. In anything else a path of another length would move what follows it, and any
+        // change would break a signature.
+        const data = if (isDepInfo(name)) try fromPlaceholders(arena, bytes, root, target_dir) else bytes;
         if (std.fs.path.dirname(dest)) |parent| std.Io.Dir.cwd().createDirPath(io, parent) catch {};
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = rewritten }) catch return null;
+        // A new file, as rustc makes one: the old one can be a hard link, or a program that macOS knows the
+        // signature of.
+        std.Io.Dir.cwd().deleteFile(io, dest) catch {};
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = data }) catch return null;
         std.Io.Dir.cwd().setFilePermissions(io, dest, .fromMode(mode), .{}) catch {};
     }
     const stderr = blk: {
         const path = try std.fs.path.join(arena, &.{ dir, stderr_name });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch break :blk "";
-        var rewritten = try rewrite(arena, bytes, workspace.key_placeholder, root);
-        if (target_dir) |td| rewritten = try rewrite(arena, rewritten, "/zrust-target", td);
-        break :blk rewritten;
+        break :blk try fromPlaceholders(arena, bytes, root, target_dir);
     };
     const stdout = blk: {
         const path = try std.fs.path.join(arena, &.{ dir, stdout_name });
@@ -241,19 +410,19 @@ fn fetchInner(
     return .{ .stderr = stderr, .stdout = stdout };
 }
 
-/// Keep the outputs of a successful compilation. Failures are ignored.
+/// Keep the outputs of a successful compilation, for the checkouts it can be restored in. Failures are ignored.
 pub fn store(
     arena: std.mem.Allocator,
     io: std.Io,
     cache_root: []const u8,
     digest: cache.Fingerprint,
     inv: Invocation,
+    env: *const Environ,
     root: []const u8,
-    target_dir: ?[]const u8,
     stderr: []const u8,
     stdout: []const u8,
 ) void {
-    storeInner(arena, io, cache_root, digest, inv, root, target_dir, stderr, stdout) catch {};
+    storeInner(arena, io, cache_root, digest, inv, env, root, stderr, stdout) catch {};
 }
 
 fn storeInner(
@@ -262,40 +431,45 @@ fn storeInner(
     cache_root: []const u8,
     digest: cache.Fingerprint,
     inv: Invocation,
+    env: *const Environ,
     root: []const u8,
-    target_dir: ?[]const u8,
     stderr: []const u8,
     stdout: []const u8,
 ) !void {
-    const dir = try entryDir(arena, cache_root, digest);
+    const cwd = std.Io.Dir.cwd();
+    const target_dir = env.get("CARGO_TARGET_DIR");
+    var for_all = switch (reach(arena, io, inv, env)) {
+        .none => return,
+        .checkout => false,
+        .all => true,
+    };
+    const outputs = try matchingOutputs(arena, io, inv);
+    const contents = try arena.alloc([]const u8, outputs.len);
+    for (outputs, contents) |path, *bytes| {
+        bytes.* = try cwd.readFileAlloc(io, path, arena, .unlimited);
+        if (isDepInfo(path)) {
+            bytes.* = try toPlaceholders(arena, bytes.*, root, target_dir);
+        } else if (namesCheckout(arena, io, bytes.*, root, target_dir)) for_all = false;
+    }
+    const dir = try entryDir(arena, cache_root, if (for_all) digest else checkoutKey(digest, root, target_dir));
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
     const tmp = try std.fmt.allocPrint(arena, "{s}.tmp-{s}", .{ dir, std.fmt.bytesToHex(&nonce, .lower) });
-    std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(arena, &.{ tmp, files_dir })) catch return;
-    const outputs = try matchingOutputs(arena, io, inv);
+    // Also when another process stored first, and the rename fails.
+    errdefer cwd.deleteTree(io, tmp) catch {};
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ tmp, files_dir }));
     var names: std.ArrayList(u8) = .empty;
-    for (outputs) |path| {
+    for (outputs, contents) |path, bytes| {
         const name = std.fs.path.basename(path);
-        const dest = try std.fs.path.join(arena, &.{ tmp, files_dir, name });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch continue;
-        var rewritten = try rewrite(arena, bytes, root, workspace.key_placeholder);
-        if (target_dir) |td| rewritten = try rewrite(arena, rewritten, td, "/zrust-target");
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = rewritten }) catch continue;
-        const mode = (std.Io.Dir.cwd().statFile(io, path, .{}) catch null);
-        const bits: std.posix.mode_t = if (mode) |st| st.permissions.toMode() else 0o644;
-        try names.print(arena, "{s}\t{o}\n", .{ name, bits });
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, files_dir, name }), .data = bytes });
+        const mode = (try cwd.statFile(io, path, .{})).permissions.toMode();
+        try names.print(arena, "{s}\t{o}\n", .{ name, mode });
     }
-    if (names.items.len == 0) return;
-    var stderr_store = try rewrite(arena, stderr, root, workspace.key_placeholder);
-    if (target_dir) |td| stderr_store = try rewrite(arena, stderr_store, td, "/zrust-target");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, stderr_name }), .data = stderr_store });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, stdout_name }), .data = stdout });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, manifest_name }), .data = names.items });
-    if (std.fs.path.dirname(dir)) |parent| std.Io.Dir.cwd().createDirPath(io, parent) catch {};
-    std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dir, io) catch {
-        // Another process stored first; drop ours.
-        std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
-    };
+    const stderr_store = try toPlaceholders(arena, stderr, root, target_dir);
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, stderr_name }), .data = stderr_store });
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, stdout_name }), .data = stdout });
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ tmp, manifest_name }), .data = names.items });
+    try cwd.rename(tmp, cwd, dir, io);
 }
 
 test "only code-generating rustc command lines are cached" {
@@ -307,6 +481,8 @@ test "only code-generating rustc command lines are cached" {
         "--crate-name", "probe", "--emit=dep-info,link", "-Cextra-filename=-abc", "--out-dir", "/tmp/deps",
     });
     try std.testing.expect(link.cacheable());
+    const untracked = Invocation.read(&.{ "--crate-name", "probe", "--emit=link", "--out-dir", "/tmp/deps" });
+    try std.testing.expect(!untracked.cacheable());
     try std.testing.expectEqualStrings("probe", link.crate_name.?);
     try std.testing.expectEqualStrings("-abc", link.extra_filename.?);
 }
@@ -319,6 +495,52 @@ test "rewrite replaces every occurrence of a prefix" {
     try std.testing.expectEqualStrings("/zrust-workspace/src/a.rs: /zrust-workspace/src/b.rs", out);
 }
 
+/// A package `name` in `dir`, and the environment Cargo compiles it in.
+const TestPackage = struct {
+    root: []const u8,
+    out_dir: []const u8,
+    env: Environ,
+    inv: Invocation,
+
+    fn init(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) !TestPackage {
+        try dir.createDirPath(io, try std.fs.path.join(arena, &.{ name, "src" }));
+        try dir.createDirPath(io, try std.fs.path.join(arena, &.{ name, "target/deps" }));
+        const root = try dir.realPathFileAlloc(io, name, arena);
+        const out_dir = try std.fs.path.join(arena, &.{ root, "target/deps" });
+        var env: Environ = .init(arena);
+        try env.put("CARGO_MANIFEST_DIR", root);
+        try env.put("CARGO_PKG_NAME", "probe");
+        const inv: Invocation = .{
+            .crate_name = "probe",
+            .extra_filename = "-abc",
+            .out_dir = out_dir,
+            .generates_code = true,
+            .dep_info = true,
+        };
+        const package: TestPackage = .{ .root = root, .out_dir = out_dir, .env = env, .inv = inv };
+        try package.write(arena, io, "src/main.rs", "fn main() {}\n");
+        return package;
+    }
+
+    fn path(package: TestPackage, arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+        return std.fs.path.join(arena, &.{ package.root, name });
+    }
+
+    fn write(package: TestPackage, arena: std.mem.Allocator, io: std.Io, name: []const u8, data: []const u8) !void {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try package.path(arena, name), .data = data });
+    }
+
+    fn read(package: TestPackage, arena: std.mem.Allocator, io: std.Io, name: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(io, try package.path(arena, name), arena, .unlimited);
+    }
+
+    /// The key of the package with `libdep.rlib` linked in.
+    fn keyWithDependency(package: TestPackage, arena: std.mem.Allocator, io: std.Io) !cache.Fingerprint {
+        const dep = try std.fmt.allocPrint(arena, "dep={s}/target/deps/libdep.rlib", .{package.root});
+        return key(arena, io, &.{ "--crate-name", "probe", "--extern", dep }, &package.env, package.root);
+    }
+};
+
 test "a stored compilation is restored with the new checkout's paths" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -326,29 +548,115 @@ test "a stored compilation is restored with the new checkout's paths" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const cache_root = try std.fs.path.join(arena, &.{ root, "cache" });
-    const out_dir = try std.fs.path.join(arena, &.{ root, "deps" });
-    try std.Io.Dir.cwd().createDirPath(io, out_dir);
-    const object = try std.fs.path.join(arena, &.{ out_dir, "probe-abc.d" });
-    try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = object,
-        .data = try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{root}),
-    });
-    const inv = Invocation{
-        .crate_name = "probe",
-        .extra_filename = "-abc",
-        .out_dir = out_dir,
-        .generates_code = true,
-    };
+    const cache_root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "cache" });
+    const a: TestPackage = try .init(arena, io, tmp.dir, "a");
+    const b: TestPackage = try .init(arena, io, tmp.dir, "longer");
+    try a.write(arena, io, "target/deps/probe-abc.d", try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{a.root}));
+    try a.write(arena, io, "target/deps/probe-abc", "a program /zrust-workspace");
     const digest: cache.Fingerprint = @splat(7);
-    store(arena, io, cache_root, digest, inv, root, null, "ok\n", "");
-    try std.Io.Dir.cwd().deleteFile(io, object);
-    const restored = fetch(arena, io, cache_root, digest, inv, root, null) orelse
+    store(arena, io, cache_root, digest, a.inv, &a.env, a.root, "ok\n", "");
+    const restored = fetch(arena, io, cache_root, digest, b.inv, b.root, null) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("ok\n", restored.stderr);
-    const got = try std.Io.Dir.cwd().readFileAlloc(io, object, arena, .unlimited);
-    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{root}), got);
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{b.root}),
+        try b.read(arena, io, "target/deps/probe-abc.d"),
+    );
+    try std.testing.expectEqualStrings("a program /zrust-workspace", try b.read(arena, io, "target/deps/probe-abc"));
+}
+
+test "a compilation that holds its checkout is restored only there, byte for byte" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cache_root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "cache" });
+    const a: TestPackage = try .init(arena, io, tmp.dir, "a");
+    const b: TestPackage = try .init(arena, io, tmp.dir, "longer");
+    const source = try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{a.root});
+    const program = try std.fmt.allocPrint(arena, "a program of {s}", .{a.root});
+    // By the bytes of the program, and by what rustc says that it read.
+    const read_path = try std.mem.concat(arena, u8, &.{ source, "# env-dep:CARGO_MANIFEST_DIR=", a.root, "\n" });
+    for ([_][2][]const u8{ .{ source, program }, .{ read_path, "a program" } }, 0..) |outputs, n| {
+        const digest: cache.Fingerprint = @splat(@intCast(n));
+        try a.write(arena, io, "target/deps/probe-abc.d", outputs[0]);
+        try a.write(arena, io, "target/deps/probe-abc", outputs[1]);
+        store(arena, io, cache_root, digest, a.inv, &a.env, a.root, "", "");
+        try std.testing.expect(fetch(arena, io, cache_root, digest, b.inv, b.root, null) == null);
+        try a.write(arena, io, "target/deps/probe-abc", "");
+        try std.testing.expect(fetch(arena, io, cache_root, digest, a.inv, a.root, null) != null);
+        try std.testing.expectEqualStrings(outputs[1], try a.read(arena, io, "target/deps/probe-abc"));
+    }
+}
+
+test "a compilation that read what the key does not hold is not stored" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var a: TestPackage = try .init(arena, io, tmp.dir, "a");
+    const b: TestPackage = try .init(arena, io, tmp.dir, "b");
+    try a.write(arena, io, "target/made.rs", "");
+    const cases = [_]struct { []const u8, Reach }{
+        .{ try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{a.root}), .all },
+        .{ "# env-dep:CARGO_PKG_DESCRIPTION=\n", .all },
+        .{ "# env-dep:CARGO_MANIFEST_DIR=/a\n", .checkout },
+        .{ "# env-dep:HOME=/a\n", .none },
+        .{ "# env-dep:UNSET\n", .none },
+        .{ try std.fmt.allocPrint(arena, "{s}/src/main.rs:\n", .{b.root}), .none },
+        .{ try std.fmt.allocPrint(arena, "{s}/target/made.rs:\n", .{a.root}), .none },
+        .{ try std.fmt.allocPrint(arena, "{s}/src/gone.rs:\n", .{a.root}), .none },
+    };
+    for (cases) |case| {
+        try a.write(arena, io, "target/deps/probe-abc.d", case[0]);
+        try std.testing.expectEqual(case[1], reach(arena, io, a.inv, &a.env));
+    }
+    // What a build script made is an input of its own.
+    const made = try std.fmt.allocPrint(arena, "{s}/target/made.rs:\n", .{a.root});
+    try a.write(arena, io, "target/deps/probe-abc.d", made);
+    try a.env.put("OUT_DIR", try a.path(arena, "target"));
+    try std.testing.expectEqual(Reach.all, reach(arena, io, a.inv, &a.env));
+    try std.Io.Dir.cwd().deleteFile(io, try a.path(arena, "target/deps/probe-abc.d"));
+    try std.testing.expectEqual(Reach.none, reach(arena, io, a.inv, &a.env));
+}
+
+test "linked crates, generated files and package variables are part of the key" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var a: TestPackage = try .init(arena, io, tmp.dir, "a");
+    var b: TestPackage = try .init(arena, io, tmp.dir, "b");
+    // A crate that is not there leaves no key at all.
+    try std.testing.expectError(error.FileNotFound, a.keyWithDependency(arena, io));
+    try std.testing.expectError(error.ResponseFile, key(arena, io, &.{"@args"}, &a.env, a.root));
+    for ([_]*TestPackage{ &a, &b }) |package| {
+        try package.write(arena, io, "target/deps/libdep.rlib", "old");
+        try package.write(arena, io, "target/made.rs", "old");
+        try package.env.put("OUT_DIR", try package.path(arena, "target"));
+        try package.env.put("CARGO_PKG_DESCRIPTION", "old");
+    }
+    const old = try a.keyWithDependency(arena, io);
+    try std.testing.expectEqual(old, try b.keyWithDependency(arena, io));
+    try b.write(arena, io, "target/made.rs", "new");
+    try std.testing.expect(!eql(u8, &old, &try b.keyWithDependency(arena, io)));
+    try b.write(arena, io, "target/made.rs", "old");
+    try b.env.put("CARGO_PKG_DESCRIPTION", "new");
+    try std.testing.expect(!eql(u8, &old, &try b.keyWithDependency(arena, io)));
+    try b.env.put("CARGO_PKG_DESCRIPTION", "old");
+    try b.env.put("ZRUST_BACKEND", "llvm");
+    try std.testing.expect(!eql(u8, &old, &try b.keyWithDependency(arena, io)));
+    // Apart from the generated files, which hold the crate here.
+    _ = a.env.swapRemove("OUT_DIR");
+    const linked = try a.keyWithDependency(arena, io);
+    try a.write(arena, io, "target/deps/libdep.rlib", "new");
+    try std.testing.expect(!eql(u8, &linked, &try a.keyWithDependency(arena, io)));
 }
 
 test "two workspace roots share a source key" {
@@ -368,10 +676,10 @@ test "two workspace roots share a source key" {
     try tmp.dir.writeFile(io, .{ .sub_path = "b/Cargo.toml", .data = "[package]\nname=\"x\"\nversion=\"0.1.0\"\n" });
     const a = try tmp.dir.realPathFileAlloc(io, "a", arena);
     const b = try tmp.dir.realPathFileAlloc(io, "b", arena);
-    var env_a: std.process.Environ.Map = .init(arena);
+    var env_a: Environ = .init(arena);
     try env_a.put("CARGO_MANIFEST_DIR", a);
     try env_a.put("CARGO_PKG_NAME", "x");
-    var env_b: std.process.Environ.Map = .init(arena);
+    var env_b: Environ = .init(arena);
     try env_b.put("CARGO_MANIFEST_DIR", b);
     try env_b.put("CARGO_PKG_NAME", "x");
     try env_a.put("CARGO_TARGET_DIR", try std.fs.path.join(arena, &.{ a, "target" }));
