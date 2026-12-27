@@ -201,6 +201,7 @@ class ColdBenchmark(unittest.TestCase):
             (forge / "backend").mkdir()
             with patch.object(bench_cold.bench_lsp, "toolchain_rustc", return_value="/rust/1.101.0/bin/rustc"):
                 cmd, env, binary = bench_cold.extra_config(out, "forge", forge, 6)
+                stable, _, _ = bench_cold.extra_config(out, "stable", forge, 6)
             self.assertEqual(cmd[0], forge / "bin/forge")
             self.assertIn("--no-store", cmd)
             self.assertEqual(env["FORGE_POWER"], "max")
@@ -208,9 +209,8 @@ class ColdBenchmark(unittest.TestCase):
             self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.101.0")
             self.assertEqual(env["FORGE_RUSTC"], "/rust/1.101.0/bin/rustc")
             self.assertTrue(str(binary).endswith("debug/rust-analyzer"))
-            cmd, env, _ = bench_cold.extra_config(out, "stable", forge, 6)
-            self.assertEqual(Path(cmd[0]).name, "cargo")
-            self.assertNotIn("--no-store", cmd)
+            self.assertEqual(Path(stable[0]).name, "cargo")
+            self.assertNotIn("--no-store", stable)
 
     def test_forge_and_stable_join_the_sources_rotation(self):
         def sample(base, mode, scenario, index, config, *, timings=False):
