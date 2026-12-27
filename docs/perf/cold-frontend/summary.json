@@ -1,0 +1,38 @@
+[
+  {
+    "scenario": "sources",
+    "mode": "nightly",
+    "runs": 10,
+    "rustc": [
+      239
+    ],
+    "build_median": 47.9,
+    "build_p95": 66.28,
+    "total_median": 52.456,
+    "total_p95": 71.121
+  },
+  {
+    "scenario": "sources",
+    "mode": "current",
+    "runs": 10,
+    "rustc": [
+      240
+    ],
+    "build_median": 36.518,
+    "build_p95": 52.161,
+    "total_median": 36.926,
+    "total_p95": 52.893
+  },
+  {
+    "scenario": "sources",
+    "mode": "jit",
+    "runs": 10,
+    "rustc": [
+      240
+    ],
+    "build_median": 32.003,
+    "build_p95": 45.375,
+    "total_median": 32.378,
+    "total_p95": 45.993
+  }
+]

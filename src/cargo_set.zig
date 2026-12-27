@@ -66,6 +66,9 @@ const neutral_env = std.StaticStringMap(void).initComptime(.{
     .{"CARGO_LOG"},           .{"CARGO_MAKEFLAGS"},           .{"CARGO"},                  .{"RUST_LOG"},
     .{"RUST_BACKTRACE"},      .{"RUST_TEST_THREADS"},         .{"RUST_RECURSION_COUNT"},   .{store_env},
     .{"ZRUST_BACKEND_AUDIT"}, .{"ZRUST_CACHE_VERBOSE"},       .{"ZRUST_FRONTEND_JOBS"},    .{"ZRUST_CODEGEN_THREADS"},
+    // `prepare` forces `always` so the set contains sessions; a later `zrust cargo` that installs a set also uses
+    // `always`. A cold build without a set uses `auto` (docs/CARGO_SETS.md).
+    .{"ZRUST_INCREMENTAL"}, .{"ZRUST_MIR_CHECK_AFTER_METADATA"},
     .{"ZRUST_OBJECT_CACHE"},  .{"ZRUST_OBJECT_CACHE_MAX_MB"}, .{"ZRUST_CRATE_CACHE"},
     .{"ZRUST_RELOCATE_WORKSPACE"},
 });
@@ -391,18 +394,24 @@ fn explainMiss(arena: Allocator, io: std.Io, store: Dir, description: []const u8
 }
 
 /// Fills the target directory `namespace`, which must not exist yet, from the set with the same inputs, if any.
-pub fn install(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace: []const u8, args: []const []const u8) !void {
-    const store_path = env.get(store_env) orelse return;
-    if (store_path.len == 0) return;
-    if (Dir.cwd().access(io, namespace, .{})) |_| return else |_| {}
+/// True when a set was put in place.
+pub fn install(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, namespace: []const u8, args: []const []const u8) !bool {
+    const store_path = env.get(store_env) orelse return false;
+    if (store_path.len == 0) return false;
+    if (Dir.cwd().access(io, namespace, .{})) |_| return false else |_| {}
     const start = std.Io.Clock.awake.now(io);
     var store = Dir.cwd().openDir(io, store_path, .{ .iterate = true }) catch |err| {
-        return say("no prepared Cargo set: cannot open the store {s}: {s}", .{ store_path, @errorName(err) });
+        say("no prepared Cargo set: cannot open the store {s}: {s}", .{ store_path, @errorName(err) });
+        return false;
     };
     defer store.close(io);
-    const set = try identify(arena, io, env, namespace, args) orelse return say("no prepared Cargo set: no Cargo.lock", .{});
+    const set = try identify(arena, io, env, namespace, args) orelse {
+        say("no prepared Cargo set: no Cargo.lock", .{});
+        return false;
+    };
     const manifest = store.readFileAlloc(io, try std.fs.path.join(arena, &.{ set.name, manifest_name }), arena, .unlimited) catch {
-        return say("no prepared Cargo set: {s}", .{try explainMiss(arena, io, store, set.description)});
+        say("no prepared Cargo set: {s}", .{try explainMiss(arena, io, store, set.description)});
+        return false;
     };
     // The description is checked against the key, the manifest against its last line and each file against the
     // manifest.
@@ -418,14 +427,17 @@ pub fn install(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map
         const rejected = try std.mem.concat(arena, u8, &.{ set.name, rejected_suffix });
         store.deleteTree(io, rejected) catch {};
         store.rename(set.name, store, rejected, io) catch {};
-        return say("no prepared Cargo set: {s} in {s} is not what was stored, the set is put aside", .{ path, set.name });
+        say("no prepared Cargo set: {s} in {s} is not what was stored, the set is put aside", .{ path, set.name });
+        return false;
     }
     Dir.cwd().rename(partial, Dir.cwd(), namespace, io) catch |err| {
         Dir.cwd().deleteTree(io, partial) catch {};
-        return say("no prepared Cargo set: cannot fill {s}: {s}", .{ namespace, @errorName(err) });
+        say("no prepared Cargo set: cannot fill {s}: {s}", .{ namespace, @errorName(err) });
+        return false;
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
     say("prepared Cargo set {s}: {d} files in {d} ms", .{ set.name[0..16], entries.?.len, elapsed.toMilliseconds() });
+    return true;
 }
 
 /// Null when every file is in place and is what was stored, else the path that is not.
@@ -685,11 +697,11 @@ test "only arguments that select something are part of the key" {
 }
 
 test "the environment of compilers counts and the place and the noise of a build do not" {
-    for ([_][]const u8{ "RUSTFLAGS", "CARGO_PROFILE_DEV_DEBUG", "CC_aarch64_apple_darwin", "PATH", "SDKROOT", "ZRUST_INCREMENTAL" }) |name| {
+    for ([_][]const u8{ "RUSTFLAGS", "CARGO_PROFILE_DEV_DEBUG", "CC_aarch64_apple_darwin", "PATH", "SDKROOT" }) |name| {
         try testing.expect(counts(name));
     }
     for ([_][]const u8{ "CARGO_TARGET_DIR", "CARGO_TERM_COLOR", "ZRUST_BACKEND_AUDIT", "HOME", "LIVE", store_env,
-        "ZRUST_CRATE_CACHE", "ZRUST_RELOCATE_WORKSPACE" }) |name|
+        "ZRUST_CRATE_CACHE", "ZRUST_RELOCATE_WORKSPACE", "ZRUST_INCREMENTAL", "ZRUST_MIR_CHECK_AFTER_METADATA" }) |name|
     {
         try testing.expect(!counts(name));
     }
