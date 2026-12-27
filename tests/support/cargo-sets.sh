@@ -8,6 +8,8 @@ trap 'rm -rf "$work"' EXIT
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER ZRUST_CARGO_PROFILE ZRUST_DEV_UNIT ZRUST_OBJECT_CACHE DEP_INPUT
 export CARGO_HOME="$work/home" CARGO_INCREMENTAL=1 CARGO_NET_OFFLINE=true
 export ZRUST_BACKEND_AUDIT=1 ZRUST_CACHE_VERBOSE="$work/live" ZRUST_CARGO_SETS="$work/sets"
+# Sessions of the program in a set continue only under `always`. Unset, a cold `zrust cargo` uses `auto`.
+export ZRUST_INCREMENTAL=always
 export CARGO_TARGET_DIR="$work/output"
 app="$work/app"
 # External packages, as a registry delivers them, with a build script that reads a variable: a proc macro, which makes

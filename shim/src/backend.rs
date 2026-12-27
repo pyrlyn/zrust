@@ -32,7 +32,7 @@ use rustc_structures::CrateType;
 use rustc_target::spec::StackProtector;
 use smallvec::{SmallVec, smallvec};
 
-use crate::{binary, collect_ahead, deferred_names, early_metadata, encode, stale_objects, zrmir};
+use crate::{binary, collect_ahead, deferred_analysis, deferred_names, early_metadata, encode, stale_objects, zrmir};
 
 /// Path of the `zrust-codegen` executable; the `zrust` driver sets it.
 const CODEGEN_ENV: &str = "ZRUST_CODEGEN";
@@ -84,6 +84,7 @@ impl CodegenBackend for ZrustBackend {
 
     fn provide(&self, providers: &mut Providers) {
         collect_ahead::provide(providers);
+        deferred_analysis::provide(providers);
         early_metadata::provide(providers);
     }
 
@@ -125,6 +126,9 @@ impl CodegenBackend for ZrustBackend {
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
+        // Bodies that metadata did not need: rustc's `required_analysis` would have checked them before the metadata
+        // (`deferred_analysis.rs`).
+        deferred_analysis::finish(tcx);
         // rustc's own target-feature bookkeeping accepts the flag (see `target_config`), but the features never reach
         // LLVM, so code compiled as if they were on would run without them.
         if !tcx.sess.opts.cg.target_feature.is_empty() {

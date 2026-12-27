@@ -104,7 +104,7 @@ made of macro expansion and type and borrow checking.
 
 ### Analysis on demand
 
-Not built. The smallest prototype that could show a gain, for a library under strict debug only:
+Built for a strict-debug rlib that generates code (`shim/src/deferred_analysis.rs`). The smallest prototype, for a library under strict debug only:
 
 1. The shim already replaces rustc's queries. It would replace `required_analysis` with rustc's own list without the
    loop over all bodies at its end (`MIR_checking`), which asks for `check_unsafety`, `mir_borrowck`,
@@ -114,10 +114,10 @@ Not built. The smallest prototype that could show a gain, for a library under st
 3. The loop over the rest runs at the start of `codegen_crate`, beside the crates above, and ends the compilation
    with the errors it finds.
 
-What stands in the way, to be answered by that prototype:
+What remains:
 
 - `rustc_hir_analysis::check_crate` type checks every body too and has to come before the definitions are frozen,
-  since it makes the by-move bodies of coroutines. A crate with such closures would keep the old order.
+  since it makes the by-move bodies of coroutines.
 - The lints run after the analysis in one function that is no query (`full_analysis`). Type checking is
   forced there for every body, so moving only the borrow check gains at most the 1.8 s of `MIR_checking`
   summed over the workspace's chain. Type checking on demand needs the lints after the metadata as well, and for that a

@@ -93,12 +93,13 @@ shim set for each other.
 | --- | --- |
 | `ZRUST_BACKEND` | The code generator, as above. |
 | `ZRUST_RUSTC=<path>` | The rustc to run instead of the one found at build time. It must be the pinned nightly's. |
-| `ZRUST_INCREMENTAL` | Which crates `-C incremental` holds for: `auto` (default, those large enough to gain from it), `always`, `never`. |
+| `ZRUST_INCREMENTAL` | Which crates `-C incremental` holds for: `auto` (default, those large enough to gain from it), `always`, `never`. Unset, `zrust cargo` sets `auto`; `prepare` and a build that installs a prepared set set `always`. |
 | `ZRUST_OBJECT_CACHE=<dir>` | Keep object files in `<dir>`, keyed by the module's bytes, and reuse them. Off when unset. |
 | `ZRUST_OBJECT_CACHE_MAX_MB=<n>` | Trim the object cache past `n` MiB (default 10240). |
 | `ZRUST_RELOCATE_WORKSPACE` | Remap the Cargo workspace root to `.` so another checkout hits the caches. On when a cache is set; `1` forces it, `0`/`off` leaves real paths. Cargo only. |
 | `ZRUST_CRATE_CACHE=<dir>` | Keep rustc outputs in `<dir>`, keyed by remapped sources and flags, and restore them in another checkout. Off when unset. |
-| `ZRUST_FRONTEND_JOBS=<n>` | `--jobs-frontend` for every rustc the driver starts. Unset: Apple Silicon `zrust cargo` only. |
+| `ZRUST_FRONTEND_JOBS=<n>` | `--jobs-frontend` for every rustc the driver starts. Unset: Apple Silicon `zrust cargo` only (min(8, CPUs) for a crate it has not compiled before, 1 for one it has). |
+| `ZRUST_MIR_CHECK_AFTER_METADATA` | `0`/`off`/`false`: borrow-check every body of a strict-debug rlib before its metadata. Unset: after the metadata, at `codegen_crate`. |
 | `ZRUST_CACHE_VERBOSE=1` | Report how many units came from rustc's incremental cache and from the object cache. Any other value is a file the reports are appended to instead. |
 | `ZRUST_CODEGEN_THREADS=<n>` | Threads for the code generator, instead of what rustc's jobserver has free. |
 | `ZRUST_VERIFY_IR=1` or `each` | Have LLVM verify the IR of every module, or verify after every pass too. |

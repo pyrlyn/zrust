@@ -40,6 +40,8 @@ const usage =
     \\  ZRUST_CRATE_CACHE=<dir>  keep rustc outputs keyed by remapped sources and flags, and restore them in another
     \\                       checkout. Unset leaves the cache off
     \\  ZRUST_FRONTEND_JOBS=<n>  `--jobs-frontend` for every rustc the driver starts (unset: Apple Silicon cargo only)
+    \\  ZRUST_MIR_CHECK_AFTER_METADATA  0/off/false: borrow-check every body of a debug rlib before its metadata
+    \\                       (unset: after the metadata, at codegen)
     \\  ZRUST_OBJECT_CACHE=<dir>  keep object files keyed by ZRMIR (docs/ZRMIR.md)
     \\
 ;

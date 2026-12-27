@@ -11,10 +11,16 @@ pub const target = "aarch64-apple-darwin";
 const mode = "ZRUST_CARGO_JIT";
 /// How many threads rustc's own frontend gets in each native dev unit. Unset, the driver chooses.
 const frontend_jobs_env = "ZRUST_FRONTEND_JOBS";
-/// For a unit compiled from nothing. More gained nothing on 16 cores (docs/perf/t47/results.md).
-const cold_frontend_jobs = "8";
+/// Upper bound for a unit compiled from nothing. More than this gained nothing on 16 cores (docs/perf/t47/results.md).
+const cold_frontend_jobs_max: u32 = 8;
 /// With a session to reuse little work is left to share, and the threads cost more than they save.
 const warm_frontend_jobs = "1";
+
+/// Cold `--jobs-frontend`: eight, or the number of CPUs if that is smaller, and at least one.
+pub fn defaultColdFrontendJobs(cpu_count: usize) u32 {
+    const n: u32 = @max(1, std.math.cast(u32, cpu_count) orelse cold_frontend_jobs_max);
+    return @min(cold_frontend_jobs_max, n);
+}
 
 fn optimized(args: []const []const u8) ?bool {
     if (args.len == 0) return null;
@@ -113,6 +119,7 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
     _ = env.swapRemove(mode);
     var extra: []const []const u8 = &.{};
     var native_dir: ?[]const u8 = null;
+    var incremental_unset = false;
     if (!release) {
         for (args[1..]) |arg| {
             if (eql(u8, arg, "--")) break;
@@ -128,7 +135,14 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
         try env.put("CARGO_TARGET_DIR", dir);
         try env.put("CARGO_BUILD_BUILD_DIR", dir);
         try env.put(mode, "1");
-        if (env.get("ZRUST_INCREMENTAL") == null) try env.put("ZRUST_INCREMENTAL", "always");
+        // `always` on a first compile writes incremental sessions of crates that `auto` would skip. `prepare` needs
+        // those sessions in the set; a later build without a set uses `auto` so a cold graph does not pay for them
+        // (docs/perf/2026-12-incremental-choice.md). A set that is put in place switches back to `always` so those
+        // sessions continue. `ZRUST_INCREMENTAL` already set is left alone.
+        incremental_unset = env.get("ZRUST_INCREMENTAL") == null;
+        if (incremental_unset) {
+            try env.put("ZRUST_INCREMENTAL", if (preparing) "always" else "auto");
+        }
         // A new checkout has new modification times: what the sources hold decides whether a unit is fresh.
         try env.put("CARGO_UNSTABLE_CHECKSUM_FRESHNESS", "true");
         try env.put("CARGO_BUILD_FINGERPRINT", "content");
@@ -140,9 +154,11 @@ pub fn run(init: std.process.Init, supplied: []const []const u8) !u8 {
     if (native_dir) |dir| {
         if (preparing) return prepare(init, argv, &env, dir, args[1..], external);
         // A set only saves time. Whatever goes wrong with one leaves a build without it.
-        cargo_set.install(arena, init.io, &env, dir, args[1..]) catch |err| {
+        const installed = cargo_set.install(arena, init.io, &env, dir, args[1..]) catch |err| blk: {
             std.debug.print("zrust: no prepared Cargo set: {s}\n", .{@errorName(err)});
+            break :blk false;
         };
+        if (installed and incremental_unset) try env.put("ZRUST_INCREMENTAL", "always");
     }
     const err = std.process.replace(init.io, .{ .argv = argv, .environ_map = &env });
     std.debug.print("zrust: cannot run Cargo: {s}\n", .{@errorName(err)});
@@ -214,7 +230,10 @@ pub fn frontendArgs(arena: std.mem.Allocator, io: std.Io, args: []const []const 
         return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{chosen}) });
     }
     const unit = nativeDevUnit(args, env) orelse return &.{};
-    const jobs = if (isCompiledBefore(io, unit, recorded)) warm_frontend_jobs else cold_frontend_jobs;
+    const jobs = if (isCompiledBefore(io, unit, recorded))
+        warm_frontend_jobs
+    else
+        try std.fmt.allocPrint(arena, "{d}", .{defaultColdFrontendJobs(std.Thread.getCpuCount() catch cold_frontend_jobs_max)});
     return arena.dupe([]const u8, &.{ "-Zunstable-options", try std.fmt.allocPrint(arena, "--jobs-frontend={s}", .{jobs}) });
 }
 
@@ -249,10 +268,11 @@ test "only native dev units get frontend threads, and fewer once they were compi
     try env.put(mode, "1");
     try env.put("ZRUST_DEV_UNIT", "1");
     try std.testing.expectEqual(0, (try frontendArgs(arena, io, &.{ "--crate-name", "build_script_build" }, &env, null)).len);
-    try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, &args, &env, size))[1]);
+    const cold = try std.fmt.allocPrint(arena, "--jobs-frontend={d}", .{defaultColdFrontendJobs(std.Thread.getCpuCount() catch 8)});
+    try std.testing.expectEqualStrings(cold, (try frontendArgs(arena, io, &args, &env, size))[1]);
     // The session of a library of the same name, then the crate's own record.
     try tmp.dir.createDir(io, "app-0abc", .default_dir);
-    try std.testing.expectEqualStrings("--jobs-frontend=8", (try frontendArgs(arena, io, &args, &env, size))[1]);
+    try std.testing.expectEqualStrings(cold, (try frontendArgs(arena, io, &args, &env, size))[1]);
     try tmp.dir.writeFile(io, .{ .sub_path = "app-1", .data = "1\n" });
     try std.testing.expectEqualStrings("--jobs-frontend=1", (try frontendArgs(arena, io, &args, &env, size))[1]);
     try env.put(frontend_jobs_env, "3");
@@ -286,4 +306,12 @@ test "Cargo arguments stop at the program boundary" {
     try std.testing.expectEqual(false, optimized(&.{ "build", "-vv", "-pring", "-Frt", "-j4" }).?);
     try std.testing.expectEqual(true, optimized(&.{"bench"}).?);
     try std.testing.expect(optimized(&.{ "build", "--profile=other" }) == null);
+}
+
+test "cold frontend jobs are at most eight and at most the CPU count" {
+    try std.testing.expectEqual(@as(u32, 1), defaultColdFrontendJobs(0));
+    try std.testing.expectEqual(@as(u32, 1), defaultColdFrontendJobs(1));
+    try std.testing.expectEqual(@as(u32, 6), defaultColdFrontendJobs(6));
+    try std.testing.expectEqual(@as(u32, 8), defaultColdFrontendJobs(8));
+    try std.testing.expectEqual(@as(u32, 8), defaultColdFrontendJobs(16));
 }

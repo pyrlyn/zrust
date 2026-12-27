@@ -26,7 +26,8 @@ tree and adds `forge` and stock stable to the rotation for scenarios that
 are not prepared sets. Forge is invoked with `--no-store`, `FORGE_POWER=max`
 and `FORGE_SCHEDULER=0`, so the comparison is the backend on an empty target,
 not Forge's store or its default of leaving cores free. A same-host run is
-[T74](t74/results.md).
+[T74](t74/results.md). A later same-suite run of deferred MIR checking and
+incremental `auto` on an M4 Pro host is [cold-frontend](cold-frontend/results.md).
 
 `--scenarios` picks what a build may find in place. None of them stands in
 for another:
