@@ -2,8 +2,9 @@
 //!
 //! rustc hashes the whole encoded metadata and every body of the crate. After an edit of a private function the
 //! metadata differs only in the checksum of the source file, and still the crate gets another hash, with which rustc
-//! refuses every crate above it that was not compiled again. Here the hash covers the metadata without the checksums
-//! of the source files, and the flags.
+//! refuses every crate above it that was not compiled again. Here the hash covers what the metadata says, without
+//! where (`interface_digest.rs`), and the flags. A proc-macro crate gets a hash of its metadata without the checksums of
+//! the source files.
 //!
 //! The hash has to be in the file before Cargo hears of the metadata, as the crates above start right then. rustc
 //! tells Cargo once the file has its final name, and reads back what goes into the library only after that: the same
@@ -18,6 +19,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use rustc_data_structures::fingerprint::Fingerprint;
+use rustc_data_structures::fx::FxIndexSet;
 use rustc_data_structures::stable_hash::StableHasher;
 use rustc_errors::emitter::{Emitter, TimingEvent};
 use rustc_errors::json::JsonEmitter;
@@ -26,11 +28,13 @@ use rustc_errors::{DiagInner, TerminalUrl};
 use rustc_metadata::METADATA_HEADER;
 use rustc_middle::ty::{TyCtxt, tls};
 use rustc_session::output::ErrorOutputType;
+use rustc_span::def_id::CrateNum;
 use rustc_span::source_map::SourceMap;
 
 /// Where rustc writes the crate hash: behind the header and two positions (`rustc_metadata/src/rmeta/mod.rs`).
 const HASH_OFFSET: usize = METADATA_HEADER.len() + 2 * size_of::<u64>();
 const HASH_LEN: usize = 16;
+const LEAKS_EXTENSION: &str = "zrleaks";
 
 /// Takes over rustc's messages. Does nothing for a build that gets no message about the metadata: such a crate keeps
 /// rustc's hash.
@@ -107,7 +111,16 @@ fn rewrite(tcx: TyCtxt<'_>, path: &Path) -> Option<()> {
     let metadata = std::fs::read(path).ok()?;
     let of_rustc: [u8; HASH_LEN] = metadata.get(HASH_OFFSET..HASH_OFFSET + HASH_LEN)?.try_into().ok()?;
     let flags = tcx.sess.opts.dep_tracking_hash(true).as_u64();
-    let hash = interface_hash(&mut metadata.clone(), &checksums, flags)?;
+    let (hash, leaks) = match crate::interface_digest::digest(tcx) {
+        Some(digest) => {
+            let mut hasher = StableHasher::new();
+            std::hash::Hasher::write(&mut hasher, &digest.hash.to_le_bytes());
+            std::hash::Hasher::write_u64(&mut hasher, flags);
+            (hasher.finish::<Fingerprint>().to_le_bytes(), digest.leaks)
+        }
+        None => (interface_hash(&mut metadata.clone(), &checksums, flags)?, Default::default()),
+    };
+    write_leaks(tcx, path, &leaks);
     // The stub first: without it the library would not fit its metadata.
     if !tcx.sess.embed_metadata() {
         let mut stub = find_stub(path.parent()?, &of_rustc)?;
@@ -131,6 +144,35 @@ fn replace(path: &Path, mut metadata: Vec<u8>, hash: &[u8; HASH_LEN]) {
     if let Err(err) = std::fs::write(&temporary, &metadata).and_then(|()| std::fs::rename(&temporary, path)) {
         let _ = std::fs::remove_file(&temporary);
         publication_failed(err);
+    }
+}
+
+/// The metadata of the crates whose spans or expansions this crate keeps (`interface_digest.rs`), one path a line,
+/// beside the metadata as `<stem>.zrleaks`. Crates of the sysroot are left out: they change only with the toolchain.
+fn write_leaks(tcx: TyCtxt<'_>, metadata: &Path, leaks: &FxIndexSet<CrateNum>) {
+    let sysroot = &tcx.sess.target_tlib_path.dir;
+    let mut list = String::new();
+    for &cnum in leaks {
+        let source = tcx.used_crate_source(cnum);
+        let Some(file) = source.rmeta.as_ref().or(source.rlib.as_ref()).or(source.dylib.as_ref()) else {
+            // No file to compare: the reuse of this crate must miss.
+            list.push_str("?\n");
+            continue;
+        };
+        if file.starts_with(sysroot) {
+            continue;
+        }
+        list.push_str(&file.to_string_lossy());
+        list.push('\n');
+    }
+    let path = metadata.with_extension(LEAKS_EXTENSION);
+    let temporary = metadata.with_extension(format!("{LEAKS_EXTENSION}.zrust"));
+    if let Err(err) = std::fs::write(&temporary, list).and_then(|()| std::fs::rename(&temporary, &path)) {
+        let _ = std::fs::remove_file(&temporary);
+        // A list of the last compilation would let a crate stay that has to go.
+        if std::fs::remove_file(&path).is_err_and(|gone| gone.kind() != std::io::ErrorKind::NotFound) {
+            publication_failed(err);
+        }
     }
 }
 

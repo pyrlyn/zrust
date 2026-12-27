@@ -26,15 +26,16 @@ exec {shlex.quote(compiler)} "$@"
 def measure(out, shape, config, mode, index):
     command, env, binary = config
     uses = bench_growth.dependencies(*shape)
-    for scenario in ("sources", "body", "api", "stored-body", "stored-api"):
+    for scenario in ("sources", "body", "line", "api", "stored-body", "stored-api"):
         stored = scenario.startswith("stored-")
         if stored or scenario == "sources":
             root = bench_cold.checkout(out, mode)
         salt = 1000
         if scenario != "sources":
             api = scenario.endswith("api")
-            salt += index * 2 + int(api)
-            source = bench_growth.library(0, [], salt)
+            salt += index * 3 + int(api) + 2 * (scenario == "line")
+            # T71: a body edit that adds a line moves every item below it.
+            source = bench_growth.library(0, [], salt, line=scenario == "line")
             if api:
                 source = f"pub const SALT: u64 = {salt};\n" + source.replace(f"^ {salt}", "^ SALT")
             (root / "c0/src/lib.rs").write_text(source)

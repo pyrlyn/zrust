@@ -21,7 +21,9 @@ const list_version = "zrust-generics-1";
 const ar = @import("jit/macho.zig");
 const launcher_head = @import("jit_main.zig").launcher_head;
 const metadata_magic = "rust\x00\x00\x00\x0c";
-const Header = struct { flags: Digest, environment: Digest, interfaces: Digest, dependencies: Digest, messages: Digest };
+const Header = struct { flags: Digest, environment: Digest, interfaces: Digest, positions: Digest, dependencies: Digest, messages: Digest };
+/// Beside a library's metadata: the crates whose spans or expansions it keeps (`shim/src/interface_digest.rs`).
+const leaks_extension = ".zrleaks";
 const Proof = struct {
     metadata: Digest,
     generics: Digest,
@@ -189,6 +191,35 @@ test "large roots and likely generated or modular inputs keep rustc's layout" {
         try std.testing.expect(!compactSource(source));
 }
 
+/// Whether every span of rustc's JSON messages is in one of `own` or in the toolchain's sources.
+fn ownMessages(messages: []const u8, own: std.StringHashMapUnmanaged(void)) bool {
+    const key = "\"file_name\":\"";
+    var rest = messages;
+    while (std.mem.indexOf(u8, rest, key)) |at| {
+        rest = rest[at + key.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse return false;
+        const name = rest[0..end];
+        // An escape could hide any name.
+        if (std.mem.indexOfScalar(u8, name, '\\') != null) return false;
+        if (!starts(u8, name, "/rustc/") and !starts(u8, name, "<") and !own.contains(name)) return false;
+        rest = rest[end..];
+    }
+    return true;
+}
+
+test "only messages about the unit's own sources and the toolchain's are replayed" {
+    var own: std.StringHashMapUnmanaged(void) = .empty;
+    defer own.deinit(std.testing.allocator);
+    try own.put(std.testing.allocator, "src/lib.rs", {});
+    const warning = "{\"spans\":[{\"file_name\":\"src/lib.rs\"}],\"children\":[{\"spans\":[{\"file_name\":\"/rustc/abc/library/core/src/macros/mod.rs\"}]}]}";
+    try std.testing.expect(ownMessages(warning, own));
+    try std.testing.expect(ownMessages("{\"rendered\":\"no spans\"}", own));
+    try std.testing.expect(ownMessages("{\"file_name\":\"<anon>\"}", own));
+    try std.testing.expect(!ownMessages("{\"file_name\":\"../below/src/lib.rs\"}", own));
+    try std.testing.expect(!ownMessages("{\"file_name\":\"src/li\\\"b.rs\"}", own));
+    try std.testing.expect(!ownMessages("{\"file_name\":\"src/lib.rs", own));
+}
+
 const Unit = struct {
     arena: std.mem.Allocator,
     io: std.Io,
@@ -212,7 +243,7 @@ const Unit = struct {
         var emit: ?[]const u8 = null;
         var suffix: []const u8 = "";
         var flags = cache.Hasher.init();
-        flags.flag("zrust-reuse-2");
+        flags.flag("zrust-reuse-3");
         flags.flag(try Dir.cwd().realPathFileAlloc(io, ".", arena));
         for (args, 0..) |arg, i| {
             flags.flag(arg);
@@ -458,15 +489,23 @@ const Unit = struct {
         return .{ .interfaces = early.final(), .dependencies = key.final() };
     }
 
-    // Check the hashes rustc actually read. Rehashing only after compilation could bless a concurrent source edit.
-    fn checkSources(u: Unit, data: []const u8) !void {
+    /// The sources of the first rule of a dep-info file.
+    fn sourceFiles(u: Unit, data: []const u8) !std.StringHashMapUnmanaged(void) {
         var lines = std.mem.splitScalar(u8, data, '\n');
         const rule = lines.next() orelse return error.NoSources;
         const at = std.mem.indexOf(u8, rule, ": ") orelse return error.NoSources;
         var files = std.mem.tokenizeScalar(u8, rule[at + 2 ..], ' ');
-        var missing: std.StringHashMapUnmanaged(void) = .empty;
-        while (files.next()) |file| try missing.put(u.arena, file, {});
-        if (missing.count() == 0) return error.NoSources;
+        var found: std.StringHashMapUnmanaged(void) = .empty;
+        while (files.next()) |file| try found.put(u.arena, file, {});
+        if (found.count() == 0) return error.NoSources;
+        return found;
+    }
+
+    // Check the hashes rustc actually read. Rehashing only after compilation could bless a concurrent source edit.
+    fn checkSources(u: Unit, data: []const u8) !void {
+        var missing = try u.sourceFiles(data);
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        _ = lines.next();
         while (lines.next()) |line| {
             if (starts(u8, line, "# env-dep:")) {
                 var fields = std.mem.splitScalar(u8, line["# env-dep:".len..], '=');
@@ -484,6 +523,29 @@ const Unit = struct {
             if (!same(try sets.hashFile(u.io, .cwd(), file), expected)) return error.SourceChanged;
         }
         if (missing.count() != 0) return error.MissingChecksums;
+    }
+
+    /// A crate below keeps its hash when only its lines move. A message that points into it would be replayed with
+    /// the old lines, so only messages about this unit's own sources and the toolchain's are kept.
+    fn checkMessages(u: Unit, messages: []const u8, dep_info: []const u8) !void {
+        const own = try u.sourceFiles(dep_info);
+        if (!ownMessages(messages, own)) return error.ForeignMessage;
+    }
+
+    /// The metadata of the crates whose spans or expansions this one keeps, by all their bytes: their crate hash
+    /// stays when only their lines move.
+    fn positions(u: Unit, list: ?[]const u8) !Digest {
+        var key = cache.Hasher.init();
+        var lines = std.mem.tokenizeScalar(u8, list orelse return key.final(), '\n');
+        while (lines.next()) |path| {
+            if (eql(u8, path, "?")) return error.UnknownLeak;
+            key.external(path, try sets.hashFile(u.io, .cwd(), path));
+        }
+        return key.final();
+    }
+
+    fn leaksName(u: Unit) ![]const u8 {
+        return std.fmt.allocPrint(u.arena, "lib{s}" ++ leaks_extension, .{u.stem});
     }
 
     /// The crates above take the crate hash from the `.rmeta` and the code from the `.rlib`, so both must come from
@@ -513,7 +575,11 @@ const Unit = struct {
         var out = try u.parent.openDir(u.io, "out", .{ .iterate = true });
         defer out.close(u.io);
         const dep = try std.fmt.allocPrint(u.arena, "{s}.d", .{u.stem});
-        try u.checkSources(try u.read(out, dep));
+        const dep_info = try u.read(out, dep);
+        try u.checkSources(dep_info);
+        try u.checkMessages(messages, dep_info);
+        // A library without the list was not compiled by a shim that knows what it keeps.
+        const leaks: ?[]const u8 = if (u.binary) null else u.read(out, try u.leaksName()) catch return error.NoLeakList;
         // A launcher loads the libraries below when the program starts. A linked program would keep their old code.
         if (u.binary and !starts(u8, u.read(out, u.stem) catch "", launcher_head)) return error.NotLauncher;
         const base = try std.fmt.allocPrint(u.arena, "lib{s}", .{u.stem});
@@ -550,6 +616,7 @@ const Unit = struct {
             .flags = u.flags,
             .environment = u.environment,
             .interfaces = keys.interfaces,
+            .positions = try u.positions(leaks),
             .dependencies = keys.dependencies,
             .messages = cache.contentsHash(messages),
         };
@@ -568,6 +635,8 @@ const Unit = struct {
         var batch = Archives.plan(u);
         defer batch.close(u.io);
         if (!same(header.interfaces, try u.interfaces(&batch))) return error.DependencyChanged;
+        const leaks: ?[]const u8 = if (u.binary) null else try u.read(store, &blobName(try u.leaksName()));
+        if (!same(header.positions, try u.positions(leaks))) return error.PositionsChanged;
         const entries = try sets.parseManifest(u.arena, record[32 + @sizeOf(Header) ..]) orelse return error.BadRecord;
         // A local source edit should miss before staging and hashing the old
         // archive. Authenticate dep-info before following any path in it.
