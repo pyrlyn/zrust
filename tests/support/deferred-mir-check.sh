@@ -3,7 +3,7 @@
 #
 # Strict debug writes a library's metadata before the loop over every body (`MIR_checking`). Those bodies are still
 # checked before the compilation ends, so a borrowck error fails the build. `ZRUST_MIR_CHECK_AFTER_METADATA=0` keeps
-# rustc's own order.
+# rustc's own order, and so does a crate with an `#[expect]`, whose lints that loop emits.
 set -eu
 rustc=$1
 work=$(mktemp -d)
@@ -37,6 +37,23 @@ fn unused() -> String {
 }
 R
 
+# The broken body is public and not generic, so codegen would collect it.
+cat > "$work/bad-public.rs" <<'R'
+pub fn moved() -> String {
+    let s = String::new();
+    drop(s);
+    s
+}
+R
+
+cat > "$work/expect.rs" <<'R'
+#![deny(warnings)]
+#[expect(unused_variables)]
+pub fn unread() { let x = 1; }
+#[expect(unused_mut)]
+pub fn unchanged() -> i32 { let mut x = 1; x }
+R
+
 first_pass() {
     # The first of generate_crate_metadata and MIR_checking in rustc's -Ztime-passes log.
     awk '
@@ -62,15 +79,29 @@ fi
     fail "eager order was not MIR_checking first: $(first_pass "$work/ok-eager.log")"
 }
 
-if compile "$work/bad.rs" "$work/bad" >"$work/bad.out" 2>"$work/bad.log"; then
-    cat "$work/bad.log" >&2
-    fail "the borrowck error was missed"
-fi
-grep -q 'moved value' "$work/bad.log" || { cat "$work/bad.log" >&2; fail "no move error"; }
-if grep -q 'internal compiler error' "$work/bad.log"; then cat "$work/bad.log" >&2; fail "ICE"; fi
+for bad in bad bad-public; do
+    if compile "$work/$bad.rs" "$work/$bad" >"$work/$bad.out" 2>"$work/$bad.log"; then
+        cat "$work/$bad.log" >&2
+        fail "$bad.rs: the borrowck error was missed"
+    fi
+    grep -q 'moved value' "$work/$bad.log" || { cat "$work/$bad.log" >&2; fail "$bad.rs: no move error"; }
+    if grep -q 'internal compiler error' "$work/$bad.log"; then
+        cat "$work/$bad.log" >&2
+        fail "$bad.rs: ICE"
+    fi
+done
 [ "$(first_pass "$work/bad.log")" = generate_crate_metadata ] || {
     cat "$work/bad.log" >&2
     fail "the error crate wrote metadata after MIR_checking: $(first_pass "$work/bad.log")"
 }
 
-echo "metadata precedes MIR_checking, borrowck still fails, eager order restored"
+compile "$work/expect.rs" "$work/expect" >"$work/expect.out" 2>"$work/expect.log" || {
+    cat "$work/expect.log" >&2
+    fail "a fulfilled #[expect] was reported"
+}
+[ "$(first_pass "$work/expect.log")" = MIR_checking ] || {
+    cat "$work/expect.log" >&2
+    fail "a crate with #[expect] did not keep rustc's order: $(first_pass "$work/expect.log")"
+}
+
+echo "metadata precedes MIR_checking, borrowck still fails, eager order restored, #[expect] kept"

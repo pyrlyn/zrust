@@ -8,6 +8,10 @@
 //! `codegen_crate`, beside the crates above. An error in a body that metadata did not need appears after they have
 //! started; Cargo still fails the build.
 //!
+//! A crate with an `#[expect]` keeps rustc's own order: the loop emits lints (`unused_variables`, `unused_mut`,
+//! `unused_unsafe`), and rustc decides which expectations were fulfilled before `codegen_crate`. Deferred, a fulfilled
+//! `#[expect(unused_variables)]` would be reported as unfulfilled.
+//!
 //! Off when `ZRUST_MIR_CHECK_AFTER_METADATA` is `0`/`off`/`false`, when `ZRUST_BACKEND` is not `zjit-debug`, when the
 //! crate is not a strict-debug rlib, when the compilation does not generate code (`cargo check` has no `codegen_crate`
 //! to finish the loop), or when `ZRUST_RUN_MIR` is set (the MIR runner dumps bodies and keeps rustc's own order).
@@ -59,7 +63,11 @@ fn required_analysis(tcx: TyCtxt<'_>, (): ()) {
         return;
     }
     analysis_before_bodies(tcx);
-    PENDING.store(true, Ordering::Relaxed);
+    if tcx.lint_expectations(()).is_empty() {
+        PENDING.store(true, Ordering::Relaxed);
+    } else {
+        check_bodies(tcx);
+    }
 }
 
 /// rustc's `required_analysis` up to freezing the definitions, without the loop over bodies.
@@ -110,11 +118,14 @@ pub fn finish(tcx: TyCtxt<'_>) {
         return;
     }
     check_bodies(tcx);
-    tcx.sess.time("layout_testing", || rustc_passes::layout_test::test_layout(tcx));
-    tcx.sess.time("abi_testing", || rustc_passes::abi_test::test_abi(tcx));
+    // As after rustc's own loop: a body with an error must not reach collection and codegen.
+    if let Some(guar) = tcx.sess.dcx().has_errors_excluding_lint_errors() {
+        guar.raise_fatal();
+    }
 }
 
-/// rustc's `MIR_checking` over every body, plus the layout of coroutines.
+/// The end of rustc's `required_analysis`: `MIR_checking` over every body, plus the layout of coroutines and the
+/// layout and ABI tests.
 fn check_bodies(tcx: TyCtxt<'_>) {
     tcx.sess.time("MIR_checking", || {
         tcx.par_hir_body_owners(|def_id| {
@@ -146,4 +157,6 @@ fn check_bodies(tcx: TyCtxt<'_>) {
             }
         });
     });
+    tcx.sess.time("layout_testing", || rustc_passes::layout_test::test_layout(tcx));
+    tcx.sess.time("abi_testing", || rustc_passes::abi_test::test_abi(tcx));
 }

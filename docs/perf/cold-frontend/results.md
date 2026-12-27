@@ -90,6 +90,8 @@ loop moved after `generate_crate_metadata`, so rustc counts it under metadata.
   codegen section was 6.46 s → 9.42 s. That is one instrumented build, not the median
   of ten. The median build still fell.
 - **Typeck.** rustc still type-checks the crate before metadata.
+- **Crates with `#[expect]`.** Added after these measurements: such a crate keeps rustc's own order
+  ([ZJIT.md](../../ZJIT.md#bodies-checked-after-the-metadata)), so it gains nothing from the deferral.
 
 ## Files
 

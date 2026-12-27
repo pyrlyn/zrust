@@ -383,7 +383,7 @@ pub fn build(b: *std.Build) void {
         deferred_mir.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
         deferred_mir.step.dependOn(b.getInstallStep());
         deferred_mir.has_side_effects = true;
-        deferred_mir.expectStdOutMatch("metadata precedes MIR_checking, borrowck still fails, eager order restored");
+        deferred_mir.expectStdOutMatch("metadata precedes MIR_checking, borrowck still fails, eager order restored, #[expect] kept");
         deferred_mir.expectExitCode(0);
         b.step("test-deferred-mir-check", "Check that a debug library's metadata leaves before MIR_checking and that borrowck still fails").dependOn(&deferred_mir.step);
         test_step.dependOn(&deferred_mir.step);
