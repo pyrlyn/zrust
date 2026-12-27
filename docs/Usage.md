@@ -106,6 +106,7 @@ shim set for each other.
 | `ZRUST_KEEP_ZRMIR=1` | Keep the ZRMIR files of a build. |
 | `ZRUST_ZJIT_VERBOSE=1` or `2` | Report which code generator took each unit, and with `2` every refusal. |
 | `ZRUST_BACKEND_AUDIT=1` | Report native, cache and LLVM work for each `zrust-codegen` process. |
+| `ZRUST_CODEGEN_TIMES=1` | Print decode, lower, isel, object-write and LLVM milliseconds for each `zrust-codegen` process. Any other non-empty value is a file the line is appended to. |
 | `ZRUST_CARGO_SETS=<dir>` | Where `zrust cargo prepare` keeps its sets and where a build looks for one. |
 | `ZRUST_CARGO_PROFILE` | Maps a custom Cargo profile to `dev` or `release`. |
 

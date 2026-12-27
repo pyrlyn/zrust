@@ -20,6 +20,7 @@ const body = @import("zjit/body.zig");
 const object = zjit.object;
 const native_barrier = @import("native_barrier.zig");
 const macho_symbols = @import("macho_symbols.zig");
+const times = @import("times.zig");
 
 /// The pointer width zjit generates code for.
 pub const pointer_bytes = 8;
@@ -505,6 +506,8 @@ pub fn compile(
     }
     if (unit.refusals) |list| if (list.items.len != 0) return refuseFirst(&unit, list.items[0]);
 
+    var write_span = times.span(.write);
+    defer write_span.end();
     const bytes = module.write(arena) catch |err| return unit.objectFailed(err);
     macho_symbols.retainDefined(arena, bytes, unit.kept_by_linker.items) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -656,16 +659,25 @@ fn function(u: *Unit, item: *const schema.Function) codegen.Error!void {
     };
     const binding = try bindingOf(u, item.linkage, symbol.name) orelse return;
     const fn_abi = &u.source.fn_abis[kind.abi.index()];
-    var lowered = body.lower(u, item, fn_abi) catch |err| {
-        // A report names the function apart.
-        if (err == error.CodegenFailed and !u.reporting()) {
-            u.diagnostic.message = try std.fmt.allocPrint(u.arena, "`{s}`: {s}", .{ symbol.name, u.diagnostic.message });
-        }
-        return err;
+    var lowered = blk: {
+        var lower_span = times.span(.lower);
+        defer lower_span.end();
+        break :blk body.lower(u, item, fn_abi) catch |err| {
+            // A report names the function apart.
+            if (err == error.CodegenFailed and !u.reporting()) {
+                u.diagnostic.message = try std.fmt.allocPrint(u.arena, "`{s}`: {s}", .{ symbol.name, u.diagnostic.message });
+            }
+            return err;
+        };
     };
     defer lowered.func.deinit();
     if (lowered.rejected) |err| return compileFailed(u, err, symbol.name, .{ .func = &lowered.func });
-    try defineFunc(u, &lowered.func, try u.symbolOf(item.symbol), binding, symbol.name);
+    {
+        var isel_span = times.span(.isel);
+        defer isel_span.end();
+        try defineFunc(u, &lowered.func, try u.symbolOf(item.symbol), binding, symbol.name);
+    }
+    times.addFuncs(1);
     try visibility(u, try u.symbolOf(item.symbol), binding, item.visibility, symbol.name);
 }
 

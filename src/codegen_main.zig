@@ -11,6 +11,7 @@ const atomic_symbols_macho = @import("codegen/atomic_symbols_macho.zig");
 const compile = @import("codegen/compile.zig");
 const llvm_library = @import("codegen/llvm_library.zig");
 const backend_audit = @import("codegen/backend_audit.zig");
+const times = @import("codegen/times.zig");
 
 const usage =
     \\usage: zrust-codegen --in <file.zrmir>... --out <file>... [--emit=obj|llvm-ir] [--threads <n>] [--stdin]
@@ -46,6 +47,8 @@ const usage =
     \\  ZRUST_ZJIT_VERBOSE=1           print which modules zjit compiled and why it refused the others
     \\  ZRUST_ZJIT_VERBOSE=2           also list every refusal of a module zjit refused, with its place and ZRMIR
     \\  ZRUST_BACKEND_AUDIT=1         report native/cache and LLVM provider requests for each codegen process
+    \\  ZRUST_CODEGEN_TIMES=1          print decode, lower, isel, object-write and LLVM milliseconds for this process
+    \\                                 (any other non-empty value is a file the line is appended to)
     \\  ZRUST_OBJECT_CACHE=<dir>       keep the object files written in <dir>, keyed by the module's bytes, and copy
     \\                                 them from there instead of compiling a module again (off when unset): what
     \\                                 zjit writes and what LLVM writes alike, except under ZRUST_ZJIT_VERBOSE,
@@ -181,6 +184,7 @@ test {
     // The program's side of the LLVM half; the half itself has its own tests (`codegen_llvm.zig`).
     _ = llvm_library;
     _ = @import("codegen/llvm_abi.zig");
+    _ = times;
 }
 
 pub const panic = std.debug.FullPanic(codegen.panicNamingModule);
@@ -189,6 +193,8 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     backend_audit.current.enabled = std.mem.eql(u8, init.environ_map.get("ZRUST_BACKEND_AUDIT") orelse "", "1");
     defer backend_audit.current.report();
+    times.init(init.environ_map.get(times.env), init.io);
+    defer times.report();
 
     var buffer: [4096]u8 = undefined;
     var stdout: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
@@ -332,6 +338,7 @@ pub fn main(init: std.process.Init) !u8 {
     // the same: `llvm_library` lets one thread into it at a time.
     const wanted = threads orelse std.Thread.getCpuCount() catch 1;
     const workers = @min(wanted, units.len);
+    times.note(init.environ_map.get("CARGO_CRATE_NAME") orelse "-", units.len, workers);
     // The pool of the standard library has a thread for each core but this one; `--threads` makes one of its size.
     var limited: ?std.Io.Threaded = if (threads) |count| .init(init.gpa, .{ .async_limit = .limited(count - 1) }) else null;
     defer if (limited) |*pool| pool.deinit();
@@ -607,9 +614,13 @@ fn process(
 
         // Only a check proves the file canonical; a build needs the module, not that proof.
         const read = if (unit.out == null) &zrmir.check else &zrmir.load;
-        const module = read(decoded, input, &diagnostic) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Malformed => return .{ .failed = try describe(results, unit, &diagnostic) },
+        const module = blk: {
+            var decode_span = times.span(.decode);
+            defer decode_span.end();
+            break :blk read(decoded, input, &diagnostic) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Malformed => return .{ .failed = try describe(results, unit, &diagnostic) },
+            };
         };
         // The helpers are compiled for the crate's target, which neither a module whose object comes from the cache
         // nor one that is LLVM's from the start is decoded here to tell. Neither needs a helper: only what zjit
@@ -660,10 +671,14 @@ fn process(
         }
     }
     object_cache.unlinkOutput(io, out_path);
-    llvm_library.compile(arena, io, unit.in, input, out_path, options, &diagnostic) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
-    };
+    {
+        var llvm_span = times.span(.llvm);
+        defer llvm_span.end();
+        llvm_library.compile(arena, io, unit.in, input, out_path, options, &diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CodegenFailed => return .{ .failed = try describe(results, unit, &diagnostic) },
+        };
+    }
     // Under ZRUST_ZJIT_VERBOSE, only what LLVM compiled without zjit's refusal: a module zjit compiled or refused
     // would not be reported on when it comes from the cache.
     if (result == .compiled or cache_everything) if (cache_key) |*module_key| cache.?.store(io, module_key, out_path);

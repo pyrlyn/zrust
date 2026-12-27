@@ -97,6 +97,7 @@ module of the zjit package and on libc; it does not link LLVM itself.
 | `src/codegen/native_barrier.zig`, `macho_symbols.zig`, `macho_dylib.zig`, `array_subslice.zig` | Narrow helpers: the AArch64 ISB barrier, Mach-O symbol tables and load commands, fixed-array subslices. |
 | `src/codegen/llvm_library.zig`, `llvm_abi.zig` | Loading the LLVM half on demand, and the interface between the two halves. |
 | `src/codegen/backend_audit.zig` | The opt-in `ZRUST_BACKEND_AUDIT` summary of native and LLVM work. |
+| `src/codegen/times.zig` | The opt-in `ZRUST_CODEGEN_TIMES` breakdown of decode, lower, isel, object write and LLVM. |
 | `src/object_cache.zig` | The content-addressed cache of object files ([ZRMIR](ZRMIR.md), §8.1). |
 
 ## LLVM half: `libzrust_codegen_llvm`
