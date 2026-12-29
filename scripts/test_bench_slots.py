@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -106,6 +107,7 @@ class Results(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench_slots.codegen_trace(live)
 
+    @unittest.skipUnless(os.access("/usr/bin/time", os.X_OK) and shutil.which("perl"), "the wrapper needs /usr/bin/time and perl")
     def test_trace_wrapper_keeps_status_and_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             live = Path(tmp)

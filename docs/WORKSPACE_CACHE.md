@@ -55,7 +55,8 @@ no longer the one from before the compilation. An input that cannot be read, or 
 response file (`@path`), leaves the crate out of the cache as well.
 
 Files are stored as rustc wrote them; only the dep-info and rustc's messages have
-the paths of the checkout replaced. A crate that reads `CARGO_MANIFEST_DIR`, or
+the paths of the checkout replaced, and only where the path ends there: a sibling such as
+`/w/app-target` beside `/w/app` keeps its name. A crate that reads `CARGO_MANIFEST_DIR`, or
 whose outputs name the workspace or the target directory (debug information of a
 linked program on macOS, for one), is stored for its own checkout and compiled again
 in another.
@@ -114,4 +115,4 @@ python3 -B scripts/test_crate_cache.py
   optimized code faster than Forge's backend; it only skips a compile that was
   already done.
 
-See also the [review notes of Dec 27](review/2026-12-27-review-notes.md) on how the cache rewrites paths.
+The [review notes of Dec 27](review/2026-12-27-review-notes.md) describe how a sibling's name was rewritten before.

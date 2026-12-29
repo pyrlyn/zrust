@@ -13,6 +13,14 @@ import backend_audit
 from mir_common import FIXTURES, PROFILE, RUNNER, RUSTC, environment, events
 
 
+def setUpModule():
+    if not RUNNER.is_file():
+        raise unittest.SkipTest(f"missing {RUNNER}; run `mise run build-mir` first")
+    for tool in ("xcrun", "sandbox-exec"):
+        if not shutil.which(tool):
+            raise unittest.SkipTest(f"missing {tool}; the MIR runner is tested on macOS only")
+
+
 class Mir(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
