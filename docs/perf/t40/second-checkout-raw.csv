@@ -1,0 +1,16 @@
+step,round,seconds,load,crate_cache_hits,object_hits,object_misses
+first_filling,0,30.09,41,0,0,909
+second_cached,0,12.81,42,224,146,3
+second_plain,0,23.52,40,0,,
+first_filling,1,29.65,43,0,0,909
+second_plain,1,21.87,34,0,,
+second_cached,1,32.54,30,224,146,3
+first_filling,2,54.84,38,0,0,909
+second_cached,2,13.31,37,224,146,3
+second_plain,2,20.82,35,0,,
+first_filling,3,32.45,40,0,0,909
+second_plain,3,20.87,38,0,,
+second_cached,3,13.48,34,224,146,3
+first_filling,4,86.33,33,0,0,909
+second_cached,4,43.08,61,224,146,3
+second_plain,4,55.87,69,0,,
