@@ -68,7 +68,7 @@ workflows: release: {
 				with: "persist-credentials": false
 			}, {
 				uses: shared.#Actions.mise.ref
-				with: version: "2026.12.7"
+				with: version: "2026.12.15"
 			}, {
 				if:  "runner.os == 'Linux'"
 				run: "sudo apt-get update && sudo apt-get install -y patchelf"
