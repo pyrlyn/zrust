@@ -113,3 +113,5 @@ python3 -B scripts/test_crate_cache.py
 - Native `-O3` / release codegen is still LLVM. The crate cache does not make
   optimized code faster than Forge's backend; it only skips a compile that was
   already done.
+
+See also the [review notes of Dec 27](review/2026-12-27-review-notes.md) on how the cache rewrites paths.
