@@ -1,3 +1,6 @@
+> [!WARNING]
+> **In development.** This project has no stable release yet.
+
 # ZRust
 
 ZRust is an experimental Rust compiler backend written in Zig. It reuses a pinned
