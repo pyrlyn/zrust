@@ -1036,3 +1036,22 @@ other host load; no speed claim). Retained log 1,125,482 bytes SHA-256
 `76ec9521044b0b16b504d5663f1a7075f12aa1b33535fa9c5679cf0c2474d188`;
 codegen SHA-256 `44aa6dfb0e82fc2e84fe255579deb6914da8443e82352e4eaeda9b6606df3d12`.
 Hosted exact-head ZRust regression required.
+
+## Native minimum and maximum: every helper of Apple AArch64 is native
+
+`fetch_max`/`fetch_min` of 8, 16, 32 and 64 bits, signed and unsigned, in all five orderings: the exclusive loop of
+the other read-modify-writes with CMP and CSEL. A narrow operand is extended in the comparison (UXTB, UXTH, SXTB,
+SXTH), since the helper ABI leaves the bits above it undefined, and a signed narrow old value is sign-extended first.
+No operation is left for LLVM, so on this target `atomics_native.zig` now writes any helper object zjit asks for.
+
+| `tests/run-pass/atomics.rs`, `ZRUST_BACKEND=zjit` | before | now |
+|---|---:|---:|
+| LLVM loads | 1 | 0 |
+| helper objects LLVM writes | 1 | 0 |
+| `ZRUST_BACKEND=zjit-debug` | refused | builds and runs |
+
+Checks: `mise run test-native-atomic-encoding` (80 combinations of width, ordering and operation against the system
+assembler's words), `atomic_minmax_leaf.rs` (81 pairs of edge values for each of the eight types, in every ordering),
+and `zig build test-native-atomic-minmax`, which links the native object into a stock Rust program: 160,000 contended
+updates that may lose none, bits above a narrow operand, and 256 release/acquire handoffs. As before, that is stress
+and comparison, not a proof about the memory model.

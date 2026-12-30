@@ -1,5 +1,6 @@
 """Fixture-assessment tests for the baseline harness."""
 
+import dataclasses
 import unittest
 
 import backend_audit
@@ -44,7 +45,9 @@ class BaselineAssessment(unittest.TestCase):
         self.assertFalse(harness.assessment(case_named("hello-optimized-strict"), candidate, None)["passed"])
 
     def test_helper_case_not_confused_with_native_only(self):
-        self.assertTrue(harness.assessment(case_named("atomics-with-helpers"), result(llvm_helpers=1), True)["passed"])
+        helpers = dataclasses.replace(case_named("atomics-with-helpers"), expectation="helpers")
+        self.assertTrue(harness.assessment(helpers, result(llvm_helpers=1), True)["passed"])
+        self.assertFalse(harness.assessment(helpers, result(), True)["passed"])
         self.assertFalse(harness.assessment(case_named("hello-native"), result(llvm_helpers=1), True)["passed"])
 
     def test_missing_summary_and_wrong_unit_accounting_fail(self):

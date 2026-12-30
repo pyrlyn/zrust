@@ -112,6 +112,6 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     target.is_like_darwin = false;
     try std.testing.expectEqual(null, try objectBytes(arena, &target, &used, &diagnostic));
     target = fixtureTarget();
-    atomics.mark(&used, .{ .op = .max, .bits = 64, .ordering = .seq_cst });
+    atomics.mark(&used, .{ .op = .max, .bits = 64, .ordering = .seq_cst, .@"volatile" = true });
     try std.testing.expectEqual(null, try objectBytes(arena, &target, &used, &diagnostic));
 }
