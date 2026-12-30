@@ -13,6 +13,18 @@ with [ZJIT](docs/ZJIT.md) or uses LLVM, depending on the selected mode.
 > trademark ([policy](https://rustfoundation.org/policy/rust-trademark-policy/));
 > the ZRust name is provisional.
 
+## Installation
+
+[Get the source on GitHub](https://github.com/pyrlyn/zrust). No verified binary release is published yet;
+`mise` prepares dependencies for a source build, not a published ZRust package. See [building](#building)
+for the setup commands and [installation status](docs/Status.md) for distribution limitations.
+
+| Method | Status |
+| --- | --- |
+| From source with mise | Supported on macOS arm64 and Linux x86-64. |
+| Ready-made archives, Homebrew tap or mise GitHub backend | Not available until a verified binary release and its installer metadata are published. |
+| Native Windows build | Not supported. Windows CI covers a subset of toolchain and compiler unit tests, not a Windows compiler executable. |
+
 ## Goal
 
 ZRust is measured against two targets for **debug builds**, on projects of every size, from a single crate to a
@@ -52,15 +64,7 @@ with all 1,607 tests passing on both. See also the
 [the experimental downstream cutoff](https://github.com/pyrlyn/zrust/pull/117),
 which is not part of main.
 
-## Installation
-
-| Method | Status |
-| --- | --- |
-| From source with mise | Supported on macOS arm64 and Linux x86-64. |
-| Ready-made archives, Homebrew tap or mise GitHub backend | Not available until a verified binary release and its installer metadata are published. See [GitHub Releases](https://github.com/pyrlyn/zrust/releases). |
-| Native Windows build | Not supported. Windows CI covers a subset of toolchain and compiler unit tests, not a Windows compiler executable. |
-
-### Building
+## Building
 
 Install [mise](https://mise.jdx.dev/). The project pins Zig 0.17.1, LLVM
 22.1.8 and Rust `nightly-2026-11-24`; mise installs the Rust components

@@ -14,6 +14,7 @@ Markdown links.
 
 ## Start here
 
+- [Installation and release status](Status.md): available source path and distribution limitations.
 - [Overview](Overview.md): what ZRust is, what works today and what is planned.
 - [Architecture](Architecture.md): the driver, the shim, ZRMIR and the two code generators.
 - [Modules](Modules.md): every build target and source area, with paths.
