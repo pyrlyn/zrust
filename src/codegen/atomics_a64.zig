@@ -180,44 +180,6 @@ pub fn encode(h: atomics.Helper) ?Code {
     return Code.of(&.{ word, ret });
 }
 
-/// Choose the native provider only when the *entire* helper set is supported. Do not mix object formats or
-/// definitions with the LLVM provider until object/link behavior has a separate mixed-set contract.
-pub fn supports(used: *const atomics.Used) bool {
-    var count: usize = 0;
-    for (used, 0..) |word, w| {
-        var bits = word;
-        while (bits != 0) : (bits &= bits - 1) {
-            const index = w * atomics.word_bits + @ctz(bits);
-            if (index >= atomics.helper_count) return false;
-            const helper = atomics.Helper.fromIndex(index);
-            if (helper.index() != index or encode(helper) == null) return false;
-            count += 1;
-        }
-    }
-    return count != 0;
-}
-
-test "the whole helper set must be native-supported" {
-    var used: atomics.Used = @splat(0);
-    try std.testing.expect(!supports(&used));
-    atomics.mark(&used, .{ .op = .load, .bits = 64, .ordering = .acquire });
-    atomics.mark(&used, .{ .op = .store, .bits = 32, .ordering = .release });
-    atomics.mark(&used, .{ .op = .fence, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .xadd, .bits = 64, .ordering = .relaxed });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .xsub, .bits = 16, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .cxchg, .bits = 64, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .nand, .bits = 64, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .max, .bits = 64, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .max, .bits = 64, .ordering = .seq_cst, .@"volatile" = true });
-    try std.testing.expect(!supports(&used));
-}
-
 test "all load/store widths and permitted ordering encodings" {
     const load_relaxed = [_]u32{ 0x39400000, 0x79400000, 0xb9400000, 0xf9400000 };
     const load_ordered = [_]u32{ 0x08dffc00, 0x48dffc00, 0x88dffc00, 0xc8dffc00 };

@@ -19,6 +19,7 @@ const body = @import("zjit/body.zig");
 
 const object = zjit.object;
 const native_barrier = @import("native_barrier.zig");
+const object_target = @import("object_target.zig");
 const macho_symbols = @import("macho_symbols.zig");
 const times = @import("times.zig");
 
@@ -421,29 +422,6 @@ pub const Address = union(enum) {
     number: u64,
 };
 
-/// The object format and architecture of a target zjit generates code for.
-fn targetOf(source: *const schema.Module, diagnostic: *zrmir.Diagnostic, arena: std.mem.Allocator) codegen.Error!object.Target {
-    const target = &source.target;
-    const triple = target.triple;
-    if (target.pointer_width != pointer_bytes * 8 or target.endian != .little) {
-        return codegen.fail(diagnostic, arena, "the target `{s}` is not supported by zjit", .{triple});
-    }
-    const arch: object.Arch = if (std.mem.startsWith(u8, triple, "x86_64-"))
-        .x86_64
-    else if (std.mem.startsWith(u8, triple, "aarch64-") or std.mem.startsWith(u8, triple, "arm64-"))
-        .aarch64
-    else
-        return codegen.fail(diagnostic, arena, "the target `{s}` is not supported by zjit", .{triple});
-    // zjit follows the System V and AAPCS64 calling conventions, as Linux and macOS do: not Windows'.
-    const format: object.Format = if (target.is_like_darwin)
-        .macho
-    else if (std.mem.find(u8, triple, "-linux") != null)
-        .elf
-    else
-        return codegen.fail(diagnostic, arena, "the target `{s}` is not supported by zjit", .{triple});
-    return .{ .format = format, .arch = arch };
-}
-
 /// A single hot body and the object writer need the same layout and symbol tables.
 pub fn initUnit(
     arena: std.mem.Allocator,
@@ -484,7 +462,8 @@ pub fn compile(
     diagnostic: *zrmir.Diagnostic,
     refusals: ?*std.ArrayList(Refusal),
 ) codegen.Error!void {
-    const target = try targetOf(source, diagnostic, arena);
+    const target = object_target.of(&source.target) orelse
+        return codegen.fail(diagnostic, arena, "the target `{s}` is not supported by zjit", .{source.target.triple});
     var module: object.Module = .init(arena, target);
     var unit = try initUnit(arena, source, diagnostic, &module, refusals);
 

@@ -93,7 +93,8 @@ module of the zjit package and on libc; it does not link LLVM itself.
 | `src/codegen.zig` | What the program and its LLVM half share. |
 | `src/codegen/compile.zig` | Which code generator a decoded module goes to, and zjit's turn at it. |
 | `src/codegen/zjit.zig`, `src/codegen/zjit/body.zig` | The lowering of a ZRMIR module to zjit, and the object it writes ([ZJIT](ZJIT.md)). |
-| `src/codegen/atomics.zig`, `atomics_a64.zig`, `atomics_native.zig`, `atomic_symbols_macho.zig` | Atomic helper functions for what zjit compiles, and their native writer on Apple AArch64. |
+| `src/codegen/atomics.zig`, `atomics_a64.zig`, `atomics_x64.zig`, `atomics_native.zig`, `atomic_symbols.zig` | Atomic helper functions for what zjit compiles, their native writer, and the reader of which ones an object calls. |
+| `src/codegen/object_target.zig` | The architecture and object format of the targets zjit has. |
 | `src/codegen/native_barrier.zig`, `macho_symbols.zig`, `macho_dylib.zig`, `array_subslice.zig` | Narrow helpers: the AArch64 ISB barrier, Mach-O symbol tables and load commands, fixed-array subslices. |
 | `src/codegen/llvm_library.zig`, `llvm_abi.zig` | Loading the LLVM half on demand, and the interface between the two halves. |
 | `src/codegen/backend_audit.zig` | The opt-in `ZRUST_BACKEND_AUDIT` summary of native and LLVM work. |

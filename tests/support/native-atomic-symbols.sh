@@ -45,12 +45,14 @@ cmp "$work/warm.o" "$work/lone.o"
 cmp "$work/warm.helpers.o" "$work/lone.helpers.o"
 
 # A malformed recognized symbol table must fail, not quietly lose the helper set.
-printf '\317\372\355\376' >"$work/bad.o"
 unset ZRUST_OBJECT_CACHE
-if "$codegen" --in "$unit" --out "$work/bad-unit.o" --helpers "$work/bad-helpers.o" --helpers-from "$work/bad.o" 2>"$work/bad.log"; then
-    echo "accepted truncated Mach-O helper object" >&2
-    exit 1
-fi
-grep -q 'cannot read the helpers' "$work/bad.log"
-test ! -e "$work/bad-helpers.o"
+for magic in '\317\372\355\376' '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000'; do
+    printf "$magic" >"$work/bad.o"
+    if "$codegen" --in "$unit" --out "$work/bad-unit.o" --helpers "$work/bad-helpers.o" --helpers-from "$work/bad.o" 2>"$work/bad.log"; then
+        echo "accepted a truncated helper object" >&2
+        exit 1
+    fi
+    grep -q 'cannot read the helpers' "$work/bad.log"
+    test ! -e "$work/bad-helpers.o"
+done
 printf '%s\n' 'native atomic symbols ok'

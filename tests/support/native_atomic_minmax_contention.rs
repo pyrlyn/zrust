@@ -1,4 +1,4 @@
-//! Directly link native-only ARM64 minimum and maximum helpers into a stock Rust threaded test.
+//! Directly link native-only minimum and maximum helpers into a stock Rust threaded test.
 use std::sync::atomic::{AtomicI8, AtomicI16, AtomicI64, AtomicU8, AtomicU16, AtomicU64, Ordering::*};
 use std::thread;
 use std::time::{Duration, Instant};
