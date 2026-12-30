@@ -11,7 +11,7 @@ const cache = @import("frontend_cache.zig");
 const workspace = @import("workspace_path.zig");
 
 pub const dir_env = "ZRUST_CRATE_CACHE";
-const layout_version = "zrust-crate-cache-3";
+const layout_version = "zrust-crate-cache-4";
 const files_dir = "files";
 const stderr_name = "stderr";
 const stdout_name = "stdout";
@@ -301,14 +301,27 @@ fn entryDir(arena: std.mem.Allocator, cache_root: []const u8, digest: cache.Fing
     return std.fs.path.join(arena, &.{ cache_root, hex[0..2], hex[2..] });
 }
 
+/// Whether the path that `after` follows ends there, in dep-info or in rustc's messages. In `/w/app-target` or
+/// `/w/app\\ copy` (dep-info escapes a space) the name goes on, so `/w/app` is no prefix of it. This holds wherever
+/// `workspace_path.zig` sees a boundary in an argument: a path that the key leaves out has to be left out here too.
+fn endsPath(after: []const u8) bool {
+    if (after.len == 0) return true;
+    return switch (after[0]) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.', 0x80...0xff => false,
+        '\\' => !startsWith(u8, after, "\\ "),
+        else => true,
+    };
+}
+
 fn rewrite(arena: std.mem.Allocator, bytes: []const u8, from: []const u8, to: []const u8) ![]const u8 {
     if (from.len == 0 or eql(u8, from, to)) return bytes;
     var out: std.ArrayList(u8) = .empty;
     var rest = bytes;
     while (std.mem.indexOf(u8, rest, from)) |at| {
+        const after = rest[at + from.len ..];
         try out.appendSlice(arena, rest[0..at]);
-        try out.appendSlice(arena, to);
-        rest = rest[at + from.len ..];
+        try out.appendSlice(arena, if (endsPath(after)) to else from);
+        rest = after;
     }
     try out.appendSlice(arena, rest);
     return out.items;
@@ -493,6 +506,47 @@ test "rewrite replaces every occurrence of a prefix" {
     const arena = arena_state.allocator();
     const out = try rewrite(arena, "/ws/src/a.rs: /ws/src/b.rs", "/ws", "/zrust-workspace");
     try std.testing.expectEqualStrings("/zrust-workspace/src/a.rs: /zrust-workspace/src/b.rs", out);
+}
+
+test "rewrite leaves a sibling whose name starts with the prefix" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "/w/app-target/a.d", "/w/app2", "/w/app_b/x", "/w/app.old/x", "/w/app\\ copy/x", "/w/app\xc3\xa9/x" }) |sibling| {
+        try std.testing.expectEqualStrings(sibling, try rewrite(arena, sibling, "/w/app", "/p"));
+    }
+    // How a path ends in dep-info, in rustc's JSON messages and in what it renders for people.
+    for ([_][]const u8{ "", "/src/a.rs", ":", " ", "\n", "\r\n", "\"", "\\n", "\\\"", "=", ")", "`", "'" }) |end| {
+        const text = try std.mem.concat(arena, u8, &.{ "/w/app", end });
+        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "/p", end }), try rewrite(arena, text, "/w/app", "/p"));
+    }
+}
+
+test "a target directory beside the workspace is restored as the new checkout's" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const cache_root = try std.fs.path.join(arena, &.{ base, "cache" });
+    var a: TestPackage = try .init(arena, io, tmp.dir, "app");
+    const b: TestPackage = try .init(arena, io, tmp.dir, "second");
+    // The name of the target directory starts with the name of the workspace.
+    const a_target = try std.mem.concat(arena, u8, &.{ a.root, "-target" });
+    const b_target = try std.fs.path.join(arena, &.{ base, "elsewhere" });
+    try a.env.put("CARGO_TARGET_DIR", a_target);
+    const dep_info = "{s}/debug/deps/probe-abc: {s}/src/main.rs\n\n{s}/src/main.rs:\n";
+    try a.write(arena, io, "target/deps/probe-abc.d", try std.fmt.allocPrint(arena, dep_info, .{ a_target, a.root, a.root }));
+    try a.write(arena, io, "target/deps/probe-abc", "a program");
+    const digest: cache.Fingerprint = @splat(9);
+    store(arena, io, cache_root, digest, a.inv, &a.env, a.root, "", "");
+    _ = fetch(arena, io, cache_root, digest, b.inv, b.root, b_target) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, dep_info, .{ b_target, b.root, b.root }),
+        try b.read(arena, io, "target/deps/probe-abc.d"),
+    );
 }
 
 /// A package `name` in `dir`, and the environment Cargo compiles it in.
