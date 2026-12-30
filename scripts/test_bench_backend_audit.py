@@ -44,10 +44,7 @@ class BaselineAssessment(unittest.TestCase):
         candidate["timed_out"] = True
         self.assertFalse(harness.assessment(case_named("hello-optimized-strict"), candidate, None)["passed"])
 
-    def test_helper_case_not_confused_with_native_only(self):
-        helpers = dataclasses.replace(case_named("atomics-with-helpers"), expectation="helpers")
-        self.assertTrue(harness.assessment(helpers, result(llvm_helpers=1), True)["passed"])
-        self.assertFalse(harness.assessment(helpers, result(), True)["passed"])
+    def test_helpers_of_llvm_are_not_native(self):
         self.assertFalse(harness.assessment(case_named("hello-native"), result(llvm_helpers=1), True)["passed"])
 
     def test_missing_summary_and_wrong_unit_accounting_fail(self):

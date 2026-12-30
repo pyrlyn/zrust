@@ -1,17 +1,29 @@
-//! Native atomic leaf helper object emission, initially only Apple AArch64. The existing helper ABI and
+//! Native atomic leaf helper object emission, for the targets zjit generates code for. The existing helper ABI and
 //! hidden, weak symbol names are unchanged. Every other target or helper set takes the existing LLVM path.
 const std = @import("std");
 const pj = @import("pyrlyn_jit");
 const atomics = @import("atomics.zig");
 const a64 = @import("atomics_a64.zig");
+const x64 = @import("atomics_x64.zig");
 const codegen = @import("../codegen.zig");
+const object_target = @import("object_target.zig");
 const zrmir = @import("../zrmir.zig");
 
 const object = pj.object;
 
-fn supportedTarget(target: *const zrmir.schema.Target) bool {
-    return target.pointer_width == 64 and target.endian == .little and target.is_like_darwin and
-        (std.mem.eql(u8, target.triple, "aarch64-apple-darwin") or std.mem.eql(u8, target.triple, "arm64-apple-darwin"));
+const max_code = @max(a64.max_words * @sizeOf(u32), x64.max_bytes);
+
+fn encode(arch: object.Arch, helper: atomics.Helper, buffer: *[max_code]u8) ?[]const u8 {
+    switch (arch) {
+        .x86_64 => return x64.encode(helper, buffer[0..x64.max_bytes]),
+        .aarch64 => {
+            const code = a64.encode(helper) orelse return null;
+            for (code.words[0..code.len], 0..) |instruction, i| {
+                std.mem.writeInt(u32, buffer[i * 4 ..][0..4], instruction, .little);
+            }
+            return buffer[0 .. code.len * 4];
+        },
+    }
 }
 
 fn objectError(arena: std.mem.Allocator, diagnostic: *zrmir.Diagnostic, err: object.Error) codegen.Error {
@@ -21,35 +33,37 @@ fn objectError(arena: std.mem.Allocator, diagnostic: *zrmir.Diagnostic, err: obj
     };
 }
 
-/// Null means the complete set must be written by LLVM instead. Errors after opting into the native path
-/// are reported, not concealed by a provider fallback.
+/// Null means the complete set must be written by LLVM instead: the two never share a set. Errors of the object
+/// writer are reported, not concealed by a provider fallback.
 fn objectBytes(
     arena: std.mem.Allocator,
     target: *const zrmir.schema.Target,
     used: *const atomics.Used,
     diagnostic: *zrmir.Diagnostic,
 ) codegen.Error!?[]u8 {
-    if (!supportedTarget(target) or !a64.supports(used)) return null;
-    var module: object.Module = .init(arena, .{ .arch = .aarch64, .format = .macho });
+    const for_target = object_target.of(target) orelse return null;
+    var module: object.Module = .init(arena, for_target);
     defer module.deinit();
+    var count: usize = 0;
     for (used, 0..) |word, w| {
         var bits = word;
         while (bits != 0) : (bits &= bits - 1) {
-            const helper = atomics.Helper.fromIndex(w * atomics.word_bits + @ctz(bits));
-            const code = a64.encode(helper).?;
+            const index = w * atomics.word_bits + @ctz(bits);
+            if (index >= atomics.helper_count) return null;
+            const helper = atomics.Helper.fromIndex(index);
+            if (helper.index() != index) return null;
+            var buffer: [max_code]u8 = undefined;
+            const bytes = encode(for_target.arch, helper, &buffer) orelse return null;
             var name: [atomics.name_max]u8 = undefined;
             const sym = module.symbol(helper.name(&name)) catch |err| return objectError(arena, diagnostic, err);
-            var buffer: [a64.max_words * @sizeOf(u32)]u8 = undefined;
-            for (code.words[0..code.len], 0..) |instruction, i| {
-                std.mem.writeInt(u32, buffer[i * 4 ..][0..4], instruction, .little);
-            }
-            const bytes = buffer[0 .. code.len * 4];
             module.addCode(sym, .weak, bytes, &.{}, &.{}) catch |err| return objectError(arena, diagnostic, err);
             module.hide(sym);
-            // A leaf never adjusts SP or LR, has no calls and no landing pads. Preserve a valid compact unwind entry.
+            // A leaf never moves the stack pointer, has no calls and no landing pads. Preserve a valid unwind entry.
             module.addUnwind(sym, @intCast(bytes.len), &.{}, null) catch |err| return objectError(arena, diagnostic, err);
+            count += 1;
         }
     }
+    if (count == 0) return null;
     return module.write(arena) catch |err| return objectError(arena, diagnostic, err);
 }
 
@@ -69,12 +83,27 @@ pub fn write(
     return true;
 }
 
+const atomic_symbols = @import("atomic_symbols.zig");
+
 fn fixtureTarget() zrmir.schema.Target {
     return .{
         .triple = "aarch64-apple-darwin", .llvm_target = "arm64-apple-macosx11.0.0", .data_layout = "",
         .cpu = "generic", .features = "", .relocation_model = .pic, .tls_model = .general_dynamic,
         .pointer_width = 64, .c_int_width = 32, .endian = .little, .is_like_darwin = true,
     };
+}
+
+fn expectElf(arena: std.mem.Allocator, target: *const zrmir.schema.Target, used: *const atomics.Used, machine: u16) !void {
+    var diagnostic: zrmir.Diagnostic = .{};
+    const bytes = (try objectBytes(arena, target, used, &diagnostic)).?;
+    try std.testing.expectEqualStrings("\x7fELF", bytes[0..4]);
+    try std.testing.expectEqual(machine, std.mem.readInt(u16, bytes[18..20], .little));
+    const inspected = (try atomic_symbols.inspect(bytes)).?;
+    try std.testing.expectEqual(used.*, inspected.used);
+    // Neither a cut file nor a damaged one may pass for one with fewer helpers.
+    for (0..bytes.len) |length| if (atomic_symbols.inspect(bytes[0..length])) |found| {
+        try std.testing.expect(found == null or std.meta.eql(found.?.used, used.*));
+    } else |_| {};
 }
 
 test "native object emits Mach-O helper names and leaf unwind; unsupported sets do not emit" {
@@ -91,7 +120,7 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     atomics.mark(&used, .{ .op = .cxchgweak, .bits = 8, .ordering = .relaxed, .failure = .seq_cst });
     atomics.mark(&used, .{ .op = .nand, .bits = 16, .ordering = .seq_cst });
     const bytes = (try objectBytes(arena, &target, &used, &diagnostic)).?;
-    const inspected = (try @import("atomic_symbols_macho.zig").inspect(bytes)).?;
+    const inspected = (try atomic_symbols.inspect(bytes)).?;
     try std.testing.expectEqual(@as(usize, 6), inspected.count);
     try std.testing.expectEqual(used, inspected.used);
     try std.testing.expectEqualSlices(u8, &.{ 0xcf, 0xfa, 0xed, 0xfe }, bytes[0..4]);
@@ -110,8 +139,14 @@ test "native object emits Mach-O helper names and leaf unwind; unsupported sets 
     try std.testing.expect(std.mem.find(u8, bytes, &.{ 0x02, 0xfc, 0x5f, 0x48, 0x43, 0x00, 0x01, 0x0a, 0xe3, 0x03, 0x23, 0x2a, 0x03, 0xfc, 0x04, 0x48, 0x84, 0xff, 0xff, 0x35, 0xe0, 0x03, 0x02, 0xaa, 0xc0, 0x03, 0x5f, 0xd6 }) != null);
     target.triple = "aarch64-unknown-linux-gnu";
     target.is_like_darwin = false;
+    try expectElf(arena, &target, &used, 183);
+    target.triple = "x86_64-unknown-linux-musl";
+    try expectElf(arena, &target, &used, 62);
+    target.triple = "x86_64-unknown-freebsd";
     try std.testing.expectEqual(null, try objectBytes(arena, &target, &used, &diagnostic));
     target = fixtureTarget();
+    const none: atomics.Used = @splat(0);
+    try std.testing.expectEqual(null, try objectBytes(arena, &target, &none, &diagnostic));
     atomics.mark(&used, .{ .op = .max, .bits = 64, .ordering = .seq_cst, .@"volatile" = true });
     try std.testing.expectEqual(null, try objectBytes(arena, &target, &used, &diagnostic));
 }

@@ -7,7 +7,7 @@ const object_cache = @import("object_cache.zig");
 const zjit = @import("codegen/zjit.zig");
 const atomics = @import("codegen/atomics.zig");
 const atomics_native = @import("codegen/atomics_native.zig");
-const atomic_symbols_macho = @import("codegen/atomic_symbols_macho.zig");
+const atomic_symbols = @import("codegen/atomic_symbols.zig");
 const compile = @import("codegen/compile.zig");
 const llvm_library = @import("codegen/llvm_library.zig");
 const backend_audit = @import("codegen/backend_audit.zig");
@@ -685,10 +685,10 @@ fn process(
     return result;
 }
 
-/// Keep the existing object reader for unsupported formats. Malformed recognized Mach-O tables fail
+/// Keep the existing object reader for unsupported formats. Malformed recognized tables fail
 /// closed; never merge an incomplete result into the process registry.
 fn addHelpersOf(io: std.Io, path: []const u8) error{ OutOfMemory, Unreadable, Unavailable }!usize {
-    if (try atomic_symbols_macho.add(io, &atomics.registry, path)) |found| return found;
+    if (try atomic_symbols.add(io, &atomics.registry, path)) |found| return found;
     return llvm_library.addHelpersOf(io, &atomics.registry, path);
 }
 

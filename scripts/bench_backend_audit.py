@@ -54,19 +54,12 @@ CASES = (
       if platform.machine() in ("arm64", "aarch64") else ()),
     *((Case("darwin-fixed-variadic-native", "tests/run-pass/darwin_fixed_variadic.rs", "zjit", "0", "native"),)
       if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else ()),
-    # The first native helper emitter is explicitly Apple AArch64; elsewhere the fixture must still work via LLVM.
-    Case("atomics-with-helpers", "tests/run-pass/atomics.rs", "zjit", "0",
-         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
-    Case("atomic-leaf", "tests/run-pass/atomic_leaf.rs", "zjit", "0",
-         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
-    Case("atomic-rmw-leaf", "tests/run-pass/atomic_rmw_leaf.rs", "zjit", "0",
-         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
-    Case("atomic-cas-leaf", "tests/run-pass/atomic_cas_leaf.rs", "zjit", "0",
-         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
-    Case("atomic-bitwise-leaf", "tests/run-pass/atomic_bitwise_leaf.rs", "zjit", "0",
-         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
-    Case("atomic-minmax-leaf", "tests/run-pass/atomic_minmax_leaf.rs", "zjit", "0",
-         "native" if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64") else "helpers"),
+    Case("atomics-with-helpers", "tests/run-pass/atomics.rs", "zjit", "0", "native"),
+    Case("atomic-leaf", "tests/run-pass/atomic_leaf.rs", "zjit", "0", "native"),
+    Case("atomic-rmw-leaf", "tests/run-pass/atomic_rmw_leaf.rs", "zjit", "0", "native"),
+    Case("atomic-cas-leaf", "tests/run-pass/atomic_cas_leaf.rs", "zjit", "0", "native"),
+    Case("atomic-bitwise-leaf", "tests/run-pass/atomic_bitwise_leaf.rs", "zjit", "0", "native"),
+    Case("atomic-minmax-leaf", "tests/run-pass/atomic_minmax_leaf.rs", "zjit", "0", "native"),
 )
 
 
@@ -112,9 +105,6 @@ def assessment(case, result, runtime_matches):
         elif case.expectation == "fallback":
             passed = (common and accounted and totals["llvm_compile"] > 0 and refusal["llvm"] > 0
                       and refusal["incomplete_refusal_units"] == 0 and refusal["orphan_details"] == 0)
-        elif case.expectation == "helpers":
-            passed = (common and accounted and totals["native"] == totals["units"]
-                      and totals["llvm_helpers"] > 0 and totals["llvm_compile"] == 0)
         else:
             raise ValueError(f"unknown fixture expectation: {case.expectation}")
     return {"case": case.name, "expectation": case.expectation, "build_rc": result["rc"],

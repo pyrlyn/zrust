@@ -1,4 +1,4 @@
-//! Directly link native-only ARM64 bitwise helpers into a stock Rust threaded test.
+//! Directly link native-only bitwise helpers into a stock Rust threaded test.
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 use std::thread;
 use std::time::{Duration, Instant};

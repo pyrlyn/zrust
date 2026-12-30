@@ -1,7 +1,6 @@
 //! Atomics in what zjit compiles. zjit has no atomic instructions, so an atomic intrinsic becomes a call of a small
 //! helper function (`__zrust_atomic_xadd_32_acquire`, ...) that does just that access, and `zrust-codegen` writes the
-//! helpers a crate used into one more object file of the crate (`--helpers`). Initially LLVM wrote every object;
-//! native supported leaf sets now use the native writer. A helper is weak / `linkonce_odr` and hidden: the crates of a program may each have one of the same name, and the linker keeps one.
+//! helpers a crate used into one more object file of the crate (`--helpers`). A helper is weak / `linkonce_odr` and hidden: the crates of a program may each have one of the same name, and the linker keeps one.
 //!
 //! This file is what both halves of the code generator know of the helpers: which there are, how they are named and
 //! which of them the units of this process call. `atomics_native.zig` writes supported leaf sets natively;

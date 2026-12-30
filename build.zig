@@ -571,65 +571,33 @@ pub fn build(b: *std.Build) void {
         vector_ops.expectExitCode(0);
         b.step("test-darwin-vector-ops", "Check the integer SIMD register forms, the lane-by-lane fallbacks and a refusal control").dependOn(&vector_ops.step);
         test_step.dependOn(&vector_ops.step);
+    }
 
-        const rmw = b.addSystemCommand(&.{"sh"});
-        rmw.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
-        rmw.addFileArg(b.graph.path(.install_bin, "zrust"));
-        rmw.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
-        rmw.addFileArg(b.path("tests/run-pass/atomic_rmw_leaf.rs"));
-        rmw.addFileArg(b.path("tests/support/native_atomic_rmw_contention.rs"));
-        rmw.step.dependOn(b.getInstallStep());
-        rmw.has_side_effects = true;
-        rmw.expectStdErrMatch(dump_warning);
-        rmw.expectStdOutMatch("native atomic rmw contention ok");
-        rmw.expectExitCode(0);
-        b.step("test-native-atomic-rmw", "Run native RMW helper contention fixture").dependOn(&rmw.step);
-        test_step.dependOn(&rmw.step);
-
-        const cas = b.addSystemCommand(&.{"sh"});
-        cas.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
-        cas.addFileArg(b.graph.path(.install_bin, "zrust"));
-        cas.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
-        cas.addFileArg(b.path("tests/run-pass/atomic_cas_leaf.rs"));
-        cas.addFileArg(b.path("tests/support/native_atomic_cas_contention.rs"));
-        cas.addArg("atomic_cxchg");
-        cas.step.dependOn(b.getInstallStep());
-        cas.has_side_effects = true;
-        cas.expectStdErrMatch(dump_warning);
-        cas.expectStdOutMatch("native atomic cas contention ok");
-        cas.expectExitCode(0);
-        b.step("test-native-atomic-cas", "Run native CAS helper contention fixture").dependOn(&cas.step);
-        test_step.dependOn(&cas.step);
-
-        const bitwise = b.addSystemCommand(&.{"sh"});
-        bitwise.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
-        bitwise.addFileArg(b.graph.path(.install_bin, "zrust"));
-        bitwise.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
-        bitwise.addFileArg(b.path("tests/run-pass/atomic_bitwise_leaf.rs"));
-        bitwise.addFileArg(b.path("tests/support/native_atomic_bitwise_contention.rs"));
-        bitwise.addArg("atomic_nand");
-        bitwise.step.dependOn(b.getInstallStep());
-        bitwise.has_side_effects = true;
-        bitwise.expectStdErrMatch(dump_warning);
-        bitwise.expectStdOutMatch("native atomic bitwise contention ok");
-        bitwise.expectExitCode(0);
-        b.step("test-native-atomic-bitwise", "Run native exchange and bitwise helper contention fixture").dependOn(&bitwise.step);
-        test_step.dependOn(&bitwise.step);
-
-        const minmax = b.addSystemCommand(&.{"sh"});
-        minmax.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
-        minmax.addFileArg(b.graph.path(.install_bin, "zrust"));
-        minmax.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
-        minmax.addFileArg(b.path("tests/run-pass/atomic_minmax_leaf.rs"));
-        minmax.addFileArg(b.path("tests/support/native_atomic_minmax_contention.rs"));
-        minmax.addArg("atomic_umax");
-        minmax.step.dependOn(b.getInstallStep());
-        minmax.has_side_effects = true;
-        minmax.expectStdErrMatch(dump_warning);
-        minmax.expectStdOutMatch("native atomic minmax contention ok");
-        minmax.expectExitCode(0);
-        b.step("test-native-atomic-minmax", "Run native minimum and maximum helper contention fixture").dependOn(&minmax.step);
-        test_step.dependOn(&minmax.step);
+    if ((target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) or
+        (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
+    {
+        // The native helpers linked into a stock Rust program, under contention.
+        for ([_]struct { name: []const u8, intrinsic: []const u8 }{
+            .{ .name = "rmw", .intrinsic = "atomic_xadd" },
+            .{ .name = "cas", .intrinsic = "atomic_cxchg" },
+            .{ .name = "bitwise", .intrinsic = "atomic_nand" },
+            .{ .name = "minmax", .intrinsic = "atomic_umax" },
+        }) |case| {
+            const contention = b.addSystemCommand(&.{"sh"});
+            contention.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+            contention.addFileArg(b.graph.path(.install_bin, "zrust"));
+            contention.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+            contention.addFileArg(b.path(b.fmt("tests/run-pass/atomic_{s}_leaf.rs", .{case.name})));
+            contention.addFileArg(b.path(b.fmt("tests/support/native_atomic_{s}_contention.rs", .{case.name})));
+            contention.addArg(case.intrinsic);
+            contention.step.dependOn(b.getInstallStep());
+            contention.has_side_effects = true;
+            contention.expectStdErrMatch(dump_warning);
+            contention.expectStdOutMatch(b.fmt("native atomic {s} contention ok", .{case.name}));
+            contention.expectExitCode(0);
+            b.step(b.fmt("test-native-atomic-{s}", .{case.name}), b.fmt("Run native {s} helper contention fixture", .{case.name})).dependOn(&contention.step);
+            test_step.dependOn(&contention.step);
+        }
 
         const symbols = b.addSystemCommand(&.{"sh"});
         symbols.addFileArg(b.path("tests/support/native-atomic-symbols.sh"));
@@ -643,11 +611,7 @@ pub fn build(b: *std.Build) void {
         symbols.expectExitCode(0);
         b.step("test-native-atomic-symbols", "Check native helper symbol inspection with reused objects").dependOn(&symbols.step);
         test_step.dependOn(&symbols.step);
-    }
 
-    if ((target.result.os.tag.isDarwin() and target.result.cpu.arch == .aarch64) or
-        (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
-    {
         const wide_pair = b.addSystemCommand(&.{"sh"});
         wide_pair.addFileArg(b.path("tests/support/wide-pair-abi.sh"));
         wide_pair.addFileArg(b.graph.path(.install_bin, "zrust"));

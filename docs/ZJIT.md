@@ -353,13 +353,15 @@ stack arguments), #89 (unwind tables), #94 (line tables) and #95 (thread-local s
   access, named for what it does (`__zrust_atomic_xadd_32_acquire`, `__zrust_atomic_cxchg_64_acq_rel_acquire`, ...).
   `zrust-codegen --helpers <file>` writes the helpers the units of the crate called into one more object of
   the crate (`src/codegen/atomics.zig`), weak/`linkonce_odr` and hidden, so that the crates of a program may each have
-  the same one. On Apple AArch64 `atomics_native.zig` writes every helper there is without LLVM: loads and stores
-  (LDR/STR, LDAR/STLR), fences (a full DMB ISH), and the read-modify-writes and compare-exchanges as
-  LDXR/LDAXR + STXR/STLXR retry loops of baseline Armv8, so none needs the optional LSE instructions. They use
-  caller-saved registers only and have leaf compact unwind. The external helper call is a compiler barrier; the
-  single-thread fence is a leaf return. Acquire loads and fences may be stronger than LLVM's LDAPR / DMB ISHLD.
-  On every other target LLVM writes the whole helper object. Cached or reused object inspection may still load
-  LLVM there. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
+  the same one. `atomics_native.zig` writes every helper there is without LLVM,
+  for every target zjit has. On AArch64 they are loads and stores (LDR/STR, LDAR/STLR), fences (a full DMB ISH), and
+  the read-modify-writes and compare-exchanges as LDXR/LDAXR + STXR/STLXR retry loops of baseline Armv8, so none needs
+  the optional LSE instructions. On x86-64 a plain MOV already is an acquire load and a release store: only the
+  sequentially consistent store (XCHG) and fence (MFENCE) differ, exchange, `xadd` and `xsub` are one locked
+  instruction, and the others are LOCK CMPXCHG loops. The helpers use caller-saved registers only and have leaf unwind
+  entries. The external helper call is a compiler barrier; the single-thread fence is a leaf return. Acquire loads and
+  fences of AArch64 may be stronger than LLVM's LDAPR / DMB ISHLD. `atomic_symbols.zig` reads which helpers a cached
+  or reused object calls, in ELF and in Mach-O of arm64; LLVM still reads any other object. Every helper takes and returns 64-bit integers and truncates or zero-extends inside; a compare-exchange
   returns what was in memory and the caller compares it with what it expected (a weak one is the strong one).
   Loads, stores, exchanges, the arithmetic and bitwise read-modify-writes, `max`/`min` in both signednesses, both
   compare-exchanges and both fences are covered, for 8-, 16-, 32- and 64-bit accesses, volatile loads and stores

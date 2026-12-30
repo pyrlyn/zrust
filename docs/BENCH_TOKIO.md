@@ -579,8 +579,8 @@ is 20 MB lower. rustc's own peak does not move.
 
 The object files are the same: all 1,204 of the replayed build are byte-identical to main's.
 
-What is left for a later change (`ideas.md`): the atomic helpers without LLVM, which would take the 191 down to 61, and
-a build from a warm object cache, which loads LLVM at startup for the keys of the cache.
+Left for a later change then, and done since: the atomic helpers without LLVM, expected to take the 191 down to 61
+(T25), and a build from a warm object cache, which loaded LLVM at startup for the keys of the cache (`docs/ZRMIR.md`).
 
 To see it: `docs/ZRMIR.md` §8.2, "To see it". The count of launches comes from replaying the captured launches with
 `DYLD_PRINT_LIBRARIES=1` and counting those that name `libLLVM`.
