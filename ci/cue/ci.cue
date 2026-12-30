@@ -34,7 +34,7 @@ workflows: ci: {
 			}, {
 				name: "Install tools (mise.toml)"
 				uses: shared.#Actions.mise.ref
-				with: version: "2026.12.7"
+				with: version: "2026.12.15"
 			}, {
 
 				// This oracle checks a Mach-O relocation; Linux runs the regular suite without it.
@@ -92,7 +92,7 @@ workflows: ci: {
 			}, {
 				name: "Install tools (mise.toml)"
 				uses: shared.#Actions.mise.ref
-				with: version: "2026.12.7"
+				with: version: "2026.12.15"
 			}, {
 
 				// This oracle checks a Mach-O relocation; Linux runs the regular suite without it.
@@ -159,7 +159,7 @@ workflows: ci: {
 			}, {
 				name: "Install tools (mise.toml)"
 				uses: shared.#Actions.mise.ref
-				with: version: "2026.12.7"
+				with: version: "2026.12.15"
 			}, {
 				name: "Windows subset"
 				run:  "mise run ci-windows"
