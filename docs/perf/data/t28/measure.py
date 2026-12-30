@@ -7,7 +7,10 @@ W = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(S))))
 if not os.path.isfile(os.path.join(W, "zig-out", "bin", "zrust")):
     sys.exit(f"measure: no zig-out/bin/zrust in {W}; run `mise run build` there")
 runs = int(sys.argv[1]) if len(sys.argv) > 1 else 7
-program = sys.argv[2] if len(sys.argv) > 2 else "cgu_bench"
+wanted = sys.argv[2] if len(sys.argv) > 2 else "cgu_bench"
+# The name comes from the directory, not from the command line, so it cannot lead to another place.
+programs = sorted(f.removesuffix(".rs") for f in os.listdir(S) if f.endswith(".rs"))
+program = next((p for p in programs if p == wanted), None) or sys.exit(f"measure: no program {wanted}; there are {', '.join(programs)}")
 OUT = tempfile.mkdtemp(prefix="t28-cgu-bench-")
 print(f"measure: building in {OUT}")
 ZR = [f"{W}/zig-out/bin/zrust", "rustc"]; ST = ["rustc", "+nightly-2026-11-24"]
