@@ -17,8 +17,12 @@ unit=$(grep -l atomic_xadd "$work"/*.zrmir)
 echo original > "$work/retained.o"
 ln "$work/retained.o" "$work/helpers.o"
 ZRUST_BACKEND_AUDIT=1 "$codegen" --in "$unit" --out "$work/unit.o" --helpers "$work/helpers.o" 2>"$work/audit"
-# Strict native unit lowering uses native cache identity; this helper set still needs LLVM.
-grep -Fxq 'zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=1 llvm_compile=0 llvm_helpers=1 llvm_inspect=0 llvm_version=0' "$work/audit"
+# Strict native unit lowering uses native cache identity. Only Apple arm64 has a native writer of the helpers.
+case $(uname -sm) in
+    "Darwin arm64") llvm=0;;
+    *) llvm=1;;
+esac
+grep -Fxq "zrust-backend-audit-v1: success=1 units=1 native=1 cache=0 llvm_load=$llvm llvm_compile=0 llvm_helpers=$llvm llvm_inspect=0 llvm_version=0" "$work/audit"
 test -s "$work/helpers.o"
 echo original | cmp - "$work/retained.o"
 
@@ -34,6 +38,12 @@ grep -q 'atomic_.*is not supported by zjit' "$work/refusal"
 test ! -e "$work/checked.o"
 
 # Unit-only native selection above permits LLVM helpers. Strict debug covers the entire build.
+if test $llvm = 0; then
+    ZRUST_OBJECT_CACHE= ZRUST_BACKEND=zjit-debug ZRUST_BACKEND_AUDIT=1 "$driver" rustc "$source" -Ccodegen-units=1 -o "$work/strict" 2>"$work/strict.log"
+    grep -q 'success=1 .*llvm_load=0 llvm_compile=0 llvm_helpers=0 llvm_inspect=0 llvm_version=0' "$work/strict.log"
+    "$work/strict" | grep -Fxq 'threads 80000'
+    exit 0
+fi
 if ZRUST_OBJECT_CACHE= ZRUST_BACKEND=zjit-debug ZRUST_BACKEND_AUDIT=1 "$driver" rustc "$source" -Ccodegen-units=1 -o "$work/strict" 2>"$work/strict.log"; then
     cat "$work/strict.log" >&2
     echo 'strict debug silently used LLVM atomic helpers' >&2

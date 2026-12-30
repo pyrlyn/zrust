@@ -592,6 +592,21 @@ pub fn build(b: *std.Build) void {
         b.step("test-native-atomic-bitwise", "Run native exchange and bitwise helper contention fixture").dependOn(&bitwise.step);
         test_step.dependOn(&bitwise.step);
 
+        const minmax = b.addSystemCommand(&.{"sh"});
+        minmax.addFileArg(b.path("tests/support/native-atomic-rmw.sh"));
+        minmax.addFileArg(b.graph.path(.install_bin, "zrust"));
+        minmax.addFileArg(b.graph.path(.install_bin, "zrust-codegen"));
+        minmax.addFileArg(b.path("tests/run-pass/atomic_minmax_leaf.rs"));
+        minmax.addFileArg(b.path("tests/support/native_atomic_minmax_contention.rs"));
+        minmax.addArg("atomic_umax");
+        minmax.step.dependOn(b.getInstallStep());
+        minmax.has_side_effects = true;
+        minmax.expectStdErrMatch(dump_warning);
+        minmax.expectStdOutMatch("native atomic minmax contention ok");
+        minmax.expectExitCode(0);
+        b.step("test-native-atomic-minmax", "Run native minimum and maximum helper contention fixture").dependOn(&minmax.step);
+        test_step.dependOn(&minmax.step);
+
         const symbols = b.addSystemCommand(&.{"sh"});
         symbols.addFileArg(b.path("tests/support/native-atomic-symbols.sh"));
         symbols.addFileArg(b.graph.path(.install_bin, "zrust"));
