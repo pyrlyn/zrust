@@ -2,8 +2,8 @@
 status: in progress
 priority: P2
 complexity: 4
-readiness: 40%
-agent: Anthropic / claude-opus-5-5
+readiness: 100%
+agent: Anthropic / claude-opus-5-6
 ---
 
 # T28. Optimization across codegen units and crates
@@ -25,6 +25,5 @@ edit builds, run time, size, peak RSS, debug and incremental evidence) are writt
 3. `tests/multi-crate` in `build.zig`: stock, zjit alone, `-O`, `-O` with one unit, zjit library with LLVM
    program, LLVM library with zjit program.
 4. Measure a crate whose hot calls cross modules: stock `-O` (crate-local ThinLTO), zrust `-O`, both with one unit.
-5. Open as a draft. Left: a workload where calls across units survive MIR inlining (then a module merge in
-   `zrust-codegen`, opt-in, incremental off), multi-crate incremental edit and revert, debug-info comparison,
-   Tokio with `codegen-units = 1`.
+5. `units_bench.rs`, a call across units that survives MIR inlining; Tokio with sixteen units and with one.
+6. Edits across two crates and line tables, in `tests/support`.

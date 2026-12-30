@@ -45,7 +45,7 @@ What stock rustc adds after partitioning, and zrust does not:
 
 | Stock rustc | When | zrust |
 | --- | --- | --- |
-| Crate-local ThinLTO: summaries of every CGU, imports of function bodies into the CGUs that call them, then per-CGU optimization | optimized builds with more than one CGU, `-C lto` unset or `off` | Not run. Each module is optimized alone. Units still link correctly; only inlining of a function that stayed out-of-line in MIR and lives in another CGU is lost. |
+| Crate-local ThinLTO: summaries of every CGU, imports of function bodies into the CGUs that call them, then per-CGU optimization | optimized builds with more than one CGU, `-C lto` unset or `off` | Not run. Each module is optimized alone. Units still link correctly; only inlining of a function that stayed out-of-line in MIR and lives in another CGU is lost, which can cost a hot loop a factor of ten (below). |
 | `-C lto=thin`: ThinLTO across the crate and all its Rust dependencies, std included | asked for (Cargo `lto = "thin"`) | Refused (below) |
 | `-C lto=fat`: one module of the crate and all its Rust dependencies | asked for (Cargo `lto = true` / `"fat"`) | Refused (below) |
 | `-C linker-plugin-lto`: bitcode in objects, LTO in the linker | asked for | Not supported: zrust writes machine code only. On the measuring host stock rustc's link fails as well (Apple's linker has no plugin for this LLVM). |
@@ -80,15 +80,19 @@ into every other. Linkage, panics and unwinding, debug info and the link are tho
 strict native builds (`ZRUST_BACKEND=zjit`, opt level 0) neither change nor need LLVM. The cost is parallelism, and
 under `-C incremental` a one-unit crate is compiled whole after any edit.
 
+What it wins: `units_bench.rs` calls, in its hot loop, a function of another module that checks its argument. rustc's
+MIR inliner leaves the call, so with sixteen units zrust's program takes 0.95 s, and with one 0.09 s, as fast as stock
+rustc's with either (`perf/2026-12-t28-cross-cgu.md`). Only a crate rustc does split shows it: unless told a number,
+rustc merges the units of a small crate into one.
+
 Not implemented, and why:
 
-- **Merging the LLVM modules of a crate in `zrust-codegen`** (Forge's crate-wide optimization): on the programs
-  measured so far, MIR inlining before partitioning left no call across units for it to remove, and stock rustc's
-  local ThinLTO made no faster program than zrust's per-unit pipeline (`perf/2026-12-t28-cross-cgu.md`). It would
-  also have to give rustc one object per CGU or change what the shim reports, and would turn off reuse under
-  `-C incremental`. Worth building when a workload shows a difference.
+- **Merging the LLVM modules of a crate in `zrust-codegen`** (Forge's crate-wide optimization): one codegen unit
+  gives LLVM the same module without any code of ours. A merge of our own would also have to give rustc one object
+  per CGU or change what the shim reports, and would turn off reuse under `-C incremental`.
 - **ThinLTO through the LLVM half**: needs summaries and bitcode of every unit, which zrust does not keep, and
-  is the same question as above with more parts.
+  is the question of doing by default what one unit does on request: stock rustc runs it for every optimized crate of
+  more than one unit, so such a crate built with zrust's defaults can be slower than stock's.
 - **Cross-crate LTO**: needs every upstream crate's code as IR. A serialized form would be either LLVM bitcode in
   rlibs (an LLVM dependency of every build, including native ones) or ZRMIR in rlibs (an IR format for upstream
   crates, std's included, which are prebuilt by stock rustc and hold no ZRMIR). Neither fits a strict native build
