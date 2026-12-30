@@ -29,17 +29,24 @@ fn widthField(bits: u16) ?u32 {
     };
 }
 
+/// LDXR/LDAXR W2,[X0] and STXR/STLXR W4,W3,[X0] of the width and ordering of a read-modify-write.
+fn exclusivePair(h: atomics.Helper) ?struct { load: u32, store: u32 } {
+    const width = widthField(h.bits) orelse return null;
+    const acquire: bool = switch (h.ordering) { .acquire, .acq_rel, .seq_cst => true, else => false };
+    const release: bool = switch (h.ordering) { .release, .acq_rel, .seq_cst => true, else => false };
+    return .{
+        .load = (if (acquire) @as(u32, 0x085ffc02) else 0x085f7c02) | width,
+        .store = (if (release) @as(u32, 0x0804fc03) else 0x08047c03) | width,
+    };
+}
+
 /// Baseline Armv8 exclusive loop for exchange, wrapping arithmetic and bitwise operations, returning the old value. The LDXR/LDAXR writes W2
 /// for narrow widths (zero-extended); arithmetic in W3 truncates naturally, and STXR/STLXR stores only its width.
 /// X0 remains the pointer until after a successful store. W4 is the nonoverlapping exclusive-store status.
 /// No stack or calls, only caller-saved registers. Strong RMW retries on failed reservation.
 fn rmw(h: atomics.Helper) ?Code {
     if (h.@"volatile") return null;
-    const width = widthField(h.bits) orelse return null;
-    const acquire: bool = switch (h.ordering) { .acquire, .acq_rel, .seq_cst => true, else => false };
-    const release: bool = switch (h.ordering) { .release, .acq_rel, .seq_cst => true, else => false };
-    const load: u32 = (if (acquire) @as(u32, 0x085ffc02) else 0x085f7c02) | width;
-    const store: u32 = (if (release) @as(u32, 0x0804fc03) else 0x08047c03) | width;
+    const exclusive = exclusivePair(h) orelse return null;
     const sf: u32 = if (h.bits == 64) 0x80000000 else 0;
     const operation: u32 = (switch (h.op) {
         .xadd => @as(u32, 0x0b010043), // ADD W3,W2,W1
@@ -51,15 +58,15 @@ fn rmw(h: atomics.Helper) ?Code {
         else => unreachable,
     }) | sf;
     if (h.op == .nand) return Code.of(&.{
-        load, operation,
+        exclusive.load, operation,
         0x2a2303e3 | sf, // MVN W3,W3 (bitwise complement of AND)
-        store,
+        exclusive.store,
         0x35ffff84, // CBNZ W4,-16
         0xaa0203e0,
         ret,
     });
     return Code.of(&.{
-        load, operation, store,
+        exclusive.load, operation, exclusive.store,
         0x35ffffa4, // CBNZ W4, -12 (back to the exclusive load)
         0xaa0203e0, // MOV X0,X2 (old value, zero-extended by narrow load)
         ret,
@@ -98,8 +105,48 @@ fn cas(h: atomics.Helper) ?Code {
     });
 }
 
+/// Signed and unsigned minimum and maximum: the exclusive loop of `rmw`, with a comparison that picks the new value.
+/// The operand comes with whatever the caller left above its width, so narrow comparisons extend it (UXTB, SXTH, ...);
+/// the exclusive load zero-extends the old value, which a signed narrow comparison sign-extends into W3 first.
+fn minMax(h: atomics.Helper) ?Code {
+    if (h.@"volatile") return null;
+    const exclusive = exclusivePair(h) orelse return null;
+    const signed = h.op == .max or h.op == .min;
+    const sf: u32 = if (h.bits == 64) 0x80000000 else 0;
+    const select: u32 = (switch (h.op) {
+        .max => @as(u32, 0x1a81c043), // CSEL W3,W2,W1,GT
+        .min => 0x1a81b043, // CSEL W3,W2,W1,LT
+        .umax => 0x1a818043, // CSEL W3,W2,W1,HI
+        .umin => 0x1a813043, // CSEL W3,W2,W1,LO
+        else => unreachable,
+    }) | sf;
+    if (signed and h.bits < 32) return Code.of(&.{
+        exclusive.load,
+        if (h.bits == 8) 0x13001c43 else 0x13003c43, // SXTB/SXTH W3,W2
+        if (h.bits == 8) 0x6b21807f else 0x6b21a07f, // CMP W3,W1,SXTB/SXTH
+        select,
+        exclusive.store,
+        0x35ffff64, // CBNZ W4,-20
+        0xaa0203e0, // MOV X0,X2
+        ret,
+    });
+    return Code.of(&.{
+        exclusive.load,
+        switch (h.bits) {
+            8 => 0x6b21005f, // CMP W2,W1,UXTB
+            16 => 0x6b21205f, // CMP W2,W1,UXTH
+            else => 0x6b01005f | sf, // CMP W2,W1
+        },
+        select,
+        exclusive.store,
+        0x35ffff84, // CBNZ W4,-16
+        0xaa0203e0, // MOV X0,X2
+        ret,
+    });
+}
+
 /// Null means the existing LLVM helper object must handle the set. Do not approximate unsupported widths,
-/// ordering combinations or other RMW operations: they retain the existing fallback.
+/// or ordering combinations: they retain the existing fallback.
 pub fn encode(h: atomics.Helper) ?Code {
     if (h.op == .cxchg or h.op == .cxchgweak) return cas(h);
     if (h.failure != .relaxed) return null;
@@ -120,6 +167,7 @@ pub fn encode(h: atomics.Helper) ?Code {
             break :access base | width;
         },
         .xadd, .xsub, .xchg, .@"and", .nand, .@"or", .xor => return rmw(h),
+        .max, .min, .umax, .umin => return minMax(h),
         .fence, .singlethreadfence => fence: {
             if (h.bits != 0 or h.@"volatile" or h.ordering == .relaxed) return null;
             // The external helper call is a compiler barrier, including a single-thread fence. Ordinary hardware
@@ -127,45 +175,9 @@ pub fn encode(h: atomics.Helper) ?Code {
             if (h.op == .singlethreadfence) return Code.of(&.{ret});
             break :fence dmb_ish;
         },
-        else => return null,
+        .cxchg, .cxchgweak => unreachable,
     };
     return Code.of(&.{ word, ret });
-}
-
-/// Choose the native provider only when the *entire* helper set is supported. Do not mix object formats or
-/// definitions with the LLVM provider until object/link behavior has a separate mixed-set contract.
-pub fn supports(used: *const atomics.Used) bool {
-    var count: usize = 0;
-    for (used, 0..) |word, w| {
-        var bits = word;
-        while (bits != 0) : (bits &= bits - 1) {
-            const index = w * atomics.word_bits + @ctz(bits);
-            if (index >= atomics.helper_count) return false;
-            const helper = atomics.Helper.fromIndex(index);
-            if (helper.index() != index or encode(helper) == null) return false;
-            count += 1;
-        }
-    }
-    return count != 0;
-}
-
-test "the whole helper set must be native-supported" {
-    var used: atomics.Used = @splat(0);
-    try std.testing.expect(!supports(&used));
-    atomics.mark(&used, .{ .op = .load, .bits = 64, .ordering = .acquire });
-    atomics.mark(&used, .{ .op = .store, .bits = 32, .ordering = .release });
-    atomics.mark(&used, .{ .op = .fence, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .xadd, .bits = 64, .ordering = .relaxed });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .xsub, .bits = 16, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .cxchg, .bits = 64, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .nand, .bits = 64, .ordering = .seq_cst });
-    try std.testing.expect(supports(&used));
-    atomics.mark(&used, .{ .op = .max, .bits = 64, .ordering = .seq_cst });
-    try std.testing.expect(!supports(&used));
 }
 
 test "all load/store widths and permitted ordering encodings" {
@@ -286,5 +298,42 @@ test "exchange and bitwise RMW encodings across widths and orderings" {
     for (ops) |op| {
         try std.testing.expectEqual(null, encode(.{ .op = op, .bits = 128, .ordering = .relaxed }));
         try std.testing.expectEqual(null, encode(.{ .op = op, .bits = 64, .ordering = .relaxed, .@"volatile" = true }));
+    }
+}
+
+test "minimum and maximum encodings across widths and orderings" {
+    // Words of the system assembler, fixed ABI registers.
+    const Case = struct { op: atomics.Op, select: u32 };
+    const cases = [_]Case{
+        .{ .op = .max, .select = 0x1a81c043 },  .{ .op = .min, .select = 0x1a81b043 },
+        .{ .op = .umax, .select = 0x1a818043 }, .{ .op = .umin, .select = 0x1a813043 },
+    };
+    const unsigned_compares = [_]u32{ 0x6b21005f, 0x6b21205f, 0x6b01005f, 0xeb01005f };
+    for (atomics.widths, 0..) |bits, width_index| {
+        const width: u32 = @as(u32, @intCast(width_index)) << 30;
+        const sf: u32 = if (bits == 64) 0x80000000 else 0;
+        for ([_]atomics.Ordering{ .relaxed, .release, .acquire, .acq_rel, .seq_cst }, 0..) |order, i| {
+            const load = width | @as(u32, if (i >= 2) 0x085ffc02 else 0x085f7c02);
+            const store = width | @as(u32, if (i == 1 or i >= 3) 0x0804fc03 else 0x08047c03);
+            for (cases) |case| {
+                const code = encode(.{ .op = case.op, .bits = bits, .ordering = order }).?;
+                const words = code.words[0..code.len];
+                if ((case.op == .max or case.op == .min) and bits < 32) {
+                    try std.testing.expectEqualSlices(u32, &.{
+                        load,        if (bits == 8) 0x13001c43 else 0x13003c43, if (bits == 8) 0x6b21807f else 0x6b21a07f,
+                        case.select, store,                                     0x35ffff64,
+                        0xaa0203e0,  ret,
+                    }, words);
+                } else {
+                    try std.testing.expectEqualSlices(u32, &.{
+                        load, unsigned_compares[width_index], case.select | sf, store, 0x35ffff84, 0xaa0203e0, ret,
+                    }, words);
+                }
+            }
+        }
+    }
+    for (cases) |case| {
+        try std.testing.expectEqual(null, encode(.{ .op = case.op, .bits = 128, .ordering = .relaxed }));
+        try std.testing.expectEqual(null, encode(.{ .op = case.op, .bits = 64, .ordering = .relaxed, .@"volatile" = true }));
     }
 }

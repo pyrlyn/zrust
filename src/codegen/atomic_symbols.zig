@@ -1,8 +1,9 @@
-//! Inspect helper names in thin, little-endian ARM64 Mach-O relocatable objects without loading LLVM.
-//! This is a narrow symbol-table reader, not an object/link validator. Unrecognized formats remain on LLVM;
-//! malformed recognized tables fail rather than silently dropping required helpers.
+//! Inspect helper names in relocatable objects without loading LLVM: thin, little-endian ARM64 Mach-O and 64-bit
+//! little-endian ELF. This is a narrow symbol-table reader, not an object/link validator. Unrecognized formats remain
+//! on LLVM; malformed recognized tables fail rather than silently dropping required helpers.
 const std = @import("std");
 const atomics = @import("atomics.zig");
+const elf = std.elf;
 const macho = std.macho;
 
 const symbols = @import("macho_symbols.zig");
@@ -20,11 +21,62 @@ const Found = struct {
 
 /// Null means unsupported. Never publish a partial set if a later symbol or load command is malformed.
 pub fn inspect(bytes: []const u8) error{Malformed}!?Found {
+    if (std.mem.startsWith(u8, bytes, elf.MAGIC)) return inspectElf(bytes);
     const table = (try symbols.parse(bytes)) orelse return null;
     var found: Found = .{};
     for (0..table.nsyms) |i| {
         // The LLVM reader also counts both definitions and references and may count duplicate names.
         const helper = atomics.parseName(try table.name(i)) orelse continue;
+        atomics.mark(&found.used, helper);
+        found.count += 1;
+    }
+    return found;
+}
+
+const Ehdr = elf.Elf64.Ehdr;
+const Shdr = elf.Elf64.Shdr;
+const Sym = elf.Elf64.Sym;
+
+/// `T` at `offset`, in the byte order of the file and wherever it is aligned.
+fn read(comptime T: type, bytes: []const u8, offset: u64) error{Malformed}!T {
+    var value: T = undefined;
+    @memcpy(std.mem.asBytes(&value), try range(bytes, offset, @sizeOf(T)));
+    if (@import("builtin").cpu.arch.endian() == .big) std.mem.byteSwapAllFields(T, &value);
+    return value;
+}
+
+fn range(bytes: []const u8, offset: u64, size: u64) error{Malformed}![]const u8 {
+    if (offset > bytes.len or size > bytes.len - offset) return error.Malformed;
+    return bytes[@intCast(offset)..][0..@intCast(size)];
+}
+
+fn supportedElf(header: []const u8) bool {
+    return header.len >= 18 and std.mem.startsWith(u8, header, elf.MAGIC) and header[elf.EI.CLASS] == elf.ELFCLASS64 and
+        header[elf.EI.DATA] == elf.ELFDATA2LSB and std.mem.readInt(u16, header[16..18], .little) == @backingInt(elf.ET.REL);
+}
+
+/// Null too when there are more sections than the header can count, or no symbols.
+fn inspectElf(bytes: []const u8) error{Malformed}!?Found {
+    if (!supportedElf(bytes)) return null;
+    const header = try read(Ehdr, bytes, 0);
+    if (header.shnum == 0) return null;
+    if (header.shentsize != @sizeOf(Shdr)) return error.Malformed;
+    const sections = try range(bytes, header.shoff, @as(u64, header.shnum) * @sizeOf(Shdr));
+    const table = for (0..header.shnum) |i| {
+        const section = try read(Shdr, sections, i * @sizeOf(Shdr));
+        if (section.type == .SYMTAB) break section;
+    } else return null;
+    if (table.entsize != @sizeOf(Sym) or table.size % @sizeOf(Sym) != 0 or table.link >= header.shnum) return error.Malformed;
+    const names = try read(Shdr, sections, @as(u64, table.link) * @sizeOf(Shdr));
+    if (names.type != .STRTAB) return error.Malformed;
+    const strings = try range(bytes, names.offset, names.size);
+    if (strings.len == 0 or strings[strings.len - 1] != 0) return error.Malformed;
+    const entries = try range(bytes, table.offset, table.size);
+    var found: Found = .{};
+    for (0..entries.len / @sizeOf(Sym)) |i| {
+        const symbol = try read(Sym, entries, i * @sizeOf(Sym));
+        if (symbol.name >= strings.len) return error.Malformed;
+        const helper = atomics.parseName(std.mem.sliceTo(strings[symbol.name..], 0)) orelse continue;
         atomics.mark(&found.used, helper);
         found.count += 1;
     }
@@ -40,10 +92,12 @@ pub fn add(io: std.Io, registry: *atomics.Registry, path: []const u8) error{ Out
     // For unsupported formats do not duplicate LLVM's complete object read.
     var header: [header_size]u8 = undefined;
     const n = file.readPositionalAll(io, &header, 0) catch return error.Unreadable;
-    if (n < 4 or word(&header, 0) != macho.MH_MAGIC_64) return null;
-    if (n < header_size) return error.Unreadable;
-    if (word(&header, 4) != macho.CPU_TYPE_ARM64 or word(&header, 12) != macho.MH_OBJECT) return null;
-    if (stat.size < header_size) return error.Unreadable;
+    if (!supportedElf(header[0..n])) {
+        if (n < 4 or word(&header, 0) != macho.MH_MAGIC_64) return null;
+        if (n < header_size) return error.Unreadable;
+        if (word(&header, 4) != macho.CPU_TYPE_ARM64 or word(&header, 12) != macho.MH_OBJECT) return null;
+        if (stat.size < header_size) return error.Unreadable;
+    }
     const allocator = std.heap.page_allocator;
     const bytes = try allocator.alloc(u8, @intCast(stat.size));
     defer allocator.free(bytes);

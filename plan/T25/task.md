@@ -787,3 +787,16 @@ strict, auto and LLVM positive output checks, and retained unsupported shape/vec
 controls. Consumer tests are pending hosted CI: no local Rust/Zig compile at 19 GiB free.
 Do not report a new Tokio coverage figure; the earlier measured 48 blanket refusals in
 8 CGUs (4 sole) are prioritization evidence, not predicted coverage gain.
+
+### Native min/max RMW slice (Apple AArch64)
+
+`max`, `min`, `umax` and `umin` were the last helpers of Apple AArch64 that LLVM wrote, and one of them sent the whole
+helper object there. They are now native ([report](../../docs/perf/2026-12-t25-native-baseline.md)), so strict native
+and `zjit-debug` build `tests/run-pass/atomics.rs` with no LLVM service.
+
+### Native atomic helpers on every target of zjit
+
+`atomics_x64.zig` encodes the helpers of x86-64, and the native writer and the symbol reader now know ELF, so the
+helper object needs LLVM on no target of zjit ([report](../../docs/perf/2026-12-t25-native-baseline.md)). The contention
+fixtures and `zjit-debug` of `atomics.rs` run on Linux x86-64 in CI too. Linux AArch64 has the words of Apple AArch64;
+its objects were linked but not run, since there is no such CI host.

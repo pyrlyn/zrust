@@ -1,5 +1,5 @@
 #!/bin/sh
-# Apple arm64: exercise the generated helper object directly with the stock Rust runtime under contention.
+# Exercise the generated helper object directly with the stock Rust runtime under contention.
 set -eu
 driver=$1
 codegen=$2

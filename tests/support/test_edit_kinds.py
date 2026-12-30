@@ -39,14 +39,14 @@ def run(work, audit=AUDIT):
         driver.chmod(0o755)
         Path(tmp, "run").mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "ZRUST_"))}
-        return subprocess.run(["sh", SCRIPT, driver, work], cwd=Path(tmp, "run"), env=dict(env, FAKE_AUDIT=audit),
+        return subprocess.run(["sh", SCRIPT, driver, "dev", work], cwd=Path(tmp, "run"), env=dict(env, FAKE_AUDIT=audit),
                               capture_output=True, text=True, timeout=600)
 
 
 class EditKinds(unittest.TestCase):
     def test_relative_work_directory(self):
         done = run("rel")
-        self.assertEqual((done.returncode, done.stdout.strip()), (0, "edit kinds ok"), done.stderr)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "edit kinds ok (dev)"), done.stderr)
 
     def test_a_build_without_an_audit_line_fails(self):
         done = run("rel", audit="")

@@ -1036,3 +1036,40 @@ other host load; no speed claim). Retained log 1,125,482 bytes SHA-256
 `76ec9521044b0b16b504d5663f1a7075f12aa1b33535fa9c5679cf0c2474d188`;
 codegen SHA-256 `44aa6dfb0e82fc2e84fe255579deb6914da8443e82352e4eaeda9b6606df3d12`.
 Hosted exact-head ZRust regression required.
+
+## Native minimum and maximum: every helper of Apple AArch64 is native
+
+`fetch_max`/`fetch_min` of 8, 16, 32 and 64 bits, signed and unsigned, in all five orderings: the exclusive loop of
+the other read-modify-writes with CMP and CSEL. A narrow operand is extended in the comparison (UXTB, UXTH, SXTB,
+SXTH), since the helper ABI leaves the bits above it undefined, and a signed narrow old value is sign-extended first.
+No operation is left for LLVM, so on this target `atomics_native.zig` now writes any helper object zjit asks for.
+
+| `tests/run-pass/atomics.rs`, `ZRUST_BACKEND=zjit` | before | now |
+|---|---:|---:|
+| LLVM loads | 1 | 0 |
+| helper objects LLVM writes | 1 | 0 |
+| `ZRUST_BACKEND=zjit-debug` | refused | builds and runs |
+
+Checks: `mise run test-native-atomic-encoding` (80 combinations of width, ordering and operation against the system
+assembler's words), `atomic_minmax_leaf.rs` (81 pairs of edge values for each of the eight types, in every ordering),
+and `zig build test-native-atomic-minmax`, which links the native object into a stock Rust program: 160,000 contended
+updates that may lose none, bits above a narrow operand, and 256 release/acquire handoffs. As before, that is stress
+and comparison, not a proof about the memory model.
+
+## Native atomic helpers on Linux: every target of zjit
+
+The helper object is native for every target zjit generates code for (`object_target.zig`), not only Apple AArch64:
+x86-64 has an encoder of its own (`atomics_x64.zig`), and AArch64 Linux the words above in an ELF object. The reader of
+the helpers that a cached or reused object calls knows ELF too, so Linux no longer loads LLVM for either.
+
+| `tests/run-pass/atomics.rs`, `ZRUST_BACKEND=zjit`, Linux x86-64 | before | now |
+|---|---:|---:|
+| LLVM loads | 1 | 0 |
+| helper objects LLVM writes | 1 | 0 |
+| `ZRUST_BACKEND=zjit-debug` | refused | builds and runs |
+
+Checks: on x86-64 `mise run test-native-atomic-encoding` runs all 364 sized helpers on 225 pairs of edge values, with
+dirty bits above a narrow operand and guards beside the cell. LLVM's disassembler read every encoding back as the
+intended instructions. The four contention fixtures and the symbol fixture now run on Linux x86-64 as well. An object
+with every helper there is links for both Linux targets, with valid `.eh_frame` entries. The AArch64 one was not run:
+there is no such CI host.

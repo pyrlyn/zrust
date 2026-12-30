@@ -103,6 +103,7 @@ Reports in `docs/perf/`, each with the data it was taken from beside it:
 - [T40.1: remembered cache salts](perf/t40/README.md)
 - [rust-analyzer: ZRust, nightly, Forge and stable](perf/t40/rust-analyzer.md)
 - [T40.4: units without visible paths](perf/t40/visible-paths.md)
+- [T40: the wait for zrust-codegen, and a second checkout](perf/t40/wait-and-second-checkout.md)
 - [T45: a repeated rust-analyzer edit through the first version check](perf/t45/first-result.md)
 - [T45: the native runner's in-memory link](perf/t45/runner-link.md)
 - [Strict debug through the first correct Vim symbol result](perf/t46/results.md)
