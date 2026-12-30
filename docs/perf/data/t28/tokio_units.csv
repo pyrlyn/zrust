@@ -1,0 +1,61 @@
+edit,compiler,units,step,wall_s,cpu_s,load,test_bytes,reuse
+,stock,16,clean,28.31,69.08,60,2791216,
+,stock,16,clean incremental,14.70,69.70,70,2637520,
+,stock,16,nothing changed,0.22,0.11,72,2637520,
+# stock 16 tests: test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+,base,16,clean,11.41,61.95,72,2949456,reused 0 of 16
+,base,16,clean incremental,11.48,62.12,66,3028400,reused 0 of 16
+,base,16,nothing changed,0.14,0.10,59,3028400,
+# base 16 tests: test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+,new,16,clean,10.85,61.77,59,2949456,reused 0 of 16
+,new,16,clean incremental,10.81,62.31,57,3028400,reused 0 of 16
+,new,16,nothing changed,0.22,0.10,58,3028400,
+# new 16 tests: test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+0,stock,16,body edit,4.32,16.27,58,2637632,
+0,base,16,body edit,4.53,18.15,55,3028448,reused 0 of 16
+0,new,16,body edit,3.48,11.83,54,3028448,reused 5 of 16
+1,new,16,body edit,3.00,5.23,51,3028448,reused 12 of 16
+1,base,16,body edit,4.21,18.01,51,3028448,reused 0 of 16
+1,stock,16,body edit,3.77,13.14,49,2637632,
+2,stock,16,body edit,3.23,12.93,49,2637632,
+2,base,16,body edit,3.99,18.08,48,3028448,reused 0 of 16
+2,new,16,body edit,3.34,5.22,45,3028448,reused 12 of 16
+3,new,16,body edit,2.87,5.12,45,3028448,reused 12 of 16
+3,base,16,body edit,3.87,17.99,44,3028448,reused 0 of 16
+3,stock,16,body edit,3.29,12.99,44,2637632,
+4,stock,16,body edit,3.35,12.96,44,2637632,
+4,base,16,body edit,3.97,17.92,43,3028448,reused 0 of 16
+4,new,16,body edit,2.98,5.23,42,3028448,reused 12 of 16
+5,new,16,body edit,2.88,5.15,42,3028448,reused 12 of 16
+5,base,16,body edit,4.11,18.05,42,3028448,reused 0 of 16
+5,stock,16,body edit,3.32,13.00,44,2637632,
+,stock,1,clean,19.89,54.14,44,2211472,
+,stock,1,clean incremental,21.65,56.50,40,2212032,
+,stock,1,nothing changed,0.11,0.09,37,2212032,
+# stock 1 tests: test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+,base,1,clean,23.19,60.64,37,2380848,reused 0 of 1
+,base,1,clean incremental,25.50,63.32,37,2382352,reused 0 of 1
+,base,1,nothing changed,0.17,0.10,37,2382352,
+# base 1 tests: test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+,new,1,clean,22.60,60.04,37,2380848,reused 0 of 1
+,new,1,clean incremental,25.11,62.66,32,2382352,reused 0 of 1
+,new,1,nothing changed,0.16,0.10,26,2382352,
+# new 1 tests: test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+0,stock,1,body edit,15.61,15.89,26,2212032,
+0,base,1,body edit,18.64,18.67,23,2382352,reused 0 of 1
+0,new,1,body edit,18.22,18.36,23,2382352,reused 0 of 1
+1,new,1,body edit,17.64,17.88,24,2382352,reused 0 of 1
+1,base,1,body edit,18.22,18.45,20,2382352,reused 0 of 1
+1,stock,1,body edit,14.61,15.03,19,2212032,
+2,stock,1,body edit,14.53,14.93,22,2212032,
+2,base,1,body edit,17.28,17.50,24,2382352,reused 0 of 1
+2,new,1,body edit,17.11,17.37,21,2382352,reused 0 of 1
+3,new,1,body edit,17.01,17.25,24,2382352,reused 0 of 1
+3,base,1,body edit,16.91,17.15,22,2382352,reused 0 of 1
+3,stock,1,body edit,14.35,14.55,22,2212032,
+4,stock,1,body edit,14.63,14.78,24,2212032,
+4,base,1,body edit,17.91,18.13,26,2382352,reused 0 of 1
+4,new,1,body edit,20.10,19.03,29,2382352,reused 0 of 1
+5,new,1,body edit,19.65,18.64,32,2382352,reused 0 of 1
+5,base,1,body edit,17.79,18.00,33,2382352,reused 0 of 1
+5,stock,1,body edit,24.19,15.83,30,2212032,

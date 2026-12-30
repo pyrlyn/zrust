@@ -309,7 +309,10 @@ impl CodegenBackend for ZrustBackend {
             let name = cgu.name().to_string();
             let tracking = match reuse {
                 CguReuse::No => Some(Tracking::Task),
-                CguReuse::PostLto => match reuse_object(tcx, cgu, &outputs.temp_path_for_cgu(OutputType::Object, &name)) {
+                // `PreLto` is rustc's word for an unchanged unit whose object LTO may still have changed: every optimized
+                // crate of more than one unit, which rustc's own backend runs its local ThinLTO on. ZRust runs none, so
+                // the object is made of the unit alone and is as good as one without LTO.
+                CguReuse::PostLto | CguReuse::PreLto => match reuse_object(tcx, cgu, &outputs.temp_path_for_cgu(OutputType::Object, &name)) {
                     Ok(()) => None,
                     // The unit is already marked unchanged, so it is encoded again outside of any task.
                     Err(error) => {
@@ -317,9 +320,6 @@ impl CodegenBackend for ZrustBackend {
                         Some(Tracking::Ignored)
                     }
                 },
-                // Only with LTO, which reuses the module before it is optimized: ZRust keeps no bitcode, so the unit
-                // is compiled again; it is marked unchanged already, so outside of any task.
-                CguReuse::PreLto => Some(Tracking::Ignored),
             };
             let unit_index = units.len();
             if let Some(tracking) = tracking {

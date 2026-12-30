@@ -1,14 +1,17 @@
 #!/bin/sh
-# Rebuilds after each kind of edit a strict debug Cargo build has to get right, in one target: a function body, a new
+# Rebuilds after each kind of edit an incremental Cargo build has to get right, in one target: a function body, a new
 # public item, the body of a generic function the program instantiates, an `#[inline]` function, a constant, a macro,
-# and every edit taken back. After each build the program must print what the edited source says, every unit must be
-# native, and the edited crate must have reused units where the edit leaves them alone.
-# Usage: edit-kinds.sh <zrust> [work directory]
+# and every edit taken back. After each build the program must print what the edited source says, and the edited crate
+# must have reused units where the edit leaves them alone. With `dev` (the default) the build is strict: every unit
+# must be native. With `release` it is LLVM's optimized build, where code of one crate is inlined into the other.
+# Usage: edit-kinds.sh <zrust> [dev|release] [work directory]
 set -eu
 driver="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 audit="$(cd "$(dirname "$0")/../../scripts" && pwd)/backend_audit.py"
-work=${2:-$(mktemp -d)}
-[ -n "${2:-}" ] || trap 'rm -rf "$work"' EXIT
+profile=${2:-dev}
+case $profile in dev) output=debug flag= ;; release) output=release flag=--release ;; *) echo "unknown profile $profile" >&2; exit 2 ;; esac
+work=${3:-$(mktemp -d)}
+[ -n "${3:-}" ] || trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"
 # Cargo and the driver run from inside the workspace, so every path handed to them must not be relative.
 work=$(cd "$work" && pwd)
@@ -46,10 +49,10 @@ EOF
 cp lib/src/lib.rs lib.rs.orig
 build() {
     : >"$work/live"
-    "$driver" cargo build --offline -p app >out 2>log || { cat log >&2; exit 1; }
+    "$driver" cargo build --offline $flag -p app >out 2>log || { cat log >&2; exit 1; }
     # A log without an audit line proves nothing native, so the checker refuses it as it refuses any LLVM work.
-    python3 "$audit" --require-native <log >/dev/null || { cat log >&2; exit 1; }
-    program=$(find target -path '*/aarch64-apple-darwin/debug/app' -type f | head -1)
+    [ "$profile" = release ] || python3 "$audit" --require-native <log >/dev/null || { cat log >&2; exit 1; }
+    program=$(find target -path "*/$output/app" -type f | head -1)
     got=$("$program")
     test "$got" = "$1" || { echo "after $2: printed '$got', expected '$1'" >&2; exit 1; }
 }
@@ -81,4 +84,4 @@ edit '$x + 100' '$x + 200'
 build "11 7 12 4 201 6" "a macro edit"
 cp lib.rs.orig lib/src/lib.rs
 build "10 6 8 3 101 6" "every edit taken back"
-echo "edit kinds ok"
+echo "edit kinds ok ($profile)"

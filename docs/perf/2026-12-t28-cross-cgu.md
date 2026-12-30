@@ -54,8 +54,30 @@ the same code size and run time. The unoptimized builds keep every call; zjit's 
 `-O0` here, which is zjit's code quality (#55), not a boundary between units.
 
 This is one small program; it shows that the boundary costs nothing where the MIR inliner reaches, not that it
-never does. A merge of a crate's LLVM modules in `zrust-codegen` is worth building only with a workload that shows
-calls across units surviving MIR inlining and costing time.
+never does. The next one shows where it does.
+
+### A call the MIR inliner leaves
+
+[`units_bench.rs`](data/t28/units_bench.rs): a loop in one module blends pixels with a function of another, which
+asserts something about its argument. That makes it no leaf, so the MIR inliner leaves the call and rustc puts the
+function in the unit of its own module. The same script (`measure.py 7 units_bench`), 7 compiles and 7 runs,
+interleaved, medians; the machine was busy (load average 69 to 102), so compile times say little here
+([`units_bench.json`](data/t28/units_bench.json)). Every build prints `48800000 520208`.
+
+| Configuration | Compile wall | Peak RSS | Executable, bytes | Run (range) |
+| --- | ---: | ---: | ---: | --- |
+| `stock -O` | 1.037 s | 105.5 MiB | 473,864 | 0.086 s (0.061 to 0.241) |
+| `stock -O cgu=1` | 1.230 s | 105.9 MiB | 473,872 | 0.096 s (0.068 to 0.235) |
+| `stock -O cgu=16` | 1.044 s | 115.8 MiB | 473,920 | 0.072 s (0.061 to 0.234) |
+| `stock -O cgu=16 lto=off` | 0.847 s | 126.6 MiB | 492,376 | 0.923 s (0.773 to 1.076) |
+| `zrust -O` | 1.306 s | 100.0 MiB | 473,864 | 0.078 s (0.062 to 0.283) |
+| `zrust -O cgu=1` | 1.042 s | 100.0 MiB | 473,872 | 0.089 s (0.065 to 0.298) |
+| `zrust -O cgu=16` | 0.994 s | 99.6 MiB | 492,704 | **0.953 s** (0.769 to 1.137) |
+
+With sixteen units the call stays in zrust's program, as it does in stock's without LTO; with one it is inlined, the
+check goes away and the loop is vectorized: ten times as fast, and as fast as stock. Stock's local ThinLTO does the
+same for sixteen units. Without a number (`-O` alone) rustc merges the units of so small a crate into one, so the
+difference needs a crate large enough to be split, or a number.
 
 ## Multi-crate differential tests
 
@@ -66,9 +88,55 @@ program calls across the crate boundary a function it may inline and one it may 
 generic, reads a static of the library, calls its `#[no_mangle] extern "C"` function, and catches a panic of the
 library with its own `catch_unwind`.
 
-Not covered by this pull request: incremental edit and revert across crates (single-crate edit and revert is
-`tests/run-pass/incremental_edit.rs`), debug-info coverage compared across these builds, and Tokio built with
-`codegen-units = 1`.
+### Edits across two crates
+
+`tests/support/edit-kinds.sh` (`zig build test-edit-kinds`) rebuilds a library and the program that uses it with
+Cargo, incrementally, after an edit of a function body, a new public function, an edit of a generic, an `#[inline]`
+function, a constant and a macro, and after every edit is taken back; the program must print what the source says
+each time. It runs strict (every unit native) and with `--release`, where code of the library is inlined into the
+program.
+
+The optimized run found that zrust reused no unit there: rustc calls an unchanged unit of an optimized crate
+`PreLto`, because its own backend may have to run local ThinLTO on it again, and the shim compiled those units anew.
+ZRust runs no LTO, so their objects are as good as any. They are now reused.
+
+### Line tables
+
+`tests/support/line-coverage.py` (`zig build test-line-coverage`) builds the two crates with `-g` and compares the
+lines of their sources that have code, read from the program's dSYM. Unoptimized, stock rustc has 14 such lines, and
+zjit's and LLVM's builds have the same 14. Optimized with one unit, stock has 12 and zrust 11: `let mut acc = 0u64;`
+has no instruction of its own, which is the optimizer's choice and is printed, not judged.
+
+## Tokio: sixteen units and one
+
+[`tokio_units.py`](data/t28/tokio_units.py) builds Tokio's library with its unit tests, `--release`, with all
+features, and then edits the body of `fastrand_n` six times under `-C incremental`. The compilers take turns at every
+edit. "Before" and "after" are this pull request's base and head, both built with `-Doptimize=ReleaseFast`
+([`tokio_units.csv`](data/t28/tokio_units.csv)). Other work kept the machine busy (load average 19 to 50), so the
+CPU time of the build says more than its wall time. The clean builds are one run each. All 171 unit tests pass in all six
+configurations.
+
+| | stock rustc | zrust before | zrust after |
+| --- | ---: | ---: | ---: |
+| **16 units**: clean, wall / CPU | 28.3 / 69.1 s | 11.4 / 62.0 s | 10.9 / 61.8 s |
+| clean with incremental data | 14.7 / 69.7 s | 11.5 / 62.1 s | 10.8 / 62.3 s |
+| nothing changed, wall | 0.22 s | 0.14 s | 0.22 s |
+| body edit, median of 6, wall | 3.33 s | 4.05 s | **2.99 s** |
+| body edit, median of 6, CPU (range) | 13.0 s (12.9 to 16.3) | 18.0 s (17.9 to 18.2) | **5.2 s** (5.1 to 11.8) |
+| units reused after an edit | not reported | 0 of 16 | 12 of 16, 5 of 16 after the first |
+| test executable, bytes | 2,637,632 | 3,028,448 | 3,028,448 |
+| **1 unit**: clean, wall / CPU | 19.9 / 54.1 s | 23.2 / 60.6 s | 22.6 / 60.0 s |
+| clean with incremental data | 21.7 / 56.5 s | 25.5 / 63.3 s | 25.1 / 62.7 s |
+| nothing changed, wall | 0.11 s | 0.17 s | 0.16 s |
+| body edit, median of 6, wall / CPU | 14.6 / 15.0 s | 17.9 / 18.1 s | 17.9 / 18.1 s |
+| test executable, bytes | 2,212,032 | 2,382,352 | 2,382,352 |
+
+- Reusing unchanged units saves 71 % of the CPU time of a rebuild after an edit with sixteen units. Before, zrust's
+  rebuild cost more than stock's; now it costs less.
+- One unit makes the executable 21 % smaller and the rebuild after an edit six times as long, because the whole crate is
+  compiled again. That is why it stays a choice of whoever builds and is not zrust's default.
+- With one unit, a rebuild after an edit takes zrust 20 % more CPU time than stock rustc. This pull request does not
+  change that.
 
 ## Reproduce
 
@@ -76,4 +144,6 @@ Not covered by this pull request: incremental edit and revert across crates (sin
 mise run build
 zig build test --summary all 2>&1 | grep -E "multi-crate|lto"
 python3 docs/perf/data/t28/measure.py 7   # 7 runs each; builds in a new temporary directory and writes cgu_bench.json there
+python3 docs/perf/data/t28/measure.py 7 units_bench
+python3 docs/perf/data/t28/tokio_units.py <tokio checkout> <work directory> 6 stock=<rustc> base=<zrust-rustc> new=<zrust-rustc>
 ```

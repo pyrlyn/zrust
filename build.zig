@@ -382,6 +382,30 @@ pub fn build(b: *std.Build) void {
         cargo_jit.expectExitCode(0);
         b.step("test-cargo-jit", "Check strict Cargo dev launches and optimized release isolation").dependOn(&cargo_jit.step);
         test_step.dependOn(&cargo_jit.step);
+        // A library and a program that uses it: every kind of edit, taken back at the end, strict and optimized.
+        const edit_kinds = b.step("test-edit-kinds", "Check incremental Cargo rebuilds across two crates after every kind of edit");
+        for ([_][]const u8{ "dev", "release" }) |profile| {
+            const run = b.addSystemCommand(&.{"sh"});
+            run.addFileArg(b.path("tests/support/edit-kinds.sh"));
+            run.addFileArg(b.graph.path(.install_bin, "zrust"));
+            run.addArg(profile);
+            run.step.dependOn(b.getInstallStep());
+            run.has_side_effects = true;
+            run.expectStdOutEqual(b.fmt("edit kinds ok ({s})\n", .{profile}));
+            run.expectExitCode(0);
+            edit_kinds.dependOn(&run.step);
+        }
+        test_step.dependOn(edit_kinds);
+        const line_coverage = b.addSystemCommand(&.{"python3"});
+        line_coverage.addFileArg(b.path("tests/support/line-coverage.py"));
+        line_coverage.addFileArg(b.graph.path(.install_bin, "zrust-rustc"));
+        line_coverage.addArg(pinnedRustc(b, rust_toolchain));
+        line_coverage.step.dependOn(b.getInstallStep());
+        line_coverage.has_side_effects = true;
+        line_coverage.expectStdOutMatch("line coverage ok");
+        line_coverage.expectExitCode(0);
+        b.step("test-line-coverage", "Check that two crates have the line tables stock rustc gives them").dependOn(&line_coverage.step);
+        test_step.dependOn(&line_coverage.step);
         const cargo_sets = b.addSystemCommand(&.{"sh"});
         cargo_sets.addFileArg(b.path("tests/support/cargo-sets.sh"));
         cargo_sets.addFileArg(b.graph.path(.install_bin, "zrust"));
