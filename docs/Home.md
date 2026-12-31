@@ -42,6 +42,7 @@ Markdown links.
 
 ## Plan and history
 
+- [Remaining work](remaining-work.md): what is still open, by priority, with links to its source.
 - [Project plan](PLAN.md): the two tracks, what to study, phases of Track B.
 - [Agent prompt for Track A](AGENT_PROMPT.md): the original implementation instructions and phases A0 to A8.
   [plan/README.md](../plan/README.md) records where the implementation departed from it.
